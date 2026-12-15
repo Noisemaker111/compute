@@ -1,0 +1,4 @@
+# Vite copies public/ into dist/, which the hub serves; README step 1 puts your own compute-give.exe here.
+# The folder is kept so that step has a place to land; built binaries never go into Git.
+*
+!.gitignore

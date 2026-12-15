@@ -1,0 +1,333 @@
+// Tests for disk-hygiene: flag parsing, the candidate and protected-name rules, and real temp-dir fixtures (git remotes, linked worktrees,
+// live processes) proving each safety invariant: in-use skipped, dirty and unpushed skipped, fresh skipped, protected never entered, and
+// only clean stale build output, job dirs, build copies and settled worktrees deleted by --apply.
+// @ts-ignore plain .mjs module
+import "./test-env.mjs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { applyCandidates, buildReport, candidateKind, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { premise } from "../premise.mjs";
+// Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
+
+const IS_WIN = process.platform === "win32";
+const DAY = 86_400_000;
+
+describe("parseArgs", () => {
+  test("dry run by default, 3 days, explicit roots resolved", () => {
+    const o = parseArgs(["some/dir"]);
+    expect(o).toMatchObject({ apply: false, json: false, minAgeDays: 3 });
+    expect(o.roots).toEqual([path.resolve("some/dir")]);
+    expect(parseArgs(["--dry-run", "x"]).apply).toBe(false);
+  });
+  test("--apply, --min-age-days both spellings, --json", () => {
+    expect(parseArgs(["--apply", "--min-age-days", "7", "--json", "x"])).toMatchObject({ apply: true, minAgeDays: 7, json: true });
+    expect(parseArgs(["--min-age-days=5", "x"]).minAgeDays).toBe(5);
+    expect(parseArgs(["--sizes", "x"]).sizes).toBe(true);
+  });
+  test("refuses ages under a day, unknown flags and --apply with --dry-run", () => {
+    expect(() => parseArgs(["--min-age-days", "0"])).toThrow(/>= 1/);
+    expect(() => parseArgs(["--min-age-days", "abc"])).toThrow();
+    expect(() => parseArgs(["--force"])).toThrow(/unknown flag/);
+    expect(() => parseArgs(["--apply", "--dry-run"])).toThrow(/pick one/);
+  });
+});
+
+describe("rules", () => {
+  test("protected names: weights, saves, toolchains, servers, CAS, releases, cache stores", () => {
+    expect(protectedWhy("q.gguf", "/x", false)).toMatch(/weights/);
+    expect(protectedWhy("m.SAFETENSORS", "/x", false)).toMatch(/weights/);
+    expect(protectedWhy("ark-cas-v1.bin", "/srv/ark/cache", false)).toMatch(/CAS/);
+    expect(protectedWhy("ark-cas-v1.bin", "/srv/ark/other", false)).toBeNull();
+    expect(protectedWhy("Saved", "/srv/ark/ShooterGame", true)).toMatch(/saves/);
+    expect(protectedWhy("Saved", "/srv/ark/Other", true)).toBeNull();
+    for (const d of ["calib", "vault", "models", "server", "backups", ".rustup", ".cargo", "releases", "kache", "sccache"]) expect(protectedWhy(d, "/x", true)).not.toBeNull();
+    expect(protectedWhy("target", "/x", true)).toBeNull();
+    expect(protectedWhy("server", "/x", false)).toBeNull();
+  });
+  test("candidates need a build marker or a repo, never plain source dirs", () => {
+    const none = new Set<string>();
+    expect(candidateKind("target", "/p", new Set(["Cargo.toml"]), false, "/p/target")).toBe("target");
+    expect(candidateKind("target", "/p", none, false, "/nonexistent/target")).toBeNull();
+    expect(candidateKind("build", "/p", none, false, "/p/build")).toBeNull();
+    expect(candidateKind("build", "/p", none, true, "/p/build")).toBe("build");
+    expect(candidateKind("dist", "/p", new Set(["package.json"]), false, "/p/dist")).toBe("dist");
+    expect(candidateKind(".turbo", "/p", none, false, "/p/.turbo")).toBe(".turbo");
+    expect(candidateKind("cache", "/p/.next", none, false, "/p/.next/cache")).toBe(".next/cache");
+    expect(candidateKind("cache", "/p", none, false, "/p/cache")).toBeNull();
+    expect(candidateKind("job-1", "/h/.compute-worker/work", none, false, "/h/.compute-worker/work/job-1")).toBe("job-dir");
+    expect(candidateKind("dev-build-wt-abc", "/srv/ark", none, false, "/nonexistent/dev-build-wt-abc")).toBe("build-copy");
+    expect(candidateKind("dev-build", "/srv/ark", none, false, "/srv/ark/dev-build")).toBeNull();
+    expect(candidateKind("src", "/p", new Set(["Cargo.toml"]), true, "/p/src")).toBeNull();
+  });
+
+  test("package-install trees are recognised and never entered", () => {
+    expect(isPackageStore("/p/node_modules", new Set(["vite"]))).toBe(true);
+    expect(isPackageStore("/srv/ark/panel-web-nm", new Set([".bin", "vite"]))).toBe(true);
+    expect(isPackageStore("/h/.bun/install/cache", new Set(["@babel", "vite@6"]))).toBe(true);
+    expect(isPackageStore("/p/.venv", new Set(["pyvenv.cfg", "lib"]))).toBe(true);
+    expect(isPackageStore("/h/.gradle", new Set(["caches"]))).toBe(true);
+    expect(isPackageStore("/p", new Set(["package.json", "src", "dist"]))).toBe(false);
+  });
+  test("isInside is a path prefix, not a string prefix", () => {
+    expect(isInside("/a/b/c", "/a/b")).toBe(true);
+    expect(isInside("/a/b", "/a/b")).toBe(true);
+    expect(isInside("/a/bc", "/a/b")).toBe(false);
+  });
+  test("inUse: a cwd in the project blocks its build output; a command line naming the path blocks it", () => {
+    const base = { cwds: [] as string[], held: [] as { pid: number; path: string; how: string }[], cmdlines: [] as { pid: number; cmd: string }[], units: [] as string[], checked: 1, unreadable: 0, method: "" };
+    const it = { path: path.resolve("/w/proj/target"), kind: "target" as const };
+    expect(inUse(it, base)).toBeNull();
+    expect(inUse(it, { ...base, cwds: [path.resolve("/w/proj/src")] })).toMatch(/works in/);
+    expect(inUse(it, { ...base, cwds: [path.resolve("/w/other")] })).toBeNull();
+    expect(inUse(it, { ...base, held: [{ pid: 7, path: path.resolve("/w/proj/target/debug/app"), how: "exe" }] })).toMatch(/pid 7/);
+    expect(inUse(it, { ...base, cmdlines: [{ pid: 9, cmd: `cargo build --target-dir ${path.resolve("/w/proj/target")} -j4` }] })).toMatch(/pid 9/);
+    expect(inUse(it, { ...base, cmdlines: [{ pid: 9, cmd: `ls ${path.resolve("/w/proj/target2")}` }] })).toBeNull();
+    expect(inUse(it, { ...base, units: [path.resolve("/w/proj/target/release/srv")] })).toMatch(/systemd/);
+  });
+});
+
+// ---------- real filesystem fixtures ----------
+
+let root = "";
+const kids: ChildProcess[] = [];
+const P = (...p: string[]) => path.join(root, ...p);
+const file = (p: string, body = "x".repeat(4096)) => {
+  mkdirSync(path.dirname(p), { recursive: true });
+  writeFileSync(p, body);
+};
+const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_NOSYSTEM: "1" };
+const git = (cwd: string, ...a: string[]) => {
+  const r = spawnSync("git", a, { cwd, env: gitEnv, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`git ${a.join(" ")}: ${r.stderr}`);
+  return r.stdout;
+};
+/** Sets every file and dir under p (not following links) to `days` ago, deepest first so dir mtimes stick. */
+const age = (p: string, days: number) => {
+  const t = new Date(Date.now() - days * DAY);
+  const walk = (q: string) => {
+    const st = lstatSync(q);
+    if (st.isSymbolicLink()) return lutimesSync(q, t, t);
+    if (st.isDirectory()) for (const n of readdirSync(q)) walk(path.join(q, n));
+    utimesSync(q, t, t);
+  };
+  walk(p);
+};
+const byPath = (items: Item[], p: string) => items.find((i) => path.resolve(i.path) === path.resolve(p));
+const holdCwd = (cwd: string) => {
+  const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { cwd, stdio: "ignore" });
+  kids.push(c);
+  return c;
+};
+
+beforeAll(() => {
+  root = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-"));
+  // Non-git projects.
+  file(P("rust-old", "Cargo.toml"), "[package]");
+  file(P("rust-old", "target", "debug", "app.exe"));
+  file(P("rust-old", "target", "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55");
+  file(P("rust-fresh", "Cargo.toml"), "[package]");
+  file(P("rust-fresh", "target", "debug", "app.exe"));
+  file(P("rust-weights", "Cargo.toml"), "[package]");
+  file(P("rust-weights", "target", "model.gguf"));
+  file(P("web", "package.json"), "{}");
+  file(P("web", "dist", "index.js"));
+  file(P("web", ".next", "cache", "a.bin"));
+  file(P("web", ".turbo", "log.txt"));
+  file(P("plain", "build", "notes.md"), "source, not output");
+  // Package payload that looks like build output: a renamed node_modules copy, bun's install cache, a pip venv.
+  file(P("web-nm", ".bin", "vite"), "#!");
+  file(P("web-nm", "vite", "package.json"), "{}");
+  file(P("web-nm", "vite", "dist", "index.js"), "pkg");
+  file(P(".bun", "install", "cache", "@x", "y@1", "package.json"), "{}");
+  file(P(".bun", "install", "cache", "@x", "y@1", "dist", "y.js"), "pkg");
+  file(P("py", ".venv", "pyvenv.cfg"), "home=");
+  file(P("py", ".venv", "lib", "pkg", "pyproject.toml"), "");
+  file(P("py", ".venv", "lib", "pkg", "build", "mod.py"), "pkg");
+  file(P("held", "Cargo.toml"), "[package]");
+  file(P("held", "target", "debug", "app.exe"));
+  // Protected trees, each hiding a would-be candidate.
+  for (const d of [["vault"], ["models"], ["calib"], ["server"], ["backups"], [".rustup"], [".cargo"], ["releases", "v6"], ["ShooterGame", "Saved"], ["kache"]]) {
+    file(P(...d, "proj", "Cargo.toml"), "[package]");
+    file(P(...d, "proj", "target", "big.bin"));
+  }
+  file(P("cache", "ark-cas-v1.bin"));
+  // Build copies and pool job dirs.
+  file(P("srv", "dev-build-wt-0001", "target", "debug", "x.rlib"));
+  file(P("srv", "dev-build-wt-0002", "target", "debug", "x.rlib"));
+  file(P("srv", "dev-build-wt-0002", "server", "keep.txt"));
+  file(P("srv", "dev-build-wt-git", ".git", "HEAD"), "ref: refs/heads/main\n");
+  file(P("srv", "dev-build", "target", "debug", "x.rlib"));
+  file(P("srv", "dev-build", "target", "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55");
+  file(P("srv", "dev-build", "untagged", "target", "x.bin")); // no marker, no CACHEDIR.TAG: not provably cargo output
+  file(P(".compute-worker", "work", "job-old", "out.txt"));
+  file(P(".compute-worker", "work", "job-new", "out.txt"));
+  file(P(".compute-worker", "work", "job-held", "sub", "out.txt"));
+  // A link inside build output pointing at a file outside it: deleting the output must leave the outside file alone.
+  file(P("outside-keep", "precious.txt"), "do not delete");
+  symlinkSync(P("outside-keep"), P("rust-old", "target", "link-out"), IS_WIN ? "junction" : "dir");
+
+  // Git: a bare remote, a clean pushed main checkout, a dirty one, and linked worktrees in every state.
+  git(root, "init", "-q", "--bare", "-b", "main", "remote.git");
+  git(root, "clone", "-q", P("remote.git"), "repo");
+  file(P("repo", ".gitignore"), "target/\nnode_modules/\n*.weights\n");
+  file(P("repo", "src", "models", "Foo.java"), "class Foo {} // tracked source in a dir named models/");
+  file(P("repo", "Cargo.toml"), P("web-nm", "vite", "dist", "index.js"), P(".bun", "install", "cache", "@x", "y@1", "dist", "y.js"), P("py", ".venv", "lib", "pkg", "build", "mod.py"), "[package]");
+  file(P("repo", "build", "tracked.txt"), "tracked on purpose");
+  git(P("repo"), "add", "-A");
+  git(P("repo"), "commit", "-qm", "init");
+  git(P("repo"), "push", "-q", "origin", "main");
+  file(P("repo", "target", "debug", "app.exe"));
+  for (const wt of ["wt-settled", "wt-dirty", "wt-unpushed", "wt-fresh", "wt-assets"]) {
+    git(P("repo"), "worktree", "add", "-q", "-b", wt, P("wts", wt));
+    git(P("wts", wt), "push", "-q", "origin", wt);
+    file(P("wts", wt, "target", "debug", "app.exe"));
+  }
+  file(P("wts", "wt-dirty", "untracked.txt"), "unsaved work");
+  file(P("wts", "wt-settled", "node_modules", "pw", "server", "index.js")); // ignored package code named server/: not a game server
+  file(P("wts", "wt-assets", "src", "models", "big.weights")); // ignored file in a protected-named dir: a real local asset
+  file(P("wts", "wt-unpushed", "new.rs"), "fn main() {}");
+  git(P("wts", "wt-unpushed"), "add", "-A");
+  git(P("wts", "wt-unpushed"), "commit", "-qm", "local only");
+  git(root, "clone", "-q", P("remote.git"), "dirty-repo");
+  file(P("dirty-repo", "target", "debug", "app.exe"));
+  file(P("dirty-repo", "Cargo.toml"), "[package] # edited, not committed");
+
+  age(root, 10);
+  // Fresh: modified just now.
+  file(P("rust-fresh", "target", "debug", "app.exe"));
+  file(P(".compute-worker", "work", "job-new", "out.txt"));
+  file(P("wts", "wt-fresh", "src.rs"), "x");
+  git(P("wts", "wt-fresh"), "add", "-A");
+  git(P("wts", "wt-fresh"), "commit", "-qm", "fresh");
+  git(P("wts", "wt-fresh"), "push", "-q", "origin", "wt-fresh");
+  age(P("wts", "wt-fresh", "target"), 10);
+}, 60_000);
+
+afterAll(() => {
+  for (const k of kids) k.kill();
+  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+});
+
+describe("scan + apply on real fixtures", () => {
+  test("classifies every fixture, then --apply deletes only the safe ones", async () => {
+    // A live process holding `held/` (its project) must block held/target: Linux sees the cwd, Windows sees the command line.
+    const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)", P("held", "target")], { cwd: P("held"), stdio: "ignore" });
+    kids.push(holder);
+    const lateHolder = holdCwd(P(".compute-worker", "work", "job-held", "sub"));
+    await new Promise((r) => setTimeout(r, 300)); // let both processes register with the OS before the snapshot
+    const o = parseArgs(["--min-age-days", "3", root]);
+    const snap = snapshotProcs();
+    // job-held's holder is hidden from this snapshot to prove the apply-time re-check catches a process that appeared after the scan.
+    const ctx = scan(o, { ...snap, cwds: snap.cwds.filter((c) => !isInside(c, P(".compute-worker"))), cmdlines: snap.cmdlines.filter((c) => c.pid !== lateHolder.pid), held: snap.held.filter((h) => h.pid !== lateHolder.pid) });
+    const cand = (p: string) => byPath(ctx.candidates, p);
+    const skip = (p: string) => byPath(ctx.skipped, p);
+
+    // Reclaimed: clean stale build output, job dirs, build copies, a settled worktree, ignored target/ in a clean pushed repo.
+    for (const p of [P("rust-old", "target"), P("web", "dist"), P("web", ".next", "cache"), P("web", ".turbo"), P("srv", "dev-build-wt-0001"), P(".compute-worker", "work", "job-old"), P(".compute-worker", "work", "job-held"), P("wts", "wt-settled"), P("repo", "target"), P("wts", "wt-fresh", "target"), P("srv", "dev-build", "target")])
+      expect(cand(p), `${p}: ${byPath(ctx.skipped, p)?.reason}`).toBeDefined();
+    expect(cand(P("wts", "wt-settled"))!.kind).toBe("worktree");
+    expect(skip(P("wts", "wt-assets"))?.reason).toMatch(/model weights: .*models.*holds untracked big\.weights/);
+    expect(cand(P("wts", "wt-assets", "target"))).toBeDefined();
+    expect(cand(P("rust-old", "target"))!.bytes).toBeGreaterThan(0);
+
+    // Invariant 1: in use.
+    expect(skip(P("held", "target"))?.reason).toMatch(IS_WIN ? /command line/ : /works in|holds|command line/);
+    // Invariant 2: dirty / untracked / unpushed.
+    expect(skip(P("wts", "wt-dirty", "target"))?.reason).toMatch(/uncommitted/);
+    expect(skip(P("wts", "wt-unpushed", "target"))?.reason).toMatch(/unpushed/);
+    expect(skip(P("dirty-repo", "target"))?.reason).toMatch(/uncommitted/);
+    expect(skip(P("dirty-repo", "target"))?.measured).toBe(false); // git blocked it before any walk (--sizes would measure it)
+    expect(cand(P("wts", "wt-dirty")) ?? cand(P("wts", "wt-unpushed"))).toBeUndefined();
+    // Invariant 3: modified within min age.
+    expect(skip(P("rust-fresh", "target"))?.reason).toMatch(/modified/);
+    expect(skip(P(".compute-worker", "work", "job-new"))?.reason).toMatch(/modified/);
+    expect(skip(P("wts", "wt-fresh"))?.reason).toMatch(/modified/);
+    // Invariant 4: protected contents and protected trees.
+    expect(skip(P("rust-weights", "target"))?.reason).toMatch(/protected model weights/);
+    expect(skip(P("srv", "dev-build-wt-0002"))?.reason).toMatch(/protected live game server/);
+    expect(skip(P("repo", "build"))?.reason).toMatch(/tracked/);
+    const prot = ctx.protected.map((p) => path.resolve(p.path));
+    for (const d of ["vault", "models", "calib", "server", "backups", ".rustup", ".cargo", "releases", path.join("ShooterGame", "Saved"), "kache"]) expect(prot).toContain(P(d));
+    const all = [...ctx.candidates, ...ctx.skipped].map((i) => path.resolve(i.path));
+    for (const d of ["vault", "models", "calib", "server", "backups", ".rustup", ".cargo", "releases", "ShooterGame", "kache"]) expect(all.some((p) => isInside(p, P(d)))).toBe(false);
+    // Not candidates at all: plain source build/, a dev-build copy that has .git, the root itself.
+    expect(byPath([...ctx.candidates, ...ctx.skipped], P("plain", "build"))).toBeUndefined();
+    for (const p of [P("web-nm", "vite", "dist"), P(".bun", "install", "cache", "@x", "y@1", "dist"), P("py", ".venv", "lib", "pkg", "build")])
+      expect(byPath([...ctx.candidates, ...ctx.skipped], p)).toBeUndefined();
+    expect(byPath([...ctx.candidates, ...ctx.skipped], P("srv", "dev-build-wt-git"))).toBeUndefined();
+    expect(byPath([...ctx.candidates, ...ctx.skipped], P("srv", "dev-build", "untagged", "target"))).toBeUndefined();
+
+    const report = formatReport(buildReport(o, ctx, []));
+    expect(report).toMatch(/Reclaimable: .* GB in 12 path/);
+    expect(report).toMatch(/Dry run: nothing was deleted/);
+    // The dry run deleted nothing.
+    for (const c of ctx.candidates) expect(existsSync(c.path)).toBe(true);
+
+    // --apply: the late holder must make job-held fail; everything else goes, outside files and protected trees stay.
+    const res = applyCandidates(ctx.candidates, { ...o, apply: true });
+    const failed = res.failed.map((f) => path.resolve(f.path));
+    expect(failed).toEqual([P(".compute-worker", "work", "job-held")]);
+    expect(res.failed[0].reason).toMatch(/in use|works in|holds/);
+    expect(existsSync(P(".compute-worker", "work", "job-held", "sub", "out.txt"))).toBe(true);
+    expect(res.deleted.length).toBe(11);
+    for (const d of res.deleted) expect(existsSync(d.path), d.path).toBe(false);
+    expect(res.expectedBytes).toBeGreaterThan(0);
+    expect(readdirSync(root).some((n) => n.includes(".disk-hygiene-"))).toBe(false);
+    // The settled worktree was removed through git (metadata pruned), its branch is still on the remote.
+    expect(git(P("repo"), "worktree", "list")).not.toContain("wt-settled");
+    expect(git(P("repo"), "ls-remote", "origin", "wt-settled")).toContain("refs/heads/wt-settled");
+    // Everything that must survive did.
+    for (const p of [P("outside-keep", "precious.txt"), P("rust-fresh", "target", "debug", "app.exe"), P("rust-weights", "target", "model.gguf"), P("held", "target", "debug", "app.exe"), P("wts", "wt-dirty", "untracked.txt"), P("wts", "wt-unpushed", "new.rs"), P("dirty-repo", "target", "debug", "app.exe"), P("repo", "build", "tracked.txt"), P("srv", "dev-build-wt-0002", "server", "keep.txt"), P("cache", "ark-cas-v1.bin"), P("vault", "proj", "target", "big.bin"), P("releases", "v6", "proj", "target", "big.bin"), P("ShooterGame", "Saved", "proj", "target", "big.bin"), P("kache", "proj", "target", "big.bin"), P(".compute-worker", "work", "job-new", "out.txt"), P("plain", "build", "notes.md"), P("repo", "Cargo.toml"), P("wts", "wt-assets", "src", "models", "big.weights")])
+      expect(existsSync(p), p).toBe(true);
+  }, 60_000);
+
+  test("apply re-checks: a path written after the scan is left alone", () => {
+    file(P("late", "Cargo.toml"), "[package]");
+    file(P("late", "target", "a.bin"));
+    age(P("late"), 10);
+    const o = parseArgs(["--min-age-days", "3", P("late")]);
+    const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
+    const ctx = scan(o, snap);
+    expect(ctx.candidates.map((c) => path.resolve(c.path))).toEqual([P("late", "target")]);
+    file(P("late", "target", "b.bin"));
+    const res = applyCandidates(ctx.candidates, { ...o, apply: true }, snap);
+    expect(res.deleted.length).toBe(0);
+    expect(res.failed[0].reason).toMatch(/changed since scan: modified/);
+    expect(existsSync(P("late", "target", "a.bin"))).toBe(true);
+  });
+
+  test("regression: sibling file sorting before '/' (Target.java before target/) never hides tracked files inside target/", () => {
+    const bare = P("bare-prefix.git");
+    git(root, "init", "--bare", bare);
+    const repo = P("prefix-repo");
+    git(root, "init", repo);
+    git(repo, "config", "user.email", "t@t");
+    git(repo, "config", "user.name", "t");
+    file(path.join(repo, "tools", "cli", "Target.java"), "class Target {}");
+    file(path.join(repo, "tools", "cli", "target", "TargetFabric.java"), "class TargetFabric {}");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "init");
+    git(repo, "remote", "add", "origin", bare);
+    git(repo, "push", "-u", "origin", "HEAD");
+    age(repo, 10);
+
+    const o = parseArgs(["--min-age-days", "3", repo]);
+    const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
+    const ctx = scan(o, snap);
+    expect(ctx.candidates).toEqual([]);
+    const skipped = byPath(ctx.skipped, path.join(repo, "tools", "cli", "target"));
+    expect(skipped?.reason).toMatch(/tracked by git/);
+  });
+});
+
+describe("live process snapshot", () => {
+  // Regression: "-.mount" (the root mount unit) made `systemctl show` fail, so every unit path was silently dropped.
+  premise("os=linux,cmd:systemctl", import.meta.url).gate(test)("reads the paths of active systemd units", () => {
+    const snap = snapshotProcs();
+    expect(snap.units.length).toBeGreaterThan(0);
+    expect(snap.units.some((u) => u.startsWith("/usr/") || u.startsWith("/lib/") || u.startsWith("/bin/"))).toBe(true);
+  });
+});

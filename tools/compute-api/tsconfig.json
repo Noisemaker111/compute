@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "types": ["node"],
+    "paths": { "@fleet/types": ["../../compute-fleet/shared/types.ts"] },
+    "typeRoots": ["../../compute-fleet/node_modules/@types"]
+  },
+  "include": ["*.ts"]
+}

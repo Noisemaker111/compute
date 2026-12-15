@@ -1,0 +1,162 @@
+// fit.mjs: a job's measured weight against each machine's measured room, and the order placement takes from it.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { choosePlace } from "../../compute-fleet/shared/lease.ts";
+import { ALL_CORES_RE, fitFor, jobWeight, leasedAt, orderByFit } from "./fit.mjs";
+import { buildCandidates, FIT_RESERVE, parseNeed } from "./place.mjs";
+import { readSeeds } from "./facts.mjs";
+
+const R = FIT_RESERVE;
+const need = (extra = {}) => ({ ...parseNeed("cpu"), ...extra });
+/** build-box at 21:09Z Dec 14, as compute-daemon /box reported it (hostSplit over 11 s). */
+const devBox = (split = {}, extra = {}) => ({
+  reachable: true, cores: 8, cpuPct: 99, load1: 41.4, ramAvailGb: 32.7, poolCpuPct: 0, poolRamUsedGb: 0, diskFreeGb: 386,
+  psi: { cpu10: 0, mem10: 0, io10: 0 },
+  hostSplit: { cores: 8, windowS: 11, gameCores: 1.9, measureCores: 2.1, systemCores: 0.1, idleCores: 3.8, ...split },
+  ...extra,
+});
+const okExits = { ok: 3, fail: 0, unavailable: 0 };
+const hist = (byPlace) => ({
+  sig: "cargo build", n: 3, peakRamGb: null, cores: null,
+  byPlace: Object.fromEntries(Object.entries(byPlace).map(([k, s]) => [k, { exits: okExits, ...s }])),
+});
+const vpsC = { place: "vps", kind: "ssh", exclusive: false, ramGb: 2, capacityCores: 8, why: "vps" };
+const boatC = { place: "boat:new", kind: "boat", exclusive: false, why: "boat" };
+const pcC = { place: "pc", kind: "local", exclusive: false, ramGb: 2, why: "pc" };
+
+test("a measured light job fits where the box has room, and says what it read", () => {
+  const f = fitFor(vpsC, need(), { vps: devBox({ idleCores: 0.5 }), hist: hist({ vps: { parallelism: 1.2, n: 3 } }), cmd: "cargo build" }, R);
+  assert.equal(f.fits, true);
+  // 8 - (1.9 games + 2.1 testmaps + 0.1 system + 0.5 other) - 1 kept = 2.4 free.
+  assert.match(f.why, /^vps: needs 1\.2 cores \(measured 1\.2 cores here\), 2\.4 free of 8 \(games 1\.9, testmaps 2\.1, system 0\.1, other work 0\.5, 1 kept\)$/);
+});
+
+test("a job heavier than the box's free cores does not fit, and moves behind the cloud without being dropped", () => {
+  const snap = { vps: devBox(), hist: hist({ boat: { parallelism: 6, n: 4 } }), cmd: "cargo build --release", leases: [] };
+  const f = fitFor(vpsC, need(), snap, R);
+  assert.equal(f.fits, false);
+  assert.match(f.why, /^vps: needs 6 cores \(measured 6 cores elsewhere\), 0 free of 8 /);
+  const r = orderByFit([vpsC, boatC], need(), snap, R);
+  assert.deepEqual(r.candidates.map((c) => c.place), ["boat:new", "vps"]);
+  assert.match(r.notes[0], /-> boat:new first$/);
+  // Nowhere else: it stays, last, never refused.
+  const alone = orderByFit([vpsC], need(), snap, R);
+  assert.deepEqual(alone.candidates.map((c) => c.place), ["vps"]);
+  assert.match(alone.notes[0], /nothing else can take it, kept last$/);
+});
+
+test("measured cores are CPU-s over the command's own run time, not over the remote job's open and sync", async () => {
+  const { summarize } = await import("./ledger.mjs");
+  // The real 21:10Z Dec 14 row: OpenARK ark-server-abi release build on a warm Boat VM.
+  const row = { ts: "2026-12-14T21:10:27.867Z", place: "boat:bx_fxn2tp5b", repo: "/r", sig: "cargo build Cargo.toml --release", wallMs: 19477,
+    split: { openMs: 169, syncMs: 15188, runMs: 3469 }, cpuUserS: 4, cpuKernelS: 0.661, procs: null, peakRamMb: null, peakVramMb: null, exitClass: "ok" };
+  assert.equal(summarize([row])[0].parallelism, 1.34);
+  assert.equal(summarize([{ ...row, split: null }])[0].parallelism, 0.24, "a row without its split keeps the old wall-time reading");
+});
+
+test("the cloud always fits: each VM is the job's own", () => {
+  for (const c of [boatC, { place: "gcp:new", kind: "gcp" }, { place: "colab:new", kind: "colab" }, { place: "boat:bx_1", kind: "boat", warm: true }]) {
+    assert.equal(fitFor(c, need({ cores: 64, ramGb: 200 }), { cmd: "make -j" }, R).fits, true, c.place);
+  }
+});
+
+test("first-seen: a compiler or test runner counts as every core of the machine; anything else as one, measured after", () => {
+  for (const cmd of ["cargo build --release", "cargo +nightly test -p x", "make -j", "cmake --build build", "go test ./...", "bun test", "npm run build", "node --test a.mjs", "pytest -n auto", "dotnet build", "./gradlew assemble", "cd x && ninja"]) {
+    assert.ok(ALL_CORES_RE.test(` ${cmd}`), cmd);
+  }
+  for (const cmd of ["ls -la", "git status", "echo cargo", "python3 tool.py", "bun run dev"]) assert.ok(!ALL_CORES_RE.test(` ${cmd}`), cmd);
+  assert.deepEqual(jobWeight(need(), null, "cargo build --release", vpsC, 8), { cores: 8, ramGb: 2, from: "first run; a compiler or test runner: every core" });
+  // History without a CPU reading is no measurement either, and says so.
+  assert.equal(jobWeight(need(), hist({ vps: { parallelism: null } }), "cargo build", vpsC, 8).from, "3 run(s), CPU never measured; a compiler or test runner: every core");
+  assert.deepEqual(jobWeight(need(), null, "python3 tool.py", vpsC, 8), { cores: 1, ramGb: 2, from: "first run" });
+  // An idle 8-core box with 1 core kept never has all 8 free: a first-seen build goes to a VM, then is measured.
+  const idle = devBox({ gameCores: 0, measureCores: 0, systemCores: 0, idleCores: 0 });
+  assert.equal(fitFor(vpsC, need(), { vps: idle, cmd: "cargo build --release" }, R).fits, false);
+  assert.equal(fitFor(vpsC, need(), { vps: idle, cmd: "cargo build --release", hist: hist({ boat: { parallelism: 3.4 } }) }, R).fits, true);
+  // Measured parallelism is capped at the machine: 16 cores measured on a big VM is "every core" on an 8-core box.
+  assert.equal(jobWeight(need(), hist({ boat: { parallelism: 16 } }), "cargo build", vpsC, 8).cores, 8);
+  // RAM: the place's own p90 when it is above what the need asks.
+  assert.equal(jobWeight(need(), hist({ vps: { parallelism: 1, peakRamMbP90: 6144 } }), "x", vpsC, 8).ramGb, 6);
+});
+
+test("leases hold the job's expected cores: ten jobs launched together never all take one free box", () => {
+  const leases = [{ place: "vps", cores: 2, ramGb: 3 }, { place: "vps", need: "cpu cores=1.5" }, { place: "pc", cores: 6 }];
+  assert.deepEqual(leasedAt(leases, "vps"), { cores: 3.5, ramGb: 3, n: 2 });
+  // 8 - 3.1 (ARK as in the brief) - 1 kept = 3.9 room; 3.5 leased leaves 0.4: a 2-core job no longer fits.
+  const vps = devBox({ gameCores: 3.1, measureCores: 0, systemCores: 0, idleCores: 0 });
+  const snap = { vps, hist: hist({ vps: { parallelism: 2 } }), cmd: "x", leases };
+  const f = fitFor(vpsC, need(), snap, R);
+  assert.equal(f.fits, false);
+  assert.match(f.why, /needs 2 cores .*0\.4 free of 8 .*games 3\.1.*leased 3\.5 to 2 job\(s\)\)/);
+  // Without those leases it fits, and the candidate carries its room as capacity, so the hub's check is atomic.
+  const r = orderByFit([vpsC, boatC], need(), { ...snap, leases: [] }, R);
+  const v = r.candidates[0];
+  assert.deepEqual({ place: v.place, cores: v.cores, capacityCores: v.capacityCores }, { place: "vps", cores: 2, capacityCores: 3 });
+  // Ten jobs from ten processes that all read the same (empty) lease list: the hub takes one at a time.
+  const held = [];
+  for (let i = 0; i < 10; i++) {
+    const { chosen } = choosePlace(held, r.candidates);
+    held.push({ id: `j${i}`, place: chosen.place, exclusive: false, ramGb: chosen.ramGb ?? 0, cores: chosen.cores ?? 0 });
+  }
+  assert.deepEqual(held.map((l) => l.place), ["vps", ...Array(9).fill("boat:new")]);
+});
+
+test("pool jobs' own measured use on the box is counted through their leases, not twice", () => {
+  // 3 cores of the idle class are the pool's (37.5% of 8): credited back; the box lease counts those jobs' leases.
+  const vps = devBox({ gameCores: 1, measureCores: 0, systemCores: 0, idleCores: 3 }, { poolCpuPct: 37.5, poolRamUsedGb: 6, ramAvailGb: 20 });
+  const f = fitFor(vpsC, need(), { vps, cmd: "x", hist: hist({ vps: { parallelism: 6 } }), leases: [] }, R);
+  assert.equal(f.room.roomCores, 6);
+  assert.equal(f.room.roomGb, 24);
+  assert.equal(f.fits, true);
+  assert.equal(fitFor(vpsC, need(), { vps, cmd: "x", hist: hist({ vps: { parallelism: 6 } }), leases: [{ place: "vps", cores: 3 }] }, R).fits, false);
+});
+
+test("the PC keeps the owner's cores and RAM first and counts running pool jobs conservatively", () => {
+  const pc = { local: true, cores: 16, cpuPct: 25, ramFreeGb: 30 };
+  // 16 - 4 busy - 4 kept = 8 room.
+  assert.equal(fitFor(pcC, need(), { pc, cmd: "x", hist: hist({ pc: { parallelism: 6 } }) }, R).fits, true);
+  assert.equal(fitFor(pcC, need(), { pc, cmd: "x", hist: hist({ pc: { parallelism: 6 } }), leases: [{ place: "pc", cores: 4 }] }, R).fits, false);
+  // RAM: 30 free - 8 kept for the desktop = 22; a 24 GB job does not fit.
+  const big = fitFor(pcC, need({ ramGb: 24 }), { pc, cmd: "x", hist: hist({ pc: { parallelism: 1 } }) }, R);
+  assert.equal(big.fits, false);
+  assert.match(big.why, /needs 24 GB RAM, 22 GB free/);
+  // No CPU sample: unmeasured, keeps its routing place.
+  assert.equal(fitFor(pcC, need(), { pc: { local: true, cores: 16 }, cmd: "x" }, R).fits, null);
+});
+
+test("fleet machines: their CPU% and the owner's cores slider", () => {
+  const node = { id: "n1", online: true, hardware: { cores: 12 }, telemetry: { cpuPct: 50, ramFreeGb: 20 }, limits: { maxCores: 4 } };
+  const c = { place: "fleet:n1", kind: "fleet", nodeId: "n1", capacityGb: 16 };
+  const snap = { fleetNodes: [node], cmd: "x", hist: hist({ fleet: { parallelism: 4 } }) };
+  assert.equal(fitFor(c, need(), snap, R).fits, true);
+  assert.equal(fitFor(c, need(), { ...snap, hist: hist({ fleet: { parallelism: 5 } }) }, R).fits, false);
+  assert.equal(fitFor(c, need(), { ...snap, fleetNodes: [{ ...node, limits: {}, telemetry: { cpuPct: 75, ramFreeGb: 20 } }] }, R).fits, false);
+});
+
+test("buildCandidates: build-box under tonight's load sends a release build to Boat, keeps the vps last, and logs why", () => {
+  const boatBilling = { canStart: true, planHoursLeft: 380, nextStartUsd: 0 };
+  const snap = {
+    // CPU% and load under the old busy thresholds, and the games' host share not full (non-game 2 + 1 <= 5 left), so
+    // only fit moves it: the measured build needs 5.2 cores and the cgroup split leaves 3.
+    vps: devBox({ measureCores: 0, idleCores: 2 }, { cpuPct: 50, load1: 4 }), vpsNode: null, now: Date.parse("2026-12-14T21:09:00Z"), fleetNodes: [], boat: { available: true, billing: boatBilling }, colab: { available: false }, gcp: { available: true },
+    pc: null, leases: [], cmd: "cargo build --release", hist: hist({ vps: { parallelism: 5.2, n: 6 } }),
+    // Boat VMs boot from the toolchain snapshot (facts.mjs seed); a plain VM has no cargo and would not be offered.
+    facts: { boat: readSeeds()["boat-snapshot:*"] },
+  };
+  const r = buildCandidates(parseNeed("cpu"), snap);
+  const places = r.candidates.map((c) => c.place);
+  assert.equal(places.at(-1), "vps", places.join(","));
+  assert.ok(places.indexOf("boat:new") < places.indexOf("vps"));
+  assert.ok(r.notes.some((n) => /^vps: needs 5\.2 cores \(measured 5\.2 cores here\), [\d.]+ free of 8 .*-> boat:new first$/.test(n)), r.notes.join(" | "));
+  assert.deepEqual(r.fit.find((f) => f.place === "vps"), { place: "vps", fits: false, why: r.fit.find((f) => f.place === "vps").why });
+  // Tonight's real split (measurement 2.1, other work 3.8): the games' share is full, so the box is not offered at all
+  // from off the box (host-share.mjs), and the note says why.
+  const full = buildCandidates(parseNeed("cpu"), { ...snap, vps: devBox({}, { cpuPct: 50, load1: 4 }) });
+  assert.ok(!full.candidates.some((c) => c.place === "vps"), full.candidates.map((c) => c.place).join(","));
+  assert.equal(full.candidates[0].place, "boat:new");
+  assert.ok(full.notes.some((n) => /^vps: game host share full: /.test(n)), full.notes.join(" | "));
+  // Maps at 1 core and tonight's other work gone (8 - 1 - 0.1 - 1 kept = 5.9 free): the build fits and vps stays first.
+  const quiet = buildCandidates(parseNeed("cpu"), { ...snap, vps: devBox({ gameCores: 1, idleCores: 0, measureCores: 0 }, { cpuPct: 25, load1: 2 }) });
+  assert.equal(quiet.candidates[0].place, "vps");
+  assert.match(quiet.candidates[0].why, /fits: needs 5\.2 cores/);
+});

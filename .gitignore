@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.alchemy/
+.wrangler/
+.runs/
+.tear-failures/
+compute-fleet/worker/agent-bundle.ts
+compute-fleet/public/downloads/*.exe
+tools/compute/pc-probe.exe
+tools/compute-pool/win-supervise.exe
+
+# scripts/check.mjs: a placed test run's own state dir (never shipped back)
+.compute-check-state/
+# tools/native.mjs: a stale helper a running process still held, moved aside at rebuild
+tools/**/*.exe.old-*
+tools/**/*.tmp.exe

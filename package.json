@@ -1,0 +1,28 @@
+{
+  "name": "compute-pool",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Self-hosted compute pool, Fleet Hub, and fluid sandbox router for your own machines, friends' PCs, and optional cloud bursts",
+  "bin": {
+    "compute": "./tools/compute.mjs"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "test": "node --test tools/premise.test.mjs tools/native.test.mjs tools/compute-pool/config.test.mjs tools/compute-pool/state-dir.test.mjs tools/compute-pool/env-gate.test.mjs tools/compute.test.mjs tools/compute-pool/live.test.mjs tools/compute-pool/v2-foundation.test.mjs tools/compute-pool/history-speed.test.mjs tools/compute-pool/vps-guard.test.mjs tools/compute-pool/host-share.test.mjs tools/compute-pool/top.test.mjs tools/compute-pool/tasks.test.mjs tools/compute-pool/needs.test.mjs tools/compute-pool/ssh-mux.test.mjs tools/compute-pool/placement-tiers.test.mjs tools/compute-pool/help.test.mjs tools/compute-pool/cloud-replay.test.mjs tools/compute-pool/fast-read.test.mjs tools/compute-pool/quiet-output.test.mjs tools/compute-pool/cargo-target.test.mjs tools/compute-pool/workspace.test.mjs tools/compute-pool/real-use.test.mjs tools/compute-pool/box-lease.test.mjs tools/compute-pool/queue-client.test.mjs tools/compute-pool/remote.test.mjs tools/compute-pool/orphan.test.mjs tools/compute-pool/profile.test.mjs tools/compute-pool/job-cost.test.mjs tools/compute-pool/pc-top.test.mjs tools/compute-pool/capacity.test.mjs tools/compute-pool/fit.test.mjs tools/compute-api/api.test.mjs tools/compute-pool/owner-watch.test.mjs tools/compute-pool/os-abstraction.test.mjs tools/compute-pool/host-guard.test.mjs tools/compute-pool/cross-os-replay.test.mjs tools/compute-pool/vm-lifecycle.test.mjs",
+    "init": "node tools/compute.mjs init",
+    "doctor": "node tools/compute.mjs doctor",
+    "public-audit": "node scripts/public-audit.mjs",
+    "publish:public": "bun scripts/publish-public.ts",
+    "hub:dev": "bun --cwd compute-fleet run dev:hub",
+    "hub:deploy": "bun --cwd compute-fleet run deploy",
+    "latency": "bun scripts/latency.ts"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.3.0",
+    "playwright-core": "^1.66.0"
+  }
+}

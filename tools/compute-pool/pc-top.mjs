@@ -1,0 +1,355 @@
+// The PC meter: what used this Windows PC's CPU over the last hour, by process family, and how much of it was agent work.
+// compute-daemon.mjs on Windows asks `pc-probe cpu` (tools/compute/procs.cs) for one process-table delta on its existing
+// 1 s tick and feeds it to PcMeter; every 60th tick closes a minute bucket into a 60-bucket ring (the last hour), served
+// as GET /top-history. `compute top` on the PC formats it. Nothing here runs on its own clock.
+//
+// Accounting: total busy CPU is the kernel's own counter (GetSystemTimes), so it is exact. Families are the CPU deltas of
+// processes seen on two ticks plus the whole life of each one born since the last tick; what a process burned in its
+// last second before exiting, or a process that lived under a second, is in the total but not in a family, and shows
+// as "unseen short-lived". A compute job's exact cost is in the ledger (the Job Object's own totals, supervise.mjs).
+//
+// Agent work: a process is agent work when it is, or descends from, a coding agent or a compute job supervisor
+// (AGENT_ROOTS), judged once when the process is first seen and its parent is still alive, so a child whose parent then
+// exits keeps its label.
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, watch } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { statePath } from "./state-dir.mjs";
+import { nativeExe } from "../native.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** pc-probe.exe, rebuilt first when any of its sources is newer (tools/native.mjs): never an exe without `cpu`. */
+export const PC_PROBE = nativeExe("pc-probe");
+/** The PC daemon's port: 3777 on the PC is the ssh tunnel to the VPS daemon, 3778 the GPU broker. */
+export const PC_DAEMON_PORT = () => Number(process.env.COMPUTE_PC_DAEMON_PORT || "3779");
+export const MINUTE_TICKS = 60;
+export const HOUR_BUCKETS = 60;
+/** Executables whose whole tree is agent work: coding agent CLIs and compute's job supervisor (every `compute run` here). */
+export const AGENT_ROOTS = new Set(["claude.exe", "codex.exe", "opencode.exe", "gemini.exe", "win-supervise.exe", "worker-exec.exe"]);
+const UNSEEN = "(unseen short-lived)";
+
+/** Family name of an executable: lower case, no .exe, so rustc.exe and RUSTC.EXE are one row. */
+export const familyOf = (name) => String(name || "?").toLowerCase().replace(/\.exe$/, "") || "?";
+
+/**
+ * Folds `pc-probe cpu` answers into per-minute buckets. apply(msg) takes one answer; every `minuteTicks` answers the
+ * open bucket closes into `ring` (newest last, at most `buckets`).
+ */
+export class PcMeter {
+  constructor({ cores = os.cpus().length, minuteTicks = MINUTE_TICKS, buckets = HOUR_BUCKETS, agentRoots = AGENT_ROOTS } = {}) {
+    this.cores = cores;
+    this.minuteTicks = minuteTicks;
+    this.buckets = buckets;
+    this.agentRoots = agentRoots;
+    this.procs = new Map(); // pid -> { ppid, name, created, cpu, ws, agent }
+    this.sys = null;
+    this.t = null;
+    this.ring = [];
+    this.open = null;
+    this.ticks = 0;
+    this.lastCpuPct = null;
+  }
+
+  /** Agent or not, for a process seen for the first time (its parent, if alive and older, decides). */
+  #classify(pid, seenNow, depth = 0) {
+    const p = this.procs.get(pid);
+    if (p.agent != null) return p.agent;
+    let agent = this.agentRoots.has(String(p.name).toLowerCase());
+    if (!agent && depth < 64) {
+      const parent = this.procs.get(p.ppid);
+      // A parent made after the child is a reused pid, not the parent.
+      if (parent && p.ppid !== pid && (!parent.created || !p.created || parent.created <= p.created)) agent = this.#classify(p.ppid, seenNow, depth + 1);
+    }
+    p.agent = agent;
+    return agent;
+  }
+
+  #bucket(t) {
+    return (this.open ??= { t0: t, t1: t, secs: 0, busyS: 0, agentS: 0, otherS: 0, fam: {} });
+  }
+
+  /** One `pc-probe cpu` answer. The first one is the baseline: it sets the table and counts nothing. */
+  apply(msg) {
+    const baseline = this.sys == null;
+    const born = [];
+    const add = new Map(); // pid -> CPU 100 ns this tick
+    for (const [pid, ppid, name, created, cpu, ws] of msg.up ?? []) {
+      const was = this.procs.get(pid);
+      if (was && was.created === created) {
+        if (cpu >= was.cpu) add.set(pid, cpu - was.cpu);
+        was.cpu = cpu;
+        was.ws = ws;
+      } else {
+        this.procs.set(pid, { ppid, name, created, cpu, ws, agent: null });
+        born.push(pid);
+        if (!baseline) add.set(pid, cpu); // born since the last tick: its whole life is this tick's
+      }
+    }
+    for (const pid of born) this.#classify(pid, true);
+    for (const pid of msg.gone ?? []) this.procs.delete(pid);
+    const [idle, kernel, user] = msg.sys;
+    const prev = this.sys;
+    this.sys = [idle, kernel, user];
+    const prevT = this.t;
+    this.t = msg.t;
+    if (baseline) return null;
+
+    const b = this.#bucket(prevT);
+    const dtS = (msg.t - prevT) / 1000;
+    const busy = Math.max(0, kernel - prev[1] + (user - prev[2]) - (idle - prev[0])) / 1e7;
+    if (dtS > 0 && this.cores > 0) this.lastCpuPct = Math.min(100, Math.round((busy / (dtS * this.cores)) * 100));
+    b.t1 = msg.t;
+    b.secs += dtS;
+    b.busyS += busy;
+    const tickFam = {};
+    for (const [pid, d] of add) {
+      if (!d) continue;
+      const p = this.procs.get(pid);
+      const s = d / 1e7;
+      const f = (b.fam[familyOf(p.name)] ??= [0, 0, 0]);
+      f[p.agent ? 0 : 1] += s;
+      if (p.agent) b.agentS += s;
+      else b.otherS += s;
+      tickFam[familyOf(p.name)] = true;
+    }
+    // Peak RAM per family: the most its live processes held at one tick this minute (families that used CPU).
+    const ws = {};
+    for (const p of this.procs.values()) {
+      const k = familyOf(p.name);
+      if (b.fam[k]) ws[k] = (ws[k] ?? 0) + (p.ws ?? 0);
+    }
+    for (const [k, v] of Object.entries(ws)) b.fam[k][2] = Math.max(b.fam[k][2], v);
+    if (++this.ticks % this.minuteTicks === 0) this.#close();
+    return b;
+  }
+
+  #close() {
+    const b = this.open;
+    this.open = null;
+    if (!b) return;
+    // The kernel's total minus what was seen: processes that lived under a tick, and the last tick of ones that exited.
+    b.unseenS = Math.max(0, b.busyS - b.agentS - b.otherS);
+    this.ring.push(roundBucket(b));
+    while (this.ring.length > this.buckets) this.ring.shift();
+  }
+
+  /** What GET /top-history serves: closed minutes plus the open one. */
+  history() {
+    return { kind: "win", cores: this.cores, ring: this.ring, open: this.open ? roundBucket({ ...this.open, unseenS: Math.max(0, this.open.busyS - this.open.agentS - this.open.otherS) }) : null };
+  }
+}
+
+const r3 = (x) => Math.round(x * 1000) / 1000;
+/** A bucket as kept and served: core-seconds rounded, families with under 10 ms of CPU dropped. */
+function roundBucket(b) {
+  const fam = {};
+  for (const [k, [a, o, ws]] of Object.entries(b.fam)) if (a + o >= 0.01) fam[k] = [r3(a), r3(o), ws];
+  return { t0: b.t0, t1: b.t1, secs: r3(b.secs), busyS: r3(b.busyS), agentS: r3(b.agentS), otherS: r3(b.otherS), unseenS: r3(b.unseenS ?? 0), fam };
+}
+
+/** The hour view as data: averages over the buckets, top families, and per-minute CPU % for the sparkline. */
+export function pcHourReport(hist, { top = 12 } = {}) {
+  const buckets = [...(hist?.ring ?? []), ...(hist?.open && hist.open.secs > 0 ? [hist.open] : [])];
+  if (!buckets.length) return null;
+  const cores = hist.cores;
+  const secs = buckets.reduce((s, b) => s + b.secs, 0);
+  const sum = (k) => buckets.reduce((s, b) => s + (b[k] ?? 0), 0);
+  const fam = new Map();
+  for (const b of buckets)
+    for (const [k, [a, o, ws]] of Object.entries(b.fam)) {
+      const f = fam.get(k) ?? { name: k, agentS: 0, otherS: 0, peakWs: 0 };
+      f.agentS += a;
+      f.otherS += o;
+      f.peakWs = Math.max(f.peakWs, ws);
+      fam.set(k, f);
+    }
+  const unseen = sum("unseenS");
+  const families = [...fam.values(), ...(unseen > 0 ? [{ name: UNSEEN, agentS: 0, otherS: unseen, peakWs: 0 }] : [])]
+    .map((f) => ({ ...f, cores: secs > 0 ? (f.agentS + f.otherS) / secs : 0 }))
+    .sort((p, q) => q.cores - p.cores)
+    .slice(0, top);
+  const per = (s) => (secs > 0 ? s / secs : null);
+  return {
+    cores, secs, from: buckets[0].t0, to: buckets.at(-1).t1,
+    busyCores: per(sum("busyS")), agentCores: per(sum("agentS")), otherCores: per(sum("otherS")), unseenCores: per(unseen),
+    minutes: buckets.map((b) => ({ t: b.t0, pct: b.secs > 0 && cores ? (100 * b.busyS) / b.secs / cores : null, agentPct: b.secs > 0 && cores ? (100 * b.agentS) / b.secs / cores : null })),
+    peakMinutePct: Math.max(...buckets.map((b) => (b.secs > 0 && cores ? (100 * b.busyS) / b.secs / cores : 0))),
+    families,
+  };
+}
+
+const BARS = "▁▂▃▄▅▆▇█";
+const spark = (xs) => xs.map((x) => (x == null ? " " : BARS[Math.min(BARS.length - 1, Math.floor((x / 100) * BARS.length))])).join("");
+const f1 = (x) => (x == null ? "-" : x.toFixed(x >= 10 ? 0 : 1));
+const pad = (s, n) => (String(s).length >= n ? String(s).slice(0, n) : String(s).padEnd(n));
+const lpad = (s, n) => String(s).padStart(n);
+
+export function formatPcHour(r, { label = "pc" } = {}) {
+  const pct = (c) => (c == null || !r.cores ? "-" : `${Math.round((100 * c) / r.cores)}%`);
+  const mins = Math.max(1, Math.round(r.secs / 60));
+  const lines = [];
+  lines.push(`${label}: last ${mins} min, CPU ${pct(r.busyCores)} of ${r.cores} logical cores on average (${f1(r.busyCores)} cores busy), busiest minute ${Math.round(r.peakMinutePct)}%`);
+  lines.push(`  agent work ${f1(r.agentCores)} cores (${pct(r.agentCores)}), everything else ${f1(r.otherCores)} cores (${pct(r.otherCores)}), unseen short-lived ${f1(r.unseenCores)} cores`);
+  lines.push(`  per minute, CPU %  ${spark(r.minutes.map((m) => m.pct))}`);
+  lines.push(`  per minute, agent  ${spark(r.minutes.map((m) => m.agentPct))}`);
+  lines.push("", `Top process families over the last ${mins} min`, `  ${pad("family", 28)} ${lpad("cores", 6)} ${lpad("box", 5)} ${lpad("agent", 6)} ${lpad("peak RAM GB", 11)}`);
+  for (const f of r.families) {
+    const total = f.agentS + f.otherS;
+    lines.push(`  ${pad(f.name, 28)} ${lpad(f1(f.cores), 6)} ${lpad(pct(f.cores), 5)} ${lpad(total > 0 ? `${Math.round((100 * f.agentS) / total)}%` : "-", 6)} ${lpad(f.peakWs ? (f.peakWs / 1024 ** 3).toFixed(1) : "-", 11)}`);
+  }
+  lines.push("", "cores = CPUs busy on average (1.0 = one logical core); agent = share started under a coding agent or a compute job; peak RAM = working set");
+  return lines.join("\n");
+}
+
+// ---------- the daemon's life on the PC: start / stop / status / install (the GPU broker's pattern) ----------
+const DAEMON = path.join(HERE, "..", "compute-daemon.mjs");
+const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE = "compute-pc-meter";
+/** Written by the daemon once it listens: { pid, port, startedAt }. `compute top start` waits for it (a file event). */
+export const meterRuntimeFile = () => statePath("pc-meter.json");
+const quoteArg = (a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+
+export async function fetchPcHistory({ port = PC_DAEMON_PORT(), fetchImpl = fetch } = {}) {
+  try {
+    const res = await fetchImpl(`http://127.0.0.1:${port}/top-history`, { signal: AbortSignal.timeout(1500) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function health(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Launches the daemon outside the caller's job (Win32_Process.Create), hidden, and resolves once it has written its runtime file. */
+async function startMeter(port) {
+  const h = await health(port);
+  if (h) return console.log(`PC meter already running (pid ${h.pid}) on 127.0.0.1:${port}`), 0;
+  const file = meterRuntimeFile();
+  mkdirSync(path.dirname(file), { recursive: true });
+  rmSync(file, { force: true });
+  const line = [process.execPath, DAEMON].map(quoteArg).join(" ");
+  const ps = [
+    "$ErrorActionPreference='Stop'",
+    "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}",
+    "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:PCM_CMD; CurrentDirectory=$env:USERPROFILE; ProcessStartupInformation=$si}",
+    "if ($r.ReturnValue -ne 0) { throw ('Win32_Process.Create returned ' + $r.ReturnValue) }",
+    "$r.ProcessId",
+  ].join("; ");
+  const ready = new Promise((resolve) => {
+    const w = watch(path.dirname(file), (_, name) => name === path.basename(file) && existsSync(file) && (w.close(), resolve(true)));
+    // A daemon that cannot start never writes the file: give up after 15 s with the reason, not silently.
+    setTimeout(() => (w.close(), resolve(existsSync(file))), 15_000).unref();
+  });
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, env: { ...process.env, PCM_CMD: line, COMPUTE_PC_DAEMON_PORT: String(port) } });
+  const pid = Number(r.stdout.trim());
+  if (r.status !== 0 || !pid) return console.error(`compute top: could not launch the PC meter: ${(r.stderr || r.stdout).trim()}`), 1;
+  if (!(await ready)) return console.error(`compute top: the PC meter (pid ${pid}) did not start listening in 15 s; run \`node ${DAEMON}\` to see why`), 1;
+  console.log(`PC meter running (pid ${pid}) on 127.0.0.1:${port}; \`compute top\` shows the last hour once a minute has passed`);
+  return 0;
+}
+
+/** `compute top start|stop|status|install|uninstall` on the PC. */
+export async function pcMeterCommand(verb, { port = PC_DAEMON_PORT() } = {}) {
+  if (verb === "start") return startMeter(port);
+  if (verb === "stop") {
+    const h = await health(port);
+    if (!h) return console.log("PC meter is not running"), 0;
+    spawnSync("taskkill", ["/PID", String(h.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    rmSync(meterRuntimeFile(), { force: true });
+    return console.log(`PC meter stopped (pid ${h.pid})`), 0;
+  }
+  if (verb === "status") {
+    const h = await health(port);
+    console.log(h ? `PC meter running (pid ${h.pid}) on 127.0.0.1:${port} since ${h.startedAt}${h.error ? `; probe error: ${h.error}` : ""}` : `PC meter not running on 127.0.0.1:${port} (\`compute top start\`)`);
+    return h ? 0 : 3;
+  }
+  if (verb === "install") {
+    const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
+    const value = [conhost, "--headless", process.execPath, DAEMON].map(quoteArg).join(" ");
+    const r = spawnSync("reg.exe", ["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f"], { encoding: "utf8", windowsHide: true });
+    if (r.status !== 0) return console.error(`compute top: reg add failed: ${r.stderr || r.stdout}`), 1;
+    console.log(`PC meter will start at logon (${RUN_KEY}\\${RUN_VALUE}):\n  ${value}`);
+    return startMeter(port);
+  }
+  if (verb === "uninstall") {
+    const r = spawnSync("reg.exe", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"], { encoding: "utf8", windowsHide: true });
+    return console.log(r.status === 0 ? "PC meter logon entry removed" : "PC meter logon entry was not installed"), 0;
+  }
+  return null;
+}
+
+/** `compute top` on the PC: the hour view from the meter, or why there is none. */
+export async function pcTopView({ json = false, units = 12, port = PC_DAEMON_PORT() } = {}) {
+  const hist = await fetchPcHistory({ port });
+  if (!hist) {
+    console.error(`compute top: the PC meter is not running on 127.0.0.1:${port}. \`compute top start\` starts it (\`compute top install\` also at logon); \`compute top vps\` shows the VPS.`);
+    return 3;
+  }
+  const r = pcHourReport(hist, { top: units });
+  if (json) return console.log(JSON.stringify({ ...r, probe: hist.probe }, null, 2)), 0;
+  if (!r) return console.log(`pc: the meter started ${hist.probe?.answers ?? 0} s ago and has no full second yet; try again in a moment`), 0;
+  console.log(formatPcHour(r));
+  return 0;
+}
+
+/** pc-probe.exe copied aside so a rebuild never meets a locked exe (the GPU broker does the same). */
+export function probeCopy(exe = PC_PROBE) {
+  const st = statSync(exe);
+  const dir = path.join(os.tmpdir(), "compute-pc-meter");
+  mkdirSync(dir, { recursive: true });
+  const copy = path.join(dir, `pc-probe-${Math.round(st.mtimeMs)}-${st.size}.exe`);
+  if (!existsSync(copy)) copyFileSync(exe, copy);
+  return copy;
+}
+
+/**
+ * The meter's link to `pc-probe cpu`: ask() sends one request (the caller's tick), and each answer goes to meter.apply.
+ * A request while one is still unanswered is skipped, so a stalled probe never queues work.
+ */
+export function startProbe(meter, { exe = PC_PROBE, spawnImpl = spawn } = {}) {
+  const child = spawnImpl(probeCopy(exe), ["cpu"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  let buf = "";
+  let waiting = false;
+  const state = { child, answers: 0, lastMs: null, maxMs: 0, error: null, asked: 0 };
+  let askedAt = 0;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      waiting = false;
+      try {
+        meter.apply(JSON.parse(line));
+        state.answers++;
+        state.lastMs = performance.now() - askedAt;
+        state.maxMs = Math.max(state.maxMs, state.lastMs);
+      } catch (e) {
+        state.error = e.message;
+      }
+    }
+  });
+  child.on("error", (e) => (state.error = e.message));
+  child.on("exit", (code) => (state.error ??= `pc-probe cpu exited (${code})`));
+  child.stdin.on("error", () => {});
+  state.ask = () => {
+    if (waiting || child.exitCode != null) return false;
+    waiting = true;
+    askedAt = performance.now();
+    state.asked++;
+    child.stdin.write("s\n");
+    return true;
+  };
+  state.close = () => child.stdin.end();
+  return state;
+}

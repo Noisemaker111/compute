@@ -1,0 +1,285 @@
+// Tests for the compute PreToolUse hook (hook.ts): heavy build/test lines move to `compute --` with their cd steps, 2>&1 and read-only filters kept; host-only, unsafe and plumbed lines pass through untouched and fast; the real process fails open.
+// @ts-ignore plain .mjs module
+import "./test-env.mjs";
+import { expect, test } from "bun:test";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { historyAgg, hookOutput, rewrite, splitLine } from "./hook.ts";
+import { readProven, recordProof } from "./proven.mjs";
+
+const tmp = mkdtempSync(path.join(os.tmpdir(), "compute-hook-"));
+const repo = path.join(tmp, "repo");
+mkdirSync(path.join(repo, ".git"), { recursive: true });
+mkdirSync(path.join(repo, "app"), { recursive: true });
+mkdirSync(path.join(repo, "crates", "engine"), { recursive: true });
+const outside = path.join(tmp, "not-a-repo");
+mkdirSync(outside);
+const provenFile = path.join(tmp, "remote-proven.json");
+for (let i = 0; i < 2; i++) recordProof({ repo, sig: "make all", match: true, here: {}, cloud: {} }, provenFile);
+const proven = readProven(provenFile);
+const histFile = path.join(tmp, "fleet", "cmd-history.jsonl");
+mkdirSync(path.dirname(histFile), { recursive: true });
+const row = (cmd: string, cpuS: number, procs: number, r = repo) => `${JSON.stringify({ v: 2, repo: r, cmd, userS: cpuS, kernelS: 0, procs })}\n`;
+writeFileSync(histFile, row("python bench/sweep.py all", 30, 4) + row("python bench/sweep.py all", 20, 4) + row("python tools/tiny.py x", 0.2, 2) + row("bun -e 'heavy()'", 50, 200) +
+  // A compound line's cost is the whole line's: it never makes its first word heavy, nor does one run, nor a light tool.
+  row("make lint && bun test", 40, 300) + row("make lint && bun test", 40, 300) + row("make once", 90, 9) +
+  row("cd /c/x; export MSYS_NO_PATHCONV=1; make wrapped", 12, 4) + row("cd /c/x; export MSYS_NO_PATHCONV=1; make wrapped", 12, 4) +
+  row("cp a.txt b.txt", 30, 300) + row("cp a.txt b.txt", 30, 300));
+const seams = { proven, agg: historyAgg(histFile) };
+const ev = (command: string, extra = {}) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command, description: "d" }, cwd: repo, ...extra });
+const moved = (c: string, cwd = repo) => rewrite(c, cwd, seams);
+
+test("known heavy build/test/check commands move to compute off-PC first, cd steps, 2>&1 and filters kept outside", () => {
+  expect(moved("bun test")).toBe("compute -- 'bun test'");
+  // Default normalizerMode is "active": PowerShell/Windows syntax & in-repo paths remap cleanly to POSIX.
+  expect(moved('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20')).toBe("compute -- 'CI=1 bun test tools/foo.test.ts'");
+  expect(moved("cargo.exe check --manifest-path crates\\engine\\Cargo.toml")).toBe("compute -- 'cargo check --manifest-path crates/engine/Cargo.toml'");
+  expect(moved("node.exe --test tools\\a.test.mjs 2>&1 | Tee-Object out.log")).toBe("compute -- 'node --test tools/a.test.mjs'");
+  // In explicit "log-only" mode, Windows/PowerShell syntax is NOT mutated.
+  expect(rewrite('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20', repo, { ...seams, normalizerMode: "log-only" })).toBeNull();
+  // Linux-only commands typed on Windows automatically move to Linux via compute -- with zero os=linux tag.
+  expect(rewrite("ldd target/release/server", repo, { ...seams, platform: "win32" })).toBe("compute -- 'ldd target/release/server'");
+  expect(moved("cd app && bun x vitest run test/foo.test.ts 2>&1 | tail -20")).toBe("cd app && compute -- 'bun x vitest run test/foo.test.ts' 2>&1 | tail -20");
+  expect(moved("cargo test -p foo")).toBe("compute -- 'cargo test -p foo'");
+  expect(moved("go test ./...")).toBe("compute -- 'go test ./...'");
+  expect(moved("bun scripts/check.ts")).toBe("compute -- 'bun scripts/check.ts'");
+  expect(moved("bun test foo.test.ts 2>&1 | tail -20")).toBe("compute -- 'bun test foo.test.ts' 2>&1 | tail -20");
+  expect(moved('cd "crates/engine" && cd .. && CI=1 RUST_LOG=warn cargo build --release 2>&1 | grep -E "error|warning" | head -50')).toBe(
+    `cd "crates/engine" && cd .. && compute -- 'CI=1 RUST_LOG=warn cargo build --release' 2>&1 | grep -E "error|warning" | head -50`,
+  );
+  expect(moved("bun test -t 'it'\"'\"'s fine'")).toBe(`compute -- 'bun test -t '\\''it'\\''"'\\''"'\\''s fine'\\'''`);
+  for (const c of ["bun run check", "bun run test:unit", "bun run build", "bun run check-types", "bunx vitest run", "npx vitest", "vitest run", "jest", "npx jest --ci", "cargo clippy --all", "cargo check", "cargo bench", "go build ./cmd/x", "go vet ./...", "./gradlew build", "gradle test", "mvn -q test", "./mvnw verify", "tsc --noEmit", "npx tsc -p .", "vite build", "npm test", "npm run build", "npm run check", "pnpm test", "pnpm build", "pytest -x", "python -m pytest", "node --test tools/x.test.mjs"])
+    expect(moved(c)).toBe(`compute -- '${c}'`);
+});
+
+test("a heavy tool asked about itself stays here: version, help and tsc's config flags; verbose flags and flags after -- still move", () => {
+  for (const c of ["bunx tsc --version", "npx tsc -v", "tsc --showConfig", "tsc --init", "tsc --listFilesOnly", "bun test --help", "cargo test --help", "cargo build -h", "pytest --version", "npx vitest --version", "gradle --version", "mvn --help", "go test -h", "CI=1 bunx tsc --version 2>&1 | head -1"])
+    expect(moved(c)).toBeNull();
+  for (const c of ["cargo test -v", "pytest -v", "go test -v ./...", "mvn -V test", "cargo test -- --help", "npm test -- --version", "tsc --noEmit -p ."])
+    expect(moved(c)).toBe(`compute -- '${c}'`);
+});
+
+test("a proven command and a command heavy in this repo's history move too; light or one-liner history does not", () => {
+  expect(moved("make all")).toBe("compute -- 'make all'");
+  expect(moved("python bench/sweep.py all")).toBe("compute -- 'python bench/sweep.py all'"); // averaged 25 CPU-s
+  expect(moved("python tools/tiny.py x")).toBeNull(); // 0.2 CPU-s
+  expect(moved("bun -e 'heavy()'")).toBeNull(); // one-liners share a signature, so their history means nothing
+  expect(moved("make lint")).toBeNull(); // only ever seen inside a compound line
+  expect(moved("make once")).toBeNull(); // one run is not a pattern
+  expect(moved("make wrapped")).toBe("compute -- 'make wrapped'"); // the shell wrapper's cd/export is not a compound
+  expect(moved("cp a.txt b.txt")).toBeNull();
+  expect(rewrite("make all", path.join(tmp), seams)).toBeNull(); // outside any git repo: nothing to ship
+});
+
+test("host-only, unsafe, plumbed and non-repo lines pass through untouched", () => {
+  for (const c of [
+    "git status",
+    "cd foo && rg bar",
+    "bun -e 'console.log(1)'",
+    "bun run deploy",
+    "node scripts/check.mjs",
+    "powershell -NoProfile -Command Get-Process",
+    "compute --here bun test",
+    "compute -- 'bun test'",
+    "bun test > out.log",
+    "bun test >> out.log 2>&1",
+    "bun test; echo done",
+    "bun test || true",
+    "bun test &",
+    "bun test $ARGS",
+    'bun test "$FILE"',
+    "bun test `ls`",
+    "bun test $(ls)",
+    "bun test | tee out.log",
+    "bun test | xargs echo",
+    "bun test --watch",
+    "vitest -w",
+    "bun test C:/Users/x/foo.test.ts",
+    "bun test /c/Users/x/foo.test.ts",
+    "cargo test && git push",
+    "git status && cargo test", // only cd may come first
+    "cargo build --target x86_64-pc-windows-msvc.exe",
+    "bun test tools/compute-pool/hook.test.ts --here",
+    "COMPUTE_HOOK_OFF=1 bun test",
+    "ssh t3-host 'cargo test'",
+    "docker build .",
+    "wrangler deploy",
+    "npm run dev",
+    "bun test\nrm -rf x",
+  ])
+    expect([c, moved(c)]).toEqual([c, null]);
+  expect(moved("bun test", outside)).toBeNull(); // nothing to ship outside a git repo
+  expect(hookOutput(ev("bun test"), { ...seams, env: { COMPUTE_JOB_ID: "cj-1" } })).toBe(""); // already inside a pool job
+  expect(hookOutput(ev("bun test"), { ...seams, env: { COMPUTE_HOOK_OFF: "1" } })).toBe("");
+  expect(hookOutput(ev("bun test", { tool_name: "Edit" }), { ...seams, env: {} })).toBe("");
+});
+
+test("splitLine keeps a quoted Windows cd and refuses escapes inside double quotes", () => {
+  expect(splitLine('cd "C:\\Users\\x\\app" && bun test')).toEqual({ cds: ["C:\\Users\\x\\app"], body: "bun test", prefix: 'cd "C:\\Users\\x\\app" && ', suffix: "" });
+  expect(splitLine('bun test -t "a\\"b"')).toBeNull();
+  expect(splitLine("bun test | tail -5 && echo")).toBeNull(); // no && after a pipe
+  expect(splitLine("| tail")).toBeNull();
+});
+
+test("hook output keeps the other tool inputs and adds Codex's allow only for Codex; passthrough is well under 5 ms", () => {
+  const out = JSON.parse(hookOutput(ev("cargo test"), { ...seams, env: {} }));
+  expect(out.hookSpecificOutput.updatedInput).toEqual({ command: "compute -- 'cargo test'", description: "d" });
+  expect(out.hookSpecificOutput.permissionDecision).toBeUndefined(); // Claude Code keeps its own permission check
+  expect(JSON.parse(hookOutput(ev("cargo test"), { ...seams, env: {}, codex: true })).hookSpecificOutput.permissionDecision).toBe("allow");
+  const t0 = performance.now();
+  for (let i = 0; i < 200; i++) {
+    expect(hookOutput(ev("cd crates/engine && git status"), { ...seams, env: {} })).toBe("");
+    expect(hookOutput(ev("rg foo src | head"), { ...seams, env: {} })).toBe("");
+  }
+  const perCall = (performance.now() - t0) / 400;
+  // A ratio, not a 5 ms budget: a passthrough decision costs a small part of starting one process, measured now on the
+  // same machine (so a loaded PC slows both). A decision that spawned anything would cost at least that process.
+  const spawnMs = Math.min(...[0, 1, 2].map(() => {
+    const s0 = performance.now();
+    Bun.spawnSync([process.execPath, "-e", "0"]);
+    return performance.now() - s0;
+  }));
+  console.log(`passthrough decision: ${perCall.toFixed(3)} ms per call; starting one bun: ${spawnMs.toFixed(1)} ms`);
+  expect(perCall).toBeLessThan(spawnMs / 4);
+});
+
+// The shape a real `codex exec` turn sent (Codex 0.174, captured 2026-12-08); ids shortened.
+const codexEv = (command: string) => ({
+  session_id: "s",
+  turn_id: "t",
+  transcript_path: null,
+  cwd: repo,
+  hook_event_name: "PreToolUse",
+  model: "m",
+  permission_mode: "default",
+  tool_name: "Bash",
+  tool_input: { command },
+  tool_use_id: "exec-1",
+});
+
+test("Codex: heavy lines come back with allow and Codex's own schema; on Windows the job is pwsh-quoted and quote-hazard bodies stay put", () => {
+  const codex = (c: string, platform = "win32", extra: Record<string, unknown> = {}) => {
+    const out = hookOutput(codexEv(c), { ...seams, watchRunSsh: true, env: {}, codex: true, platform, ...extra });
+    return out ? JSON.parse(out).hookSpecificOutput : null;
+  };
+  for (const c of ["bun x vitest run", "cargo test", "go test ./...", "bun test"])
+    expect(codex(c)).toEqual({ hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: `compute -- '${c}'` } });
+  expect(codex("cd app && bun test -t 'a b' 2>&1 | Select-Object -Last 20")?.updatedInput.command).toBe("cd app && compute -- 'bun test -t ''a b'''");
+  expect(codex("cd app && bun test -t 'a b' 2>&1 | Select-Object -Last 20", "win32", { normalizerMode: "log-only" })?.updatedInput.command).toBe("cd app && compute -- 'bun test -t ''a b''' 2>&1 | Select-Object -Last 20");
+  expect(codex("bun test -t 'a b'", "linux")?.updatedInput.command).toBe(`compute -- 'bun test -t '\\''a b'\\'''`);
+  expect(codex('bun test -t "a b"', "linux")?.updatedInput.command).toBe(`compute -- 'bun test -t "a b"'`);
+  expect(codex("ssh t3-host 'cargo test'")).toEqual({
+    hookEventName: "PreToolUse",
+    permissionDecision: "allow",
+    updatedInput: { command: "watch-run ssh --stall 300s t3 -- 'cargo test'" },
+  });
+  // pwsh hands compute.cmd a quoted body with `"` split in two and cmd.exe expands %VAR%: those stay on this PC.
+  for (const c of ['bun test -t "a b"', "bun test %CD%", "bun test -t 'it''s'", "git status", "compute --here bun test", "wrangler deploy", "bun run deploy"])
+    expect([c, codex(c)]).toEqual([c, null]);
+});
+
+test("command guards: ssh remote commands wrap in watch-run ssh (even inside pool jobs), while interactive/piped/tunnel/opt-out pass through", () => {
+  const call = (c: string, env: Record<string, string> = {}, platform = "win32") => {
+    const out = hookOutput(ev(c), { ...seams, watchRunSsh: true, env, platform });
+    return out ? JSON.parse(out).hookSpecificOutput.updatedInput.command : null;
+  };
+  expect(call('ssh t3-host "uptime"')).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s t3 -- "uptime"');
+  expect(call('ssh t3-host "uptime"', {}, "linux")).toBe('watch-run ssh --stall 300s t3 -- "uptime"');
+  expect(call('ssh -o StrictHostKeyChecking=no user@34.1.2.3 "ls -la"')).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s -o StrictHostKeyChecking=no user@34.1.2.3 -- "ls -la"');
+  expect(call('ssh -i ~/.ssh/google_compute_engine user@34.1.2.3 "ls -la"', {}, "linux")).toBe('watch-run ssh --stall 300s -i ~/.ssh/google_compute_engine user@34.1.2.3 -- "ls -la"');
+  // Safeguards stay active even inside pool jobs / when compute hook is off:
+  expect(call('ssh t3-host "uptime"', { COMPUTE_JOB_ID: "cj-1", COMPUTE_HOOK_OFF: "1" })).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s t3 -- "uptime"');
+  // Opt-out and non-guarded ssh forms pass through untouched:
+  expect(call('ssh t3-host "uptime"', { COMMAND_GUARDS_OFF: "1" })).toBeNull();
+  for (const c of ["ssh t3-host", "echo hi | ssh t3-host cat", "ssh -N -L 3776:127.0.0.1:3773 t3"])
+    expect([c, call(c)]).toEqual([c, null]);
+});
+
+test("history is read incrementally: appended rows count, a half-written last row waits", () => {
+  const f = path.join(tmp, "inc", "cmd-history.jsonl");
+  mkdirSync(path.dirname(f), { recursive: true });
+  writeFileSync(f, row("make slow", 1, 1));
+  writeFileSync(path.join(path.dirname(f), "heavy-cache.json"), JSON.stringify({ offset: 0, agg: { stale: [9, 9, 9] } })); // an older cache format is rebuilt
+  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([1, 1, 1]);
+  expect(existsSync(path.join(path.dirname(f), "heavy-cache.json"))).toBe(true);
+  appendFileSync(f, row("make slow", 11, 1) + row("make slow", 9, 1).slice(0, 20));
+  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([2, 12, 2]);
+  appendFileSync(f, row("make slow", 9, 1).slice(20));
+  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([3, 21, 3]);
+});
+
+test("the real hook process: heavy lines come back rewritten, passthrough prints nothing, bad input fails open, at close to bun's own start-up cost", async () => {
+  const run = async (stdin: string) => {
+    const t0 = performance.now();
+    const p = Bun.spawn(["bun", path.join(import.meta.dir, "hook.ts")], {
+      stdin: new TextEncoder().encode(stdin),
+      stdout: "pipe",
+      env: { ...process.env, COMPUTE_PROVEN_FILE: provenFile, COMPUTE_CMD_HISTORY: histFile, COMPUTE_JOB_ID: "", COMPUTE_HOOK_OFF: "" },
+    });
+    const out = await new Response(p.stdout).text();
+    return { out, code: await p.exited, ms: performance.now() - t0 };
+  };
+  await run("{}"); // warm bun's transpile cache so the timings below are what every later call costs
+  const movedRun = await run(JSON.stringify(ev("bun test foo.test.ts 2>&1 | tail -20")));
+  expect(JSON.parse(movedRun.out).hookSpecificOutput.updatedInput.command).toBe("compute -- 'bun test foo.test.ts' 2>&1 | tail -20");
+  for (const c of ["git status", "bun run deploy"]) expect(await run(JSON.stringify(ev(c)))).toMatchObject({ out: "", code: 0 });
+  for (const bad of ["not json", "", "null", '{"tool_name":"Bash","tool_input":{"command":42}}']) expect(await run(bad)).toMatchObject({ out: "", code: 0 });
+  // A ratio, not a 100 ms budget: the hook process costs about 1.5x a bare `bun -e 0` (59 vs 39 ms idle, 2026-12-14),
+  // timed in turns with it so load slows both alike; a hook that spawned git or read all history would not fit in 2.5x.
+  const bare = async () => {
+    const s0 = performance.now();
+    await Bun.spawn([process.execPath, "-e", "0"], { stdout: "ignore" }).exited;
+    return performance.now() - s0;
+  };
+  const hookMs: number[] = [];
+  const bareMs: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const timed = await run(JSON.stringify(ev("cd app && bun x vitest run 2>&1 | tail -20")));
+    expect(timed.out).toContain("compute --");
+    hookMs.push(timed.ms);
+    bareMs.push(await bare());
+  }
+  console.log(`hook process: ${Math.min(...hookMs).toFixed(0)} ms; bare bun: ${Math.min(...bareMs).toFixed(0)} ms`);
+  expect(Math.min(...hookMs)).toBeLessThan(2.5 * Math.min(...bareMs));
+});
+
+test("from a Windows PC, a command the repo marks Windows-only stays here; the same command on Linux, or unmarked, still moves", () => {
+  const w = path.join(tmp, "winrepo");
+  const crate = (dir: string, name: string, extra = "") => {
+    mkdirSync(path.join(w, dir, "src"), { recursive: true });
+    writeFileSync(path.join(w, dir, "Cargo.toml"), `[package]\nname = "${name}"\nversion = "0.1.0"\n${extra}`);
+    writeFileSync(path.join(w, dir, "src", "lib.rs"), "pub fn f() {}\n");
+  };
+  mkdirSync(path.join(w, ".git"), { recursive: true });
+  writeFileSync(path.join(w, "Cargo.toml"), `[workspace]\nmembers = ["crates/payload", "crates/server", "crates/symbols", "crates/plain"]\n`);
+  crate("crates/payload", "payload", `\n[package.metadata.openark]\ntest-os = ["windows"]\n`);
+  crate("crates/server", "server", `\n[package.metadata.openark]\ntest-os = ["linux"]\n`);
+  crate("crates/symbols", "symbols");
+  writeFileSync(path.join(w, "crates", "symbols", "src", "pdb.rs"), `const P: &str = "ShooterGame.pdb";\n`);
+  crate("crates/plain", "plain");
+  mkdirSync(path.join(w, "tools"), { recursive: true });
+  writeFileSync(path.join(w, "tools", "check.ts"), `// gate\nconst pdb = "ShooterGame.pdb";\n`);
+  writeFileSync(path.join(w, "tools", "host.test.ts"), `// 4thwall check: this PC\n`);
+  writeFileSync(path.join(w, "tools", "plain.test.ts"), `// nothing special\n`);
+  writeFileSync(path.join(w, "package.json"), JSON.stringify({ scripts: { check: "bun tools/check.ts", test: "bun test tools/plain.test.ts" } }));
+  const win = (c: string, cwd = w) => {
+    const out = hookOutput(ev(c, { cwd }), { ...seams, env: {}, platform: "win32" });
+    return out ? JSON.parse(out).hookSpecificOutput.updatedInput.command : null;
+  };
+  const lin = (c: string) => {
+    const out = hookOutput(ev(c, { cwd: w }), { ...seams, env: {}, platform: "linux" });
+    return out ? JSON.parse(out).hookSpecificOutput.updatedInput.command : null;
+  };
+  // Windows-only: stays on the PC, as written.
+  for (const c of ["cargo test -p payload", "cargo test --package symbols", "cargo test", "cargo test --workspace", "bun run check", "bun tools/check.ts", "bun test tools/host.test.ts", "bun test", "bun test tools"])
+    expect([c, win(c)]).toEqual([c, null]);
+  expect(win("cargo test", path.join(w, "crates", "payload"))).toBeNull();
+  expect(win("cargo build --manifest-path crates/symbols/Cargo.toml")).toBeNull();
+  // Not marked (or marked Linux-fine): still moves.
+  for (const c of ["cargo test -p plain", "cargo test -p server", "bun test tools/plain.test.ts", "npm test"])
+    expect([c, win(c)]).toEqual([c, `compute -- '${c}'`]);
+  expect(win("cargo test", path.join(w, "crates", "plain"))).toBe("compute -- 'cargo test'");
+  // On Linux there is no Windows place to keep it on: the marks change nothing.
+  expect(lin("cargo test -p payload")).toBe("compute -- 'cargo test -p payload'");
+});

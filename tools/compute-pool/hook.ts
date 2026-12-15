@@ -1,0 +1,363 @@
+// PreToolUse hook that moves heavy build/test/check commands off the local PC through `compute --`, out of the box; everything else passes through untouched.
+//
+// Jon 2026-12-08 6:35 PM: "no chat is using it my pc is lagging still". The first version moved only commands proven
+// by `compute prove-remote` (none were) and bailed on any pipe or `2>&1`, so 0% of agent commands moved. Now it moves:
+//   1. a known cross-platform heavy command (HEAVY: bun test, cargo test, go test, vitest, tsc, gradle, pytest, ...),
+//   2. a command proven for this repo (proven.mjs), or
+//   3. a command whose (repo, signature) averaged >= 4 CPU-s or >= 80 processes in ~/.compute-fleet/cmd-history.jsonl
+//      (read incrementally through a small cache, heavy-cache.json next to it, so a call stays around a millisecond).
+// Shape it understands: `[cd <dir> && ...] [ENV=VAL ...] <cmd> [2>&1] [| tail/head/grep/Select-Object ...]`, rewritten
+// to `[cd <dir> && ...] compute -- '<ENV=VAL ... cmd>' [2>&1] [| filters]`. Anything else (`;`, `||`, `&`,
+// `$`, backticks, `<`, `>` other than 2>&1, other pipes), any host-only tool (HOST_ONLY: git, ssh, powershell, browse,
+// deploys, Windows paths, ...), a command not inside a git repo, or any error: it prints nothing and exits 0, so the
+// tool call runs exactly as written. `compute --here`, `COMPUTE_HOOK_OFF=1` and pool jobs (COMPUTE_JOB_ID) are never touched.
+//
+//   bun tools/compute-pool/hook.ts            Claude Code (~/.claude/settings.json PreToolUse, matcher Bash)
+//   bun tools/compute-pool/hook.ts --codex    Codex (~/.codex/hooks.json, wired and trusted by `sync-harness --fix`): adds
+//                                             permissionDecision "allow", which Codex requires before it applies
+//                                             updatedInput, and quotes for pwsh on Windows
+// OpenCode: a plugin's "tool.execute.before"(input, output) can call rewrite() and set output.args.command.
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { core, signature } from "../command-family.ts";
+import { FILTER_RE, guardCommand, type Quote } from "../command-guards.ts";
+// @ts-ignore plain .mjs module
+import { HOST_SHARE_STATE, readHostShareFull } from "./host-share.mjs";
+// @ts-ignore plain .mjs module
+import { hostOverloaded, isPinnedLocal, normalizerMode, readHostLoad } from "./host-guard.mjs";
+import { repoOf } from "./ledger.mjs";
+// @ts-ignore plain .mjs module
+import { classifyOsCapability, normalizeForLinux } from "./os-abstraction.mjs";
+import { provenEntry, readProven, UNSAFE } from "./proven.mjs";
+// @ts-ignore plain .mjs module
+import { statePath } from "./state-dir.mjs";
+import { windowsOnlyWhy } from "./windows-only.ts";
+export { hostOverloaded, windowsOnlyWhy }; // 4th Wall's cloud-route.ts reads both
+
+const SHELL_TOOLS = new Set(["Bash", "bash", "shell", "local_shell", "shell_command", "exec_command"]);
+
+/** Cross-platform heavy commands that move without proof or history (matched after leading ENV=VAL words). */
+export const HEAVY = [
+  /^bun\s+test\b/,
+  /^bun\s+run\s+(?:check|test|build|check-types)(?=[\s:]|$)/,
+  /^bun\s+(?:\.\/)?scripts\/check\.ts\b/,
+  /^(?:(?:bun\s+x|bunx|npx|pnpm\s+exec|pnpm\s+dlx)\s+)?(?:vitest|jest)\b/,
+  /^cargo\s+(?:test|build|check|clippy|bench|nextest)\b/,
+  /^go\s+(?:test|build|vet)\b/,
+  /^(?:\.\/)?(?:gradlew|mvnw)\b/,
+  /^(?:gradle|mvn)\b/,
+  /^(?:(?:npx|bunx)\s+)?tsc\b/,
+  /^(?:(?:npx|bunx)\s+)?vite\s+build\b/,
+  /^npm\s+(?:test|t|run\s+(?:test|build|check))(?=[\s:]|$)/,
+  /^pnpm\s+(?:test|build|run\s+(?:test|build|check))(?=[\s:]|$)/,
+  /^(?:python3?\s+-m\s+)?pytest\b/,
+  /^node\s+--test\b/,
+  /^cmake\s+--build\b/,
+  /^(?:ninja|maturin|ffmpeg)\b/,
+];
+
+/**
+ * A heavy tool asked about itself (version, help, its config) builds and tests nothing, so it stays: in one day 3
+ * `bunx tsc --version` calls went to the pool, about 1 s of hop each for 0 CPU-s of work. Words after a lone `--`
+ * belong to the program under test (`cargo test -- --help` still builds), so they don't count. Not `-v`/`-V` in
+ * general: that is verbose for cargo, go and pytest, and `mvn -V` builds.
+ */
+const INFO_ONLY = /(?:^|\s)(?:--version|--help|-h)(?=\s|$)|^(?:(?:npx|bunx)\s+)?tsc\s+(?:-v|--showConfig|--init|--listFilesOnly)(?=\s|$)/;
+export const infoOnly = (prog: string) => INFO_ONLY.test(prog.split(/\s--(?=\s|$)/)[0]);
+
+/** Tools that act on this machine, its accounts or other machines: never moved, wherever they appear as a whole word. */
+const HOST_ONLY = new Set(
+  "powershell pwsh cmd csc winget taskkill nvidia-smi browse windows-mcp watch-run sync-harness repo-check git gh ssh scp rsync robocopy claude codex opencode agy docker podman explorer reg sc schtasks wrangler alchemy compute session-job git-bash-shim pc-probe start open".split(" "),
+);
+/** Host-only by shape: Windows scripts and binaries, PowerShell Verb-Noun cmdlets, Windows paths, deploys, watch and dev modes, a repo's Windows-bound scripts/check.mjs. */
+const PWSH_CMDLET_RE = /(?:^|[\s;|&(])(?:Get|Set|New|Remove|Invoke|Stop|Start|Restart|Add|Clear|Copy|Move|Rename|Test|Out|Write|Read|Format|Measure|Where|ForEach|Select|ConvertFrom|ConvertTo|Export|Import|Resolve|Enable|Disable|Wait|Join|Split|Push|Pop|Show|Enter|Exit|Find|Install|Uninstall|Update|Save|Register|Unregister|Compare|Sort|Group|Tee)-[A-Z][A-Za-z0-9]+\b/;
+const HOST_ONLY_RE = /\.(?:ps1|cmd|bat|exe)\b|(?:^|[\s"'=])(?:[a-z]:[\\/]|\/[a-z]\/)|\bdeploy\b|--watch\b|(?:^|\s)(?:-w|watch|dev|serve|preview)(?=\s|$)|scripts\/check\.mjs|--here\b|COMPUTE_HOOK_OFF/i;
+
+export const HEAVY_CPU_S = 4;
+export const HEAVY_PROCS = 80;
+
+type Line = { prefix: string; body: string; suffix: string; cds: string[] };
+
+/** Split `[cd a && cd "b c" && ] [ENV=1] cmd [2>&1] [| tail -5]` into its parts; null for anything else. */
+export function splitLine(command: string): Line | null {
+  const s = command.trim();
+  if (!s || s.length > 2000) return null;
+  // One pass over the text outside quotes: collect top-level `&&` and `|` cuts and refuse every other piece of plumbing.
+  let q: string | null = null;
+  const cuts: { at: number; op: "&&" | "|" }[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === q) q = null;
+      else if (q === '"') {
+        // Inside double quotes: no expansion, and a backslash only as a literal (C:\Users), never escaping anything.
+        if (c === "$" || c === "`") return null;
+        if (c === "\\" && /["$`\\\n]/.test(s[i + 1] ?? "")) return null;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") q = c;
+    else if ("`$\n\r;<()\\".includes(c)) return null;
+    else if (c === ">") {
+      if (s.slice(i - 1, i + 3) !== "2>&1" || !/\s/.test(s[i - 2] ?? "")) return null;
+      i += 2; // past >&1
+    } else if (c === "&") {
+      if (s[i + 1] !== "&") return null;
+      cuts.push({ at: i, op: "&&" });
+      i++;
+    } else if (c === "|") {
+      if (s[i + 1] === "|") return null;
+      cuts.push({ at: i, op: "|" });
+    }
+  }
+  if (q) return null;
+  // Segments: cd steps joined by &&, then the command, then | filters; no && after the first pipe.
+  // segs[k] (k >= 1) follows cuts[k - 1].
+  const segs: { text: string; op: string }[] = [];
+  let from = 0;
+  let op = "";
+  for (const c of cuts) {
+    segs.push({ text: s.slice(from, c.at), op });
+    op = c.op;
+    from = c.at + c.op.length;
+  }
+  segs.push({ text: s.slice(from), op });
+  const firstPipe = segs.findIndex((g) => g.op === "|");
+  const main = firstPipe < 0 ? segs.length - 1 : firstPipe - 1;
+  if (main < 0) return null;
+  if (firstPipe >= 0 && segs.slice(firstPipe).some((g) => g.op !== "|" || !FILTER_RE.test(g.text.trim()))) return null;
+  const cds: string[] = [];
+  for (const g of segs.slice(0, main)) {
+    const m = /^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/.exec(g.text.trim());
+    if (!m) return null;
+    cds.push(m[1] ?? m[2] ?? m[3]);
+  }
+  let body = segs[main].text.trim();
+  const redirect = /\s+2>&1$/.exec(body);
+  if (redirect) body = body.slice(0, redirect.index).trim();
+  if (!body || body.includes("2>&1") || /^(?:cd|pushd|set|export)\b/.test(body)) return null;
+  const prefix = main === 0 ? "" : `${s.slice(0, cuts[main - 1].at + 2)} `;
+  const suffix = (redirect ? " 2>&1" : "") + (firstPipe < 0 ? "" : ` ${s.slice(cuts[firstPipe - 1].at)}`);
+  return { prefix, body, suffix, cds };
+}
+
+/** The command after its ENV=VAL words: what HEAVY looks at. */
+const program = (body: string) => body.replace(/^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)+/, "");
+
+/** Why this command must stay on this PC, or null. */
+export function hostOnly(body: string): string | null {
+  if (HOST_ONLY_RE.test(body) || PWSH_CMDLET_RE.test(body)) return "host-only shape";
+  const cap = classifyOsCapability(body);
+  if (cap.scope === "windows-only") return cap.reason ?? "windows-only";
+  for (const t of body.match(/"[^"]*"|'[^']*'|\S+/g) ?? []) {
+    const w = t.replace(/^["']|["']$/g, "").toLowerCase();
+    if (HOST_ONLY.has(w)) return w;
+  }
+  return null;
+}
+
+// ---- history: (repo, signature) -> summed CPU-s and process counts, kept incrementally ----
+
+export const historyFile = () => process.env.COMPUTE_CMD_HISTORY || statePath("cmd-history.jsonl");
+const cacheFile = (hist: string) => path.join(path.dirname(hist), "heavy-cache.json");
+const TAIL_BYTES = 1 << 20;
+type Agg = Record<string, [n: number, cpuS: number, procs: number]>;
+const keyOf = (repo: string | null, sig: string) => `${String(repo ?? "").toLowerCase()}\u0000${sig}`;
+// Bumped whenever what the cache sums changes, so an older heavy-cache.json is rebuilt instead of trusted.
+const CACHE_V = 2;
+/** Never heavy on their own: a history row that says so measured a compound line or a wrapper, not them. */
+const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true sleep tee xargs env time".split(" "));
+// Runs a command needs in this repo's history before its average moves it.
+export const HEAVY_MIN_RUNS = 2;
+
+/** Only plain single commands count: a compound row's cost belongs to the whole line, not its first word. */
+function foldRows(text: string, agg: Agg) {
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const r = JSON.parse(line);
+      if (typeof r.cmd !== "string" || r.src === "compute-guard") continue;
+      const one = splitLine(core(r.cmd)); // core drops the shell wrapper's `cd x; export MSYS_NO_PATHCONV=1;`
+      if (!one || one.cds.length || hostOnly(one.body) || LIGHT.has(program(one.body).split(/\s/)[0])) continue;
+      const sig = signature(one.body);
+      if (!sig) continue;
+      const a = (agg[keyOf(r.repo, sig)] ??= [0, 0, 0]);
+      a[0]++;
+      a[1] += Number(r.userS ?? 0) + Number(r.kernelS ?? 0);
+      a[2] += Number(r.procs ?? 0);
+    } catch {}
+  }
+}
+
+/** Sums per (repo, signature) from the history file, reading only the bytes appended since the last call. */
+export function historyAgg(file = historyFile()): Agg {
+  let size: number;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return {};
+  }
+  const cf = cacheFile(file);
+  let cache: { v: number; offset: number; agg: Agg } = { v: CACHE_V, offset: 0, agg: {} };
+  try {
+    const c = JSON.parse(readFileSync(cf, "utf8"));
+    if (c?.v === CACHE_V && c.agg) cache = c;
+  } catch {}
+  if (cache.offset === size) return cache.agg;
+  let start = cache.offset;
+  const fresh = !(start > 0 && start < size); // first call, or the file was cut: rebuild from its last megabyte
+  if (fresh) {
+    start = Math.max(0, size - TAIL_BYTES);
+    cache.agg = {};
+  }
+  const fd = openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    const begin = fresh && start > 0 ? buf.indexOf(10) + 1 : 0; // a tail read starts mid-row: skip to the next one
+    const end = Math.max(begin, buf.lastIndexOf(10) + 1); // a half-written last row waits for the next call
+    if (end > begin) foldRows(buf.toString("utf8", begin, end), cache.agg);
+    cache.offset = start + end;
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    mkdirSync(path.dirname(cf), { recursive: true });
+    const tmp = `${cf}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(cache));
+    renameSync(tmp, cf);
+  } catch {}
+  return cache.agg;
+}
+
+/** "averaged 12.3 CPU-s, 40 processes over 4 runs" when this command was heavy in this repo before, else null. */
+export function heavyByHistory(agg: Agg, repo: string | null, body: string): string | null {
+  const sig = signature(body);
+  const a = sig ? agg[keyOf(repo, sig)] : null;
+  if (!a || a[0] < HEAVY_MIN_RUNS) return null;
+  const cpu = a[1] / a[0];
+  const procs = a[2] / a[0];
+  return cpu >= HEAVY_CPU_S || procs >= HEAVY_PROCS ? `averaged ${cpu.toFixed(1)} CPU-s, ${Math.round(procs)} processes over ${a[0]} runs` : null;
+}
+
+// ---- the rewrite ----
+
+/** Git Bash `/c/Users/x` and `~` resolved against the shell's cwd. */
+const resolveDir = (cwd: string, d: string) => {
+  if (d === "~" || d.startsWith("~/")) return path.join(os.homedir(), d.slice(1));
+  const m = /^\/([a-z])(\/.*)?$/i.exec(d);
+  if (m && process.platform === "win32") return `${m[1].toUpperCase()}:${m[2] ?? "/"}`;
+  return path.resolve(cwd, d);
+};
+
+const sq = (s: string) => `'${s.split("'").join(`'\\''`)}'`;
+/**
+ * Codex on Windows runs the line through pwsh, which reaches compute.cmd by legacy argument passing: a `"` inside the
+ * quoted body splits it into several arguments and cmd.exe expands `%VAR%`, so such bodies stay put. `''` means a
+ * quote to pwsh but nothing to the bash that runs the job, so it stays put too. Anything else quotes as `'..''..'`.
+ */
+const psq = (s: string) => (/["%]|''/.test(s) ? null : `'${s.split("'").join("''")}'`);
+export type { Quote };
+
+type Seams = { proven?: ReturnType<typeof readProven>; agg?: Agg; watchRunSsh?: boolean; platform?: string; normalizerMode?: "off" | "log-only" | "active"; hostLoad?: { cpuPct?: number | null; ramUsedPct?: number | null; at?: number } | false | null };
+
+/** Why this command would move, ignoring where it may run. Cheapest checks first; history is read only when nothing else decided. */
+function heavyWhy(body: string, repo: string, seams: Seams): string | null {
+  const prog = program(body);
+  if (HEAVY.some((r) => r.test(prog))) return infoOnly(prog) ? null : "known heavy build/test";
+  if (UNSAFE.test(body)) return null;
+  const sig = signature(body);
+  if (sig && provenEntry(seams.proven ?? readProven(), repo, sig)) return "proven remote";
+  // Fluid 70% spillover: when local host CPU >= 70% or RAM >= 75%, spill any non-trivial OS-agnostic command off-host.
+  if (seams.hostLoad !== false && !infoOnly(prog)) {
+    const first = prog.split(/\s/)[0];
+    if (first && !LIGHT.has(first)) {
+      const over = seams.hostLoad ? hostOverloaded(seams.hostLoad) : hostOverloaded(readHostLoad());
+      if (over) return `host overloaded (${over}): fluid spillover`;
+    }
+  }
+  // One-liners (`bun -e '...'`, `python - <<EOF`) share one signature whatever they do, so their history says nothing.
+  if (!sig || /<inline>|<stdin-script>/.test(sig)) return null;
+  return heavyByHistory(seams.agg ?? historyAgg(), repo, body);
+}
+
+/**
+ * Why this command should move, or null. `dir` is where it runs: from a Windows PC, a command the repo marks
+ * Windows-only (windows-only.ts: a `test-os` crate, a host-marked script, a reader of ShooterGame.pdb) never moves, since
+ * every pool box is Linux and a run there skips or changes what the command checks.
+ */
+export function whyMove(body: string, repo: string, seams: Seams = {}, dir?: string): string | null {
+  const plat = seams.platform ?? process.platform;
+  if (plat === "win32" && classifyOsCapability(body).scope === "linux-only") return "Linux-only command";
+  const why = heavyWhy(body, repo, seams);
+  if (!why || !dir || plat !== "win32") return why;
+  return windowsOnlyWhy(body, dir) ? null : why;
+}
+
+/** The rewritten command, or null to leave it alone. */
+export function rewrite(command: string, cwd: string, seams: Seams = {}, quote: Quote = "posix"): string | null {
+  if (/^\s*compute\b/.test(command)) return null;
+  if (isPinnedLocal(command)) return null;
+  // Remap Windows/PowerShell syntax & in-repo paths before splitLine when normalizerMode === "active" (default);
+  // in "log-only" or "off", pass the exact typed command through untouched.
+  const mode = seams.normalizerMode ?? normalizerMode();
+  const baseCwd = cwd || process.cwd();
+  const inputCmd = mode === "active"
+    ? normalizeForLinux(command, { stripPosixTailHead: false, cwd: baseCwd, repoRoot: repoOf(baseCwd), homeDir: os.homedir() }).cmd
+    : command;
+  const line = splitLine(inputCmd);
+  if (!line || hostOnly(line.body)) return null;
+  const quoted = quote === "pwsh" ? psq(line.body) : sq(line.body);
+  if (!quoted) return null;
+  const dir = line.cds.reduce(resolveDir, cwd || process.cwd());
+  const repo = repoOf(dir);
+  if (!repo) return null; // compute ships a git working tree; outside one there is nothing to ship
+  if (!whyMove(line.body, repo, seams, dir)) return null;
+  return `${line.prefix}compute -- ${quoted}${line.suffix}`;
+}
+
+/**
+ * The hook's stdout for one PreToolUse event, or "" to pass it through. Codex 0.174 sends tool_name "Bash" with
+ * tool_input.command for its shell tool, applies updatedInput only with permissionDecision "allow", and on Windows runs
+ * the command through pwsh (captured from a real `codex exec` turn, 2026-12-08).
+ */
+export function hookOutput(
+  event: any,
+  { codex = false, platform = process.platform, env = process.env, ...seams }: { codex?: boolean; platform?: string; env?: Record<string, string | undefined> } & Seams = {},
+): string {
+  if (!SHELL_TOOLS.has(event?.tool_name)) return "";
+  const input = event.tool_input ?? {};
+  const key = typeof input.command === "string" ? "command" : typeof input.cmd === "string" ? "cmd" : null;
+  if (!key) return "";
+  const quote: Quote = codex && platform === "win32" ? "pwsh" : "posix";
+  // Route first, then guard what will run: a guard that reshapes a heavy line (`x | tail` -> `watch-run show -- x`) used to
+  // run first and hide the heavy command from routing, so `bun test ... | tail` stayed on the owner's PC.
+  const routed = env.COMPUTE_JOB_ID || env.COMPUTE_HOOK_OFF ? null : rewrite(input[key], event.cwd, { ...seams, platform }, quote);
+  const line = routed ?? input[key];
+  const guarded = env.COMMAND_GUARDS_OFF ? null : (guardCommand(line, { quote, platform, watchRunSsh: seams.watchRunSsh })?.command ?? null);
+  const out = guarded ?? routed;
+  if (!out) return "";
+  const hso: Record<string, unknown> = { hookEventName: "PreToolUse", updatedInput: { ...input, [key]: out } };
+  if (codex) hso.permissionDecision = "allow";
+  return JSON.stringify({ hookSpecificOutput: hso });
+}
+
+/**
+ * On a Linux game host (build-box): why heavy agent commands should go through `compute --` now, else null. Its game host
+ * share is full (host-share.mjs), so placement will send them to Boat/GCP/Colab instead of adding idle-slice work the
+ * box has no room for. Read from compute-daemon's host-share.json (no sampling here, well under a millisecond); a stale or
+ * missing file is null and the command runs as written. 4th Wall's harness hook asks this on Linux, where it otherwise
+ * routes nothing (cloud-route.ts computeDecider hostFull).
+ */
+export function hostShareFull(file: string = statePath(HOST_SHARE_STATE), now = Date.now()): string | null {
+  return readHostShareFull(file, now);
+}
+
+if (import.meta.main) {
+  try {
+    const out = hookOutput(JSON.parse(await Bun.stdin.text()), { codex: process.argv.includes("--codex") });
+    if (out) process.stdout.write(out);
+  } catch {} // fail open: no output means the command runs as written
+  process.exit(0);
+}

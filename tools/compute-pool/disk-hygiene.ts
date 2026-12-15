@@ -1,0 +1,614 @@
+// disk-hygiene — finds regenerable build output, settled git worktrees and stale pool job dirs that are safe to reap, dry run by default; --apply deletes only those.
+//
+//   bun tools/compute-pool/disk-hygiene.ts [--dry-run | --apply] [--min-age-days 3] [--json] [--sizes] [path ...]
+//   (--sizes also walks every skipped and protected path in full for its size; without it a blocked path stops at the first blocker)
+//   compute disk [same flags]
+//
+// With no paths it scans ~/Projects, ~/.t3/worktrees and ~/.compute-worker/work. GB here means 2^30 bytes, as `du -h`/`df -h`.
+// The rules come from ~/.claude/research/2026-12-08-sandbox-lag-and-local-cow.md §4. A path is reaped only when all hold:
+//   - It is a candidate: target/, build/, dist/, .turbo/, .next/cache/ (inside a git repo: no tracked files; outside one: a
+//     Cargo/npm/Gradle/CMake marker next to it or CACHEDIR.TAG inside), a ~/.compute-worker/work/<job> dir, a dev-build-*
+//     copy with no .git, or a linked git worktree that is clean, fully pushed and old.
+//   1. No process has it (or, for build output, its project) as cwd, root, exe, open fd or mapped file (/proc on Linux), no
+//      running process names it on its command line, no active systemd unit names it; on Windows --apply also renames it
+//      aside first, which Windows refuses while any process holds a file or cwd inside.
+//   2. Its git repo has no uncommitted or untracked changes and no commit missing from every remote (unknown state = skip).
+//   3. Nothing inside was modified within --min-age-days (default 3).
+//   4. Nothing inside is protected: *.gguf, *.safetensors, calib/, vault/, models/, server/, ShooterGame/Saved, backups/,
+//      .rustup/, .cargo/, cache/*-cas*, releases/ (all of it, so the last 5 too). Protected dirs are never entered. Inside a
+//      worktree a protected dir NAME blocks only when it holds an untracked or ignored file (tracked files are on the remote),
+//      and names inside node_modules are package code; *.gguf, *.safetensors and CAS files block everywhere.
+//   Package-install trees are never entered: their dist/ and build/ dirs are package payload, not this machine's build output
+//   (node_modules and any copy of one, i.e. a dir holding .bin/ or @scope/ dirs; pip venvs and site-packages; the bun, npm, pnpm,
+//   yarn, gradle, maven, nuget, deno and XDG caches, which their own tools prune).
+//   5. kache and sccache stores are never deleted: their size and GC state are reported; cap them in their own config.
+// --apply re-checks every rule per path just before deleting it, measures the free space before and after, and proves
+// every reaped path is gone. Symlinks and junctions are never followed. Exit 0 dry run; --apply exits 3 if a path survived.
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statfsSync, type Dirent } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { main, step, verify } from "../cli-kit/run.ts";
+
+const IS_WIN = process.platform === "win32";
+const DAY = 86_400_000;
+const GB = 2 ** 30;
+const MAX_DEPTH = 10;
+
+export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree";
+export type Item = { path: string; kind: Kind; bytes: number; newestMs: number; newestPath?: string; reason?: string; repo?: string; measured?: boolean };
+export type Protected = { path: string; why: string; bytes: number };
+export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?: number; gc?: string };
+export type ProcSnap = { cwds: string[]; held: { pid: number; path: string; how: string }[]; cmdlines: { pid: number; cmd: string }[]; units: string[]; checked: number; unreadable: number; method: string };
+export type Opts = { apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean };
+export type Applied = { deleted: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
+export type Report = {
+  mode: "dry-run" | "apply"; host: string; platform: string; minAgeDays: number; roots: string[]; at: string;
+  candidates: Item[]; skipped: Item[]; protected: Protected[]; caches: CacheInfo[];
+  procs: { checked: number; unreadable: number; method: string; units: number };
+  reclaimableBytes: number; skippedBytes: number; applied?: Applied;
+};
+
+// ---------- arguments ----------
+
+export function parseArgs(argv: string[]): Opts {
+  const o: Opts = { apply: false, json: false, minAgeDays: 3, roots: [] };
+  let dry = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--apply") o.apply = true;
+    else if (a === "--dry-run") dry = true;
+    else if (a === "--json") o.json = true;
+    else if (a === "--no-caches") o.noCaches = true;
+    else if (a === "--sizes") o.sizes = true;
+    else if (a === "--min-age-days" || a.startsWith("--min-age-days=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 1) throw new Error(`--min-age-days needs a number of days >= 1 (got ${v})`);
+      o.minAgeDays = n;
+    } else if (a.startsWith("--")) throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --json, --sizes)`);
+    else o.roots.push(path.resolve(a));
+  }
+  if (o.apply && dry) throw new Error("--apply and --dry-run together; pick one");
+  if (!o.roots.length) {
+    const h = os.homedir();
+    o.roots = [path.join(h, "Projects"), path.join(h, ".t3", "worktrees"), path.join(h, ".compute-worker", "work")].filter((p) => existsSync(p));
+  }
+  return o;
+}
+
+// ---------- rules ----------
+
+const norm = (p: string) => {
+  const r = path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
+  return IS_WIN ? r.toLowerCase() : r;
+};
+/** True when `child` is `parent` or below it (case-insensitive on Windows). */
+export const isInside = (child: string, parent: string) => {
+  const c = norm(child), p = norm(parent);
+  return c === p || c.startsWith(p.endsWith("/") ? p : `${p}/`);
+};
+
+const PROTECTED_DIRS: Record<string, string> = {
+  calib: "model calibration", vault: "model weights", models: "model weights", server: "live game server",
+  backups: "backups", ".rustup": "toolchain", ".cargo": "toolchain", releases: "releases (the last 5 are protected; none are candidates)",
+};
+const CACHE_STORES = new Set(["kache", "sccache", ".kache", ".kache-ipc"]);
+
+/** Why `name` (in dir `parent`) is never touched, or null. Applies to dirs and files. */
+export function protectedWhy(name: string, parent: string, isDir: boolean): string | null {
+  if (!isDir && /\.(gguf|safetensors)$/i.test(name)) return "model weights";
+  if (path.basename(parent).toLowerCase() === "cache" && /-cas/i.test(name)) return "CAS store";
+  if (!isDir) return null;
+  if (name === "Saved" && path.basename(parent) === "ShooterGame") return "game saves";
+  if (PROTECTED_DIRS[name]) return PROTECTED_DIRS[name];
+  if (CACHE_STORES.has(name)) return "compiler cache store (its own GC evicts)";
+  return null;
+}
+
+const BUILD_MARKERS = ["package.json", "Cargo.toml", "build.gradle", "build.gradle.kts", "settings.gradle", "pom.xml", "CMakeLists.txt", "pyproject.toml", "setup.py", "meson.build"];
+
+/** What kind of reapable dir `name` is inside `parent` (whose listing is `siblings`), or null. `inRepo`: inside a git work tree. */
+export function candidateKind(name: string, parent: string, siblings: Set<string>, inRepo: boolean, full: string): Kind | null {
+  const pb = path.basename(parent);
+  if (pb === "work" && path.basename(path.dirname(parent)) === ".compute-worker") return "job-dir";
+  if (/^dev-build(-wt)?-./.test(name) && !existsSync(path.join(full, ".git"))) return "build-copy";
+  if (name === ".turbo") return ".turbo";
+  if (name === "cache" && pb === ".next") return ".next/cache";
+  const marked = BUILD_MARKERS.some((m) => siblings.has(m));
+  if (name === "target") return inRepo || marked || existsSync(path.join(full, "CACHEDIR.TAG")) ? "target" : null;
+  if (name === "build" || name === "dist") return inRepo || marked ? name : null;
+  return null;
+}
+
+/** The dir whose processes "use" a candidate: build output belongs to its project, everything else to itself. */
+export const ownerOf = (it: Pick<Item, "path" | "kind">) =>
+  it.kind === ".next/cache" ? path.dirname(path.dirname(it.path)) : ["target", "build", "dist", ".turbo"].includes(it.kind) ? path.dirname(it.path) : it.path;
+
+/** Tool caches whose contents are installed packages; their own tool prunes them. */
+const PACKAGE_CACHES = new Set([".bun", ".npm", ".pnpm-store", ".yarn", ".gradle", ".m2", ".nuget", ".deno", ".cache", "site-packages"]);
+
+/** Is `dir` (listing `names`) a package-install tree rather than a project? Such trees are never entered. */
+export function isPackageStore(dir: string, names: Set<string>): boolean {
+  const base = path.basename(dir);
+  if (base === "node_modules" || PACKAGE_CACHES.has(base) || names.has("pyvenv.cfg")) return true;
+  // A copy of node_modules under another name (e.g. panel-web-nm/) or bun's install cache: .bin/ or @scope/ package dirs.
+  return names.has(".bin") || [...names].some((n) => n.startsWith("@"));
+}
+
+// ---------- measuring ----------
+
+export type Measure = { bytes: number; newestMs: number; newestPath: string; protectedHit: string | null; files: number };
+const seenInodes = new Set<string>();
+
+export type MeasureOpts = {
+  /** Stop at the first protected hit or file newer than this (the path is skipped anyway); bytes are then partial. */
+  stopAfterMs?: number;
+  /** A git worktree: its tracked files (rel paths, "/"-separated) are safe on the remote, so a protected dir NAME (models/, server/…)
+   *  blocks only when it holds an untracked or ignored file. *.gguf / *.safetensors / CAS files block whether tracked or not. */
+  tracked?: Set<string>;
+};
+
+/** Walks a subtree without following links: real disk bytes (hardlinks counted once per run), newest mtime, first protected hit.
+ *  Protected dir names inside node_modules are package code, not assets (node_modules is regenerable by its package manager). */
+export function measure(root: string, o: MeasureOpts = {}): Measure {
+  const m: Measure = { bytes: 0, newestMs: 0, newestPath: root, protectedHit: null, files: 0 };
+  const stack: { dir: string; prot: string | null; nm: boolean }[] = [{ dir: root, prot: null, nm: false }];
+  const rel = (p: string) => {
+    const r = path.relative(root, p).replace(/\\/g, "/");
+    return IS_WIN ? r.toLowerCase() : r;
+  };
+  const stop = () => o.stopAfterMs !== undefined && (m.protectedHit !== null || m.newestMs > o.stopAfterMs);
+  while (stack.length && !stop()) {
+    const { dir, prot, nm } = stack.pop()!;
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      continue;
+    }
+    if (st.mtimeMs > m.newestMs) (m.newestMs = st.mtimeMs), (m.newestPath = dir);
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      m.protectedHit ??= `unreadable ${dir}`;
+      continue;
+    }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      const isDir = e.isDirectory() && !e.isSymbolicLink();
+      const why = protectedWhy(e.name, dir, isDir);
+      if (isDir) {
+        const nameRule = !!why && !nm;
+        if (nameRule && !o.tracked) m.protectedHit ??= `${why}: ${p}`;
+        stack.push({ dir: p, prot: nameRule ? `${why}: ${p}` : prot, nm: nm || e.name === "node_modules" });
+        continue;
+      }
+      if (why) m.protectedHit ??= `${why}: ${p}`;
+      if (prot && o.tracked && !o.tracked.has(rel(p))) m.protectedHit ??= `${prot} (holds untracked ${path.basename(p)})`;
+      let s;
+      try {
+        s = lstatSync(p);
+      } catch {
+        continue;
+      }
+      m.files++;
+      if (s.mtimeMs > m.newestMs) (m.newestMs = s.mtimeMs), (m.newestPath = p);
+      if (s.nlink > 1 && !IS_WIN) {
+        const k = `${s.dev}:${s.ino}`;
+        if (seenInodes.has(k)) continue;
+        seenInodes.add(k);
+      }
+      m.bytes += !IS_WIN && typeof s.blocks === "number" ? s.blocks * 512 : s.size;
+    }
+  }
+  return m;
+}
+
+// ---------- processes ----------
+
+function sh(argv: string[], cwd?: string, timeout = 60_000) {
+  const r = spawnSync(argv[0], argv.slice(1), { cwd, encoding: "utf8", timeout, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" }, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
+  return { code: r.status ?? -1, out: r.stdout ?? "", err: (r.stderr ?? "") + (r.error ? String(r.error) : "") };
+}
+
+/** Every path a running process holds, every command line, and every path an active systemd unit names. Excludes this process. */
+export function snapshotProcs(): ProcSnap {
+  const snap: ProcSnap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "" };
+  if (IS_WIN) {
+    snap.method = "Win32_Process exe + command line; --apply also rename-probes each path (Windows refuses while a file or cwd inside is held)";
+    const r = sh(["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"]);
+    let rows: { ProcessId: number; ExecutablePath: string | null; CommandLine: string | null }[] = [];
+    try {
+      rows = JSON.parse(r.out || "[]");
+    } catch {
+      throw new Error(`could not list processes: ${r.err.slice(0, 200)}`);
+    }
+    for (const p of rows) {
+      if (p.ProcessId === process.pid) continue;
+      snap.checked++;
+      if (!p.ExecutablePath) snap.unreadable++;
+      else snap.held.push({ pid: p.ProcessId, path: p.ExecutablePath, how: "exe" });
+      if (p.CommandLine) snap.cmdlines.push({ pid: p.ProcessId, cmd: p.CommandLine });
+    }
+    return snap;
+  }
+  snap.method = "/proc cwd, root, exe, fd, maps + cmdline; systemd unit paths";
+  for (const d of readdirSync("/proc")) {
+    if (!/^\d+$/.test(d)) continue;
+    const pid = Number(d);
+    if (pid === process.pid) continue;
+    snap.checked++;
+    const base = `/proc/${d}`;
+    try {
+      snap.cmdlines.push({ pid, cmd: readFileSync(`${base}/cmdline`, "utf8").replace(/\0/g, " ").trim() });
+    } catch {}
+    let ok = true;
+    const link = (p: string) => {
+      try {
+        return readlinkSync(p).replace(/ \(deleted\)$/, "");
+      } catch {
+        ok = false;
+        return null;
+      }
+    };
+    const cwd = link(`${base}/cwd`);
+    if (cwd) snap.cwds.push(cwd), snap.held.push({ pid, path: cwd, how: "cwd" });
+    const root = link(`${base}/root`);
+    if (root && root !== "/") snap.held.push({ pid, path: root, how: "root" });
+    const exe = link(`${base}/exe`);
+    if (exe) snap.held.push({ pid, path: exe, how: "exe" });
+    try {
+      for (const fd of readdirSync(`${base}/fd`)) {
+        const t = link(`${base}/fd/${fd}`);
+        if (t?.startsWith("/")) snap.held.push({ pid, path: t, how: "open file" });
+      }
+      ok = true;
+    } catch {
+      ok = false;
+    }
+    try {
+      for (const line of readFileSync(`${base}/maps`, "utf8").split("\n")) {
+        const i = line.indexOf("/");
+        if (i > 0 && line.length > 30) snap.held.push({ pid, path: line.slice(i).replace(/ \(deleted\)$/, ""), how: "mapped file" });
+      }
+    } catch {}
+    if (!ok) snap.unreadable++;
+  }
+  // Dedupe mapped-file noise (shared libraries appear once per process).
+  const seen = new Set<string>();
+  snap.held = snap.held.filter((h) => {
+    const k = `${h.pid}\0${h.path}`;
+    return seen.has(k) ? false : (seen.add(k), true);
+  });
+  for (const scope of [[], ["--user"]]) {
+    const l = sh(["systemctl", ...scope, "list-units", "--state=active", "--no-legend", "--plain", "--no-pager"], undefined, 15_000);
+    if (l.code !== 0) continue;
+    const units = l.out.split("\n").map((x) => x.trim().split(/\s+/)[0]).filter((u) => u && /\.(service|timer|mount|socket|path)$/.test(u));
+    if (!units.length) continue;
+    const props = ["WorkingDirectory", "RootDirectory", "ExecStart", "ExecStartPre", "Environment", "ReadWritePaths", "BindPaths", "Where", "What"];
+    // "--": the root mount unit is literally "-.mount", which systemctl otherwise parses as a flag and fails the whole call.
+    const s = sh(["systemctl", ...scope, "show", "--no-pager", ...props.map((p) => `--property=${p}`), "--", ...units], undefined, 30_000);
+    // Units were listed but their paths can't be read: an empty answer would make rule 1 silently pass, so stop instead.
+    if (s.code !== 0) throw new Error(`systemctl ${scope.join(" ")} show failed for ${units.length} active units: ${s.err.trim().slice(0, 200)}`);
+    for (const m of s.out.matchAll(/\/[^\s;"'=:,]+/g)) snap.units.push(m[0]);
+  }
+  return snap;
+}
+
+/** Why `it` is in use right now, or null. */
+export function inUse(it: Pick<Item, "path" | "kind">, snap: ProcSnap): string | null {
+  const owner = ownerOf(it);
+  for (const c of snap.cwds) if (isInside(c, owner)) return `a process works in ${owner} (cwd ${c})`;
+  for (const h of snap.held) if (isInside(h.path, it.path)) return `pid ${h.pid} holds ${h.path} (${h.how})`;
+  const needle = norm(it.path);
+  for (const c of snap.cmdlines) {
+    const cmd = (IS_WIN ? c.cmd.toLowerCase() : c.cmd).replace(/\\/g, "/");
+    const i = cmd.indexOf(needle);
+    if (i >= 0 && !/[A-Za-z0-9_.-]/.test(cmd[i + needle.length] ?? "")) return `pid ${c.pid} names it on its command line`;
+  }
+  for (const u of snap.units) if (isInside(u, it.path)) return `an active systemd unit names ${u}`;
+  return null;
+}
+
+// ---------- git ----------
+
+export type RepoState = { root: string; linked: boolean; commonDir: string; dirty: number; unpushed: number; error?: string };
+
+export function repoState(root: string): RepoState {
+  const st: RepoState = { root, linked: false, commonDir: "", dirty: 0, unpushed: 0 };
+  try {
+    st.linked = lstatSync(path.join(root, ".git")).isFile();
+  } catch {}
+  const s = sh(["git", "-C", root, "status", "--porcelain", "--untracked-files=normal"]);
+  if (s.code !== 0) return { ...st, error: s.err.trim().split("\n")[0] || `git status exit ${s.code}` };
+  st.dirty = s.out.split("\n").filter(Boolean).length;
+  const u = sh(["git", "-C", root, "rev-list", "--count", "HEAD", "--not", "--remotes"]);
+  if (u.code !== 0) return { ...st, error: u.err.trim().split("\n")[0] || `git rev-list exit ${u.code}` };
+  st.unpushed = Number(u.out.trim());
+  const c = sh(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  st.commonDir = c.out.trim();
+  return st;
+}
+
+const repoBlock = (r: RepoState | null) =>
+  !r ? null : r.error ? `git state unknown in ${r.root}: ${r.error}` : r.dirty ? `repo ${r.root} has ${r.dirty} uncommitted/untracked change(s)` : r.unpushed ? `repo ${r.root} has ${r.unpushed} unpushed commit(s)` : null;
+
+const trackedCache = new Map<string, string[] | null>();
+/** A repo's tracked files, "/"-separated and sorted (lowercase on Windows); one `git ls-files` per repo per run. null = unknown. */
+export function trackedFiles(root: string): string[] | null {
+  const k = norm(root);
+  if (!trackedCache.has(k)) {
+    const r = sh(["git", "-C", root, "ls-files", "-z"]);
+    trackedCache.set(k, r.code !== 0 ? null : r.out.split("\0").filter(Boolean).map((x) => (IS_WIN ? x.toLowerCase() : x)).sort());
+  }
+  return trackedCache.get(k)!;
+}
+
+/** True when git tracks any file at or under p (or when that can't be told). */
+function hasTracked(repo: RepoState, p: string) {
+  const files = trackedFiles(repo.root);
+  if (!files) return true;
+  let rel = path.relative(repo.root, p).replace(/\\/g, "/");
+  if (IS_WIN) rel = rel.toLowerCase();
+  const prefix = `${rel}/`;
+  return files.some((f) => f === rel || f.startsWith(prefix));
+}
+
+// ---------- scanning ----------
+
+export type Ctx = { cutoffMs: number; now: number; sizes: boolean; snap: ProcSnap; candidates: Item[]; skipped: Item[]; protected: Protected[]; roots: string[] };
+
+const ago = (ms: number) => (ms < DAY ? `${(ms / 3_600_000).toFixed(1)} h` : `${(ms / DAY).toFixed(1)} d`);
+
+/** Every rule for one path; null means safe to reap. Fills bytes/newest on `it`. */
+export function assess(it: Item, repo: RepoState | null, ctx: Pick<Ctx, "cutoffMs" | "now" | "snap" | "sizes">): string | null {
+  const fill = (o: MeasureOpts) => {
+    const m = measure(it.path, o);
+    it.bytes = m.bytes;
+    it.newestMs = m.newestMs;
+    it.newestPath = m.newestPath;
+    it.measured = o.stopAfterMs === undefined || !(m.protectedHit || m.newestMs > o.stopAfterMs);
+    return m;
+  };
+  // Cheap git checks first; a path they block is only walked for its size when --sizes asks.
+  const blocked = repoBlock(repo) ?? (repo && it.kind !== "worktree" && hasTracked(repo, it.path) ? "has files tracked by git (not build output)" : null);
+  if (blocked) {
+    if (ctx.sizes) fill({});
+    else it.measured = false;
+    return blocked;
+  }
+  let tracked: Set<string> | undefined;
+  if (it.kind === "worktree") {
+    const t = trackedFiles(it.path);
+    if (!t) return "could not list its tracked files";
+    tracked = new Set(t);
+  }
+  const m = fill({ tracked, stopAfterMs: ctx.sizes ? undefined : ctx.cutoffMs });
+  if (m.protectedHit) return `contains protected ${m.protectedHit}`;
+  if (m.newestMs > ctx.cutoffMs) return `modified ${ago(ctx.now - m.newestMs)} ago (${path.relative(it.path, m.newestPath) || "."})`;
+  return inUse(it, ctx.snap);
+}
+
+function record(ctx: Ctx, it: Item, reason: string | null) {
+  if (reason) ctx.skipped.push({ ...it, reason });
+  else ctx.candidates.push(it);
+}
+
+function visit(dir: string, repo: RepoState | null, depth: number, ctx: Ctx) {
+  let ents: Dirent[];
+  try {
+    ents = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const names = new Set(ents.map((e) => e.name));
+  if (isPackageStore(dir, names) && !ctx.roots.some((r) => norm(r) === norm(dir))) return;
+  if (names.has(".git") && norm(dir) !== norm(repo?.root ?? "")) {
+    repo = repoState(dir);
+    if (repo.linked && !repo.error && !repoBlock(repo) && !ctx.roots.some((r) => norm(r) === norm(dir))) {
+      const it: Item = { path: dir, kind: "worktree", bytes: 0, newestMs: 0, repo: repo.commonDir };
+      const why = assess(it, repo, ctx);
+      if (!why) return void ctx.candidates.push(it);
+      ctx.skipped.push({ ...it, reason: why });
+    }
+  }
+  for (const e of ents) {
+    if (!e.isDirectory() || e.isSymbolicLink() || e.name === ".git" || e.name === "node_modules") continue;
+    const full = path.join(dir, e.name);
+    const why = protectedWhy(e.name, dir, true);
+    if (why) {
+      ctx.protected.push({ path: full, why, bytes: ctx.sizes ? measure(full).bytes : -1 });
+      continue;
+    }
+    const kind = candidateKind(e.name, dir, names, !!repo, full);
+    if (kind) {
+      const it: Item = { path: full, kind, bytes: 0, newestMs: 0, ...(repo ? { repo: repo.root } : {}) };
+      record(ctx, it, assess(it, repo, ctx));
+      continue;
+    }
+    if (depth < MAX_DEPTH) visit(full, repo, depth + 1, ctx);
+  }
+}
+
+/** The git repo enclosing `p` from above (a root that sits inside a work tree), or null. */
+function enclosingRepo(p: string): RepoState | null {
+  const r = sh(["git", "-C", p, "rev-parse", "--show-toplevel"]);
+  if (r.code !== 0) return null;
+  const top = path.resolve(r.out.trim());
+  return norm(top) === norm(p) ? null : repoState(top);
+}
+
+export function scan(o: Opts, snap = snapshotProcs()): Ctx {
+  const now = o.now ?? Date.now();
+  const ctx: Ctx = { cutoffMs: now - o.minAgeDays * DAY, now, sizes: !!o.sizes, snap, candidates: [], skipped: [], protected: [], roots: o.roots };
+  seenInodes.clear();
+  trackedCache.clear();
+  for (const r of o.roots) if (existsSync(r)) visit(r, enclosingRepo(r), 0, ctx);
+  ctx.candidates.sort((a, b) => b.bytes - a.bytes);
+  ctx.skipped.sort((a, b) => b.bytes - a.bytes);
+  ctx.protected.sort((a, b) => b.bytes - a.bytes);
+  return ctx;
+}
+
+// ---------- caches (report only) ----------
+
+export function cacheReport(): CacheInfo[] {
+  const out: CacheInfo[] = [];
+  const k = sh(["kache", "stats", "--json"], undefined, 20_000);
+  try {
+    const j = JSON.parse(k.out.slice(k.out.indexOf("{")));
+    for (const s of j.stores ?? [])
+      out.push({ name: "kache", path: s.path, bytes: s.bytes ?? 0, limitBytes: s.max_size, gc: j.gc?.last_run ? `GC last ran ${j.gc.last_run}, evicted ${j.gc.entries_evicted ?? 0}` : "GC has not run" });
+  } catch {}
+  const local = IS_WIN ? path.join(process.env.LOCALAPPDATA ?? "", "Mozilla", "sccache", "cache") : path.join(os.homedir(), ".cache", "sccache");
+  const sdir = process.env.SCCACHE_DIR ?? local;
+  if (existsSync(sdir)) out.push({ name: "sccache", path: sdir, bytes: measure(sdir).bytes, gc: "sccache evicts LRU on write past SCCACHE_CACHE_SIZE (default 10 GiB)" });
+  return out;
+}
+
+// ---------- applying ----------
+
+const freeBytes = (p: string) => {
+  try {
+    const s = statfsSync(p);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return 0;
+  }
+};
+
+/** Re-checks and deletes each candidate. Build output and job dirs are renamed aside first (fails while held on Windows), then removed;
+ *  worktrees go through `git worktree remove` (which refuses a dirty one again). */
+export function applyCandidates(cands: Item[], o: Opts, snap = snapshotProcs()): Applied {
+  const now = o.now ?? Date.now();
+  const res: Applied = { deleted: [], failed: [], expectedBytes: 0, freedBytes: 0 };
+  seenInodes.clear();
+  for (const c of cands) {
+    const repo = c.kind === "worktree" ? repoState(c.path) : c.repo ? repoState(c.repo) : null;
+    if (c.kind === "worktree" && !repo?.linked) {
+      res.failed.push({ ...c, reason: "no longer a linked worktree" });
+      continue;
+    }
+    trackedCache.clear();
+    const why = assess(c, repo, { cutoffMs: now - o.minAgeDays * DAY, now, snap, sizes: true });
+    if (why) {
+      res.failed.push({ ...c, reason: `changed since scan: ${why}` });
+      continue;
+    }
+    const before = freeBytes(path.dirname(c.path));
+    const aside = `${c.path}.disk-hygiene-${process.pid}`;
+    try {
+      renameSync(c.path, aside);
+    } catch (e) {
+      res.failed.push({ ...c, reason: `in use (rename refused: ${(e as NodeJS.ErrnoException).code ?? e})` });
+      continue;
+    }
+    if (c.kind === "worktree") {
+      renameSync(aside, c.path);
+      const main = path.dirname(repo!.commonDir);
+      const r = sh(["git", "-C", main, "worktree", "remove", c.path]);
+      if (r.code !== 0) {
+        res.failed.push({ ...c, reason: `git worktree remove refused: ${r.err.trim().split("\n")[0]}` });
+        continue;
+      }
+      // On Windows, `git worktree remove` can exit 0 after unlinking .git and tracked files while leaving gitignored
+      // directories (like node_modules) behind; finish clearing those leftovers now that git has detached the worktree.
+      if (existsSync(c.path)) {
+        try {
+          rmSync(c.path, { recursive: true, force: true, maxRetries: 3 });
+        } catch (e) {
+          res.failed.push({ ...c, reason: `worktree detached, leftovers remained: ${(e as Error).message}` });
+          continue;
+        }
+      }
+    } else {
+      try {
+        rmSync(aside, { recursive: true, force: true, maxRetries: 2 });
+      } catch (e) {
+        res.failed.push({ ...c, reason: `partly deleted, rest left at ${aside}: ${(e as Error).message}` });
+        continue;
+      }
+    }
+    if (existsSync(c.path) || existsSync(aside)) {
+      res.failed.push({ ...c, reason: "still on disk after delete" });
+      continue;
+    }
+    res.deleted.push(c);
+    res.expectedBytes += c.bytes;
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(c.path)) - before);
+  }
+  return res;
+}
+
+// ---------- report ----------
+
+export const gb = (b: number) => `${(b / GB).toFixed(2)} GB`;
+
+export function buildReport(o: Opts, ctx: Ctx, caches: CacheInfo[], applied?: Applied): Report {
+  return {
+    mode: o.apply ? "apply" : "dry-run", host: os.hostname(), platform: process.platform, minAgeDays: o.minAgeDays, roots: o.roots, at: new Date(ctx.now).toISOString(),
+    candidates: ctx.candidates, skipped: ctx.skipped, protected: ctx.protected, caches,
+    procs: { checked: ctx.snap.checked, unreadable: ctx.snap.unreadable, method: ctx.snap.method, units: ctx.snap.units.length },
+    reclaimableBytes: ctx.candidates.reduce((s, c) => s + c.bytes, 0), skippedBytes: ctx.skipped.reduce((s, c) => s + (c.measured === false ? 0 : c.bytes), 0), ...(applied ? { applied } : {}),
+  };
+}
+
+export function formatReport(r: Report): string {
+  const L: string[] = [];
+  const row = (b: number, kind: string, p: string, why = "") => `  ${(b < 0 ? "-" : gb(b)).padStart(10)}  ${kind.padEnd(11)} ${p}${why ? `  — ${why}` : ""}`;
+  L.push(`disk-hygiene ${r.mode} on ${r.host} (${r.platform}), min age ${r.minAgeDays} d, roots: ${r.roots.join(", ") || "(none found)"}`);
+  L.push(`Reclaimable: ${gb(r.reclaimableBytes)} in ${r.candidates.length} path(s)`);
+  for (const c of r.candidates) L.push(row(c.bytes, c.kind, c.path));
+  L.push(`Skipped (would be candidates but a safety rule says no): ${gb(r.skippedBytes)}${r.skipped.some((s) => s.measured === false) ? "+" : ""} in ${r.skipped.length} path(s)`);
+  for (const s of r.skipped) L.push(row(s.measured === false ? -1 : s.bytes, s.kind, s.path, s.reason));
+  if (r.skipped.some((s) => s.measured === false)) L.push("  (\"-\": walk stopped at the first blocking file; --sizes measures skipped and protected paths in full)");
+  if (r.protected.length) {
+    L.push(`Protected, never entered: ${r.protected.some((p) => p.bytes < 0) ? "(sizes with --sizes)" : gb(r.protected.reduce((s, p) => s + p.bytes, 0))} in ${r.protected.length} path(s)`);
+    for (const p of r.protected) L.push(row(p.bytes, "protected", p.path, p.why));
+  }
+  for (const c of r.caches) L.push(`Cache (never deleted): ${c.name} ${gb(c.bytes)}${c.limitBytes ? ` of ${gb(c.limitBytes)} cap` : ""} at ${c.path}; ${c.gc ?? ""}`);
+  L.push(`Processes checked: ${r.procs.checked} (${r.procs.unreadable} only by command line), systemd paths: ${r.procs.units}; ${r.procs.method}`);
+  if (r.applied) {
+    const a = r.applied;
+    L.push(`Applied: deleted ${a.deleted.length} path(s), ${gb(a.expectedBytes)} measured before delete, free space grew ${gb(a.freedBytes)}; ${a.failed.length} left alone`);
+    for (const f of a.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
+  } else if (r.candidates.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
+  return L.join("\n");
+}
+
+// ---------- CLI ----------
+
+if (import.meta.main) {
+  let o: Opts;
+  try {
+    o = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    console.error(`disk-hygiene: ${(e as Error).message}`);
+    process.exit(2);
+  }
+  // Keep .runs/ (cli-kit state) out of the scanned trees and project homes, and our own cwd out of every candidate.
+  const state = path.join(os.tmpdir(), `disk-hygiene-${os.userInfo().username}`);
+  try {
+    (await import("node:fs")).mkdirSync(state, { recursive: true });
+    process.chdir(state);
+  } catch {}
+  await main(
+    "disk-hygiene",
+    async () => {
+      const snap = await step("snapshot running processes and systemd units", () => snapshotProcs());
+      const ctx = await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap));
+      const caches = o.noCaches ? [] : await step("read kache/sccache size and GC state", () => cacheReport());
+      let applied: Applied | undefined;
+      if (o.apply) {
+        applied = await step(`re-check and delete ${ctx.candidates.length} path(s)`, () => applyCandidates(ctx.candidates, o));
+        await verify("every deleted path is gone", () => applied!.deleted.every((d) => !existsSync(d.path)) || "a deleted path is still on disk");
+        await verify("every candidate was deleted or left alone with a reason", () => applied!.deleted.length + applied!.failed.length === ctx.candidates.length);
+      }
+      const r = buildReport(o, ctx, caches, applied);
+      process.stdout.write(`${o.json ? JSON.stringify(r, null, 2) : formatReport(r)}\n`);
+    },
+    { report: !o.apply },
+  );
+}

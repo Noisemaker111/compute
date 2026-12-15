@@ -1,0 +1,29 @@
+[package]
+name = "compute-give"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Compute Give: the small owner app that sets how much CPU, RAM and GPU this PC gives the compute pool"
+publish = false
+
+[[bin]]
+name = "compute-give"
+path = "src/main.rs"
+
+[dependencies]
+# Rune is pre-release: the same dev-branch rev as ~/Projects/modding-accelerator/app, and every crate its own
+# [patch.crates-io] patches, at that rev. `tooling` keeps headless --snap/--tree/--script in the shipped exe.
+# Default features off: no Linux dbus, no macOS Metal, no audio; Inter stays embedded (no font files to ship).
+rune = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1", default-features = false, features = ["accessibility", "embedded-fonts", "tooling"] }
+serde_json = "1"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
+
+[profile.release]
+codegen-units = 16
+strip = true
