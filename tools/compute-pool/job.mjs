@@ -117,6 +117,20 @@ export function boxHolderFor(c, opts = {}, { platform = process.platform, env = 
   return muxHolder(c.ssh);
 }
 
+/**
+ * How the box admits a vps candidate, so a job on vps is always counted by the box's own flock (box-lease.mjs):
+ * "inline" in the job's own remote START (an ssh job: no separate trip, and no ssh-mux needed, so COMPUTE_SSH_MUX=0
+ * still admits), "holder" on a lease holder (boxHolderFor, or the snapshot's hop), or null when nothing asks the box
+ * (box leases turned off, or a test run that blocks real resources and gave no hop). Only a job with a way here may
+ * carry lease=box on its hub lease: box admission skips such hub leases because it counts their files instead.
+ */
+export function boxAdmission(c, opts = {}, { hop = null, platform = process.platform, env = process.env } = {}) {
+  if (opts.boxLease === false || c?.place !== "vps") return null;
+  if (typeof opts.boxLease === "function") return "holder";
+  if (c.kind === "ssh" && opts.inlineBoxLease !== false && (hop || (c.ssh && !isRealCloudBlocked(env)))) return "inline";
+  return boxHolderFor(c, opts, { platform, env }) || hop ? "holder" : null;
+}
+
 /** HEAD + changed files when the folder is a git repo with a commit, else every file. */
 export const takeSnapshot = async (cwd) => (await gitSnapshot(cwd)) ?? snapshotWorkspace(cwd);
 
@@ -322,10 +336,11 @@ async function runJobLive(opts, snap, id, live) {
     gitSnap.catch(() => {}); // awaited at step 3; a job placed elsewhere never asks
   }
 
-  // 1. Take a place. vps answers for itself: its lease is taken on the box over the standing ssh-mux connection
-  // (box-lease.mjs, on the hop placement already opened, one 22 ms trip overlapping the git snapshot) and the hub only
-  // hears about it in the background. A --here job is this machine's own, so it never waits on the hub either. Every
-  // other place is chosen and taken atomically by the hub, so two runners never share one GPU.
+  // 1. Take a place. vps answers for itself: the box admits every job that runs there under its own flock
+  // (box-lease.mjs), in the job's remote START over ssh, or on a lease holder (the hop placement already opened, a
+  // child on the box itself), and the hub only hears about it in the background. A --here job is this machine's own, so
+  // it never waits on the hub either. Every other place is chosen and taken atomically by the hub, so two runners never
+  // share one GPU.
   let lease = null;
   let chosen = candidates[0];
   let hubCandidates = candidates;
@@ -335,21 +350,21 @@ async function runJobLive(opts, snap, id, live) {
   const leaseNeed = (box) => [need.text, need.cores ? `cores=${need.cores}` : "", need.ramGb !== opts.need.ramGb ? `ram=${need.ramGb}g` : "", box ? "lease=box" : ""].filter(Boolean).join(" ");
   const leaseJob = (box) => ({ id, need: leaseNeed(box), cores: need.cores ? Math.ceil(need.cores) : 1, thread: process.env.T3CODE_THREAD_ID || "", host: os.hostname(), pid: process.pid, cmd });
   const asCandidate = ({ place, exclusive, ramGb, capacityGb, cores, capacityCores, why }) => ({ place, exclusive, ramGb, capacityGb, cores, capacityCores, why });
-  let boxTried = false;
-  const takeBox = async (c) => {
-    const holder = boxHolderFor(c, opts);
-    if (!holder && !(hop && c?.place === "vps" && opts.boxLease !== false)) return null;
-    boxTried = true;
+  const boxWay = (c) => boxAdmission(c, opts, { hop });
+  const boxSpec = (c) => {
     const extra = hubOnlyVpsUse(leases);
-    const spec = { id, cores: c.cores, ramGb: c.ramGb, capacityCores: c.capacityCores, capacityGb: c.capacityGb, extraCores: extra.cores, extraGb: extra.gb };
+    return { id, cores: c.cores, ramGb: c.ramGb, capacityCores: c.capacityCores, capacityGb: c.capacityGb, extraCores: extra.cores, extraGb: extra.gb };
+  };
+  // A holder's answer: { type: "placed" | "full" } from the box, or { type: "unanswered" } when it said nothing usable
+  // (lease lock busy for 5 s, no answer in BOX_LEASE_ANSWER_MS, the hop already closed). A hop takes once.
+  const takeBox = async (c) => {
     try {
-      // A hop takes once; boxTried keeps takeBox to one call per job.
-      return await (hop ? hop.take(spec) : takeBoxLease(spec, { holder }));
+      return await (hop ? hop.take(boxSpec(c)) : takeBoxLease(boxSpec(c), { holder: boxHolderFor(c, opts) }));
     } catch (e) {
-      p.info(`vps lease on the box failed (${e.message}); asking the hub`);
-      return null;
+      return { type: "unanswered", reason: e.message };
     }
   };
+  const boxRefusal = (got) => (got.type === "full" ? `vps ${got.reason}` : `vps: the box did not answer (${got.reason})`);
   const withBox = (box, hub) => ({
     update: (fields) => hub?.update(fields) ?? Promise.resolve(null),
     onStop: (fn) => hub?.onStop(fn),
@@ -359,38 +374,36 @@ async function runJobLive(opts, snap, id, live) {
     },
   });
   const downFor = opts.hubCfg ? hubDownRecently() : null;
-  // When vps is first over SSH (from the PC), fold box-lease acquisition straight into remoteScript START instead of
-  // spending a separate ~45 ms `hop.take()` RTT before shipping the script/workspace. Local vps (--here) and custom
-  // test holders keep the standing hop/holder path unchanged.
+  // An ssh my-server job folds its box admission straight into remoteScript START instead of spending a separate ~45 ms
+  // `hop.take()` RTT before shipping the script/workspace (and needs no ssh-mux for it). Local vps (--here on the box)
+  // and custom test holders take it on a holder first.
   let inlineBoxLease = null;
-  const firstIsInlineSshVps = Boolean(
-    candidates[0].place === "vps" &&
-    candidates[0].kind === "ssh" &&
-    typeof opts.boxLease !== "function" &&
-    opts.boxLease !== false &&
-    opts.inlineBoxLease !== false &&
-    (boxHolderFor(candidates[0], opts) || hop),
-  );
   const hopViewMs = hop?.ms ?? null;
-  if (firstIsInlineSshVps) {
-    const c = candidates[0];
-    const extra = hubOnlyVpsUse(leases);
-    inlineBoxLease = { id, cores: c.cores, ramGb: c.ramGb, capacityCores: c.capacityCores, capacityGb: c.capacityGb, extraCores: extra.cores, extraGb: extra.gb };
-    boxTried = true;
+  let box = null;
+  const firstWay = boxWay(candidates[0]);
+  if (firstWay === "inline") {
+    inlineBoxLease = boxSpec(candidates[0]);
     hop?.drop();
+  } else if (firstWay === "holder") {
+    const got = await takeBox(candidates[0]);
+    if (got.type === "placed") box = got;
+    else {
+      // Full, or no answer: either way the box did not admit this job, so it never runs on vps. Asked with vps still in
+      // the running, the hub could put it there with no box lease while another runner's box lease is still being
+      // reported, and box admission skips hub leases marked lease=box: counted by neither.
+      const why = boxRefusal(got);
+      p.info(`overflow: ${why}`);
+      decision.overflow.push(why);
+      hubCandidates = candidates.filter((c) => c.place !== "vps");
+      // Nothing but vps, or only vps was looked at: waitable, with no place tried, so the CLI re-probes the other places
+      // in order or waits for room.
+      if (!hubCandidates.length || snap.deferredPlaces?.length) return degraded(`every place is taken: ${why}`);
+      chosen = hubCandidates[0];
+    }
   }
-  let box = !firstIsInlineSshVps && candidates[0].place === "vps" ? await takeBox(candidates[0]) : null;
-  if (box?.type === "full") {
-    const full = `vps ${box.reason}`;
-    p.info(`overflow: ${full}`);
-    decision.overflow.push(full);
-    hubCandidates = candidates.slice(1);
-    box = null;
-    // Nothing but vps, or only vps was looked at: waitable, with no place tried, so the CLI re-probes the other places
-    // in order or waits for room.
-    if (!hubCandidates.length || snap.deferredPlaces?.length) return degraded(`every place is taken: ${full}`);
-    chosen = hubCandidates[0];
-  }
+  // Only a job the box will admit on vps is lease=box on the hub; any other vps lease is one box admission counts.
+  const hubVps = hubCandidates.find((c) => c.place === "vps");
+  const hubBoxTag = Boolean(hubVps && boxWay(hubVps));
   if (inlineBoxLease) {
     // Admission runs inside remoteScript START; onLeased reports to the hub in the background and full overflows cleanly.
   } else if (box) {
@@ -405,8 +418,8 @@ async function runJobLive(opts, snap, id, live) {
   } else if (downFor != null) p.info(`lease registry was unreachable ${downFor} s ago; running without a lease`);
   else if (opts.hubCfg) {
     try {
-      lease = await openLease(opts.hubCfg);
-      const res = await lease.place(leaseJob(hubCandidates.some((c) => c.place === "vps")), hubCandidates.map(asCandidate));
+      lease = await (opts.openLease ?? openLease)(opts.hubCfg);
+      const res = await lease.place(leaseJob(hubBoxTag), hubCandidates.map(asCandidate));
       if (res.type !== "placed") {
         lease.close();
         const held = [...decision.overflow, ...(res.skipped || []).map((s) => `${s.place} ${s.reason}${s.holder ? ` by ${s.holder.id} (${s.holder.cmd.slice(0, 60)}, since ${s.holder.startedAt})` : ""}`)];
@@ -421,14 +434,20 @@ async function runJobLive(opts, snap, id, live) {
       lease = null;
     }
   } else p.info("no lease registry configured (~/.compute-fleet/hub.json); running without a lease");
-  // The hub (or a hub-less run) put the job on vps without the box having been asked: the box still has the last word.
-  if (!box && !boxTried && chosen.place === "vps") {
-    box = await takeBox(chosen);
-    if (box?.type === "full") {
-      lease?.close();
-      return degraded(`vps ${box.reason}`, chosen.place);
-    }
-    if (box) {
+  // The hub (or a hub-less run) put the job on vps without the box having been asked: the box still has the last word,
+  // and a box that does not admit it (full, or no answer) keeps it off vps.
+  if (!box && !inlineBoxLease && chosen.place === "vps") {
+    const way = boxWay(chosen);
+    if (way === "inline") {
+      inlineBoxLease = boxSpec(chosen);
+      hop?.drop();
+    } else if (way === "holder") {
+      const got = await takeBox(chosen);
+      if (got.type !== "placed") {
+        lease?.close();
+        return degraded(boxRefusal(got), chosen.place);
+      }
+      box = got;
       decision.lease = { by: "box", ms: Math.round(box.ms), jobs: box.jobs, usedCores: box.usedCores };
       lease = withBox(box, lease);
     }
@@ -882,7 +901,8 @@ async function runJobLive(opts, snap, id, live) {
         ? (info) => {
             decision.lease = { by: "remote-start", ms: Math.round(info.ms), jobs: info.jobs, usedCores: info.usedCores, ...(hopViewMs != null && { hopMs: Math.round(hopViewMs) }) };
             p.info(`vps lease taken in remote START in ${Math.round(info.ms)} ms (${info.jobs} other pool job(s) there, ${info.usedCores} cores)`);
-            if (opts.hubCfg && downFor == null) {
+            // A job the hub placed on vps already holds its hub lease (lease=box); only a job the hub never saw reports.
+            if (!lease && opts.hubCfg && downFor == null) {
               lease = (opts.reportLease ?? reportLease)(opts.hubCfg, leaseJob(true), asCandidate(chosen));
               lease?.onStop(() => {
                 p.info("stop requested through the hub");

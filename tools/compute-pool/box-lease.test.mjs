@@ -2,7 +2,7 @@
 // the hub's own choosePlace; plus runJob taking it instead of the hub and reporting to the hub in the background.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, watch } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync as rmFile, watch } from "node:fs";
 // rmSync here waits for a remote job's after-exit cleanup before deleting (a plain rmSync raced it: ENOTEMPTY).
 import { rmTree as rmSync } from "./fixtures/settle.mjs";
 import os from "node:os";
@@ -11,8 +11,8 @@ import test from "node:test";
 import { choosePlace } from "../../compute-fleet/shared/lease.ts";
 import { createServer } from "node:http";
 import { hubOnlyVpsUse, localHolder, openBoxHop, takeBoxLease, takeLine, vpsFirstIn } from "./box-lease.mjs";
-import { boxHolderFor, EXIT_POOL, runJob } from "./job.mjs";
-import { reportLease } from "./hub.mjs";
+import { boxAdmission, boxHolderFor, EXIT_POOL, runJob } from "./job.mjs";
+import { markHubDown, reportLease } from "./hub.mjs";
 import { cpuRoutingOrder, parseNeed } from "./place.mjs";
 import { premise } from "../premise.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
@@ -414,4 +414,99 @@ test("compute-daemon reads the box's sliders from the fleet worker the hub pushe
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- a vps job is always admitted by the box (tla-scratch box-fallback.tla.ts) ----
+// The bad sequence: runner A holds a box lease whose hub report is still in flight; runner B's box take gets no answer
+// (lock busy 5 s, no answer in 8 s, hop closed), so B asked the hub with vps still in the running, tagged lease=box.
+// The hub, not yet seeing A, put B on vps; B then ran there with no box lease, and box admission skipped its hub lease
+// because of the tag. B was counted by neither.
+
+const IDLE_PC = { local: true, cores: 24, cpuPct: 2, ramFreeGb: 40, activeGames: [], heavyLocal: [], gpuApps: [] };
+const BOX = { reachable: true, cores: 8, load1: 0, cpuPct: 0, ramAvailGb: 40, diskFreeGb: 200, psi: { cpu10: 0, mem10: 0, io10: 0 } };
+const silentHop = () => ({ view: Promise.resolve(VIEW), take: async () => { throw new Error("box lease: no lease answer in 8000 ms"); }, drop() {} });
+/** A hub that places the first candidate it is offered (or the one named `pick`), recording what it was asked. */
+const fakeHub = (asked, pick = null) => async () => ({
+  async place(job, cands) {
+    asked.push({ job, cands });
+    const c = cands.find((x) => x.place === pick) ?? cands[0];
+    return { type: "placed", lease: { id: job.id }, chosen: c };
+  },
+  update: async () => ({ type: "updated" }),
+  onStop() {},
+  close() { asked.closed = (asked.closed ?? 0) + 1; },
+});
+
+async function placeJob(snapExtra, optsExtra = {}) {
+  const state = tmpDir();
+  try {
+    const snap = { onVps: true, vps: BOX, vpsNode: { id: "build-box-1", limits: VIEW.fleet.limits }, leases: [], colab: { available: false }, gcp: { available: false }, boat: { available: false }, pc: IDLE_PC, fleetNodes: [], ...snapExtra };
+    return await runJob(
+      {
+        need: parseNeed("cpu"), cmdParts: ["echo hi"], outs: [], sync: false, cwd: state, history: false, supervise: false,
+        sink: { out: () => {}, err: () => {} }, hubCfg: { hubUrl: "http://hub.invalid", adminToken: "t" },
+        reportLease: () => ({ update: async () => null, onStop() {}, close() {} }),
+        ledgerFile: path.join(state, "ledger.jsonl"), decisionsFile: path.join(state, "decisions.jsonl"), usageFile: path.join(state, "usage.jsonl"),
+        ...optsExtra,
+      },
+      snap,
+    );
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+}
+
+test("a box that does not answer keeps the job off vps: the hub is asked without vps and without lease=box", async () => {
+  const asked = [];
+  const r = await placeJob({ boxHop: silentHop() }, { openLease: fakeHub(asked) });
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].cands.map((c) => c.place), ["pc"], "the hub could still put the job on vps");
+  assert.doesNotMatch(asked[0].job.need, /lease=box/);
+  assert.equal(r.place, "pc");
+  assert.equal(r.code, 0);
+});
+
+test("a box that does not answer while the hub is down: the job runs on the next place, never on vps with no lease at all", async () => {
+  markHubDown("test: hub down");
+  try {
+    const r = await placeJob({ boxHop: silentHop() }, { openLease: () => assert.fail("the hub is marked down") });
+    assert.equal(r.place, "pc");
+  } finally {
+    rmFile(process.env.COMPUTE_HUB_DOWN_FILE, { force: true });
+  }
+});
+
+test("the hub puts a job on vps and the box then does not answer: the job does not run there, and its hub lease is let go", async () => {
+  const asked = [];
+  // The owner ranks the PC first; the hub picks vps (the PC full), and the box has the last word.
+  const r = await placeJob({ boxHop: silentHop(), routing: { cpuOrder: ["pc", "vps"], gpuOrder: [], disabled: [] } }, { openLease: fakeHub(asked, "vps") });
+  assert.deepEqual(asked[0].cands.map((c) => c.place), ["pc", "vps"]);
+  assert.match(asked[0].job.need, /lease=box/, "a job the box will admit on vps is the box's on the hub");
+  assert.equal(r.code, EXIT_POOL, "the job ran on vps with no box lease");
+  assert.equal(r.tried, "vps", "the retry goes elsewhere");
+  assert.equal(asked.closed, 1, "the hub lease was not let go");
+});
+
+test("a vps job the box cannot admit is never lease=box on the hub, so box admission counts it", async () => {
+  const asked = [];
+  const r = await placeJob({ pc: null }, { openLease: fakeHub(asked), boxLease: false });
+  assert.equal(r.place, "vps");
+  assert.doesNotMatch(asked[0].job.need, /lease=box/, "box admission would skip a job that holds no box lease");
+  assert.deepEqual(hubOnlyVpsUse([{ place: "vps", cores: 1, ramGb: 2, need: asked[0].job.need }]), { cores: 1, gb: 2 });
+});
+
+test("every way onto vps is admitted by the box: ssh jobs in their own START even with the ssh-mux off", () => {
+  const ssh = { place: "vps", kind: "ssh", ssh: "box" };
+  const real = { env: { COMPUTE_ALLOW_REAL_CLOUD: "1" } };
+  const muxOff = { env: { COMPUTE_ALLOW_REAL_CLOUD: "1", COMPUTE_SSH_MUX: "0" } };
+  // Before: COMPUTE_SSH_MUX=0 had no holder, so the job asked the hub tagged lease=box and ran with no box lease.
+  assert.equal(boxAdmission(ssh, {}, muxOff), "inline");
+  assert.equal(boxAdmission(ssh, {}, real), "inline");
+  assert.equal(boxAdmission(ssh, { inlineBoxLease: false }, real), "holder");
+  assert.equal(boxAdmission(ssh, { inlineBoxLease: false }, muxOff), null);
+  assert.equal(boxAdmission({ place: "vps", kind: "local" }, {}, { ...real, platform: "linux" }), "holder");
+  assert.equal(boxAdmission(ssh, { boxLease: () => null }, real), "holder");
+  assert.equal(boxAdmission(ssh, { boxLease: false }, real), null);
+  assert.equal(boxAdmission(ssh, {}, { env: { COMPUTE_ALLOW_REAL_CLOUD: "0" } }), null, "tests never reach a real box");
+  assert.equal(boxAdmission({ place: "boat:new", kind: "boat" }, {}, real), null);
 });

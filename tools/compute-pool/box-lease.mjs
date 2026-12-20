@@ -138,6 +138,10 @@ if [ $FLOCK = 1 ] && [ -r "/proc/$$/stat" ]; then
     printf '%s %s\\n' "__CW_\${N}_FULL" "box lease lock unavailable"
     exit 69
   fi
+else
+  # No flock or no /proc: nothing here can admit the job, so it does not run uncounted.
+  printf '%s %s\\n' "__CW_\${N}_FULL" "box lease admission needs flock and /proc on this place"
+  exit 69
 fi`;
 }
 
