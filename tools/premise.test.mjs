@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { nativeExe } from "./native.mjs";
 import { needFor, parseNotRun, parsePremise, premise } from "./premise.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -23,8 +24,18 @@ test("needFor: os words pass through, tools mean any Linux place, display means 
   // This PC's own state, or a contradiction: nowhere to place it.
   assert.equal(needFor(["compute"]), null);
   assert.equal(needFor(["os=windows", "unelevated"]), null);
+  assert.equal(needFor(["os=windows", "display", "owner-desktop"], (w) => w === "display"), null);
   assert.equal(needFor(["os=windows", "cmd:flock"]), null);
   assert.equal(needFor(["display", "os=linux"]), null);
+});
+
+premise("os=windows", import.meta.url).gate(test)("owner-desktop asks pc-probe which desktop this process is on: WinSta0\\Default holds, compute's private job desktop does not", () => {
+  const r = spawnSync(nativeExe("pc-probe"), ["desktop"], { encoding: "utf8", windowsHide: true });
+  assert.equal(r.status, 0, r.stderr);
+  const [station, desktop] = r.stdout.trim().split("\\");
+  assert.equal(station, "WinSta0");
+  assert.ok(desktop === "Default" || /^Compute-\d+-\d+$/.test(desktop), r.stdout);
+  assert.equal(premise("owner-desktop", import.meta.url).holds, desktop === "Default");
 });
 
 test("parsePremise: an unknown word throws, so a typo can never skip a test silently", () => {

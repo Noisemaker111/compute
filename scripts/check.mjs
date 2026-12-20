@@ -105,7 +105,8 @@ async function placeNotRun(records, nodeTests) {
     const what = `${g.file}: ${g.names.size} test(s) needing ${g.premise}`;
     const need = needFor(g.premise.split(","), accepts);
     if (!need) {
-      notRun.push({ what, why: `no pool machine can give ${g.missing.join(", ")} (this PC's own state)` });
+      const how = g.missing.includes("owner-desktop") ? "; this check ran on a private compute job desktop, so run it from a terminal on the owner's desktop" : "";
+      notRun.push({ what, why: `no pool machine can give ${g.missing.join(", ")} (this PC's own state)${how}` });
       continue;
     }
     if (!compute) {

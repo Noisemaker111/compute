@@ -78,7 +78,10 @@ function processesWithArg(exeName: string, marker: string): number[] {
 }
 
 // Job Objects, AppContainers and csc.exe are Windows (premise.mjs reports this not run elsewhere).
-premise("os=windows", import.meta.url).gate(describe)("worker-exec.exe --wall (AppContainer + Job Object, Windows)", () => {
+// The owner's desktop: an AppContainer process cannot open the private desktop compute's job supervisor gives a job
+// (an agent running the check), so every walled .NET probe died in user32's DLL init (0x8007045A) and printed nothing.
+// In use worker-exec runs under the worker the owner starts with Compute-Give, on the owner's desktop.
+premise("os=windows,owner-desktop", import.meta.url).gate(describe)("worker-exec.exe --wall (AppContainer + Job Object, Windows)", () => {
   let root = "";
   let exe = "";
   let probeSrc = "";

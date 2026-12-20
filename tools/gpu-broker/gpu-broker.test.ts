@@ -15,6 +15,11 @@ import { premise } from "../premise.mjs";
 setDefaultTimeout(30_000);
 // Real Windows with a desktop: games are processes with visible windows, watched by pc-probe (premise.mjs).
 const onDesktop = premise("os=windows,display", import.meta.url);
+// The owner's game (3B, 8b) is started the way the owner's shell would, through WMI, which puts it on the owner's
+// desktop; the broker under test sees only windows on its own. Under compute's job supervisor (an agent running the
+// check) that is a private desktop, so those games were never seen and each test spun to bun's 30 s timeout. The live
+// broker is started the same way (`compute gpu start`), so in use it shares the owner's desktop.
+const onOwnerDesktop = premise("os=windows,display,owner-desktop", import.meta.url);
 const REAL = onDesktop.holds;
 const tmp = (p: string) => mkdtempSync(path.join(os.tmpdir(), p));
 
@@ -352,7 +357,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await b.stop();
   });
 
-  test("3B. a real game window started outside every agent tree IS the owner playing: urgent yield now, a running Tier 1 job stopped, resume when it exits", async () => {
+  onOwnerDesktop.gate(test)("3B. a real game window started outside every agent tree IS the owner playing: urgent yield now, a running Tier 1 job stopped, resume when it exits", async () => {
     const q = mockTenant();
     live.push(q);
     const b = await startBroker(path.join(tmp("gb-t0b-"), "t.json"));
@@ -623,7 +628,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await b.stop();
   });
 
-  test("8b. bug 3: a pending resume retry is cancelled cleanly by a new Tier 1 lease and by the owner's game; their end resumes normally", async () => {
+  onOwnerDesktop.gate(test)("8b. bug 3: a pending resume retry is cancelled cleanly by a new Tier 1 lease and by the owner's game; their end resumes normally", async () => {
     const q = mockTenant();
     live.push(q);
     const card = fakeCard();

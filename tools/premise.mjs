@@ -15,6 +15,9 @@
 //   systemd-user  `systemd-run --user --scope` works (the Linux box's job scopes)
 //   compute       the environment verifier and its manifest are installed
 //   unelevated    this Windows process is not elevated
+//   owner-desktop this Windows process is on the owner's desktop (WinSta0\Default): it sees the owner's windows, and an
+//                 AppContainer child can start. Compute's job supervisor gives each job a private desktop instead
+//                 (WinSta0\Compute-<pid>-<n>), so a check an agent runs through compute has neither.
 // Why (Dec 14): a Windows-only race test was routed to a Linux Boat and "passed" there, where its race could not
 // happen; the check's false greens and false reds were all a test running where its premise did not hold.
 import { appendFileSync, existsSync } from "node:fs";
@@ -46,6 +49,7 @@ const CHECKS = {
   "systemd-user": () => !IS_WIN && spawnSync("systemd-run", ["--user", "--scope", "--quiet", "true"], { stdio: "ignore" }).status === 0,
   "compute": () => Boolean(resolveEnvFiles().verifyTs),
   unelevated: () => IS_WIN && spawnSync("net", ["session"], { stdio: "ignore", windowsHide: true }).status !== 0,
+  "owner-desktop": () => IS_WIN && /^WinSta0\\Default$/i.test(spawnSync(pcProbe(), ["desktop"], { encoding: "utf8", windowsHide: true }).stdout?.trim() ?? ""),
 };
 const answers = new Map();
 function has(word) {
@@ -66,7 +70,7 @@ export function parsePremise(text) {
 
 /**
  * The `compute run --need` that puts a premise's test on a machine where it holds, or null when no pool machine can
- * (compute, unelevated: this PC's own state). `accepts(word)` says whether parseNeed knows a word (display arrives with
+ * (compute, unelevated, owner-desktop: this PC's own state). `accepts(word)` says whether parseNeed knows a word (display arrives with
  * S3; until then a display means the Windows PC). Tool words (bash, cmd:*, systemd-user) are on every Linux place.
  */
 export function needFor(words, accepts = () => false) {
@@ -86,7 +90,7 @@ export function needFor(words, accepts = () => false) {
       if (accepts("display")) out.add("display");
       if (!setOs("windows")) return null;
     } else if (w === "gpu") out.add("gpu");
-    else if (w === "compute" || w === "unelevated") return null;
+    else if (w === "compute" || w === "unelevated" || w === "owner-desktop") return null;
     else if (w === "bash") {
       if (!os) os = "linux";
     } else if (!setOs("linux")) return null; // cmd:*, systemd-user

@@ -8,6 +8,8 @@
 //                  measured until it exits (<=15 s), then killed with a 0-ghost proof, plus GPU/CPU temps (smooth.cs)
 //   pc-probe burn ...          stress worker (internal)
 //   pc-probe display           the primary display's device name, exit 1 when none is attached (premise.mjs `display`)
+//   pc-probe desktop           this process's "<window station>\<desktop>": WinSta0\Default on the owner's desktop,
+//                              WinSta0\Compute-<pid>-<n> under compute's job supervisor (premise.mjs `owner-desktop`)
 //   pc-probe specs [--drive C] physical cores, RAM type/speed/ECC (SMBIOS) and the drive's disk model, native (specs.cs)
 //   pc-probe watch             event-driven process table + PID-exit stream for the GPU broker (watch.cs)
 //   pc-probe cpu               one process-table CPU delta per stdin line, for the PC meter in compute-daemon (procs.cs)
@@ -54,6 +56,18 @@ static class PcProbe
     [DllImport("user32.dll")] static extern int GetWindowTextLengthW(IntPtr hWnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr h, int index, StringBuilder buf, int bytes, out int needed);
+
+    /** A window station's or desktop's name (UOI_NAME), or null. */
+    static string ObjectName(IntPtr h)
+    {
+        var buf = new StringBuilder(256);
+        int needed;
+        return h != IntPtr.Zero && GetUserObjectInformationW(h, 2, buf, buf.Capacity * 2, out needed) ? buf.ToString() : null;
+    }
 
     const uint TH32CS_SNAPPROCESS = 0x2;
     const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -150,6 +164,14 @@ static class PcProbe
         if (args.Length > 0 && args[0] == "cpu") return Procs.Run();
         if (args.Length > 0 && args[0] == "specs") return Specs.Run(Arg(args, "--drive", "C"));
         if (args.Length > 0 && args[0] == "display") { var d = Smooth.PrimaryDisplay(); if (d == null) { Console.Error.WriteLine("no display attached to this desktop"); return 1; } Console.WriteLine(d); return 0; }
+        if (args.Length > 0 && args[0] == "desktop")
+        {
+            var ws = ObjectName(GetProcessWindowStation());
+            var dt = ObjectName(GetThreadDesktop(GetCurrentThreadId()));
+            if (ws == null || dt == null) { Console.Error.WriteLine("cannot read this process's window station or desktop"); return 1; }
+            Console.WriteLine(ws + "\\" + dt);
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "window") return Watch.Window(IntArg(args, "--ms", 5000), Arg(args, "--title", "pc-probe window"));
         if (args.Length > 0 && args[0] == "burn")
             return Smooth.Burn(IntArg(args, "--ms", 1000), IntArg(args, "--threads", 1), IntArg(args, "--mem-mb", 0), IntArg(args, "--abs", 8));
