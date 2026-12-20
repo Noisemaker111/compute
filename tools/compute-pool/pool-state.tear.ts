@@ -144,6 +144,13 @@ class PoolStateHarness {
         err: "",
       };
     }
+    // `boat ssh <id> <check>`: the sweep asks the VM itself whether a job runs on it (boat.mjs boatVmBusy). A job runs
+    // on a VM exactly while it is leased here.
+    if (args[0] === "ssh") {
+      const id = args[1];
+      if (!this.sandboxes.has(id)) return { ok: false, code: 255, out: "", err: `no sandbox ${id}` };
+      return { ok: true, code: 0, out: this.leased.has(id) ? "CW_BUSY" : "CW_IDLE", err: "" };
+    }
     return { ok: false, code: 1, out: "", err: `unexpected args: ${args.join(" ")}` };
   };
 
