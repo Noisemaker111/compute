@@ -166,6 +166,32 @@ on_bash.gate(test)("differential: the same jobs return the same exit code, lines
   }
 });
 
+on_bash.gate(test)("a job over the auto-back limit keeps every changed file on the place at its own path: nested, odd names, and a folder past one mv's worth of names", async () => {
+  const repo = makeRepo(BASE);
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
+  // 70-letter names: many/ holds about 41 KB of names, so keep moves it in more than one mv (one per ~30 KB).
+  const long = "n".repeat(70);
+  const cmd = [
+    `mkdir -p many 'sp ace/-d'; for i in $(seq 1 ${AUTO_BACK_MAX_FILES}); do echo $i > many/${long}$i.txt; done`,
+    "echo s > 'sp ace/-d/-x y.txt'; echo r > root.txt; echo one > a.txt",
+  ].join("; ");
+  try {
+    const ws = await gitSnapshot(repo.dir);
+    const r = await run(remoteScript, ws, cmd, { cache });
+    assert.equal(r.code, 0, r.err.join("\n"));
+    const said = r.err.filter((l) => /changed files/.test(l));
+    assert.match(said.join("\n"), new RegExp(`^compute: ${AUTO_BACK_MAX_FILES + 3} changed files .* not brought back .*; kept on this place in .* for 14 days; name what you need with --out$`));
+    const kept = path.join(cache, "kept", r.id);
+    assert.equal(readdirSync(path.join(kept, "many")).length, AUTO_BACK_MAX_FILES);
+    for (const i of [1, 2, 363, AUTO_BACK_MAX_FILES]) assert.equal(readFileSync(path.join(kept, "many", `${long}${i}.txt`), "utf8"), `${i}\n`);
+    assert.equal(readFileSync(path.join(kept, "sp ace", "-d", "-x y.txt"), "utf8"), "s\n");
+    assert.equal(readFileSync(path.join(kept, "root.txt"), "utf8"), "r\n");
+    assert.equal(readFileSync(path.join(kept, "a.txt"), "utf8"), "one\n");
+  } finally {
+    rm(repo.dir, cache);
+  }
+});
+
 on_bash.gate(test)("differential: after a job that commits, branches, tags, configures and litters, the next job sees what a fresh checkout shows", async () => {
   const repo = makeRepo(BASE);
   const caches = [mkdtempSync(path.join(os.tmpdir(), "compute-cache-")), mkdtempSync(path.join(os.tmpdir(), "compute-cache-"))];

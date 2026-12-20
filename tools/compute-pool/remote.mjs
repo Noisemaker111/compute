@@ -764,10 +764,28 @@ st gzip
 return 0
 }
 # Moves paths (relative to $D, which the job's cleanup empties anyway) to $C/kept/$J and sets KW to where they are.
+# One mkdir and one mv per folder (per ~30 KB of names), never a process per path: a job over the auto-back limit names
+# hundreds or thousands of paths, and four processes per path took 44 s for 501 files under Git Bash.
 keep() {
   if [ -n "$EPH" ]; then KW="this place is deleted after the job, so name what you need with --out"; return 0; fi
-  local f ok=1
-  for f in "$@"; do mkdir -p "$KD/$(dirname -- "$f")" && mv -f -- "$D/$f" "$KD/$f" 2>/dev/null || ok=0; done
+  local ok=1
+  (
+    cd "$D" || exit 1
+    rc=0; ps=("$@"); declare -A by=()
+    for i in "\${!ps[@]}"; do f=\${ps[$i]}; d=.; [[ $f == */* ]] && d=\${f%/*}; by["/$d"]+=" $i"; done
+    for d in "\${!by[@]}"; do
+      mkdir -p -- "$KD$d" || { rc=1; continue; }
+      g=(); n=0
+      for i in \${by[$d]}; do
+        g+=("\${ps[$i]}"); n=$((n + \${#ps[$i]} + 1))
+        [ $n -lt 30000 ] && continue
+        mv -f -t "$KD$d" -- "\${g[@]}" 2>/dev/null || rc=1
+        g=(); n=0
+      done
+      [ \${#g[@]} -eq 0 ] || mv -f -t "$KD$d" -- "\${g[@]}" 2>/dev/null || rc=1
+    done
+    exit $rc
+  ) || ok=0
   printf '%s\\n' "$KD" > "$R/kept"
   KW="kept on this place in $KD for 14 days$([ $ok = 1 ] || echo ' (some could not be moved)'); name what you need with --out"
 }
