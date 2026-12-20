@@ -298,6 +298,9 @@ function heavyWhy(body: string, repo: string, seams: Seams): string | null {
  */
 export function whyMove(body: string, repo: string, seams: Seams = {}, dir?: string): string | null {
   if (dir && coordinatesJobs(body, dir)) return null;
+  // The one host-only list decides for every caller, not only rewrite(): a harness router may ask whyMove directly, and
+  // the fluid spillover then moved `portmap status` off a busy PC though HOST_ONLY names it.
+  if (hostOnly(body)) return null;
   const plat = seams.platform ?? process.platform;
   if (plat === "win32" && classifyOsCapability(body).scope === "linux-only") return "Linux-only command";
   const why = heavyWhy(body, repo, seams);

@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { historyAgg, hookOutput, hostOnly, rewrite, splitLine } from "./hook.ts";
+import { historyAgg, hookOutput, hostOnly, rewrite, splitLine, whyMove } from "./hook.ts";
 import { readProven, recordProof } from "./proven.mjs";
 import { logGuardEvent } from "./host-guard.mjs";
 
@@ -105,6 +105,13 @@ test("portmap stays on the PC: its corpora and notes exist nowhere else", () => 
   expect(hostOnly("portmap show UWorld::Tick")).toBe("portmap");
   expect(hostOnly("cd C:/x && portmap lint --changed")).not.toBeNull();
   expect(hostOnly("cargo test -p portmap")).toBe("portmap"); // whole-word rule: building the small crate stays local too
+});
+
+test("whyMove never moves a host-only command, even on an overloaded PC (Dec 20: `portmap status` spilled and hung)", () => {
+  const busy = { ...seams, platform: "win32", hostLoad: { cpuPct: 95, ramUsedPct: 40, at: Date.now() } };
+  // The fluid spillover alone would move these: prove it is live in this setup, then that host-only wins.
+  expect(whyMove("python local_tool.py", repo, busy, repo)).toContain("fluid spillover");
+  for (const c of ["portmap status", 'portmap note UWorld::Tick "swims"', "portmap show APrimalCharacter::Swim"]) expect([c, whyMove(c, repo, busy, repo)]).toEqual([c, null]);
 });
 
 test("host-only, unsafe, plumbed and non-repo lines pass through untouched", () => {
