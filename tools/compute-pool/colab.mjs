@@ -10,7 +10,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { withLocalLock } from "./local-lock.mjs";
 import { assertCloudAllowed, statePath } from "./state-dir.mjs";
+import { warmDrops } from "./warm-cap.mjs";
 
 const HOME = os.homedir();
 const IS_WIN = process.platform === "win32";
@@ -129,28 +131,19 @@ export function isColabWarmBusy(session, { file = colabWarmStateFile(), now = Da
 
 /** Reap idle or excess warm Colab CPU sessions so we never leave stale sessions lingering. */
 export async function reapIdleColabWarm({ maxWarm = COLAB_MAX_WARM, idleS = COLAB_WARM_IDLE_S, keepSession = null, stop = stopSession, log = () => {}, file = colabWarmStateFile(), now = Date.now() } = {}) {
-  const st = readJsonObj(file);
-  const entries = Object.values(st).filter((e) => e && e.session);
-  const reaped = [];
-  const keep = [];
-  for (const e of entries) {
-    if (e.session === keepSession) { keep.push(e); continue; }
-    if (e.busyBy && e.busyAtMs && now - e.busyAtMs < 2 * 3600_000) { keep.push(e); continue; }
-    if (idleS > 0 && e.lastUsedMs && now - e.lastUsedMs > idleS * 1000) reaped.push(e);
-    else keep.push(e);
-  }
-  keep.sort((a, b) => (b.lastUsedMs ?? 0) - (a.lastUsedMs ?? 0));
-  while (keep.length > maxWarm) {
-    const drop = keep.pop();
-    if (drop && drop.session !== keepSession) reaped.push(drop);
-    else break;
-  }
+  // A session a job runs on is never stopped, not even over COLAB_MAX_WARM (warm-cap.mjs). Chosen and removed from the
+  // state at once under a lock (no other reaper here decides from the same entries, no job picks one being let go).
+  const reaped = await withLocalLock(`colab-warm-reap:${path.resolve(file)}`, () => {
+    const st = readJsonObj(file);
+    const out = warmDrops(Object.values(st).filter((e) => e && e.session), { key: "session", keep: keepSession, maxWarm, idleS, now });
+    for (const e of out) delete st[e.session];
+    if (out.length) writeJsonObj(file, st);
+    return out;
+  });
   for (const e of reaped) {
     await stop(e.session).catch(() => {});
-    delete st[e.session];
     log(`colab: reaped idle/excess warm session ${e.session}`);
   }
-  if (reaped.length) writeJsonObj(file, st);
   return reaped.map((e) => e.session);
 }
 

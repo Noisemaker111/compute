@@ -23,7 +23,8 @@ import path from "node:path";
 import { readConfig } from "./config.mjs";
 import { assertCloudAllowed, statePath } from "./state-dir.mjs";
 import { openLease } from "./hub.mjs";
-import { localLock } from "./local-lock.mjs";
+import { localLock, withLocalLock } from "./local-lock.mjs";
+import { warmDrops } from "./warm-cap.mjs";
 
 export const gcpConfigFile = () => process.env.COMPUTE_GCP_CONFIG || statePath("gcp.json");
 export const gcpPricesFile = () => statePath("gcp-prices.json");
@@ -673,32 +674,24 @@ export function liveWarmGcpVms({ leases = null, now = Date.now(), file = gcpWarm
   return out.sort((a, b) => (b.lastUsedMs ?? 0) - (a.lastUsedMs ?? 0));
 }
 
-/** Reap idle or expired warm GCP VMs from gcp-warm.json + GCP itself so nothing ever lingers past GCP_WARM_IDLE_S. */
+/**
+ * Reap idle or expired warm GCP VMs from gcp-warm.json + GCP itself so nothing ever lingers past GCP_WARM_IDLE_S. A VM a
+ * job runs on is never reaped, not even over GCP_MAX_WARM (warm-cap.mjs). The choice and its removal from gcp-warm.json
+ * happen at once under a lock, so no other reaper here decides from the same entries and no job picks one being let
+ * go; the deletes run after.
+ */
 export async function reapIdleGcpWarm({ maxWarm = GCP_MAX_WARM, idleS = GCP_WARM_IDLE_S, maxAgeS = GCP_WARM_MAX_AGE_S, keepName = null, run = gcloudRun, log = () => {}, file = gcpWarmStateFile(), now = Date.now() } = {}) {
-  const st = readGcpWarm(file);
-  const entries = Object.values(st).filter((v) => v?.name);
-  const drop = [];
-  const keep = [];
-  for (const v of entries) {
-    if (v.name === keepName) { keep.push(v); continue; }
-    if (v.busyBy && v.busyAtMs && now - v.busyAtMs < 2 * 3600_000) { keep.push(v); continue; }
-    const idleOver = v.lastUsedMs && now - v.lastUsedMs > idleS * 1000;
-    const ageOver = v.createdMs && now - v.createdMs > maxAgeS * 1000;
-    if (idleOver || ageOver) drop.push(v);
-    else keep.push(v);
-  }
-  keep.sort((a, b) => (b.lastUsedMs ?? 0) - (a.lastUsedMs ?? 0));
-  while (keep.length > maxWarm) {
-    const x = keep.pop();
-    if (x && x.name !== keepName) drop.push(x);
-    else break;
-  }
+  const drop = await withLocalLock(`gcp-warm-reap:${path.resolve(file)}`, () => {
+    const st = readGcpWarm(file);
+    const out = warmDrops(Object.values(st).filter((v) => v?.name), { key: "name", keep: keepName, maxWarm, idleS, maxAgeS, now });
+    for (const v of out) delete st[v.name];
+    if (out.length) writeGcpWarm(st, file);
+    return out;
+  });
   for (const v of drop) {
     const r = await deleteVm({ name: v.name, zone: v.zone, project: v.project, run }).catch(() => ({ gone: false }));
-    delete st[v.name];
     log(r.gone ? `gcp: reaped idle warm VM ${v.name}` : `gcp: cleared warm entry ${v.name}`);
   }
-  if (drop.length) writeGcpWarm(st, file);
   return drop.map((v) => v.name);
 }
 

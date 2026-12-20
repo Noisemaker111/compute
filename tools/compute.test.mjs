@@ -3120,7 +3120,31 @@ test("unknown Boat sandbox state is neither offered nor deleted, explicit dead s
   }
 });
 
-on_bash.gate(test)("two consecutive Boat jobs reuse an idle warm VM: one new total, zero Boat CLI calls before the second run", async () => {
+on_bash.gate(test)("Boat jobs that start together never keep more warm VMs than the cap, whatever their placement snapshot says", async () => {
+  // Replays the bad sequence: three jobs read the same placement snapshot (no warm VM yet), each makes its own VM, and
+  // each decides at its close whether to keep it warm. Counted from the snapshot every one saw itself alone and kept.
+  const { runJob } = await import("./compute-pool/job.mjs");
+  const { boatMaxWarm, isWarmPoolSandbox } = await import("./compute-pool/boat.mjs");
+  const home = mkdtempSync(path.join(os.tmpdir(), "compute-boatcap-"));
+  const warmFile = path.join(home, "boat-warm.json");
+  const billing = boatBilling({ planHoursLeft: 40 });
+  const b = fakeBoat(billing);
+  assert.equal(boatMaxWarm(billing.planHoursLeft), 2);
+  const snap = { vps: { reachable: false }, boat: { available: true, billing, sandboxes: [] }, colab: { available: false }, gcp: { available: false }, pc: null };
+  try {
+    const runs = await Promise.all(["one", "two", "three"].map((w) =>
+      runJob({ need: parseNeed("cpu"), cmdParts: [`echo job-${w}`], outs: [], sync: false, cwd: os.tmpdir(), sink: { out: () => {}, err: () => {} }, boat: { run: b.run, transport: fakeSsh(home), warmStateFile: warmFile } }, snap),
+    ));
+    assert.deepEqual(runs.map((r) => r.code), [0, 0, 0]);
+    assert.equal(b.calls.filter((c) => c[0] === "new").length, 3, "each job made its own VM");
+    const warm = b.sandboxes.filter((x) => isWarmPoolSandbox(x));
+    assert.ok(warm.length <= 2, `kept ${warm.length} warm VMs: ${warm.map((x) => x.id)}`);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+on_bash.gate(test)("two consecutive Boat jobs reuse an idle warm VM: one new total, zero Boat CLI calls before the second run, one live count at each close", async () => {
   const { runJob } = await import("./compute-pool/job.mjs");
   const home = mkdtempSync(path.join(os.tmpdir(), "compute-boatidlejob-"));
   const warmFile = path.join(home, "boat-warm.json");
@@ -3134,7 +3158,8 @@ on_bash.gate(test)("two consecutive Boat jobs reuse an idle warm VM: one new tot
     );
     assert.equal(r1.code, 0);
     const job1Calls = b.calls.slice(start1).map((c) => c[0]);
-    assert.deepEqual(job1Calls, ["billing", "new"], "creating job: live billing + new, no close-time list (after: was billing+new+list)");
+    // The keep-warm cap counts live (the placement snapshot misses VMs that jobs started alongside it made).
+    assert.deepEqual(job1Calls, ["billing", "new", "list"], "creating job: live billing + new, and a live count before it keeps its VM warm");
     assert.equal(b.sandboxes[0].state, "ready");
     b.sandboxes[0].state = "idle"; // what `boat list` reports for a kept warm VM between jobs
 
@@ -3151,7 +3176,7 @@ on_bash.gate(test)("two consecutive Boat jobs reuse an idle warm VM: one new tot
     assert.equal(r2.code, 0);
     assert.equal(r2.place, "boat:bx_test1 (large)", "second job reused the idle warm VM");
     assert.equal(callsAtRun, 0, "zero Boat CLI calls before the second job's run");
-    assert.equal(b.calls.length - start2, 0, "zero Boat CLI calls for the whole reuse job (close uses the placement snapshot)");
+    assert.deepEqual(b.calls.slice(start2).map((c) => c[0]), ["list"], "the reuse job's only Boat call is the live count once its run is over");
     assert.equal(b.calls.filter((c) => c[0] === "new").length, 1, "exactly one new across both jobs");
   } finally {
     rmSync(home, { recursive: true, force: true });

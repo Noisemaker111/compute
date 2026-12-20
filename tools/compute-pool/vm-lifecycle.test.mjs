@@ -93,6 +93,33 @@ test("Colab warm reaper stops idle and excess warm CPU sessions while keeping fr
   assert.deepEqual(stopped.sort(), ["pool-a", "pool-old"]);
 });
 
+test("a warm Colab session or GCP VM a job runs on is never reaped, not even over the cap", async (t) => {
+  // Replays the bad sequence: a job is on warm entry X (marked busy) when another job keeps its own entry warm and
+  // reaps with the cap at 1. Counting busy entries against the cap, the reaper stopped X under its job.
+  const dir = mkdtempSync(path.join(os.tmpdir(), "vm-warm-busy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const now = Date.now();
+  const colabFile = path.join(dir, "colab-warm.json");
+  touchColabWarm("pool-busy", { tier: "CPU" }, { file: colabFile, now: now - 120_000 });
+  markColabBusy("pool-busy", "cj-running", { file: colabFile, now: now - 120_000 });
+  touchColabWarm("pool-idle", { tier: "CPU" }, { file: colabFile, now: now - 60_000 });
+  touchColabWarm("pool-kept", { tier: "CPU" }, { file: colabFile, now });
+  const stopped = [];
+  await reapIdleColabWarm({ maxWarm: 1, idleS: 600, keepSession: "pool-kept", stop: async (x) => (stopped.push(x), { ok: true }), file: colabFile, now });
+  assert.deepEqual(stopped, ["pool-idle"], "only the idle one over the cap goes; the busy one stays");
+
+  const gcpFile = path.join(dir, "gcp-warm.json");
+  const vm = (name) => ({ name, zone: "us-central1-a", project: "p", ip: "10.0.0.1", machine: "e2-standard-2" });
+  touchGcpWarm(vm("pool-busy"), {}, { file: gcpFile, now: now - 120_000 });
+  markGcpWarmBusy("pool-busy", "cj-running", { file: gcpFile, now: now - 120_000 });
+  touchGcpWarm(vm("pool-idle"), {}, { file: gcpFile, now: now - 60_000 });
+  touchGcpWarm(vm("pool-kept"), {}, { file: gcpFile, now });
+  const deleted = [];
+  const run = async (args) => (args.includes("delete") && deleted.push(args[3]), { ok: true, out: "", err: "" });
+  await reapIdleGcpWarm({ maxWarm: 1, keepName: "pool-kept", run, file: gcpFile, now });
+  assert.deepEqual(deleted, ["pool-idle"], "only the idle one over the cap goes; the busy one stays");
+});
+
 test("GCP warm CPU Spot VM reuses instantly on CPU jobs, never on GPU, respects idle expiry and orphan sweep", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "vm-gcp-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
