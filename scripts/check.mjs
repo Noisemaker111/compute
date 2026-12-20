@@ -7,6 +7,10 @@
 // test reports "not run"; the check then runs it where the premise holds (`compute run --need <premise>`; --here-only
 // skips that) and lists what ran nowhere. Exit 0 only when everything ran and passed; exit 3 "NOT RUN" when all that ran
 // passed but something ran on no machine (that is never a pass); a failure exits non-zero as always.
+//
+// One run says everything: a failed check stage is recorded and the next one still runs (a build or install that
+// fails still stops it: what follows needs it), and the end lists every failure with each stage's time. Stopping at
+// the first failure hid every stage after it, so one unrelated failure cost a full rerun per stage it hid.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
@@ -21,6 +25,11 @@ const HERE_ONLY = process.argv.includes("--here-only");
 
 /** What ran on no machine: { what, why }. Printed at the end; any entry makes the verdict NOT RUN (exit 3). */
 const notRun = [];
+/** Check stages that failed: { what, why }. Printed at the end; any entry fails the check (exit 1). */
+const failed = [];
+/** Every stage's wall time, printed at the end: { what, ms, ok }. */
+const stages = [];
+const tStart = performance.now();
 
 /**
  * The program `name` resolves to, or null. On Windows, the runnable file `where` lists (.exe or .cmd), never a guessed
@@ -40,11 +49,24 @@ function whichCmd(name) {
   }
   return first ?? null;
 }
-function run(label, cmd, args, cwd = root, env = undefined) {
+/**
+ * Runs one stage. A failing check stage is recorded and the check goes on; a failing `setup` stage (a build or an
+ * install the rest needs) stops it at once.
+ */
+function run(label, cmd, args, cwd = root, env = undefined, { setup = false } = {}) {
   console.log(`==> ${label}`);
   // A Windows .cmd shim needs cmd.exe; going through it explicitly keeps each argument quoted.
   if (IS_WIN && /\.cmd$/i.test(cmd)) [cmd, args] = ["cmd", ["/d", "/s", "/c", cmd, ...args]];
-  execFileSync(cmd, args, { cwd, stdio: "inherit", ...(env ? { env } : {}) });
+  const t = performance.now();
+  try {
+    execFileSync(cmd, args, { cwd, stdio: "inherit", ...(env ? { env } : {}) });
+    stages.push({ what: label, ms: performance.now() - t, ok: true });
+  } catch (e) {
+    stages.push({ what: label, ms: performance.now() - t, ok: false });
+    if (setup) throw e;
+    failed.push({ what: label, why: `exit ${e.status ?? e.signal ?? "?"}` });
+    console.error(`==> FAILED: ${label} (exit ${e.status ?? e.signal ?? "?"}); going on with the other stages`);
+  }
 }
 
 /** Which need words `compute run --need` knows (place.mjs parseNeed); `display` arrives with S3's vocabulary. */
@@ -104,7 +126,9 @@ async function placeNotRun(records, nodeTests) {
     console.log(`==> Placing ${what} (missing ${g.missing.join(", ")} here): compute run --need ${need} -- ${runner.slice(0, 2).join(" ")} ${g.file}`);
     let [cmd, argv] = [compute, args];
     if (IS_WIN && /\.cmd$/i.test(cmd)) [cmd, argv] = ["cmd", ["/d", "/s", "/c", cmd, ...args]];
+    const t = performance.now();
     const r = spawnSync(cmd, argv, { cwd: root, encoding: "utf8", maxBuffer: 1 << 28, windowsHide: true });
+    stages.push({ what: `placed: ${what}`, ms: performance.now() - t, ok: r.status === 0 });
     process.stdout.write(r.stdout ?? "");
     process.stderr.write(r.stderr ?? "");
     if ([69, 75, 127].includes(r.status ?? -1)) {
@@ -113,7 +137,8 @@ async function placeNotRun(records, nodeTests) {
     }
     if (r.status !== 0) {
       console.error(`FAILED where its premise holds: ${what} (exit ${r.status})`);
-      process.exit(r.status || 1);
+      failed.push({ what: `placed with --need ${need}: ${what}`, why: `exit ${r.status}` });
+      continue;
     }
     // Only the tests sent there count: the placed file also reports its other premises (the Windows tests this machine
     // already ran) as not run, which says nothing about the ones placed.
@@ -123,18 +148,18 @@ async function placeNotRun(records, nodeTests) {
 }
 
 if (IS_WIN) {
-  run("Build pc-probe.exe", "cmd", ["/c", path.join(root, "tools", "compute", "build.cmd")]);
-  run("Build pc-sandbox-supervisor.exe", "cmd", ["/c", path.join(root, "tools", "pc-sandbox", "build.cmd")]);
-  run("Build win-supervise.exe (compute run's Job Object supervisor)", "cmd", ["/c", path.join(root, "tools", "compute-pool", "build-supervise.cmd")]);
+  run("Build pc-probe.exe", "cmd", ["/c", path.join(root, "tools", "compute", "build.cmd")], root, undefined, { setup: true });
+  run("Build pc-sandbox-supervisor.exe", "cmd", ["/c", path.join(root, "tools", "pc-sandbox", "build.cmd")], root, undefined, { setup: true });
+  run("Build win-supervise.exe (compute run's Job Object supervisor)", "cmd", ["/c", path.join(root, "tools", "compute-pool", "build-supervise.cmd")], root, undefined, { setup: true });
 }
 // The root's tear models import @anomaly/tear from the root's own node_modules (it was only the fleet's, so they never ran).
 const rootMods = path.join(root, "node_modules", "@anomaly", "tear");
-if (!existsSync(rootMods) || statSync(path.join(root, "bun.lock")).mtimeMs > statSync(path.join(root, "node_modules")).mtimeMs) run("Install root dependencies", bun, ["install", "--frozen-lockfile"]);
+if (!existsSync(rootMods) || statSync(path.join(root, "bun.lock")).mtimeMs > statSync(path.join(root, "node_modules")).mtimeMs) run("Install root dependencies", bun, ["install", "--frozen-lockfile"], root, undefined, { setup: true });
 // test:tear needs the fleet-local executable even on a brand-new clone.
 const fleet = path.join(root, "compute-fleet");
 const lock = path.join(fleet, "bun.lock");
 const bin = path.join(fleet, "node_modules", ".bin");
-if (!existsSync(bin) || statSync(lock).mtimeMs > statSync(bin).mtimeMs) run("compute-fleet: install dependencies", bun, ["install", "--frozen-lockfile"], fleet);
+if (!existsSync(bin) || statSync(lock).mtimeMs > statSync(bin).mtimeMs) run("compute-fleet: install dependencies", bun, ["install", "--frozen-lockfile"], fleet, undefined, { setup: true });
 
 const testStateDir = mkdtempSync(path.join(os.tmpdir(), "compute-check-state-"));
 const notRunFile = path.join(testStateDir, "not-run.jsonl");
@@ -174,6 +199,16 @@ run("Public open-source leak audit", process.execPath, ["scripts/public-audit.mj
 
 
 if (process.argv.includes("--with-vps")) run("VPS compute in sync and runs", process.execPath, ["tools/compute-pool/vps.mjs"]);
+
+const secs = (ms) => `${(ms / 1000).toFixed(1).padStart(6)} s`;
+console.log(`\nStage times (${secs(performance.now() - tStart).trim()} in all):`);
+for (const st of stages) console.log(`  ${secs(st.ms)}  ${st.ok ? "ok  " : "FAIL"}  ${st.what}`);
+if (failed.length) {
+  console.log(`\nFAILED (${failed.length}):`);
+  for (const f of failed) console.log(`  - ${f.what}: ${f.why}`);
+  if (notRun.length) for (const n of notRun) console.log(`  - not run: ${n.what}: ${n.why}`);
+  process.exit(1);
+}
 if (notRun.length) {
   console.log(`\nNOT RUN (${notRun.length}): everything that ran passed, but these ran on no machine, so this is not a pass:`);
   for (const n of notRun) console.log(`  - ${n.what}: ${n.why}`);
