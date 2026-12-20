@@ -55,10 +55,10 @@ function write(dir, files) {
  * it. `ws` null: a job without a workspace (a fresh dir). `base`: where fresh dirs go (default <cache>/jobs).
  * `prefix`: bash run before the script (fault injection). `env`, `limits`: as a pool job gets them.
  */
-async function run(script, ws, cmd, { cache, base = `${cache}/jobs`, outs = [], nonce = "n0", transport = [gitBash, "-c"], prefix = "", env = process.env, limits = null, endHost = "" } = {}) {
+async function run(script, ws, cmd, { cache, base = `${cache}/jobs`, outs = [], nonce = "n0", transport = [gitBash, "-c"], prefix = "", env = process.env, limits = null, endHost = "", startAck = false } = {}) {
   const id = `cj-t${process.pid}${Math.random().toString(36).slice(2, 8)}`;
   const body = script({
-    id, nonce, tarBytes: ws?.tgz.length ?? 0, cmd, rel: ws?.rel ?? "", outs, limits, endHost,
+    id, nonce, tarBytes: ws?.tgz.length ?? 0, cmd, rel: ws?.rel ?? "", outs, limits, endHost, startAck,
     git: ws && { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted },
     base: sh(base), cache: sh(cache),
   });
@@ -68,7 +68,7 @@ async function run(script, ws, cmd, { cache, base = `${cache}/jobs`, outs = [], 
     id, sshArgs: [], script: `command -v setsid >/dev/null || setsid() { "$@"; }\n${prefix}\n${body}`, tgz: ws?.tgz, env,
     out: (l) => out.push(l), err: (l) => err.push(l), onNeed: (tips) => ws.packFor(tips).pack, transport,
   });
-  return { id, code: r.code, out, err, outTgz: r.outTgz };
+  return { id, code: r.code, out, err, outTgz: r.outTgz, lost: r.lost, poolFailure: r.poolFailure, runDir: r.runDir };
 }
 
 function readdirIf(d) {
@@ -235,6 +235,53 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("two jobs on one repo at once each l
 const JOB_SHELL_GROUP = `$(ps -o pgid= $(ps -o ppid= $PPID | tr -d ' ') | tr -d ' ')`;
 const fakeSsh = [process.execPath, path.join(import.meta.dirname, "fixtures", "fake-ssh.mjs")];
 
+on_bash.gate(test)("the SSH payload cannot start before the caller acknowledges SYNCED", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-start-ack-"));
+  t.after(() => rm(dir));
+  const started = path.join(dir, "started");
+  const script = remoteScript({
+    id: `cj-ack${process.pid}`, nonce: "ack", tarBytes: 0, cmd: `touch ${shQuote(sh(started))}`,
+    base: sh(`${dir}/jobs`), cache: sh(dir), startAck: true,
+  });
+  const payload = path.join(dir, "payload.sh");
+  writeFileSync(payload, script);
+  assert.throws(() => execFileSync(gitBash, [sh(payload)], { input: "", stdio: ["pipe", "pipe", "pipe"] }), (error) => {
+    assert.equal(error.status, 69);
+    assert.match(String(error.stdout), /__CW_ack_SYNCED/);
+    return true;
+  });
+  assert.equal(existsSync(started), false);
+});
+
+test("repeated post-sync drops leave the same remote job available for collection", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-collect-drops-"));
+  t.after(() => rm(dir));
+  const calls = path.join(dir, "calls");
+  const peer = path.join(dir, "peer.cjs");
+  writeFileSync(peer, `
+const fs = require("node:fs");
+const calls = process.argv[2];
+fs.appendFileSync(calls, "connection\\n");
+const count = fs.readFileSync(calls, "utf8").trim().split("\\n").length;
+process.stdout.write("__CW_drop_SYNCED\\n", () => {
+  if (count < 5) process.exit(255);
+  else process.stdout.write("__CW_drop_EXIT 0 0\\n", () => process.exit(0));
+});
+`);
+  const err = [];
+  const r = await runOverSsh({
+    id: "cj-drop", sshArgs: [], script: "N='drop'\n", mux: false,
+    transport: [process.execPath, peer, calls], out: () => {}, err: (line) => err.push(line),
+  });
+  assert.equal(r.code, 69);
+  assert.equal(r.lost, true);
+  assert.equal(r.poolFailure, false);
+  assert.equal(r.exited, false);
+  assert.equal(r.reattached.length, 3);
+  assert.equal(r.runDir, "~/.cache/compute-pool/runs/cj-drop");
+  assert.match(err.at(-1), /cj-drop.*runs\/cj-drop/);
+});
+
 on_os_linux_cmd_flock_cmd_setsid.gate(test)("a session SIGKILLed mid-job (as the ssh mux cancels) leaves the command running; its log, exit and outputs still come back and the slot is cleaned", async () => {
   const repo = makeRepo(BASE);
   const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
@@ -313,8 +360,11 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("a connection that cannot be reached
     // The first connection runs through fake-ssh; every reconnect fails the way an unreachable host does (exit 255).
     const transport = ["bash", "-c", `if [ -e ${shQuote(sh(flag))} ]; then echo 'ssh: connect: Connection refused' >&2; exit 255; fi; exec ${fakeSsh.map(shQuote).join(" ")} "$0"`];
     const cmd = `touch ${shQuote(sh(flag))}; echo start; kill -KILL $CW_FAKE_SSH_PID; sleep 0.3; echo end; echo o > o.txt; exit 3`;
-    const r = await run(remoteScript, null, cmd, { cache, outs: ["o.txt"], transport });
+    const r = await run(remoteScript, null, cmd, { cache, outs: ["o.txt"], transport, startAck: true });
     assert.equal(r.code, 69, "the pool's failure, not the command's");
+    assert.equal(r.lost, true);
+    assert.equal(r.poolFailure, false);
+    assert.equal(r.runDir, `${sh(cache)}/runs/${r.id}`);
     assert.ok(r.err.some((l) => /could not reach the place to collect .* stay in .*runs\//.test(l)), r.err.join("\n"));
     settle(cache);
     const [dir] = readdirIf(path.join(cache, "runs"));

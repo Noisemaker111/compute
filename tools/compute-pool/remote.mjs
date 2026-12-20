@@ -216,13 +216,13 @@ if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >
   fi
   if ! systemctl ${args(pool.start)} || ! systemctl ${args(pool.set)} "\${io[@]}"; then
     echo "compute: could not configure the shared pool slice" >&2
-    printf '\\n%s 69 0 0m0s 0m0s\\n' "__CW_\${N}_EXIT"
+    printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"
     exit 69
   fi
   RUN=(systemd-run --user --scope --quiet --unit="$UNIT" ${args(pool.scope)} -- bash -o pipefail -c "$CMD")
 else
   echo "compute: user systemd unavailable; could not use the shared pool slice" >&2
-  printf '\\n%s 69 0 0m0s 0m0s\\n' "__CW_\${N}_EXIT"
+  printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"
   exit 69
 fi`;
 }
@@ -264,7 +264,7 @@ export function normalizeRemoteShellCmd(cmd) {
   );
 }
 
-export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null }) {
+export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, startAck = false }) {
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shQuote(v)}`)
     .join("\n");
@@ -489,11 +489,28 @@ st checkout
 # The job's run dir: its log, its exit and its packed outputs live here, written by the supervisor below whatever
 # happens to the connection, until the caller has them (D on stdin, or a later collect: collectScript).
 mkdir -p "$R" || exit 70
+if [ $FLOCK = 1 ]; then exec 5>"/tmp/cw-$J.main"; flock 5; fi
+TL=()
+if [ ${tb} -gt 0 ]; then
+  # In a kept slot the caller's files are written with the time now (--touch), not the caller's: a build in the shared
+  # CARGO_TARGET_DIR newer than an old-dated edit would otherwise count as up to date and be reused.
+  TOUCH=; [ $SLOT = 1 ] && TOUCH=--touch
+  tar --warning=no-timestamp $TOUCH -xvzf "/tmp/cw-$J.ws.tgz" > "/tmp/cw-$J.list" || { echo "compute: workspace unpack failed" >&2; exit 70; }
+  mapfile -t TL < "/tmp/cw-$J.list"
+fi
+[ \${#DEL[@]} = 0 ] || rm -f -- "\${DEL[@]}"
+st untar
+CW_START_ACK=${startAck ? 1 : 0}
+printf '%s\\n' "__CW_\${N}_SYNCED"
+# Wait for the caller to see SYNCED before the command can start. Without this, a drop
+# that loses the marker can look like a safe pre-sync retry while the first copy runs.
+if [ "$CW_START_ACK" = 1 ]; then
+  IFS= read -r -n1 cw_start <&3 && [ "$cw_start" = S ] || exit 69
+fi
 # The watcher, in its own process group, reads the caller's word on stdin: K stops the command (its log and outputs
 # still come back), D says everything arrived. stdin's end with no D is a lost connection or a caller killed with no
 # handler: the command runs on, and its log, exit and outputs wait in $R for a collect. Once this shell is gone too
 # (fd 5's lock frees even on SIGKILL) and the supervisor has packed, it stops what is left and cleans up.
-if [ $FLOCK = 1 ]; then exec 5>"/tmp/cw-$J.main"; flock 5; fi
 set -m
 ( exec 5>&- >/dev/null 2>&1 </dev/null
   # Its own open of the lock file (an inherited fd would share this shell's lock), taken while the shell still holds it.
@@ -532,17 +549,6 @@ set -m
   endhost ) &
 watcher=$!
 set +m
-TL=()
-if [ ${tb} -gt 0 ]; then
-  # In a kept slot the caller's files are written with the time now (--touch), not the caller's: a build in the shared
-  # CARGO_TARGET_DIR newer than an old-dated edit would otherwise count as up to date and be reused.
-  TOUCH=; [ $SLOT = 1 ] && TOUCH=--touch
-  tar --warning=no-timestamp $TOUCH -xvzf "/tmp/cw-$J.ws.tgz" > "/tmp/cw-$J.list" || { echo "compute: workspace unpack failed" >&2; exit 70; }
-  mapfile -t TL < "/tmp/cw-$J.list"
-fi
-[ \${#DEL[@]} = 0 ] || rm -f -- "\${DEL[@]}"
-st untar
-printf '%s\\n' "__CW_\${N}_SYNCED"
 T0=
 # The tree as synced, in a private index, so what the command changes can be listed after it exits. A slot was its
 # index exactly, so only the paths the caller sent or deleted need a look; a fresh dir, a name tar had to escape, or a
@@ -558,10 +564,10 @@ if [ -n "$H" ] && [ ${back ? 1 : 0} = 1 ] && cp .git/index "$IX" 2>/dev/null; th
   { [ $ok = 1 ] || GIT_INDEX_FILE="$IX" git add -A . 2>/dev/null; } && T0=1
 fi
 st index0
-cd ${shQuote(rel || ".")} 2>/dev/null || { mkdir -p ${shQuote(rel || ".")} && cd ${shQuote(rel || ".")}; } || { echo "compute: failed to enter working directory ${rel || "."} from $PWD" >&2; printf '\\n%s 70 0 0m0s 0m0s\\n' "__CW_\${N}_EXIT"; exit 70; }
+cd ${shQuote(rel || ".")} 2>/dev/null || { mkdir -p ${shQuote(rel || ".")} && cd ${shQuote(rel || ".")}; } || { echo "compute: failed to enter working directory ${rel || "."} from $PWD" >&2; printf '\\n%s 70 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 70; }
 ${DEPS_SH}
 us; dep_start=$US
-deps || { printf '\\n%s 69 0 0m0s 0m0s\\n' "__CW_\${N}_EXIT"; exit 69; }
+deps || { printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 69; }
 cargo_target
 us; dep_ms=$(( (US - dep_start) / 1000 ))
 st deps
@@ -799,7 +805,8 @@ exit "$rc"
 /**
  * Splits a byte stream into lines for live display and pulls out the protocol markers.
  * onLine(text) for job output; onHave() / onNeed(tips) say whether the remote's store holds HEAD; onSynced();
- * onExit(rc, outBytes); after EXIT, raw bytes go to onBinary(buf).
+ * onExit(rc, outBytes, outcome); optional outcome says setup failed ("pool") or the exit was unavailable ("unknown").
+ * After EXIT, raw bytes go to onBinary(buf).
  */
 export class MarkerStream {
   constructor(nonce, { onLine, onHave, onNeed, onSynced, onExit, onBinary, onStat, onPreempted, onKept, onGone, onLeased, onFull }) {
@@ -879,7 +886,7 @@ export class MarkerStream {
     if (text === this.have) return this.onHave?.();
     if (text === this.need || text.startsWith(`${this.need} `)) return this.onNeed?.(text.slice(this.need.length).split(" ").filter(Boolean));
     if (text.startsWith(this.exit)) {
-      const [rcText, nText, ...times] = text.slice(this.exit.length).split(" ");
+      const [rcText, nText, ...times] = text.slice(this.exit.length).trimEnd().split(" ");
       const [rc, n] = [Number(rcText), Number(nText)];
       this.cpu = times.length >= 2 ? { userS: bashTime(times[0]), sysS: bashTime(times[1]) } : null;
       if (times.length === 4 && times.slice(2).every(t => /^\d+$/.test(t))) {
@@ -889,7 +896,7 @@ export class MarkerStream {
       this.pendingBlank = Math.max(0, this.pendingBlank - 1); // the newline the script put before the marker
       this.flushBlank();
       this.binary = true;
-      return this.onExit?.(rc, n);
+      return this.onExit?.(rc, n, times.at(-1) === "pool" || times.at(-1) === "unknown" ? times.at(-1) : null);
     }
     if (text === "") {
       this.pendingBlank++;
@@ -1007,7 +1014,11 @@ exec 3<&-
 lk() { [ -e "$R/run.lock" ] && flock "$R/run.lock" true; }
 lk || { [ ! -e "/tmp/cw-$J.main" ] || flock "/tmp/cw-$J.main" true; lk; }
 rc=70; OUTN=0; cu=0m0s; cs=0m0s; dm=0; cmd_ms=0
-read -r rc OUTN cu cs dm cmd_ms 2>/dev/null < "$R/exit" || echo "compute: the job's supervisor ended without its exit record" >&2
+outcome=
+if ! read -r rc OUTN cu cs dm cmd_ms 2>/dev/null < "$R/exit"; then
+  echo "compute: the job's supervisor ended without its exit record" >&2
+  outcome=unknown
+fi
 [ -f "$R/out.log" ] && tail -c +$((OO + 1)) "$R/out.log"
 es=0; [ -f "$R/err.log" ] && es=$(stat -c %s "$R/err.log")
 if [ $EO -le $es ]; then
@@ -1016,7 +1027,7 @@ if [ $EO -le $es ]; then
 else tail -c +$((EO - es + 1)) "$R/pack.log" >&2 2>/dev/null
 fi
 [ -s "$R/kept" ] && printf '%s %s\\n' "__CW_\${N}_KEPT" "$(cat "$R/kept")"
-printf '\\n%s %d %d %s %s %s %s\\n' "__CW_\${N}_EXIT" "$rc" "$OUTN" "$cu" "$cs" "$dm" "$cmd_ms"
+printf '\\n%s %d %d %s %s %s %s %s\\n' "__CW_\${N}_EXIT" "$rc" "$OUTN" "$cu" "$cs" "$dm" "$cmd_ms" "$outcome"
 [ "$OUTN" -gt 0 ] && cat "$R/out.tgz"
 wait "$reader"
 `;
@@ -1061,7 +1072,8 @@ export function lineSplitter(onLine) {
  * fails before `SYNCED`.
  * onNeed(tips) returns the git pack the remote asked for (workspace.mjs packFor); it goes as "<length>\n<bytes>".
  * onPreempted() fires when the place says it is being reclaimed (remoteScript preemptUrl).
- * After SYNCED, stdin carries one word: D once the EXIT marker and the outputs are in (the place may let the job go),
+ * With startAck, send S at SYNCED to authorize starting the command. After that, stdin carries D once the EXIT
+ * marker and the outputs are in (the place may let the job go),
  * K on `signal` (the remote stops the command and still sends its log, exit and outputs back). A connection that
  * closes before EXIT leaves the job running in its run dir; the same transport then reconnects with collectScript,
  * resuming the log at the bytes already shown, as long as each reconnect reaches the place.
@@ -1080,6 +1092,7 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
   // What this caller has shown of the job's log, in bytes of its run dir's out.log and err.log (+ pack.log).
   const shown = { out: 0, err: 0 };
   let stopped = Boolean(collectOnly?.stop);
+  const startAck = script?.includes("\nCW_START_ACK=1\n");
 
   const runAttempt = (spawnChild, fallbackBeforeSynced, { collect = false } = {}) =>
     new Promise((resolve) => {
@@ -1087,6 +1100,8 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
       let syncMs = null;
       let runStart = null;
       let rc = null;
+      let outcome = null;
+      let mayHaveRun = false;
       let outN = 0;
       const outChunks = [];
       let outLen = 0;
@@ -1117,7 +1132,7 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
       const finishIfDone = () => {
         if (rc !== null && outLen >= outN && !doneSent) {
           doneSent = true;
-          child.stdin.write("D");
+          if (outcome !== "unknown") child.stdin.write("D");
           child.stdin.end();
         }
       };
@@ -1150,11 +1165,14 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
           flushPending();
           syncMs = performance.now() - t0;
           runStart = performance.now();
+          mayHaveRun = collect || !startAck || !signal?.aborted;
+          if (!collect && startAck && mayHaveRun) child.stdin.write("S");
           if (stopped) child.stdin.write("K");
           if (!collect) onSynced?.(syncMs);
         },
-        onExit: (code, n) => {
+        onExit: (code, n, reportedOutcome) => {
           rc = code;
+          outcome = reportedOutcome;
           outN = n;
           finishIfDone();
         },
@@ -1213,7 +1231,10 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
           code: boxFull ? 69 : (rc ?? (signal?.aborted ? 130 : code === 255 ? 69 : code ?? 1)),
           transportCode: code ?? sig,
           // The command's own exit marker arrived: false means the connection (or the place) went first.
-          exited: rc !== null,
+          exited: rc !== null && !outcome,
+          poolFailure: Boolean(boxFull || outcome === "pool" || (rc === null && !gone && !mayHaveRun && !signal?.aborted)),
+          exitUnavailable: outcome === "unknown",
+          mayHaveRun,
           synced,
           gone,
           kept,
@@ -1238,7 +1259,7 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
         }
         flushPending();
         err(`compute: ssh failed to start: ${e.message}`);
-        resolve({ code: 69, syncMs, runMs: null, outTgz: null });
+        resolve({ code: 69, poolFailure: !signal?.aborted, syncMs, runMs: null, outTgz: null });
       });
     });
 
@@ -1273,10 +1294,10 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
     res = await runAttempt(() => direct(remote), false);
   }
   // The connection went after the job started and before its EXIT: the job runs on in its run dir. Reconnect and
-  // collect, for as long as each reconnect reaches the place (one that cannot is where this stops).
+  // collect up to three times. An unreachable collect leaves the run on its original place.
   const runDir = `${cache.replace(/^\$HOME\b/, "~")}/runs/${id}`;
   const reconnects = [];
-  while (!res.exited && res.synced && !res.gone) {
+  while (!res.exited && res.mayHaveRun && !res.poolFailure && !res.gone && !res.exitUnavailable && reconnects.length < 3) {
     // The place can say first that it is gone (a reclaimed Spot VM): then nothing is left to reach.
     if (canReconnect && !(await canReconnect())) break;
     err(`compute: the connection to job ${id} closed before it finished (transport exit ${res.transportCode ?? "?"}); reconnecting to collect its log, exit and outputs from ${runDir}`);
@@ -1289,11 +1310,13 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
       res = { ...res, transportCode: c.transportCode };
       break;
     }
-    res = { ...c, syncMs: res.syncMs, runMs: res.runMs, depsMs: c.depsMs ?? res.depsMs };
+    res = { ...c, mayHaveRun: res.mayHaveRun, poolFailure: false, syncMs: res.syncMs, runMs: res.runMs, depsMs: c.depsMs ?? res.depsMs };
   }
-  // A job whose exit never arrived is the pool's failure (69), not the command's, unless the caller stopped it.
-  const lost = !res.exited && res.synced;
-  return { ...res, ...(lost && { code: signal?.aborted ? 130 : 69 }), reattached: reconnects.length ? reconnects : null, runDir: lost && !res.gone ? runDir : null };
+  const lost = !res.exited && !res.poolFailure && Boolean(res.mayHaveRun || res.gone);
+  if (lost && !res.gone && reconnects.length === 3 && reconnects.at(-1).reached) {
+    err(`compute: stopped reconnecting to job ${id}; its log, exit and outputs stay in ${runDir} there`);
+  }
+  return { ...res, lost, ...(lost && { code: signal?.aborted ? 130 : 69 }), reattached: reconnects.length ? reconnects : null, runDir: lost && !res.gone ? runDir : null };
 }
 
 /** Run a job in place on this machine, streaming like the remote path. */

@@ -271,7 +271,7 @@ async function runJobLive(opts, snap, id, live) {
     hop?.drop();
     p.info(`degraded: ${why}`);
     if (!opts.dryRun && record) logDecision({ ...decision, exit: EXIT_POOL, exitWhy: why, ms: Math.round(performance.now() - t0) }, logTo);
-    return { id, code: EXIT_POOL, place: null, tried: failedPlace, ms: performance.now() - t0, files: [], kept: [], queueTargets: waitable ? queueTargets : [], queueNeed: need };
+    return { id, code: EXIT_POOL, poolFailure: true, place: null, tried: failedPlace, ms: performance.now() - t0, files: [], kept: [], queueTargets: waitable ? queueTargets : [], queueNeed: need };
   };
 
   // History: the RAM and cores this command used before, where it ran ok, and which toolchains it needs.
@@ -469,7 +469,7 @@ async function runJobLive(opts, snap, id, live) {
   const remoteSieve = useRemoteSift ? new OutputSieve() : null;
   let fired = null; // a remote job ended by an event: { code, reason, detail }
   const remoteWatch = remoteEvents(events, (f) => {
-    if (fired) return;
+    if (fired || ac.signal.aborted) return;
     fired = f;
     p.info(`${f.reason}: ${f.detail}`);
     ac.abort();
@@ -834,6 +834,7 @@ async function runJobLive(opts, snap, id, live) {
       }
       const script = remoteScript({
         upload,
+        startAck: true,
         id,
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
@@ -1082,7 +1083,7 @@ async function runJobLive(opts, snap, id, live) {
     opts.signal?.removeEventListener("abort", onOuterAbort);
     mark("closed");
   }
-  if (chosen.kind !== "local" && !fired && !ac.signal.aborted && !preempted) fired = remoteWatch.close(result.code);
+  if (chosen.kind !== "local" && result.exited && !fired && !ac.signal.aborted && !preempted) fired = remoteWatch.close(result.code);
   // A reclaimed Spot VM is the pool's failure, never the command's: 69 with `preempted`, which the CLI reruns.
   const code = yielded ? EXIT_YIELD : preempted ? EXIT_POOL : fired ? fired.code : ac.signal.aborted ? 130 : result.code;
   if (preempted) p.info(`degraded: GCP Spot VM ${preempted.place.slice(4)} was reclaimed by Google ${preempted.how} (not the command's failure)`);
@@ -1180,7 +1181,7 @@ async function runJobLive(opts, snap, id, live) {
       }
     }
   }
-  return { id, code, place: where, tried: chosen.place, ms, files, kept, receipt: rc, queueTargets, queueNeed: need, ...(preempted && { preempted }), ...(outputAt && { outputAt }), cross: crossUsed && { target: crossUsed.target, whole: crossUsed.whole }, ...((code === 127 || code === EXIT_PREFLIGHT) && { stderr: stderr.join("\n") }) };
+  return { id, code, place: where, tried: chosen.place, ms, files, kept, receipt: rc, queueTargets, queueNeed: need, ...(code === EXIT_POOL && (preempted || result.poolFailure) && { poolFailure: true }), ...(result.lost && !preempted && { lost: true }), ...(code === EXIT_YIELD && (yielded || result.yielded) && { yielded: true }), ...(preempted && { preempted }), ...(outputAt && { outputAt }), cross: crossUsed && { target: crossUsed.target, whole: crossUsed.whole }, ...((code === 127 || code === EXIT_PREFLIGHT) && { stderr: stderr.join("\n") }) };
 }
 
 /** A line that names a failure in the usual tools' words (rustc, tsc, bun/node test runners, pytest, shells). */
@@ -1264,7 +1265,7 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
   // Keep reading after a stop, including one that races the hub's first
   // "started" message. Aborting the HTTP stream immediately loses the job id.
   const stream = new AbortController();
-  let backstop, cancellation, exited = false;
+  let backstop, cancellation, exited = false, yielded = false;
   const cancel = () => {
     backstop ??= setTimeout(() => stream.abort(), 30_000);
     if (!jobId || cancellation || exited) return;
@@ -1289,13 +1290,16 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
   } catch (e) {
     cleanup();
     if (signal?.aborted) return { code: 130, runMs: null, outTgz: null };
-    p.info(`degraded: hub unreachable (${e.message})`);
-    return { code: EXIT_POOL, runMs: null, outTgz: null };
+    p.info(`fleet: hub connection failed (${e.message}); start and exit are unconfirmed for ${name} on ${nodeId}`, true);
+    return { code: EXIT_POOL, lost: true, runMs: null, outTgz: null };
   }
   if (!resp.ok) {
     cleanup();
-    p.info(`degraded: fleet node refused (${resp.status}) ${(await resp.text()).slice(0, 160)}`);
-    return { code: EXIT_POOL, runMs: null, outTgz: null };
+    const refused = resp.status >= 400 && resp.status < 500 && resp.status !== 408;
+    const detail = (await resp.text().catch(() => "")).slice(0, 160);
+    if (refused) p.info(`degraded: fleet node refused (${resp.status}) ${detail}`);
+    else p.info(`fleet: start and exit are unconfirmed for ${name} on ${nodeId} (HTTP ${resp.status})`, true);
+    return { code: EXIT_POOL, poolFailure: refused, lost: !refused, runMs: null, outTgz: null };
   }
   let code = 1;
   const outChunks = [];
@@ -1320,6 +1324,7 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
     else if (ev.type === "exit") {
       exited = !ev.error;
       code = Number(ev.code ?? 1);
+      yielded = exited && code === EXIT_YIELD && ev.yielded === true;
     }
   };
   try {
@@ -1339,7 +1344,8 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
     await cancellation;
     cleanup();
   }
-  return { code: signal?.aborted ? 130 : code, runMs: performance.now() - t0, outTgz: outChunks.length ? Buffer.concat(outChunks) : null };
+  if (!exited && !signal?.aborted) p.info(`fleet: exit unconfirmed for ${jobId ?? name} on ${nodeId}`, true);
+  return { code: signal?.aborted ? 130 : exited ? code : EXIT_POOL, exited: exited && !yielded, yielded, lost: !exited, runMs: performance.now() - t0, outTgz: outChunks.length ? Buffer.concat(outChunks) : null };
 }
 
 /**

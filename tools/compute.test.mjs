@@ -297,13 +297,14 @@ test("compute migrate: listed in help, --help prints its flags, bad flags exit 2
 
 test("retry: 69/75/127 exclude the failed place and exit 1 never retries", () => {
   const o = parseRunArgs(["x"]);
-  assert.deepEqual(retryPlan({ code: 69, tried: "boat" }, o).exclude, ["boat"]);
+  assert.deepEqual(retryPlan({ code: 69, tried: "boat", poolFailure: true }, o).exclude, ["boat"]);
   assert.deepEqual(retryPlan({ code: 127, tried: "vps" }, o).exclude, ["vps"]);
-  assert.deepEqual(retryPlan({ code: 75, tried: "pc" }, o).exclude, ["pc"]);
-  assert.deepEqual(retryPlan({ code: 75, tried: "fleet:gpu" }, o).exclude, ["fleet:gpu"]);
+  assert.deepEqual(retryPlan({ code: 75, tried: "pc", yielded: true }, o).exclude, ["pc"]);
+  assert.deepEqual(retryPlan({ code: 75, tried: "fleet:gpu", yielded: true }, o).exclude, ["fleet:gpu"]);
   assert.equal(retryPlan({ code: 1, tried: "vps" }, o), null);
   assert.equal(retryPlan({ code: 69, tried: null }, o), null); // nothing ran: no place to avoid
-  assert.equal(retryPlan({ code: 75, tried: "pc" }, parseRunArgs(["--here", "x"])), null);
+  assert.equal(retryPlan({ code: 75, tried: "pc", yielded: true }, parseRunArgs(["--here", "x"])), null);
+  assert.equal(retryPlan({ code: 69, tried: "vps", lost: true }, o), null);
 });
 
 test("retry: a 127 for a file missing from the workspace is not a missing tool", () => {
@@ -2079,6 +2080,29 @@ test("a hub-only worker cannot silently drop a requested stall or spin detector"
   }
 });
 
+test("remote until-log preserves placement failure and ignores output after stop", async () => {
+  const { runJob } = await import("./compute-pool/job.mjs");
+  const laptop = { ...vpsNode, id: "laptop-1", label: "laptop", hardware: { hostname: "laptop" }, telemetry: { ramFreeGb: 10 }, limits: { enabled: true, maxRamGb: 8 } };
+  const snap = { fleetNodes: [laptop], vps: vps({ reachable: false }), pc: null };
+  const ac = new AbortController();
+  const opts = {
+    need: parseNeed("cpu"), cmdParts: ["make"], outs: [], cwd: os.tmpdir(), sync: false, live: false,
+    hubCfg: { hubUrl: "https://hub.test", adminToken: "test" }, history: false, untilLog: "matching line",
+    signal: ac.signal, sink: { out: (line) => { if (line.includes("stop here")) ac.abort(); }, err: () => {} },
+  };
+  const failures = await runJob({ ...opts, fetchImpl: async () => new Response("busy", { status: 409 }) }, snap);
+  const stopped = await runJob({
+    ...opts,
+    fetchImpl: async (url) => url.endsWith("/cancel") ? new Response("{}") : new Response([
+      { type: "started", jobId: "remote-job" },
+      { type: "stdout", data: "stop here\nmatching line" },
+      { type: "exit", code: 143 },
+    ].map((event) => JSON.stringify(event)).join("\n")),
+  }, snap);
+  assert.deepEqual([failures.code, stopped.code], [69, 130]);
+  assert.equal(failures.poolFailure, true);
+});
+
 test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU work; first only for --here, local or a Windows-only command", () => {
   const laptop = { ...vpsNode, id: "laptop-1", label: "laptop", hardware: { hostname: "laptop" }, telemetry: { ramFreeGb: 10 }, limits: { enabled: true, maxRamGb: 8 } };
   const snap = { vps: vps(), vpsNode, fleetNodes: [vpsNode, laptop], boat: { available: true, billing: boatBilling() }, colab: colab(), gcp: { available: true }, pc: pc({ cores: 24, cpuPct: 5 }), sync: false, now: Date.parse("2026-12-08T04:00:00Z") };
@@ -2435,8 +2459,8 @@ on_bash.gate(test)("a remote exit 127 learns the missing executable before retry
   assert.ok(out.some((line) => /\d+\.\d+\.\d+/.test(line)));
 });
 
-test("absorption handles 69, 75 and 127 in successive distinct placements and caps attempts at four", async () => {
-  for (const codes of [[69, 75, 0], [75, 127, 0], [69, 75, 127, 0, 1], [69, 69, 69, 69, 0]]) {
+premise("bash", import.meta.url).gate(test)("command exits 69 and 75 run once, while 127 still advances up to four places", async () => {
+  for (const codes of [[69, 0], [75, 0], [127, 127, 127, 127, 0]]) {
     const out = [];
     const cmd = 'printf "%s\\n" "$COMPUTE_PLACE"; exit "${COMPUTE_PLACE#*:}"';
     // Each adapter is a different place. Include an ordinal even if multiple adapters return the same code.
@@ -2447,7 +2471,7 @@ test("absorption handles 69, 75 and 127 in successive distinct placements and ca
     const result = await runWithRetry(parseRunArgs(["--no-wait", "--", cmd]), {
       history: false, supervise: false, sink: { out: (line) => out.push(line.replace(/^\[[^\]]+\] /, "").trimEnd()), err: () => {} },
     }, () => ({ extraProviders: providers }));
-    const attempted = providers.slice(0, 4).map((p) => p.id);
+    const attempted = providers.slice(0, codes[0] === 127 ? 4 : 1).map((p) => p.id);
     assert.deepEqual(out, attempted);
     assert.equal(result.code, codes[attempted.length - 1]);
   }

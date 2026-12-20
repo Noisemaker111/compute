@@ -1203,12 +1203,13 @@ export function retryPlan(r, o) {
   if (!r || o.here || o.dryRun || o.node) return null;
   // A reclaimed Spot VM says nothing about the place or the command: place it again from the top of the routing order,
   // GCP included (a new VM, its zone tried last).
-  if (r.preempted && r.code === EXIT_POOL) return { exclude: [], rerun: true, avoidZones: [r.preempted.zone], why: `${r.preempted.place} was reclaimed by Google (Spot preemption) ${r.preempted.how}; rerunning the job from the start` };
-  if (r.code === EXIT_YIELD && r.tried) return { exclude: [r.tried], why: `${r.tried} gave the job back` };
+  if (r.preempted && r.poolFailure) return { exclude: [], rerun: true, avoidZones: [r.preempted.zone], why: `${r.preempted.place} was reclaimed by Google (Spot preemption) ${r.preempted.how}; rerunning the job from the start` };
+  if (r.lost) return null;
+  if (r.yielded && r.tried) return { exclude: [r.tried], why: `${r.tried} gave the job back` };
   if (r.code === 127 && nonRetryable127(r.stderr, Array.isArray(o.cmdParts) ? o.cmdParts.join(" ") : "")) return null;
   // The preflight found the place lacks a declared need (needs.mjs): another place may have it.
   if (r.code === EXIT_PREFLIGHT && r.tried && preflightMissing(r.stderr).length) return { exclude: [r.tried], why: `${r.tried} lacks ${preflightMissing(r.stderr).join(", ")}` };
-  if ((r.code === EXIT_POOL || r.code === 127) && r.tried) return { exclude: [r.tried], why: r.code === 127 ? `the command was not found on ${r.tried}` : `${r.tried} could not run it` };
+  if (((r.poolFailure && r.code === EXIT_POOL) || r.code === 127) && r.tried) return { exclude: [r.tried], why: r.code === 127 ? `the command was not found on ${r.tried}` : `${r.tried} could not run it` };
   return null;
 }
 
@@ -1281,7 +1282,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
         process.stderr.write(`compute: could not save missing tool capability (${error.message})\n`);
       }
     }
-    if (result.code === EXIT_POOL && !result.tried && deferred && !fullTierDone && !o.dryRun && !o.here && !o.node) {
+    if (result.poolFailure && !result.tried && deferred && !fullTierDone && !o.dryRun && !o.here && !o.node) {
       // First-tier snapshot placed nothing (no candidates, or the hub refused every candidate): re-probe once,
       // not counted against the four place attempts.
       fullTierDone = true;
@@ -1299,13 +1300,13 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
     }
     if (!plan || exclude.has(result.tried)) break;
     exclude.add(result.tried);
-    if (result.code !== EXIT_YIELD) queueExclude.add(result.tried);
+    if (!result.yielded) queueExclude.add(result.tried);
     retryOf ??= result.id;
     if (attempt < 3) say(`compute: ${plan.why}; trying another place\n`);
     attempt++;
   }
-  if (![EXIT_POOL, EXIT_YIELD].includes(result.code)) return result;
-  const immediate = lastAttempt?.code === 127 || lastAttempt?.code === EXIT_YIELD ? lastAttempt : result;
+  if (result.lost || !(result.poolFailure && result.code === EXIT_POOL || result.yielded)) return result;
+  const immediate = lastAttempt?.code === 127 || lastAttempt?.yielded ? lastAttempt : result;
   if (!hubCfg || !queueHubAllowed(hubCfg) || o.noWait || o.dryRun || o.here || o.node || o.untilLog || o.failOn || o.stall || o.spin) return immediate;
   // Queue workers start in an empty sandbox. Only same-host workers can use the original working directory.
   const command = commandLine(o.cmdParts);
@@ -1329,7 +1330,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
       onOutput: (chunk) => process.stdout.write(chunk),
     });
     const code = job.status === "cancelled" ? 130 : Number.isInteger(job.exitCode) ? job.exitCode : 1;
-    return { ...result, id: job.id ?? result.id, place: `fleet:${job.assignedNodeId ?? target.nodeId}`, code };
+    return { ...result, id: job.id ?? result.id, place: `fleet:${job.assignedNodeId ?? target.nodeId}`, code, poolFailure: false, yielded: false };
   } catch (error) {
     if (signal?.aborted) return { ...result, code: 130 };
     process.stderr.write(`compute: queue wait failed (${error.message})\n`);
