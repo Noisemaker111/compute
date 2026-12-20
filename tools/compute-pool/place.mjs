@@ -396,13 +396,8 @@ export function buildCandidates(need, snap) {
   }
   const raw = buildRaw(need, s);
   const notes = raw.notes;
+  // A place the owner disabled is never a candidate, however many tries ran out first (the PC is his first).
   const candidates = need.local ? raw.candidates : applyRouting(need, s, raw.candidates, notes);
-  // Only relax routing preference. buildRaw already enforced headroom and
-  // presence, and this candidate must pass all the same checks below.
-  if (snap.localFallback && !need.local && !need.gpu && !need.quiet && s.routing?.disabled?.includes("pc")) {
-    const pc = raw.candidates.find((c) => c.place === "pc" && c.kind === "local");
-    if (pc) candidates.push({ ...pc, localFallback: true });
-  }
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   const out = [];
   for (const c of [...candidates.filter((c) => !c.pressureFallback), ...candidates.filter((c) => c.pressureFallback)]) {
@@ -470,12 +465,6 @@ export function buildCandidates(need, snap) {
   const fitted = need.local ? { candidates: out, notes: [] }
     : orderByFit(out, need, { ...s, hist: snap.hist, cmd: commands.join("\n"), leases: snap.leases }, FIT_RESERVE);
   notes.push(...fitted.notes);
-  const fallback = fitted.candidates.find((c) => c.localFallback);
-  if (fallback) {
-    fitted.candidates = fitted.candidates.filter((c) => c !== fallback);
-    if (snap.localFallback === "lastTry") fitted.candidates.unshift(fallback);
-    else fitted.candidates.push(fallback);
-  }
   // The FleetHub queue only reaches shared machines, so a quiet job never waits there.
   const queueNodes = need.quiet ? new Set() : new Set([...fleetMachines(s), s.vpsNode].filter(Boolean));
   const queueTargets = [...queueNodes].map((n) => queueNode(n, need, s)).filter(Boolean);

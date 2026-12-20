@@ -269,7 +269,7 @@ async function runJobLive(opts, snap, id, live) {
       (snap.vps?.reachable || (need.cores && snap.pc?.local && !opts.cloud)))
     leases = await listLeases(opts.hubCfg).catch(() => []);
   const placement = buildCandidates(need, {
-    ...snap, sync: opts.sync, noPaid: opts.noPaid, cloud: opts.cloud, here: opts.here, exclude: opts.exclude, queueExclude: opts.queueExclude, localFallback: opts.localFallback,
+    ...snap, sync: opts.sync, noPaid: opts.noPaid, cloud: opts.cloud, here: opts.here, exclude: opts.exclude, queueExclude: opts.queueExclude,
     cmd, routingCommands: opts.task?.commands, hist, caps, leases, facts: snap.facts ?? (opts.history === false ? null : placeFactsNow()), thisHost: os.hostname(), cross: cross?.needs,
   });
   const { notes } = placement;
@@ -435,7 +435,6 @@ async function runJobLive(opts, snap, id, live) {
   }
   // The hop now holds this job's vps lease, or it is not needed: a drop after a take changes nothing.
   hop?.drop();
-  if (chosen.localFallback) p.info("remote placement exhausted; falling back to local execution despite PC routing priority", true);
   const ac = new AbortController();
   if (chosen.kind === "local") live?.listenForStop(() => {
     p.info("stop requested locally");

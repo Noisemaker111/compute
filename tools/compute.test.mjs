@@ -927,7 +927,9 @@ test("fast status reports measured CPU and overload without an active game", (t)
   assert.match(log.mock.calls[0].arguments[0], /^PC \(test\): CPU 92% \(overloaded\)/);
 });
 
-on_bash.gate(test)("disabled PC is a local fallback only after eligible remotes run out", async () => {
+on_bash.gate(test)("a PC the owner disabled is never chosen, not even once every remote place ran out or on the last try", async () => {
+  // Before: runWithRetry passed localFallback ("reserve", then "lastTry" on the fourth try) and placement put the
+  // disabled PC back, last and then FIRST; `compute why` said "passed over pc: disabled" and then "then pc:".
   const cmd = 'echo "$COMPUTE_PLACE"; exit 17';
   const out = [], err = [];
   const snap = { pc: pc(), routing: { disabled: ["pc"] }, vps: vps() };
@@ -939,14 +941,14 @@ on_bash.gate(test)("disabled PC is a local fallback only after eligible remotes 
     assert.equal(probe.tier, "full");
     return snap;
   });
-  assert.deepEqual(out, ["pc"]);
-  assert.equal(result.code, 17);
-  assert.match(err.join(""), /falling back to local execution/);
-  const candidates = (extra) => places(buildCandidates(parseNeed("cpu"), { ...snap, localFallback: "reserve", ...extra }));
-  assert.deepEqual(candidates({}), ["vps", "pc"]);
-  assert.deepEqual(candidates({ localFallback: "lastTry" }), ["pc", "vps"]);
-  for (const guard of [{ cloud: true }, { pc: pc({ activeGames: [{ name: "game" }] }) }, { pc: pc({ ramFreeGb: 1 }) }, { exclude: ["pc"] }])
-    assert.ok(!candidates(guard).includes("pc"));
+  assert.deepEqual(out, [], "the command ran on the disabled PC");
+  assert.equal(result.code, 69);
+  assert.doesNotMatch(err.join(""), /falling back to local execution/);
+  assert.match(err.join(""), /pc: disabled in Compute routing priority/);
+  for (const localFallback of [undefined, "reserve", "lastTry"]) {
+    const placed = places(buildCandidates(parseNeed("cpu"), { ...snap, localFallback }));
+    assert.deepEqual(placed, ["vps"], `localFallback ${localFallback} chose ${placed}`);
+  }
 });
 
 on_bash.gate(test)("pnpm remote deps install at the workspace root before a nested command", async () => {

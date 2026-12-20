@@ -1266,8 +1266,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
     const snap = await snapP;
     mark("snapshot");
     const deferred = Array.isArray(snap?.deferredPlaces) && snap.deferredPlaces.length > 0;
-    const localFallback = !o.cloud && !o.node && !o.here && !deferred && (attempt === 3 ? "lastTry" : "reserve");
-    result = await runJob({ ...o, ...extra, hist, localFallback, exclude: [...exclude], queueExclude: [...queueExclude], retryOf, repairInputs, absorb: true, gcpAvoidZones: [...avoidZones], ...(gitSnap && { gitSnap }) }, snap);
+    result = await runJob({ ...o, ...extra, hist, exclude: [...exclude], queueExclude: [...queueExclude], retryOf, repairInputs, absorb: true, gcpAvoidZones: [...avoidZones], ...(gitSnap && { gitSnap }) }, snap);
     // A job that stayed on this machine never used it: its git calls still end before this does (nothing outlives the run).
     await gitSnap?.catch(() => {});
     gitSnap = null;
