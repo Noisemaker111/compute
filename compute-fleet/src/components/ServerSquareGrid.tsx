@@ -10,7 +10,7 @@ import type { FleetNode, PoolPlaceSummary, PoolRunningJob } from "../../shared/t
 import {
   CPU_TEMP_CEILING_C,
   diskHealthLevel,
-  formatDetroitTime,
+  formatLocalTime,
   formatDurationMs,
   formatNumber,
   thermalLevel,
@@ -659,7 +659,7 @@ export function CpuHardwareUnit({
         <div className="mt-1.5 pt-1 border-t border-[#e1e4eb]">
           <div className="flex items-baseline justify-between text-[10px] text-[#585e6c] font-mono tabular-nums">
             <span>CPU, last {spanMin} min</span>
-            <span>{place.updatedAt ? formatDetroitTime(place.updatedAt) : ""}</span>
+            <span>{place.updatedAt ? formatLocalTime(place.updatedAt) : ""}</span>
           </div>
           <Sparkline
             history={history}

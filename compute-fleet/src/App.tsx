@@ -17,7 +17,7 @@ import { catalogQueryKey, ServerCatalogView, useServerCatalog } from "./componen
 import { ShareModal } from "./components/ShareModal";
 import { TrendsSection } from "./components/TrendsSection";
 import { ViewerDashboard } from "./components/ViewerDashboard";
-import { formatDetroitTime, formatNumber, isLiveMachineKind } from "./format";
+import { formatLocalTime, formatNumber, isLiveMachineKind } from "./format";
 import { gpuLeasesOf, isPoolJob, projectsMatch, queueStateOf, type EnqueueJobInput, type GpuServiceLease, type QueueJob, type QueueState, type QueueSummary } from "./liveTypes";
 import { NodePanel } from "./NodePanel";
 import { mergeStreamIntoPool, usePlaceHistory, useTelemetryStream } from "./useTelemetryStream";
@@ -208,7 +208,7 @@ export function App() {
     qc.removeQueries({ queryKey: ["view-state"] });
   };
 
-  // A /node/<id>?token=... link carries the machine's owner token; Jon's own pages go through Access.
+  // A /node/<id>?token=... link carries the machine's owner token; the owner's own pages go through Access.
   const nodeApi = (nodeId: string) =>
     `${singleNodeId && token ? "/api/owner" : "/api/nodes"}/${encodeURIComponent(nodeId)}`;
 
@@ -654,7 +654,7 @@ export function App() {
   const livePlaces = pool ? pool.places.filter((p) => isLiveMachineKind(p.kind)) : [];
   const liveOnline = livePlaces.filter((p) => p.online);
   const liveFreeCores = liveOnline.reduce(
-    (sum, p) => sum + Math.max(0, Math.round(p.cpuCoresTotal - p.cpuCoresInUse - p.cpuCoresHeldForJon)),
+    (sum, p) => sum + Math.max(0, Math.round(p.cpuCoresTotal - p.cpuCoresInUse - p.cpuCoresHeldForOwner)),
     0,
   );
   const liveTotalCores = liveOnline.reduce((sum, p) => sum + Math.round(p.cpuCoresTotal), 0);
@@ -1155,7 +1155,7 @@ export function TopCommandChrome({
               )}
             </div>
             <span className="mt-0.5 text-[10px] font-medium tracking-wider uppercase text-[#585e6c] truncate">
-              Spend · {formatDetroitTime(telemetry.generatedAt)}
+              Spend · {formatLocalTime(telemetry.generatedAt)}
             </span>
           </div>
         </div>

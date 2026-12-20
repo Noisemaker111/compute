@@ -10,7 +10,7 @@ import {
   CPU_TEMP_CEILING_C,
   diskHealthLevel,
   formatAgo,
-  formatDetroitTime,
+  formatLocalTime,
   formatNumber,
   isLiveMachineKind,
   placeClassOf,
@@ -88,7 +88,7 @@ function abnormalBadges(place: PoolPlaceSummary, node: FleetNode | undefined): A
   if (!place.online) return [{ text: "OFFLINE", tone: "red" }];
   if (place.status === "paused") out.push({ text: "PAUSED", tone: "amber" });
   else if (node?.telemetry?.activeGame) out.push({ text: `GAME · ${node.telemetry.activeGame}`, tone: "amber" });
-  else if (place.status === "held-for-jon") out.push({ text: "RESERVED", tone: "amber" });
+  else if (place.status === "held-for-owner") out.push({ text: "RESERVED", tone: "amber" });
   const disk = diskHealthLevel(place.diskFreeGb, place.diskTotalGb);
   if (disk === "critical") out.push({ text: "DISK NEARLY FULL", tone: "red" });
   else if (disk === "low") out.push({ text: "LOW DISK", tone: "amber" });
@@ -139,7 +139,7 @@ function OfflineStrip({ places, nowMs, onRemove }: { places: PoolPlaceSummary[];
             <div className="min-w-0 flex flex-wrap items-baseline gap-x-2">
               <span className="font-semibold text-[#14161a]">{p.label}</span>
               <span className="font-mono text-[11px] text-[#585e6c] tabular-nums">
-                {Math.round(p.cpuCoresTotal)}c · {formatNumber(p.ramTotalGb, 0)} GB · last seen {formatDetroitTime(p.updatedAt)} ({formatAgo(p.updatedAt, nowMs)})
+                {Math.round(p.cpuCoresTotal)}c · {formatNumber(p.ramTotalGb, 0)} GB · last seen {formatLocalTime(p.updatedAt)} ({formatAgo(p.updatedAt, nowMs)})
               </span>
             </div>
             {p.fleetNodeId && (
@@ -335,7 +335,7 @@ export function LiveMachinesSection(props: LiveMachinesSectionProps) {
               const drops = place.frameDrops ?? 0;
               const smoothnessIssue = (wake != null && wake >= 8) || drops > 0;
               const statusDot =
-                place.status === "paused" || place.status === "held-for-jon" ? "bg-[#b45309]" : "bg-[#15803d]";
+                place.status === "paused" || place.status === "held-for-owner" ? "bg-[#b45309]" : "bg-[#15803d]";
 
               return (
                 <div

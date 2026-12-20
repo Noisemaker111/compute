@@ -7,7 +7,13 @@ Contributions, bug reports, and security reviews are welcome. Compute emphasizes
 - **Node.js 22.6+** (22.18+ or 24+ recommended)
 - **Bun 1.2+** (for `compute-fleet/` and TypeScript test suites)
 - **Git**
-- **Optional (Windows):** `.NET Framework csc.exe` (included with Windows) to build `pc-probe.exe`, `win-supervise.exe`, and `pc-sandbox-supervisor.exe`; **Rust** toolchain to build or test `apps/compute-give/`.
+- **Windows:** Rust with MSVC build tools and `.NET Framework csc.exe` (included with Windows) to build the native helpers.
+
+## Before your first commit
+
+Use the repository hooks with `git config core.hooksPath .githooks` if you do not already have a hook manager. Otherwise chain both hooks from your manager. The commit hook scans the index and the push hook scans each new commit, including messages and changes later reverted. CI repeats the public checks. Only commits descended exclusively from the original public release are accepted.
+
+Keep local configuration in `~/.compute-fleet/`. For additional checks, put a JSON object with a `rules` array in `~/.compute-fleet/privacy-rules.json`. Each rule has an `id`, regular expression `source` and optional `flags`. These local patterns stay off GitHub. Run `node scripts/public-audit.mjs` to check staged files. Review new binary media manually before adding its Git blob ID to the approved list.
 
 ## Running the Full Check Suite
 
@@ -24,6 +30,8 @@ What `node scripts/check.mjs` runs:
 3. **Bun test suite** (`bun test`): smoothness/sandbox benches, command hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, GPU broker, and `pc-sandbox`.
 4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pc-sandbox` fluid limits, `pool-state`, and `compute-fleet` leases.
 5. **Fleet Hub (`compute-fleet/`)**: worker agent bundling, TypeScript typecheck, Vitest suite, and Vite production build.
+
+The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. No companion repositories or global developer utilities are required.
 
 To run targeted suites during development:
 

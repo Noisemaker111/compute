@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { PoolTrendsResponse } from "../../shared/types";
-import { formatDetroitShortDay, formatDurationMs } from "../format";
+import { formatLocalShortDay, formatDurationMs } from "../format";
 
 interface TrendsSectionProps {
   trends: PoolTrendsResponse;
@@ -79,7 +79,7 @@ export function TrendsSection({ trends }: TrendsSectionProps) {
             <span>Daily compute-hours ({groupBy})</span>
             <span>
               {hoveredDay
-                ? `${formatDetroitShortDay(hoveredDay.day)}: ${hoveredDay.totalHours.toFixed(2)} h (${hoveredDay.jobs} runs)`
+                ? `${formatLocalShortDay(hoveredDay.day)}: ${hoveredDay.totalHours.toFixed(2)} h (${hoveredDay.jobs} runs)`
                 : `Peak day: ${maxDayHours.toFixed(2)} h`}
             </span>
           </div>
@@ -126,7 +126,7 @@ export function TrendsSection({ trends }: TrendsSectionProps) {
                           fill={colorOf(k)}
                         >
                           <title>
-                            {formatDetroitShortDay(day.day)} · {k}: {hrs.toFixed(2)} h
+                            {formatLocalShortDay(day.day)} · {k}: {hrs.toFixed(2)} h
                           </title>
                         </rect>
                       );
@@ -140,7 +140,7 @@ export function TrendsSection({ trends }: TrendsSectionProps) {
                       fontSize="10"
                       fill="#64748B"
                     >
-                      {formatDetroitShortDay(day.day)}
+                      {formatLocalShortDay(day.day)}
                     </text>
                   )}
                 </g>

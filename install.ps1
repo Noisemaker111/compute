@@ -179,7 +179,8 @@ if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
   Fail "Installation incomplete: $entry not found"
 }
 
-# 4. Write compute.cmd (PowerShell / cmd.exe) and compute (Git Bash) shims
+# 4. Native Windows entry point, compatibility .cmd and Git Bash shims
+& (Join-Path $installDir "scripts\install-launcher.ps1") -BinDir $binTarget -Entry $entry -Node $nodeCmd.Source -StripTypes:([bool]$nodeExtraFlags)
 $cmdShim = Join-Path $binTarget "compute.cmd"
 $cmdContent = "@echo off`r`nnode $nodeExtraFlags`"$entry`" %*`r`n"
 [System.IO.File]::WriteAllText($cmdShim, $cmdContent, [System.Text.UTF8Encoding]::new($false))
@@ -189,7 +190,7 @@ $entryPosix = $entry -replace '\\', '/'
 $shContent = "#!/usr/bin/env bash`nexec node $nodeExtraFlags`"$entryPosix`" `"`$@`"`n"
 [System.IO.File]::WriteAllText($shShim, $shContent, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "Installed compute launcher: $cmdShim (Node $nodeVerRaw)"
+Write-Host "Installed compute launcher: $binTarget\compute.exe (Node $nodeVerRaw)"
 
 # 5. Add user PATH if using default bin dir (or -UpdatePath), unless -NoPath
 $shouldEditPath = (-not $NoPath) -and ((-not $customBin) -or $UpdatePath)

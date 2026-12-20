@@ -13,14 +13,14 @@
 // stdin: `snap` (one procs line now), `watch <pid>` (one exit line when it ends), `unwatch <pid>`.
 //
 // `pc-probe window --ms N [--title T]` opens one visible, minimized, never-activated titled window for N ms, so tests can
-// stand in for a game window without taking the foreground from Jon.
+// stand in for a game window without taking the foreground from the owner.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-static class Watch
+static partial class Watch
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct PROCESSENTRY32W
@@ -241,6 +241,9 @@ static class Watch
         var hwnd = CreateWindowExW(0, "STATIC", title, WS_OVERLAPPEDWINDOW | WS_MINIMIZE, 0, 0, 320, 200, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (hwnd == IntPtr.Zero) return 1;
         ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        // STARTF_USESHOWWINDOW can override the first ShowWindow with SW_HIDE.
+        // Show only this test window, never the console that hosts the probe.
+        if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
         Emit("{\"ev\":\"window\",\"title\":\"" + Esc(title) + "\"}");
         SetTimer(IntPtr.Zero, UIntPtr.Zero, (uint)Math.Max(1, ms), IntPtr.Zero);
         MSG m;

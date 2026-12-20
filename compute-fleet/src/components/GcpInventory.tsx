@@ -3,7 +3,7 @@
 
 import type { ReactNode } from "react";
 import type { GcpLive, GcpLiveVm } from "../../shared/types";
-import { formatDetroitTime, formatDurationMs } from "../format";
+import { formatLocalTime, formatDurationMs } from "../format";
 
 function usd(n: number): string {
   return `$${n < 1 ? n.toFixed(3) : n.toFixed(2)}`;
@@ -30,7 +30,7 @@ function vmLine(v: GcpLiveVm, now: number): string {
   if (!v.running) return `${v.status.toLowerCase()} · not billing compute`;
   const pastCap = v.pastCap ?? (v.endsAt ? now >= Date.parse(v.endsAt) : false);
   const parts = [`up ${formatDurationMs(vmUptimeS(v, now) * 1000)}`, `${usd(v.accruedUsd)} so far`];
-  if (v.endsAt) parts.push(pastCap ? `past its ${formatDetroitTime(v.endsAt)} cap` : `deletes itself ${formatDetroitTime(v.endsAt)}`);
+  if (v.endsAt) parts.push(pastCap ? `past its ${formatLocalTime(v.endsAt)} cap` : `deletes itself ${formatLocalTime(v.endsAt)}`);
   return parts.join(" · ");
 }
 

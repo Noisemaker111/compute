@@ -1,4 +1,4 @@
-// The 6-digit code box guests type Jon's spoken code into, and the big "123 456" display Jon reads it from.
+// The 6-digit code box guests type the owner's spoken code into, and the big "123 456" display the owner reads it from.
 
 export function formatCode(code: string): string {
   const d = code.replace(/\D/g, "").slice(0, 6);

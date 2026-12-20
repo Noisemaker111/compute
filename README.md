@@ -69,6 +69,12 @@ compute ps
 compute tail last -f
 ```
 
+Put compute options before the program. Use `--` to run a program that shares a compute command name. For example, `compute node` lists machines and `compute -- node --help` asks Node for help.
+
+Pass separate arguments for ordinary commands. For a pipeline, pass one quoted Bash line, such as `compute 'make 2>&1 | tee build.log | tail -20'`. Compute keeps the filters and uses Bash `pipefail`, so a failing build still fails the job. A pipe outside the quotes runs in your calling shell. Use `compute --file build.sh` for multiline Bash. On Windows use `compute` from PowerShell so the native launcher handles quoting.
+
+Use `compute --dry-run <command>` to preview placement and `compute why last` to see where a job ran, what command changed and how it exited.
+
 Before sending a job off your machine, review [what gets synced](docs/security.md) and [connect a machine](docs/machines.md). Only send code to hosts you trust. `--no-paid` excludes GCP. Prepaid Boat hours and Colab units can still be used.
 
 A running job is never silent: after a minute with no output, compute prints one heartbeat line per minute of silence

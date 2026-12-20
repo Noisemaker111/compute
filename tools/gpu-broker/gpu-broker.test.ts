@@ -25,39 +25,39 @@ const ARK = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\ARK Survival Asc
 const ARK_SERVER = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\ARK Survival Ascended Dedicated Server\\ShooterGame\\Binaries\\Win64\\ArkAscendedServer.exe";
 const base = [P(4, 0, "System"), P(100, 90, "explorer.exe", { visible: true, path: "C:\\Windows\\explorer.exe" })];
 
-describe("classify: direction A (an agent, Compute or a lease started it -> not Jon)", () => {
+describe("classify: direction A (an agent, Compute or a lease started it -> not the owner)", () => {
   test("ArkAscended.exe from `bun client-seed/verify-launch.ts` under claude.exe", () => {
     const t = [...base, P(200, 100, "T3 Code (Nightly).exe", { visible: true }), P(210, 200, "claude.exe"), P(220, 210, "bash.exe"), P(230, 220, "bun.exe"), P(240, 230, "ArkAscended.exe", { visible: true, path: ARK })];
     const c = classify(t);
-    expect(c.jon).toEqual([]);
+    expect(c.owner).toEqual([]);
     expect(c.agent.map((g) => g.name)).toEqual(["ArkAscended.exe"]);
     expect(c.agent[0].why).toContain("claude.exe");
   });
   test("anything under pc-sandbox's supervisor (even when its daemon was started through WMI)", () => {
     const t = [...base, P(300, 290, "WmiPrvSE.exe"), P(310, 300, "bun.exe"), P(320, 310, "pc-sandbox-supervisor.exe"), P(330, 320, "bun.exe"), P(340, 330, "ArkAscended.exe", { visible: true, path: ARK })];
-    expect(classify(t).jon).toEqual([]);
+    expect(classify(t).owner).toEqual([]);
   });
   test("a headless arkascendedserver.exe is never a game, whoever started it", () => {
     const t = [...base, P(400, 100, "ArkAscendedServer.exe", { visible: false, path: ARK_SERVER })];
     const c = classify(t);
-    expect(c.jon).toEqual([]);
+    expect(c.owner).toEqual([]);
     expect(c.agent).toEqual([]);
   });
-  test("a game under a Tier 1 lease pid, even from Jon's own terminal", () => {
+  test("a game under a Tier 1 lease pid, even from the owner's own terminal", () => {
     const t = [...base, P(500, 100, "WindowsTerminal.exe", { visible: true }), P(510, 500, "pwsh.exe"), P(520, 510, "node.exe"), P(530, 520, "bash.exe"), P(540, 530, "ArkAscended.exe", { visible: true, path: ARK })];
-    expect(classify(t).jon.map((g) => g.pid)).toEqual([540]); // without the lease it would be Jon's...
+    expect(classify(t).owner.map((g) => g.pid)).toEqual([540]); // without the lease it would be the owner's...
     const c = classify(t, { leasePids: new Set([530]) });
-    expect(c.jon).toEqual([]); // ...under the lease it is the job's
+    expect(c.owner).toEqual([]); // ...under the lease it is the job's
     expect(c.agent[0].why).toBe("under GPU lease pid 530");
   });
   test("a game whose agent launcher already exited stays the agent's (remembered by pid + creation time)", () => {
     const memory = new AgentMemory();
     const launching = [...base, P(600, 100, "claude.exe"), P(610, 600, "bun.exe"), P(620, 610, "Launcher.exe"), P(630, 620, "Game.exe", { visible: false })];
-    expect(classify(launching, { memory }).jon).toEqual([]); // window not up yet: not a game, but its owner is remembered
+    expect(classify(launching, { memory }).owner).toEqual([]); // window not up yet: not a game, but its owner is remembered
     const later = [...base, P(600, 100, "claude.exe"), P(630, 620, "Game.exe", { visible: true, path: "D:\\SteamLibrary\\steamapps\\common\\Game\\Game.exe" })];
-    expect(classify(later).jon.map((g) => g.pid)).toEqual([630]); // no memory: the broken chain looks like Jon's
+    expect(classify(later).owner.map((g) => g.pid)).toEqual([630]); // no memory: the broken chain looks like the owner's
     const c = classify(later, { memory });
-    expect(c.jon).toEqual([]);
+    expect(c.owner).toEqual([]);
     expect(c.agent[0].why).toContain("claude.exe");
   });
 });
@@ -66,20 +66,20 @@ describe("classify: direction B (The PC owner started it -> Tier 0)", () => {
   test("ArkAscended.exe launched by Steam", () => {
     const t = [...base, P(700, 100, "steam.exe", { visible: true, path: "C:\\Program Files (x86)\\Steam\\steam.exe" }), P(710, 700, "steamwebhelper.exe", { visible: true, path: "C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win64\\steamwebhelper.exe" }), P(720, 700, "ArkAscended.exe", { visible: true, path: ARK })];
     const c = classify(t);
-    expect(c.jon.map((g) => g.name)).toEqual(["ArkAscended.exe"]); // Steam's own windows are not games
+    expect(c.owner.map((g) => g.name)).toEqual(["ArkAscended.exe"]); // Steam's own windows are not games
     expect(c.agent).toEqual([]);
   });
   test("a game from an Explorer shortcut on another drive's Steam library, and a known game outside any library", () => {
     const t = [...base, P(800, 100, "Factorio.exe", { visible: true, path: "D:\\Games\\SteamLibrary\\steamapps\\common\\Factorio\\bin\\x64\\Factorio.exe" }), P(810, 100, "cs2.exe", { visible: true, path: "E:\\cs2\\cs2.exe" })];
-    expect(classify(t).jon.map((g) => g.pid).sort()).toEqual([800, 810]);
+    expect(classify(t).owner.map((g) => g.pid).sort()).toEqual([800, 810]);
   });
-  test("a reused parent PID (parent created after the child) is not ancestry: an agent that took the PID later does not claim Jon's game", () => {
+  test("a reused parent PID (parent created after the child) is not ancestry: an agent that took the PID later does not claim the owner's game", () => {
     const t = [...base, P(900, 950, "Game.exe", { visible: true, created: 1000, path: "C:\\XboxGames\\Game\\Content\\Game.exe" }), P(950, 100, "claude.exe", { created: 5000 })];
-    expect(classify(t).jon.map((g) => g.pid)).toEqual([900]);
+    expect(classify(t).owner.map((g) => g.pid)).toEqual([900]);
   });
   test("ordinary windows (Chrome, Discord) are not games", () => {
     const t = [...base, P(1000, 100, "chrome.exe", { visible: true, path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" }), P(1010, 100, "Discord.exe", { visible: true, path: "C:\\Users\\x\\AppData\\Local\\Discord\\app\\Discord.exe" })];
-    expect(classify(t)).toEqual({ jon: [], agent: [] });
+    expect(classify(t)).toEqual({ owner: [], agent: [] });
   });
 });
 
@@ -87,7 +87,7 @@ describe("classify: direction B (The PC owner started it -> Tier 0)", () => {
 
 type Call = { path: string; body: any; t: number };
 /** A loopback stand-in for Qwen4's gateway: yield/resume/status at the agreed paths, recording every call with its time. */
-function mockTenant(id = "qwen4", o: { yieldGate?: Promise<void> } = {}) {
+function mockTenant(id = "model-server", o: { yieldGate?: Promise<void> } = {}) {
   const calls: Call[] = [];
   let parked = false;
   let resumeStatus = 200;
@@ -141,6 +141,12 @@ afterAll(async () => {
 async function startBroker(stateFile: string, o: Partial<ConstructorParameters<typeof GpuBroker>[0]> = {}) {
   const watcher = new ProbeWatcher();
   await watcher.ready;
+  // Keep real ancestry, visibility and exit events for the fixture. Other games on the
+  // workstation must never acquire a lease in the test broker or delay its resume.
+  const onProcs = watcher.onProcs.bind(watcher);
+  watcher.onProcs = callback => onProcs((rows, why) => callback(rows.map(row =>
+    row.name === "FakeGame.exe" || !row.visible ? row : { ...row, visible: false }
+  ), why));
   const b = new GpuBroker({ port: 0, stateFile, logFile: null, watcher, ...o });
   await b.start();
   live.push(b);
@@ -173,7 +179,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     const a = await startBroker(state);
     expect((await api(a, "POST", "/tenants/register", q.reg)).status).toBe(200);
     const saved = JSON.parse(readFileSync(state, "utf8"));
-    expect(saved.tenants.map((t: any) => [t.id, t.yieldUrl, t.vramGb])).toEqual([["qwen4", q.reg.yieldUrl, 6.5]]);
+    expect(saved.tenants.map((t: any) => [t.id, t.yieldUrl, t.vramGb])).toEqual([["model-server", q.reg.yieldUrl, 6.5]]);
     expect(q.of("status").length).toBe(0); // a live register needs no probe
 
     // A job takes the card and the broker dies mid-job (tonight's failure: nothing ever resumed Qwen4).
@@ -191,11 +197,11 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     expect(resumed.body.reason).toBe("card-free");
     expect(resumed.body.previousHolder).toContain("broker-restart");
     const st = (await api(b, "GET", "/status")).body;
-    expect(st.tenants.map((t: any) => [t.id, t.reachable, t.parked])).toEqual([["qwen4", true, null]]);
+    expect(st.tenants.map((t: any) => [t.id, t.reachable, t.parked])).toEqual([["model-server", true, null]]);
     // and nothing polls afterwards
     await api(b, "GET", "/status");
     expect(q.of("status").length).toBe(1);
-    expect((await api(b, "DELETE", "/tenants/qwen4")).status).toBe(200);
+    expect((await api(b, "DELETE", "/tenants/model-server")).status).toBe(200);
     expect(JSON.parse(readFileSync(state, "utf8")).tenants).toEqual([]);
     await b.stop();
   });
@@ -210,13 +216,13 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     const r = await api(b, "POST", "/acquire", { jobId: "ark-1", label: "ark-verify-launch", pid: job.pid, summary: "bun client-seed/verify-launch.ts", graceMs: 2000 });
     const grantMs = performance.now() - t0;
     expect(r.status).toBe(200);
-    expect(r.body.yielded).toEqual(["qwen4"]);
+    expect(r.body.yielded).toEqual(["model-server"]);
     const y = q.of("yield")[0];
     expect(y.body).toEqual({ reason: "job:ark-verify-launch", summary: "bun client-seed/verify-launch.ts", urgent: false, graceMs: 2000 });
     expect(y.t).toBeLessThan(t0 + grantMs); // the yield answered before the lease was granted
     const st = (await api(b, "GET", "/status")).body;
     expect(st.holder).toMatchObject({ tier: 1, id: "ark-1", label: "ark-verify-launch", pid: job.pid });
-    expect(st.parked.map((p: any) => p.id)).toEqual(["qwen4"]);
+    expect(st.parked.map((p: any) => p.id)).toEqual(["model-server"]);
 
     // A second job is refused while the card is held.
     const other = sleeper();
@@ -240,7 +246,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     const r3 = await api(b, "POST", "/acquire", { jobId: "bench-2", label: "bench", pid: other.pid });
     expect(r3.status).toBe(200);
     const rel = await api(b, "POST", "/release", { jobId: "bench-2" });
-    expect(rel.body).toMatchObject({ ok: true, revoked: null, resumed: ["qwen4"] });
+    expect(rel.body).toMatchObject({ ok: true, revoked: null, resumed: ["model-server"] });
     expect(q.of("resume").at(-1)!.body.previousHolder).toBe("bench");
     other.kill();
     await b.stop();
@@ -288,22 +294,24 @@ onDesktop.gate(describe)("broker on real Windows", () => {
       return false;
     }
   };
-  // 4th Wall's window-guard (when this PC runs it) hides every window an agent's process shows, the fake game's too, and
+  // Compute's window-guard (when this PC runs it) hides every window an agent's process shows, the fake game's too, and
   // a hidden window is not a game (games.ts): 3A then never saw its game (guard.jsonl, 2026-12-14). These windows are
   // shown on purpose, minimized and never activated, so the test marks itself the way `window-guard show` does: a file
   // named by its pid in the guard's allow/ folder, removed when the tests end.
-  const guardAllow = path.join(process.env.WINDOW_GUARD_DIR ?? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "4thwall", "window-guard"), "allow");
+  const guardAllow = path.join(process.env.WINDOW_GUARD_DIR ?? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "compute", "window-guard"), "allow");
   if (REAL && existsSync(path.dirname(guardAllow))) {
     mkdirSync(guardAllow, { recursive: true });
     const mark = path.join(guardAllow, String(process.pid));
     writeFileSync(mark, "gpu-broker.test.ts: FakeGame windows");
     live.push({ stop: () => rmSync(mark, { force: true }) });
   }
-  /** Starts the fake game the way Jon's shell would: outside this test's process tree (WMI's provider host is its parent). */
+  /** Starts the fake game the way the owner's shell would: outside this test's process tree (WMI's provider host is its parent). */
   function launchOutsideTree(ms = GAME_MS): number {
     const ps = [
-      "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]7}",
+      // WMI starts the console hidden. The probe shows its own minimized game window.
+      "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}",
       "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:GB_CMD; ProcessStartupInformation=$si}",
+      "if ($r.ReturnValue) { throw ('Win32_Process.Create returned ' + $r.ReturnValue) }",
       "$r.ProcessId",
     ].join("; ");
     const line = [`"${fakeGame}"`, ...windowArgs(ms).map((a) => (a.includes(" ") ? `"${a}"` : a))].join(" ");
@@ -324,7 +332,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     }
   }
 
-  test("3A. a real game window started inside a lease's tree (and inside this agent's tree) is NOT Jon playing: 0 urgent yields", async () => {
+  test("3A. a real game window started inside a lease's tree (and inside this agent's tree) is NOT the owner playing: 0 urgent yields", async () => {
     const q = mockTenant();
     live.push(q);
     const b = await startBroker(path.join(tmp("gb-t0a-"), "t.json"));
@@ -336,7 +344,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await rescanUntil(b, () => b.agentGames.some((g) => g.name === "FakeGame.exe"), launcher.pid);
     const g = b.agentGames.find((x) => x.name === "FakeGame.exe")!;
     expect(g.why).toBe(`under GPU lease pid ${launcher.pid}`);
-    expect(b.jonGames.size).toBe(0);
+    expect(b.ownerGames.size).toBe(0);
     expect(q.of("yield").map((c) => c.body.urgent)).toEqual([false]); // only the lease's own polite yield
     endGame(launcher.pid!); // the launch ends: the lease holder exits
     await exited(launcher);
@@ -344,42 +352,42 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await b.stop();
   });
 
-  test("3B. a real game window started outside every agent tree IS Jon playing: urgent yield now, a running Tier 1 job stopped, resume when it exits", async () => {
+  test("3B. a real game window started outside every agent tree IS the owner playing: urgent yield now, a running Tier 1 job stopped, resume when it exits", async () => {
     const q = mockTenant();
     live.push(q);
     const b = await startBroker(path.join(tmp("gb-t0b-"), "t.json"));
     await api(b, "POST", "/tenants/register", q.reg);
 
-    // (1) Card idle, Qwen4 loaded: Jon's game -> urgent yield; game exits -> resume.
+    // (1) Card idle, Qwen4 loaded: the owner's game -> urgent yield; game exits -> resume.
     const tLaunch = performance.now();
     const pid = launchOutsideTree();
-    await rescanUntil(b, () => b.jonGames.has(pid), pid);
+    await rescanUntil(b, () => b.ownerGames.has(pid), pid);
     const y = await q.nth("yield");
-    expect(y.body).toMatchObject({ reason: "jon:FakeGame.exe", urgent: true, graceMs: 0 });
-    expect((await api(b, "GET", "/status")).body.holder).toMatchObject({ tier: 0, id: "jon", label: "FakeGame.exe", pid });
-    // While Jon plays, a GPU job is refused.
+    expect(y.body).toMatchObject({ reason: "owner:FakeGame.exe", urgent: true, graceMs: 0 });
+    expect((await api(b, "GET", "/status")).body.holder).toMatchObject({ tier: 0, id: "owner", label: "FakeGame.exe", pid });
+    // While the owner plays, a GPU job is refused.
     const job0 = sleeper();
     const refused = await api(b, "POST", "/acquire", { jobId: "late", label: "bench", pid: job0.pid });
     expect(refused.status).toBe(409);
-    expect(refused.body.reason).toBe("jon-game");
+    expect(refused.body.reason).toBe("owner-game");
     job0.kill();
-    endGame(pid); // Jon quits
+    endGame(pid); // the owner quits
     const res = await q.nth("resume");
-    expect(res.body).toEqual({ reason: "card-free", previousHolder: "jon:FakeGame.exe" });
+    expect(res.body).toEqual({ reason: "card-free", previousHolder: "owner:FakeGame.exe" });
     await api(b, "GET", "/status"); // lets the broker finish recording the resume answer
-    console.log(`[measured] Jon's game seen -> urgent yield answered ${b.metrics.lastUrgentYieldMs} ms; game exit event -> resume answered ${b.metrics.lastExitToResumeMs} ms (launch->resume ${(res.t - tLaunch).toFixed(0)} ms incl. the test's own checks while it ran)`);
+    console.log(`[measured] the owner's game seen -> urgent yield answered ${b.metrics.lastUrgentYieldMs} ms; game exit event -> resume answered ${b.metrics.lastExitToResumeMs} ms (launch->resume ${(res.t - tLaunch).toFixed(0)} ms incl. the test's own checks while it ran)`);
 
-    // (2) A Tier 1 job holds the card when Jon starts a game: its process tree is stopped and /release reports why.
+    // (2) A Tier 1 job holds the card when the owner starts a game: its process tree is stopped and /release reports why.
     const job = sleeper();
     expect((await api(b, "POST", "/acquire", { jobId: "bench", label: "bench", pid: job.pid })).status).toBe(200);
     const pid2 = launchOutsideTree();
-    await rescanUntil(b, () => b.jonGames.has(pid2), pid2);
+    await rescanUntil(b, () => b.ownerGames.has(pid2), pid2);
     await exited(job); // the broker's taskkill /T ended it
     const rel = await api(b, "POST", "/release", { jobId: "bench" });
     expect(rel.body.revoked).toContain("The PC owner started FakeGame.exe");
     endGame(pid2);
     const res2 = await q.nth("resume", 2);
-    expect(res2.body.previousHolder).toBe("jon:FakeGame.exe");
+    expect(res2.body.previousHolder).toBe("owner:FakeGame.exe");
     await b.stop();
   });
 
@@ -497,7 +505,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
   test("6. bug 1: the requester exits during the yield -> 410, and the tenant it just yielded is resumed at once (never stranded)", async () => {
     let open!: () => void;
     const gate = new Promise<void>((r) => (open = r));
-    const q = mockTenant("qwen4", { yieldGate: gate });
+    const q = mockTenant("model-server", { yieldGate: gate });
     live.push(q);
     const b = await startBroker(path.join(tmp("gb-410-"), "t.json"));
     await api(b, "POST", "/tenants/register", q.reg);
@@ -512,7 +520,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     const r = await pending;
     expect(r.status).toBe(410);
     expect(r.body.reason).toBe("holder-exited");
-    expect(r.body.resumed).toEqual(["qwen4"]);
+    expect(r.body.resumed).toEqual(["model-server"]);
     // The resume went out before the 410 did.
     expect(q.of("resume").length).toBe(1);
     expect(q.of("resume")[0].body).toEqual({ reason: "card-free", previousHolder: "ark-verify-launch" });
@@ -600,8 +608,8 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await q.nth("resume", 2); // the 15th busy look asks Qwen4 anyway (a probe that never reads free cannot strand it)
     expect(card.count()).toBe(15);
     const st = (await api(b, "GET", "/status")).body;
-    expect(st.tenants[0]).toMatchObject({ id: "qwen4", resumePending: true, lastResumeStatus: 409 });
-    expect(st.parked.map((p: any) => [p.id, p.resumePending])).toEqual([["qwen4", true]]);
+    expect(st.tenants[0]).toMatchObject({ id: "model-server", resumePending: true, lastResumeStatus: 409 });
+    expect(st.parked.map((p: any) => [p.id, p.resumePending])).toEqual([["model-server", true]]);
     q.setResumeStatus(200);
     const tFree = performance.now();
     card.setFree(true);
@@ -615,7 +623,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await b.stop();
   });
 
-  test("8b. bug 3: a pending resume retry is cancelled cleanly by a new Tier 1 lease and by Jon's game; their end resumes normally", async () => {
+  test("8b. bug 3: a pending resume retry is cancelled cleanly by a new Tier 1 lease and by the owner's game; their end resumes normally", async () => {
     const q = mockTenant();
     live.push(q);
     const card = fakeCard();
@@ -639,14 +647,14 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     const probesAtLease = card.count();
     const st = (await api(b, "GET", "/status")).body;
     expect(st.tenants[0]).toMatchObject({ resumePending: false });
-    expect(st.parked.map((p: any) => p.id)).toEqual(["qwen4"]);
+    expect(st.parked.map((p: any) => p.id)).toEqual(["model-server"]);
     expect(q.of("resume").length).toBe(1);
     expect(card.count()).toBe(probesAtLease); // nothing probing under the lease
-    expect((await api(b, "POST", "/release", { jobId: "bench" })).body.resumed).toEqual(["qwen4"]);
+    expect((await api(b, "POST", "/release", { jobId: "bench" })).body.resumed).toEqual(["model-server"]);
     expect(q.of("resume").at(-1)!.body.previousHolder).toBe("bench");
     job2.kill();
 
-    // (2) Jon's game: same, then its exit resumes.
+    // (2) the owner's game: same, then its exit resumes.
     const job3 = sleeper();
     await api(b, "POST", "/acquire", { jobId: "c", label: "c", pid: job3.pid });
     card.setFree(false);
@@ -657,14 +665,14 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     await card.more(2);
     q.setResumeStatus(200);
     const pid = launchOutsideTree();
-    await rescanUntil(b, () => b.jonGames.has(pid), pid);
+    await rescanUntil(b, () => b.ownerGames.has(pid), pid);
     await b.resumeRetryIdle();
     card.setFree(true);
     expect(b.status().tenants[0]).toMatchObject({ resumePending: false });
-    expect(q.of("resume").length).toBe(before + 1); // not resumed while Jon plays
+    expect(q.of("resume").length).toBe(before + 1); // not resumed while the owner plays
     endGame(pid);
     const res = await q.nth("resume", before + 2); // his game exits
-    expect(res.body.previousHolder).toBe("jon:FakeGame.exe");
+    expect(res.body.previousHolder).toBe("owner:FakeGame.exe");
     await b.stop();
   });
 
@@ -678,7 +686,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     expect(q.of("yield").length).toBe(1);
     expect((await api(b, "POST", "/release", { jobId: "run1" })).body.resumed).toEqual([]);
     job1.kill();
-    // Second GPU job arrives inside the settle window: qwen4 stays parked (0 extra resume/yield cycles).
+    // Second GPU job arrives inside the settle window: model-server stays parked (0 extra resume/yield cycles).
     const job2 = sleeper();
     const r2 = await api(b, "POST", "/acquire", { jobId: "run2", label: "run2", pid: job2.pid });
     expect(r2.status).toBe(200);
@@ -687,7 +695,7 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     expect(q.of("yield").length).toBe(1);
     await api(b, "POST", "/release", { jobId: "run2" });
     job2.kill();
-    // Now card stays free past the settle window -> qwen4 resumes cleanly once.
+    // Now card stays free past the settle window -> model-server resumes cleanly once.
     const res = await q.nth("resume", 1);
     expect(res.body.previousHolder).toBe("run2");
     expect(q.of("resume").length).toBe(1);

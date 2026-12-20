@@ -6,7 +6,7 @@
 //   - Bazel toolchain resolution: split immutable machine constraints (OS, systemd=user, GPU, RAM) from installable toolchains.
 //   - asdf `where`/`system`: discover existing installations in place (PATH, mise, ~/.mmt/jdks, /usr/lib/jvm, rustup) first.
 //   - Nix/Devbox shared store: install once per machine under flock + atomic rename into one shared store reused by all jobs.
-//   - mise manifest & activation: baseline pins from ~/4thwall/env/mise.toml; per-job PATH/env activation without copying.
+//   - mise manifest & activation: baseline pins from ~/.compute-fleet/env/mise.toml; per-job PATH/env activation without copying.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +17,7 @@ import { statePath } from "./state-dir.mjs";
  * @property {string} name                 Canonical tool name
  * @property {"jdk"|"rustup"|"mise"} kind  Provisioning backend
  * @property {string[]} aliases            Alternate tool names that resolve to this entry
- * @property {string} defaultVersion       Baseline version pin (aligned with ~/4thwall/env/mise.toml)
+ * @property {string} defaultVersion       Baseline version pin (aligned with ~/.compute-fleet/env/mise.toml)
  * @property {number[]} [allowedMajors]    Allowed JDK major versions (for kind === "jdk")
  * @property {number} [minMajor]           Minimum allowed major version (for kind === "mise")
  * @property {string} [miseName]           Package name passed to `mise install`
@@ -37,8 +37,8 @@ const FALLBACK_PINS = {
   ripgrep: "16.0.0",
 };
 
-/** Parse baseline pins from ~/4thwall/env/mise.toml when present, else FALLBACK_PINS. */
-export function loadBaselinePins(file = path.join(os.homedir(), "4thwall", "env", "mise.toml")) {
+/** Parse baseline pins from ~/.compute-fleet/env/mise.toml when present, else FALLBACK_PINS. */
+export function loadBaselinePins(file = path.join(os.homedir(), ".compute-fleet", "env", "mise.toml")) {
   const pins = { ...FALLBACK_PINS };
   if (!file || !existsSync(file)) return pins;
   try {

@@ -42,6 +42,19 @@ test("a quiet job probes Boat even when the vps is first and reachable (the vps 
   assert.equal(snap.deferredPlaces, undefined);
 });
 
+test("pinned inputs never probe elastic capacity or fall back to a PC or a hub-only worker", async () => {
+  const { calls, probes } = fakeProbes({ vps: { reachable: false }, nodes: [friendNode] });
+  const opts = parseRunArgs(["--inputs", "pins.json", "--dry-run", "--", "true"]);
+  const snap = await placementSnapshot(opts.need, { ...opts, probes });
+  assert.deepEqual(calls, { vps: 1, fleet: 1, boat: 0, pc: 0 });
+  for (const key of ["boat", "colab", "gcp"]) assert.equal(snap[key].available, false);
+  const res = await runJob({ ...opts, history: false }, snap);
+  assert.equal(res.code, 69);
+  assert.deepEqual(res.queueTargets, []);
+  const trusted = await runJob({ ...opts, history: false }, { ...snap, hostSshByNode: { [friendNode.id]: "configured" } });
+  assert.equal(trusted.place, "fleet:" + friendNode.id);
+});
+
 test("(a) tiered placement: vps first and reachable => boat and pc probes are never called", async () => {
   const { calls, probes } = fakeProbes();
   const snap = await placementSnapshot(parseNeed("cpu"), { probes });

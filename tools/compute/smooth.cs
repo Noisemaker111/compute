@@ -2,7 +2,7 @@
 // `smoothness-bench.ts`. Compiled into pc-probe.exe with pc-probe.cs (build.cmd).
 //
 // What it measures, all from a thread pinned at absolute priority 8 (a Normal app's normal thread) whatever the
-// probe's own priority class is, so an agent job running below normal can still measure what Jon's apps feel:
+// probe's own priority class is, so an agent job running below normal can still measure what the owner's apps feel:
 // - wake: a high-resolution waitable timer asks to wake every period; lateness p50/p95/p99/max (scheduling delay).
 // - frames: a thread waits for every real vertical blank (D3DKMTWaitForVerticalBlankEvent) and does a few ms of
 //   "frame work", like a 60 fps app; a vblank it did not catch is a dropped frame. This replaced DwmFlush (paced at
@@ -53,7 +53,7 @@ static class Smooth
 
     /// The primary monitor's GDI device name (\\.\DISPLAY1), or null when no display is attached to this desktop.
     /// The vblank wait needs one display's DC: the whole-screen DC from GetDC(NULL) spans every monitor, and with two or
-    /// more attached D3DKMTOpenAdapterFromHdc rejects it with STATUS_INVALID_PARAMETER (0xC000000D) - Jon's second
+    /// more attached D3DKMTOpenAdapterFromHdc rejects it with STATUS_INVALID_PARAMETER (0xC000000D) - the owner's second
     /// monitor, 2026-12-14, not the Job Object, is why every bench said "could not wait for vertical blanks".
     public static string PrimaryDisplay()
     {

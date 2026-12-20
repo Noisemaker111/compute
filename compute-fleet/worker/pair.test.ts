@@ -91,7 +91,7 @@ function makeHub() {
   };
   hub = new FleetHub({ storage } as unknown as DurableObjectState, env);
   const viaWorker = (path: string, init?: RequestInit) => worker.fetch(new Request(ORIGIN + path, init), env);
-  // Jon as the hub sees him after the Worker checked his Access JWT (the ADMIN_TOKEN path inside FleetHub).
+  // the owner as the hub sees him after the Worker checked his Access JWT (the ADMIN_TOKEN path inside FleetHub).
   const asAdmin = (path: string, init: RequestInit = {}) => hub.fetch(new Request(ORIGIN + path, { ...init, headers: { ...ADMIN, ...(init.headers as Record<string, string>) } }));
   const mint = async () => {
     const res = await asAdmin("/api/pair/mint", { method: "POST", body: "{}" });
@@ -330,7 +330,7 @@ describe("revoking a paired PC", () => {
     expect(fleet.nodes.map((n) => n.id)).not.toContain(mine.deviceId);
   });
 
-  it("by Jon (admin): 1 click closes the socket with 4003, ends its running job, and the token never works again", async () => {
+  it("by the owner (admin): 1 click closes the socket with 4003, ends its running job, and the token never works again", async () => {
     const { pair, connect, asAdmin, hub } = makeHub();
     const dev = await pair("Sam PC");
     const sock = await connect(dev.deviceToken);
@@ -369,5 +369,95 @@ describe("revoking a paired PC", () => {
     expect(sock.status).toBe(101);
     const r = await fresh.fetch(new Request(ORIGIN + "/api/pair/redeem", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) }));
     expect(r.status).toBe(200);
+  });
+
+  it("timed host access: strictly validates duration, runs unsandboxed only while active, and enforces expiry (auto-revoke & sandbox fallback)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-16T20:00:00Z"));
+    const { hub, viaWorker, asAdmin, mint, connect } = makeHub();
+
+    // Rejects missing / zero / infinite / excessive durations without burning the code.
+    const { code } = await mint();
+    for (const bad of [
+      { enabled: true },
+      { enabled: true, durationSec: 30 },
+      { enabled: true, durationSec: 999999 },
+      { enabled: true, durationSec: 120.5 },
+    ]) {
+      const r = await viaWorker("/api/pair/redeem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, deviceName: "Neighbor PC", hostAccess: bad }),
+      });
+      expect(r.status).toBe(400);
+    }
+
+    // Valid 15-minute host access grant with autoRevoke=false (falls back to sandbox at expiry).
+    const redeemed = await viaWorker("/api/pair/redeem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, deviceName: "Neighbor PC", hostAccess: { enabled: true, durationSec: 900, autoRevoke: false } }),
+    });
+    expect(redeemed.status).toBe(200);
+    const dev = (await redeemed.json()) as { deviceId: string; deviceToken: string; hostAccessExpiresAt: string; hostAccessAutoRevoke: boolean };
+    expect(dev.hostAccessExpiresAt).toBe("2026-12-16T20:15:00.000Z");
+    expect(dev.hostAccessAutoRevoke).toBe(false);
+
+    const sock = await connect(dev.deviceToken);
+    expect(sock.status).toBe(101);
+    const ownerToken = "owner-tok-host-access-test-00001";
+    sock.webSocket.send(JSON.stringify({
+      type: "hello",
+      nodeId: dev.deviceId,
+      label: "Neighbor PC",
+      ownerToken,
+      hardware: { hostname: "n", platform: "win32", arch: "x64", cores: 8, ramTotalGb: 16, diskTotalGb: 256, gpuName: null, vramTotalGb: 0 },
+      caps: ["workspace", "outs", "wall", "host-access"],
+    }));
+    await new Promise((r) => queueMicrotask(r));
+
+    // Active timer: hostAccess=true dispatches with wall:false & hostAccess:true.
+    const runRes = await asAdmin(`/api/nodes/${dev.deviceId}/run`, {
+      method: "POST",
+      body: JSON.stringify({ cmd: "ipconfig /all", hostAccess: true }),
+    });
+    expect(runRes.status).toBe(200);
+    const sentRun = sock.webSocket.received.find((s): s is string => typeof s === "string" && s.includes('"run_job"'));
+    expect(sentRun).toBeTruthy();
+    expect(JSON.parse(sentRun!)).toMatchObject({ type: "run_job", wall: false, hostAccess: true });
+
+    // Advance past 15 minutes: DO alarm fires -> kills in-flight unsandboxed job, clears host-access, refuses new hostAccess jobs (403).
+    vi.advanceTimersByTime(901_000);
+    await hub.alarm();
+    const expiredRun = await asAdmin(`/api/nodes/${dev.deviceId}/run`, {
+      method: "POST",
+      body: JSON.stringify({ cmd: "ipconfig /all", hostAccess: true }),
+    });
+    expect(expiredRun.status).toBe(403);
+    // Sandboxed wall jobs still work when autoRevoke=false.
+    const walledRun = await asAdmin(`/api/nodes/${dev.deviceId}/run`, {
+      method: "POST",
+      body: JSON.stringify({ cmd: "echo ok" }),
+    });
+    expect(walledRun.status).toBe(200);
+
+    // Owner (with ownerToken) can re-enable with a strict timer; admin CANNOT via owner route.
+    const adminAttempt = await asAdmin(`/api/owner/${dev.deviceId}/host-access`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: true, durationSec: 300, autoRevoke: true }),
+    });
+    expect(adminAttempt.status).toBe(401);
+    const ownerGrant = await hub.fetch(new Request(`${ORIGIN}/api/owner/${dev.deviceId}/host-access`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true, durationSec: 300, autoRevoke: true }),
+    }));
+    expect(ownerGrant.status).toBe(200);
+
+    // Advance past 5 minutes with autoRevoke=true: alarm revokes the entire device (socket 4003, token rejected).
+    vi.advanceTimersByTime(301_000);
+    await hub.alarm();
+    expect(sock.webSocket.peer!.closeCode).toBe(4003);
+    expect((await connect(dev.deviceToken)).status).toBe(401);
   });
 });

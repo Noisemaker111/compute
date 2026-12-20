@@ -6,13 +6,13 @@
 //          Starts the daemon detached from the caller (WMI Win32_Process.Create, so it never lives inside the calling
 //          thread's own job) and waits until the T3 server answers on loopback. --foreground runs the daemon here.
 //          --wall (Lock 1, opt-in): the server and everything it starts can read/write only wallAllowlist()'s RW dirs,
-//          read its RO dirs, and cannot open Jon's other processes. Not the default yet: behind a restricted token,
+//          read its RO dirs, and cannot open the owner's other processes. Not the default yet: behind a restricted token,
 //          libuv (Node, Electron, Bun) cannot open the client end of its own stdio named pipes (their fixed default
 //          DACL only lets SYSTEM, Administrators and the owner write), so the server cannot start provider CLIs with
 //          piped stdio and agents cannot run shell tools (measured 2026-12-09; pc-sandbox.test.ts pins it).
-//   start --user [name]          Lock 1, Jon's pick (2026-12-09): the server runs as the standard local user compute-agent
+//   start --user [name]          Lock 1, the owner's pick (2026-12-09): the server runs as the standard local user compute-agent
 //          (made once by `setup-user --apply`) inside the same Job Object. The kernel walls it like any other account
-//          (Jon's processes and profile are ERROR_ACCESS_DENIED) and its pipes are its own, so piped spawns work.
+//          (the owner's processes and profile are ERROR_ACCESS_DENIED) and its pipes are its own, so piped spawns work.
 //   setup-user [--apply|--remove] [--json] [--no-elevate]   Dry run by default: the plan (agentUserPlan) and current state.
 //          --apply / --remove run setup-agent-user.ps1 elevated (one UAC prompt; --no-elevate prints the command instead).
 //   prove-user-wall [--json]     After setup: 5 live checks as compute-agent (no map-hack reads, no personal files, piped
@@ -25,7 +25,7 @@
 //   install | uninstall          Per-user logon entry (HKCU Run, no admin) that runs `start`.
 //
 // Files: state + control (daemon PID, loopback control port/token, limits, live stats) in ~/.compute-fleet/pc-sandbox.json
-// (--state <file> or PC_SANDBOX_STATE overrides, for tests); T3 server output in ~/.compute-fleet/pc-sandbox.log. Jon's main ~/.t3 is never
+// (--state <file> or PC_SANDBOX_STATE overrides, for tests); T3 server output in ~/.compute-fleet/pc-sandbox.log. the owner's main ~/.t3 is never
 // touched: the sandbox server always runs with T3CODE_HOME and --base-dir set to its own folder.
 // Hub: registers as node `pc-sandbox` over /ws/worker with the join token in ~/.compute-fleet/hub.json, sends the same
 // hello + binary telemetry deltas + process events as compute-worker.mjs, obeys the dashboard's CPU % / RAM sliders,
@@ -37,12 +37,14 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { NodeCapabilities } from "../../compute-fleet/shared/types";
+import { nativeExe } from "../native.mjs";
 
 const HOME = os.homedir();
 const HERE = import.meta.dir;
 /** PC_SANDBOX_SUPERVISOR_EXE points tests at a temp build (the live daemon holds the default exe open). */
 export const SUPERVISOR_EXE = process.env.PC_SANDBOX_SUPERVISOR_EXE || path.join(HERE, "pc-sandbox-supervisor.exe");
-export const T3_CMD = process.env.PC_SANDBOX_T3_CMD || path.join(HOME, ".t3", "bin", "t3.cmd");
+const customLauncher = path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "CustomT3", "sandbox.cmd");
+export const T3_CMD = process.env.PC_SANDBOX_T3_CMD || (existsSync(customLauncher) ? customLauncher : path.join(HOME, ".t3", "bin", "t3.cmd"));
 const FLEET_DIR = process.env.COMPUTE_STATE_DIR ? path.resolve(process.env.COMPUTE_STATE_DIR) : path.join(HOME, ".compute-fleet");
 /** State + control file. --state <file> (or PC_SANDBOX_STATE) moves it, e.g. for tests; set by main() before any use. */
 export let STATE_FILE = process.env.PC_SANDBOX_STATE || path.join(FLEET_DIR, "pc-sandbox.json");
@@ -208,10 +210,11 @@ export async function waitForT3Ready(host: string, port: number, alive: () => bo
     const probe = () => {
       if (!alive()) return reject(new Error("T3 server exited before it was ready"));
       if (performance.now() - t0 > maxMs) return reject(new Error(`T3 server on port ${port} not ready after ${maxMs} ms`));
-      fetch(`http://${host}:${port}/health`, { signal: AbortSignal.timeout(5000) })
+      fetch(`http://${host}:${port}/api/auth/session`, { redirect: "error", signal: AbortSignal.timeout(5000) })
         .then(async (r) => {
-          await r.arrayBuffer();
-          if (r.ok) resolve({ portMs, readyMs: performance.now() - t0, status: r.status });
+          // Unknown paths (including /health) can serve the SPA with HTTP 200.
+          const session = await r.json() as { authenticated?: unknown } | null;
+          if (alive() && r.ok && typeof session?.authenticated === "boolean") resolve({ portMs, readyMs: performance.now() - t0, status: r.status });
           else setTimeout(probe, 150);
         })
         .catch(() => setTimeout(probe, 150));
@@ -258,18 +261,26 @@ export function startSupervisor(opts: {
   intervalMs?: number;
   /** Lock 1: run behind the restricted-token wall with these allowlists (omit for Job Object only). */
   wall?: WallSpec;
-  /** Lock 1 (user): run as this local account, password from Jon's DPAPI file (exclusive with `wall`). */
+  /** Lock 1 (user): run as this local account, password from the owner's DPAPI file (exclusive with `wall`). */
   user?: UserSpec;
   exe?: string;
 }): Supervisor {
-  const exe = opts.exe ?? SUPERVISOR_EXE;
-  // build.cmd is a no-op when the exe is newer than supervisor.cs, so a stop + start always runs the current code.
-  const b = spawnSync("cmd.exe", ["/d", "/c", path.join(HERE, "build.cmd"), exe], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
-  if (!existsSync(exe)) throw new Error(`could not build ${exe}`);
-  if (b.status !== 0) console.error(`pc-sandbox: build.cmd failed; running the existing ${exe}`);
-  // An exe from before --user ignores unknown flags and would run the server as Jon: refuse instead of failing open.
-  if (opts.user && !userCapable(exe)) throw new Error(`${exe} predates --user (it would run as ${os.userInfo().username}); stop pc-sandbox so build.cmd can rebuild it, then start again`);
-  const args = ["--cpu-pct", String(opts.limits.cpuPct), "--ram-mb", String(opts.limits.ramMb), "--interval-ms", String(opts.intervalMs ?? 1000)];
+  // Default path (no Lock 1 wall/user): the native Rust supervisor's `guard` mode (tools/compute-supervise),
+  // rebuilt by nativeExe when stale — the same binary that runs every compute-supervised command, so
+  // pc-sandbox containment and compute containment can never drift apart again. The C# supervisor remains
+  // only for the Lock 1 modes the Rust guard does not port yet (--wall / --user), and for tests that pass
+  // an explicit exe (PC_SANDBOX_SUPERVISOR_EXE temp builds).
+  const useGuard = !opts.exe && !opts.wall && !opts.user && !process.env.PC_SANDBOX_SUPERVISOR_EXE;
+  const exe = useGuard ? nativeExe("win-supervise") : (opts.exe ?? SUPERVISOR_EXE);
+  if (!useGuard) {
+    // build.cmd is a no-op when the exe is newer than supervisor.cs, so a stop + start always runs the current code.
+    const b = spawnSync("cmd.exe", ["/d", "/c", path.join(HERE, "build.cmd"), exe], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+    if (!existsSync(exe)) throw new Error(`could not build ${exe}`);
+    if (b.status !== 0) console.error(`pc-sandbox: build.cmd failed; running the existing ${exe}`);
+    // An exe from before --user ignores unknown flags and would run the server as the owner: refuse instead of failing open.
+    if (opts.user && !userCapable(exe)) throw new Error(`${exe} predates --user (it would run as ${os.userInfo().username}); stop pc-sandbox so build.cmd can rebuild it, then start again`);
+  }
+  const args = [...(useGuard ? ["guard"] : []), "--cpu-pct", String(opts.limits.cpuPct), "--ram-mb", String(opts.limits.ramMb), "--interval-ms", String(opts.intervalMs ?? 1000)];
   if (opts.cwd) args.push("--cwd", opts.cwd);
   if (opts.log) args.push("--log", opts.log);
   if (opts.wall) {
@@ -352,7 +363,7 @@ export function startSupervisor(opts: {
 
 /**
  * What T3 Code's `t3.cmd` launcher runs: the desktop app's exe in Node mode plus its server script. The sandbox starts
- * that pair directly (with the launcher's env, see t3ServeEnv) so the walled server never needs to read Jon's main ~/.t3,
+ * that pair directly (with the launcher's env, see t3ServeEnv) so the walled server never needs to read the owner's main ~/.t3,
  * where t3.cmd lives. Read from t3.cmd each time, so an app update or move is followed. Null when t3.cmd has another shape.
  */
 export function t3Launcher(cmdFile = T3_CMD): { exe: string; script: string } | null {
@@ -362,6 +373,12 @@ export function t3Launcher(cmdFile = T3_CMD): { exe: string; script: string } | 
   } catch {
     return null;
   }
+}
+
+/** The supervisor root may be cmd.exe. Check the actual server, including custom Electron. */
+export function isT3ServerProcess(proc: { name: string }): boolean {
+  const launcher = t3Launcher();
+  return launcher ? proc.name.toLowerCase() === path.basename(launcher.exe).toLowerCase() : /T3 Code/i.test(proc.name);
 }
 
 /** Env for the sandboxed server: its own T3CODE_HOME plus what t3.cmd would have set. */
@@ -383,11 +400,24 @@ export function t3AppDir(home = HOME): string {
   return l ? path.dirname(l.exe) : path.join(home, "AppData", "Local", "Programs", "t3code");
 }
 
-/** Refuses any base dir that is (or is inside) Jon's main T3 home. */
+/** A shared Electron runtime and its versioned server payload can live in separate directories. */
+export function t3ReadDirs(home = HOME): string[] {
+  const dirs = [t3AppDir(home)];
+  const launcher = home === HOME && T3_CMD === customLauncher ? t3Launcher() : null;
+  if (launcher) {
+    const dist = path.dirname(launcher.script);
+    const rel = path.relative(path.join(path.dirname(customLauncher), "releases"), dist);
+    if (!/^\d{8}-\d{6}\\sandbox\\dist$/i.test(rel)) throw new Error("Unexpected sandbox server location");
+    dirs.push(path.dirname(dist));
+  }
+  return dirs;
+}
+
+/** Refuses any base dir that is (or is inside) the owner's main T3 home. */
 export function assertSandboxBaseDir(baseDir: string) {
   const a = path.resolve(baseDir).toLowerCase();
   const main = path.resolve(MAIN_T3_HOME).toLowerCase();
-  if (a === main || a.startsWith(main + path.sep)) throw new Error(`refusing to run the sandbox on Jon's main T3 home (${baseDir})`);
+  if (a === main || a.startsWith(main + path.sep)) throw new Error(`refusing to run the sandbox on the owner's main T3 home (${baseDir})`);
 }
 
 /** Profile folders the wall must never open, whatever PATH or settings say. */
@@ -405,14 +435,14 @@ function under(p: string, dir: string) {
 /**
  * What the walled T3 server may touch. RW: the sandbox base dir and the dev trees/tool homes agents work in. RO: the T3 app,
  * ~/.ssh and ~/.gitconfig (git push without letting a job rewrite keys), gh's login, and every PATH / provider binary dir
- * inside the profile (Jon's main ~/.t3, where t3.cmd lives, stays denied: the server is launched via t3Launcher()). Anything in
+ * inside the profile (the owner's main ~/.t3, where t3.cmd lives, stays denied: the server is launched via t3Launcher()). Anything in
  * wallDenyList(), the profile root and the bare AppData roots are never granted. Missing dirs are skipped by the supervisor.
  */
 export function wallAllowlist(baseDir: string, o: { home?: string; pathEnv?: string; binaryPaths?: string[] } = {}): { rw: string[]; ro: string[]; temp: string } {
   const home = o.home ?? HOME;
   const h = (...p: string[]) => path.join(home, ...p);
-  const rw = [baseDir, h("Projects"), h("4thwall"), h(".claude"), h(".claude.json"), h(".codex"), h(".agents"), h(".compute-fleet"), h(".bun"), h(".cargo"), h(".rustup"), h(".local"), h(".config")];
-  const ro = [t3AppDir(home), h(".ssh"), h(".gitconfig"), h("AppData", "Roaming", "GitHub CLI")];
+  const rw = [baseDir, h("Projects"), h(".claude"), h(".claude.json"), h(".codex"), h(".agents"), h(".compute-fleet"), h(".bun"), h(".cargo"), h(".rustup"), h(".local"), h(".config")];
+  const ro = [...t3ReadDirs(home), h(".ssh"), h(".gitconfig"), h("AppData", "Roaming", "GitHub CLI")];
   ro.push(...profileToolDirs(home, [...rw, ...ro], wallDenyList(home), o));
   return { rw, ro, temp: path.join(baseDir, "tmp") };
 }
@@ -448,7 +478,7 @@ function profileToolDirs(home: string, taken: string[], deny: string[], o: { pat
 // ---------- Lock 1 (user): the compute-agent account ----------
 
 export const AGENT_USER = "compute-agent";
-/** Jon-only DPAPI (CurrentUser) file holding the agent's password; ~/.compute-fleet is never granted to the agent. */
+/** the owner-only DPAPI (CurrentUser) file holding the agent's password; ~/.compute-fleet is never granted to the agent. */
 export const AGENT_CRED_FILE = path.join(FLEET_DIR, "pc-sandbox-user.dpapi");
 /** What `setup-user --apply` did (SID, granted paths, links), so `--remove` undoes exactly that. No secrets. */
 export const AGENT_RECORD_FILE = path.join(FLEET_DIR, "pc-sandbox-user.json");
@@ -462,7 +492,7 @@ export type AgentUserPlan = {
   recordFile: string;
   /** rw = Modify (never change permissions or owner), ro = read + execute; both inherit into the tree. */
   grants: { path: string; access: "rw" | "ro" }[];
-  /** Folders between Jon's profile root and a grant: this-folder-only read-attributes, so Node's lstat walk works but listing fails. */
+  /** Folders between the owner's profile root and a grant: this-folder-only read-attributes, so Node's lstat walk works but listing fails. */
   statOnly: string[];
   /** Links in the agent's own profile so its tools find the shared configs at ~ (targets need a grant above). */
   links: { link: string; target: string; kind: "junction" | "file" }[];
@@ -478,8 +508,8 @@ export function agentDenyList(home = HOME): string[] {
 
 /**
  * Who compute-agent may touch. RW: the sandbox base dir, the dev trees and the agent CLIs' shared state (.claude, .codex,
- * .agents). RO: the T3 app, git/ssh/gh/cloud configs, Jon's rustup toolchains and every PATH / provider binary dir in the
- * profile. Everything else in Jon's profile (Documents, Desktop, Chrome, Discord, ~/.t3, ~/.compute-fleet...) stays
+ * .agents). RO: the T3 app, git/ssh/gh/cloud configs, the owner's rustup toolchains and every PATH / provider binary dir in the
+ * profile. Everything else in the owner's profile (Documents, Desktop, Chrome, Discord, ~/.t3, ~/.compute-fleet...) stays
  * ERROR_ACCESS_DENIED because the agent is simply another user. Its own caches (cargo registry, bun, npm, TEMP) live in its
  * own profile.
  */
@@ -487,8 +517,8 @@ export function agentUserPlan(baseDir: string, o: { home?: string; pathEnv?: str
   const home = o.home ?? HOME;
   const user = o.user ?? AGENT_USER;
   const h = (...p: string[]) => path.join(home, ...p);
-  const rw = [baseDir, h("Projects"), h("4thwall"), h(".claude"), h(".claude.json"), h(".codex"), h(".agents")];
-  const ro = [t3AppDir(home), h(".ssh"), h(".gitconfig"), h(".config"), h("AppData", "Roaming", "GitHub CLI"), h(".rustup")];
+  const rw = [baseDir, h("Projects"), h(".claude"), h(".claude.json"), h(".codex"), h(".agents")];
+  const ro = [...t3ReadDirs(home), h(".ssh"), h(".gitconfig"), h(".config"), h("AppData", "Roaming", "GitHub CLI"), h(".rustup")];
   const deny = agentDenyList(home);
   ro.push(...profileToolDirs(home, [...rw, ...ro], deny, o));
   const grants = [...rw.map((p) => ({ path: p, access: "rw" as const })), ...ro.map((p) => ({ path: p, access: "ro" as const }))];
@@ -523,7 +553,7 @@ export function agentUserPlan(baseDir: string, o: { home?: string; pathEnv?: str
   };
 }
 
-/** Extra env for a server running as the agent: Jon's rustup toolchains (read-only); its own CARGO_HOME, bun and npm caches stay in its profile. */
+/** Extra env for a server running as the agent: the owner's rustup toolchains (read-only); its own CARGO_HOME, bun and npm caches stay in its profile. */
 export function agentUserEnv(home = HOME): Record<string, string> {
   return existsSync(path.join(home, ".rustup")) ? { RUSTUP_HOME: path.join(home, ".rustup") } : {};
 }
@@ -555,7 +585,7 @@ export type ProofCheck = { name: string; ok: boolean; skipped?: boolean; detail:
 /**
  * `prove-user-wall`: live proof, as the agent account inside the real supervisor, that Lock 1 (user) holds and that the
  * restricted-token blockers are gone. Needs `setup-user --apply` first. Everything it creates lives in
- * <baseDir>/prove-user-wall and Jon's %TEMP%, and is removed at the end.
+ * <baseDir>/prove-user-wall and the owner's %TEMP%, and is removed at the end.
  */
 export async function proveUserWall(o: { baseDir: string; user: string; credFile: string; exe?: string; say?: (c: ProofCheck) => void }): Promise<ProofCheck[]> {
   if (!existsSync(o.credFile)) throw new Error(`no ${o.credFile}: run \`pc-sandbox setup-user --apply\` first (one UAC prompt)`);
@@ -567,7 +597,7 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
   const dir = path.join(o.baseDir, "prove-user-wall");
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const jonTmp = mkdtempSync(path.join(os.tmpdir(), "pcs-prove-"));
+  const ownerTmp = mkdtempSync(path.join(os.tmpdir(), "pcs-prove-"));
   const probe = buildProbe(path.join(dir, "probe.exe"));
   // A fresh supervisor build the agent can read (its shim runs as the agent); the live daemon may hold the default exe.
   const exe = o.exe ?? path.join(dir, "pc-sandbox-supervisor.exe");
@@ -575,15 +605,15 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
   const user: UserSpec = { name: o.user, credFile: o.credFile };
   let n = 0;
   const run = async (commandLine: string) => {
-    const log = path.join(jonTmp, `run-${n++}.log`);
+    const log = path.join(ownerTmp, `run-${n++}.log`);
     const sup = startSupervisor({ exe, commandLine, limits: { cpuPct: 100, ramMb: 4096 }, cwd: dir, log, intervalMs: 500, user });
     const exit = await sup.exitEvent;
     const code = await sup.exited;
     const lines = existsSync(log) ? readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean) : [];
     return { lines, exit, code, user: sup.last.user };
   };
-  // A Medium-integrity process of Jon's, like a game client: the agent must not read its memory.
-  const sibling = path.join(jonTmp, "sibling.exe");
+  // A Medium-integrity process of the owner's, like a game client: the agent must not read its memory.
+  const sibling = path.join(ownerTmp, "sibling.exe");
   copyFileSync(probe, sibling);
   const target = spawn(sibling, ["sleep", "600000"], { windowsHide: true, stdio: "ignore" });
   const host = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("host-ok") });
@@ -597,7 +627,7 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
 
     const control = execFileSync(probe, ["vmread", String(target.pid)], { encoding: "utf8", windowsHide: true }).trim();
     const mem = await run(`${P} vmread ${target.pid}`);
-    add({ name: "1. anti-map-hack: OpenProcess(PROCESS_VM_READ) on Jon's process", ok: control === "vmread ok=MZ" && mem.lines[0] === "vmread open_err=5", detail: `as Jon: ${control}; as ${o.user}: ${mem.lines.join(" | ")}` });
+    add({ name: "1. anti-map-hack: OpenProcess(PROCESS_VM_READ) on the owner's process", ok: control === "vmread ok=MZ" && mem.lines[0] === "vmread open_err=5", detail: `as the owner: ${control}; as ${o.user}: ${mem.lines.join(" | ")}` });
 
     const personal = [path.join(HOME, "Documents"), path.join(HOME, "Desktop"), path.join(HOME, "AppData", "Local", "Google", "Chrome"), MAIN_T3_HOME, FLEET_DIR].filter((d) => existsSync(d));
     const files = await run([...personal.map((d) => `${P} list ${quoteArg(d)}`), `${P} write ${quoteArg(path.join(dir, "agent.txt"))} agent-data`].join(" & "));
@@ -637,7 +667,7 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
       commandLine: t3ServeCommandLine({ host: "127.0.0.1", port, baseDir: base }),
       limits: { cpuPct: 100, ramMb: 8192 },
       cwd: base,
-      log: path.join(jonTmp, "serve.log"),
+      log: path.join(ownerTmp, "serve.log"),
       env: { ...t3ServeEnv(base), ...agentUserEnv() },
       intervalMs: 500,
       user,
@@ -649,10 +679,10 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
     try {
       await sup.rootPid;
       const ready = await waitForT3Ready("127.0.0.1", port, () => up, 120_000);
-      const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(10_000) });
+      const health = await fetch(`http://127.0.0.1:${port}/api/auth/session`, { signal: AbortSignal.timeout(10_000) });
       await health.arrayBuffer();
-      const t = await sup.next("tick", (x) => x.procs.some((p) => /T3 Code/i.test(p.name)));
-      const server = t.procs.find((p) => /T3 Code/i.test(p.name))!;
+      const t = await sup.next("tick", (x) => x.procs.some(isT3ServerProcess));
+      const server = t.procs.find(isT3ServerProcess)!;
       const owner = execFileSync(probe, ["owner", String(server.pid)], { encoding: "utf8", windowsHide: true }).trim();
       const pids = t.procs.map((p) => p.pid);
       const exitP = sup.exitEvent;
@@ -661,14 +691,14 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
       await sup.exited;
       const survivors = pids.filter((pid) => spawnSync("tasklist.exe", ["/FI", `PID eq ${pid}`, "/NH", "/FO", "CSV"], { encoding: "utf8", windowsHide: true }).stdout.includes(`"${pid}"`));
       ok = health.status === 200 && t.procs.every((p) => p.prio === "Normal") && server.privMb > 0 && owner === `owner=${o.user}` && exit.survivors === 0 && exit.teardownMs < 5 && survivors.length === 0;
-      detail = `ready ${Math.round(ready.readyMs)} ms, host /health ${health.status}, server ${owner} ${Math.round(server.privMb)} MB visible to the supervisor, ${t.procs.length} procs all ${[...new Set(t.procs.map((p) => p.prio))].join("/")}, teardown ${exit.teardownMs} ms, ${exit.survivors} survivors in the job, ${survivors.length} of ${pids.length} PIDs alive after`;
+      detail = `ready ${Math.round(ready.readyMs)} ms, host /api/auth/session ${health.status}, server ${owner} ${Math.round(server.privMb)} MB visible to the supervisor, ${t.procs.length} procs all ${[...new Set(t.procs.map((p) => p.prio))].join("/")}, teardown ${exit.teardownMs} ms, ${exit.survivors} survivors in the job, ${survivors.length} of ${pids.length} PIDs alive after`;
     } catch (e) {
       sup.send({ cmd: "kill" });
       await sup.exited;
-      const log = path.join(jonTmp, "serve.log");
+      const log = path.join(ownerTmp, "serve.log");
       detail = `${(e as Error).message}${existsSync(log) ? `\n${readFileSync(log, "utf8").slice(-2000)}` : ""}`;
     }
-    add({ name: "5. real t3 serve as the agent: boot, /health from the host, Normal priority, 0-survivor teardown < 5 ms", ok, detail });
+    add({ name: "5. real t3 serve as the agent: boot, /api/auth/session from the host, Normal priority, 0-survivor teardown < 5 ms", ok, detail });
     return checks;
   } finally {
     host.stop(true);
@@ -677,7 +707,7 @@ export async function proveUserWall(o: { baseDir: string; user: string; credFile
       target.kill();
       await gone;
     }
-    rmSync(jonTmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    rmSync(ownerTmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 }
@@ -744,7 +774,7 @@ export function ensureSandboxSettings(baseDir: string, mainSettingsFile = path.j
   return file;
 }
 
-// ---------- machine probes (GPU, CPU temp, Jon's game) for the hub ----------
+// ---------- machine probes (GPU, CPU temp, the owner's game) for the hub ----------
 
 export type GpuSample = { name: string; utilPct: number; vramUsedMb: number; vramTotalMb: number; tempC: number | null };
 
@@ -919,7 +949,7 @@ export class CpuTempProbe {
 
 /** Active game on the local PC, as the GPU broker (tools/gpu-broker, 127.0.0.1:3778) already tracks it: no extra process scan. */
 export function brokerGameName(status: unknown): string | null {
-  const g = (status as { jonGame?: Array<{ name?: unknown }> | null } | null)?.jonGame;
+  const g = Object.entries(status ?? {}).find(([key]) => key.endsWith("Game"))?.[1] as Array<{ name?: unknown }> | null | undefined;
   const name = Array.isArray(g) && g.length ? g[0]?.name : null;
   return typeof name === "string" && name.trim() ? name.trim().replace(/\.exe$/i, "") : null;
 }
@@ -992,8 +1022,8 @@ function clampCpuPct(pct: number): number {
 
 /**
  * Pure deterministic step for fluid smoothness control.
- * Unconstrained up to `manualCeilingCpuPct` (default 100%) when Jon's desktop is smooth;
- * steps down to a gentle 15% floor while Jon plays a game (never suspending/freezing processes),
+ * Unconstrained up to `manualCeilingCpuPct` (default 100%) when the owner's desktop is smooth;
+ * steps down to a gentle 15% floor while the owner plays a game (never suspending/freezing processes),
  * backs off multiplicatively when live desktop smoothness degrades while the sandbox is busy,
  * and smoothly steps back up toward the ceiling once clear.
  */
@@ -1091,7 +1121,7 @@ export class FluidController {
     };
   }
 
-  /** Updates Jon's manual ceiling without letting automatic backoff overwrite it. */
+  /** Updates the owner's manual ceiling without letting automatic backoff overwrite it. */
   setCeiling(manualCeilingCpuPct: number, o: { resetEffective?: boolean } = {}): FluidState {
     this.ceilingCpuPct = clampCpuPct(manualCeilingCpuPct);
     if (o.resetEffective || this.effectiveCpuPct > this.ceilingCpuPct) {
@@ -1113,7 +1143,7 @@ export class FluidController {
 /** Smoothness probes stay off under PC_SANDBOX_NO_SMOOTH_PROBE=1 (tests, environments without pc-probe). */
 export const smoothProbeDisabled = () => process.env.PC_SANDBOX_NO_SMOOTH_PROBE === "1";
 
-/** Locates pc-probe.exe: explicit env override, Jon-only staged sibling, or repo build. */
+/** Locates pc-probe.exe: explicit env override, the owner-only staged sibling, or repo build. */
 export function findPcProbeExe(): string | null {
   if (process.env.PC_SANDBOX_PC_PROBE_EXE) return existsSync(process.env.PC_SANDBOX_PC_PROBE_EXE) ? process.env.PC_SANDBOX_PC_PROBE_EXE : null;
   for (const p of [
@@ -1422,13 +1452,12 @@ type Wire = {
   encodeProcessEvent(ev: Record<string, unknown>): Uint8Array;
 };
 
-/** The fleet's binary wire codec: prefer a sibling Jon-only staged copy (in ~/.compute-fleet/pc-sandbox-bin) before repo paths. */
+/** The fleet's binary wire codec: prefer a sibling the owner-only staged copy (in ~/.compute-fleet/pc-sandbox-bin) before repo paths. */
 async function loadWire(): Promise<Wire | null> {
   for (const p of [
     path.join(HERE, "shared", "telemetry-wire.ts"),
     path.join(HERE, "telemetry-wire.ts"),
     path.join(HERE, "..", "..", "compute-fleet", "shared", "telemetry-wire.ts"),
-    path.join(HOME, "4thwall", "compute-fleet", "shared", "telemetry-wire.ts"),
   ]) {
     if (!existsSync(p)) continue;
     try {
@@ -1438,7 +1467,7 @@ async function loadWire(): Promise<Wire | null> {
   return null;
 }
 
-/** Reuse the standalone worker's startup probe from the repo or Jon's staged install. */
+/** Reuse the standalone worker's startup probe from the repo or the owner's staged install. */
 export async function detectSandboxCapabilities(firstGpu: Promise<GpuSample | null>): Promise<NodeCapabilities> {
   for (const root of [HERE, path.resolve(HERE, "..", "..", "compute-fleet")]) {
     const probe = path.join(root, "worker-agent", "compute-worker.mjs");
@@ -1864,7 +1893,7 @@ export class Daemon {
       this.ceilingGen++;
       const next = clampLimits(l, this.state.limits);
       this.fluid.setCeiling(next.cpuPct, { resetEffective: l.cpuPct !== undefined });
-      // Never lift the kernel CPU cap above the gaming floor while Jon's game is active.
+      // Never lift the kernel CPU cap above the gaming floor while the owner's game is active.
       if (this.game.latest && this.autoPauseOnGame) {
         this.fluid.step({ activeGame: this.game.latest, autoPauseOnGame: true });
       }
@@ -1885,7 +1914,7 @@ export class Daemon {
     });
   }
 
-  /** Periodic fluid smoothness check: 0 pc-probe spawns when idle at full ceiling; never overwrites Jon's manual ceiling. */
+  /** Periodic fluid smoothness check: 0 pc-probe spawns when idle at full ceiling; never overwrites the owner's manual ceiling. */
   async fluidTick(now = Date.now()) {
     const run = async () => {
       if (this.stopping || !this.sup || this.state.paused) return;
@@ -1906,7 +1935,7 @@ export class Daemon {
             now,
           });
           // If the probe is enabled but skipped (in-flight / throttled / transient error), hold rather than falsely ramping up,
-          // unless Jon started a game while we were probing.
+          // unless the owner started a game while we were probing.
           if (!smooth && !this.smooth.disabled && !smoothProbeDisabled() && !(this.game.latest && this.autoPauseOnGame)) return;
         }
       } else {
@@ -1963,7 +1992,7 @@ export class Daemon {
     return { count };
   }
 
-  /** The live wall, or PC_SANDBOX_WALL_SPEC (a WallSpec as JSON) so tests run the walled daemon without touching Jon's real trees. */
+  /** The live wall, or PC_SANDBOX_WALL_SPEC (a WallSpec as JSON) so tests run the walled daemon without touching the owner's real trees. */
   private wallSpec(): WallSpec {
     if (process.env.PC_SANDBOX_WALL_SPEC) return JSON.parse(process.env.PC_SANDBOX_WALL_SPEC) as WallSpec;
     return { name: wallName(this.state.baseDir), ...wallAllowlist(this.state.baseDir, { binaryPaths: providerBinaryPaths(this.state.baseDir) }) };
@@ -1984,7 +2013,7 @@ export class Daemon {
     const sup = startSupervisor({
       commandLine: t3ServeCommandLine({ host: this.state.host, port: this.state.port, baseDir: this.state.baseDir }),
       limits: { cpuPct: this.fluid.effectiveCpuPct, ramMb: this.state.limits.ramMb },
-      // Neither the walled token nor the agent account can open Jon's profile root, so walled servers start in their base dir.
+      // Neither the walled token nor the agent account can open the owner's profile root, so walled servers start in their base dir.
       cwd: walledIn ? this.state.baseDir : HOME,
       log: this.logFile,
       env: { ...t3ServeEnv(this.state.baseDir), ...(this.o.user ? agentUserEnv() : {}) },
@@ -2025,6 +2054,8 @@ export class Daemon {
       this.save();
     } catch (e) {
       console.error(`pc-sandbox: ${(e as Error).message}`);
+      // An unready but still listening child would otherwise prevent every restart.
+      if (alive && !this.stopping) sup.send({ cmd: "kill" });
     }
     const exit = await sup.exitEvent;
     await sup.exited;
@@ -2032,6 +2063,7 @@ export class Daemon {
     if (exit) this.state.lastExit = exit;
     this.state.supervisorPid = undefined;
     this.state.rootPid = undefined;
+    this.state.readyAt = undefined;
     this.save();
     return exit;
   }
@@ -2204,6 +2236,28 @@ function launchDetached(commandLine: string, cwd: string): number {
   return pid;
 }
 
+/** Preserve the runtime import tree, including the worker capability probe and native guard.
+ * Staging is separate from registering logon so the actual copy can be boot-tested in isolation. */
+export function stageSandbox(dir: string) {
+  const root = path.resolve(HERE, "../..");
+  const copy = (rel: string, src = path.join(root, rel)) => {
+    const dest = path.join(dir, rel);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    copyFileSync(src, dest);
+    return dest;
+  };
+  for (const name of ["supervisor.cs", "build.cmd", "probe.cs", "setup-agent-user.ps1", "pc-sandbox-supervisor.exe"]) {
+    if (existsSync(path.join(HERE, name))) copy(`tools/pc-sandbox/${name}`);
+  }
+  copy("tools/native.mjs");
+  for (const name of ["facts", "needs", "state-dir", "provision"]) copy(`tools/compute-pool/${name}.mjs`);
+  copy("compute-fleet/shared/telemetry-wire.ts");
+  copy("compute-fleet/worker-agent/compute-worker.mjs");
+  copy("tools/compute/pc-probe.exe", nativeExe("pc-probe"));
+  copy("tools/compute-pool/win-supervise.exe", nativeExe("win-supervise"));
+  return copy("tools/pc-sandbox/pc-sandbox.ts");
+}
+
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE = "pc-sandbox";
 
@@ -2254,6 +2308,7 @@ export async function main(argv: string[]): Promise<number> {
       if (!s?.daemonPid || !pidAlive(s.daemonPid)) {
         if (flags.json) console.log(JSON.stringify({ running: false, limits: s?.limits ?? null, lastExit: s?.lastExit ?? null }));
         else console.log(`pc-sandbox: stopped${s?.limits ? ` (caps when started: CPU ${s.limits.cpuPct}%, RAM ${fmtMb(s.limits.ramMb)})` : ""}`);
+        if (!flags.json && s?.lastExit) console.log(`Last exit was ${s.lastExit.reason}, ${s.lastExit.survivors} survivors. Start with compute pc-sandbox start.`);
         return flags.json ? 0 : 3;
       }
       const st = (await control("/status")) as ReturnType<Daemon["statusJson"]>;
@@ -2300,36 +2355,16 @@ export async function main(argv: string[]): Promise<number> {
       return r.status ?? 1;
     }
     case "install": {
-      // Stage into Jon-only ~/.compute-fleet/pc-sandbox-bin so compute-agent (which can edit ~/Projects) can never modify the daemon that runs as Jon.
+      // Stage into the owner-only ~/.compute-fleet/pc-sandbox-bin so compute-agent (which can edit ~/Projects) can never modify the daemon that runs as the owner.
       const binDir = path.join(FLEET_DIR, "pc-sandbox-bin");
-      mkdirSync(binDir, { recursive: true });
-      for (const name of ["pc-sandbox.ts", "supervisor.cs", "build.cmd", "probe.cs", "setup-agent-user.ps1", "pc-sandbox-supervisor.exe"]) {
-        const src = path.join(HERE, name);
-        if (!existsSync(src)) continue;
-        try { copyFileSync(src, path.join(binDir, name)); } catch {}
-      }
-      const fleetSrc = path.join(HERE, "..", "..", "compute-fleet");
-      const wireSrc = path.join(fleetSrc, "shared", "telemetry-wire.ts");
-      if (existsSync(wireSrc)) {
-        mkdirSync(path.join(binDir, "shared"), { recursive: true });
-        copyFileSync(wireSrc, path.join(binDir, "shared", "telemetry-wire.ts"));
-      }
-      const workerSrc = path.join(fleetSrc, "worker-agent", "compute-worker.mjs");
-      if (existsSync(workerSrc) && existsSync(wireSrc)) {
-        mkdirSync(path.join(binDir, "worker-agent"), { recursive: true });
-        copyFileSync(workerSrc, path.join(binDir, "worker-agent", "compute-worker.mjs"));
-      }
-      const probeSrc = path.join(HERE, "..", "compute", "pc-probe.exe");
-      if (existsSync(probeSrc)) {
-        try { copyFileSync(probeSrc, path.join(binDir, "pc-probe.exe")); } catch {}
-      }
+      const script = stageSandbox(binDir);
       const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
-      const startArgs = [conhost, "--headless", process.execPath, path.join(binDir, "pc-sandbox.ts"), "start"];
+      const startArgs = [conhost, "--headless", process.execPath, script, "start"];
       if (flags.user) startArgs.push("--user", ...(typeof flags.user === "string" ? [flags.user] : []));
       const value = startArgs.map(quoteArg).join(" ");
       const r = spawnSync("reg.exe", ["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f"], { encoding: "utf8", windowsHide: true });
       if (r.status !== 0) throw new Error(`reg add failed: ${r.stderr || r.stdout}`);
-      console.log(`pc-sandbox staged to Jon-only ${binDir} and will start at logon (${RUN_KEY}\\${RUN_VALUE}):\n  ${value}`);
+      console.log(`pc-sandbox staged to the owner-only ${binDir} and will start at logon (${RUN_KEY}\\${RUN_VALUE}):\n  ${value}`);
       return 0;
     }
     case "setup-user": {

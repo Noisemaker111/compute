@@ -8,7 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyCandidates, buildReport, candidateKind, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { applyCandidates, buildReport, candidateKind, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
@@ -320,6 +320,60 @@ describe("scan + apply on real fixtures", () => {
     expect(ctx.candidates).toEqual([]);
     const skipped = byPath(ctx.skipped, path.join(repo, "tools", "cli", "target"));
     expect(skipped?.reason).toMatch(/tracked by git/);
+  });
+
+  test("compute-pool wt/ accounting: poolCacheReport tallies slots/repos/busy/clean & stores; explicit wt/ scan reaps only stale clean unlocked slots", () => {
+    const pool = P("pool-cache");
+    const wt = path.join(pool, "wt");
+    // Repo A: slot 0 stale & clean (reclaimable), slot 1 busy (must skip), slot 2 fresh & clean (must skip)
+    file(path.join(wt, "repo-a-1234", "0", "src", "lib.rs"), "a".repeat(8192));
+    file(path.join(wt, "repo-a-1234", "0.state"), "clean deadbeef\n");
+    file(path.join(wt, "repo-a-1234", "0.gitconfig"), "[core]\n");
+    file(path.join(wt, "repo-a-1234", "0.lock"), "");
+    file(path.join(wt, "repo-a-1234", "1", "src", "lib.rs"), "b".repeat(4096));
+    file(path.join(wt, "repo-a-1234", "1.state"), "busy cj-live1\n");
+    file(path.join(wt, "repo-a-1234", "1.lock"), "");
+    file(path.join(wt, "repo-a-1234", "2", "src", "lib.rs"), "c".repeat(4096));
+    file(path.join(wt, "repo-a-1234", "2.state"), "clean cafebabe\n");
+    // Shared pool stores
+    file(path.join(pool, "cargo-target", "repo-a", "debug", "app.rlib"), "d".repeat(16384));
+    file(path.join(pool, "deps", "abc123", "pkg.js"), "e".repeat(4096));
+    age(path.join(wt, "repo-a-1234", "0"), 10);
+    age(path.join(wt, "repo-a-1234", "1"), 10);
+
+    const caches = poolCacheReport(pool);
+    const wtRow = caches.find((c) => c.name === "compute-pool wt/");
+    const storeRow = caches.find((c) => c.name === "compute-pool store");
+    expect(wtRow).toBeDefined();
+    expect(wtRow!.bytes).toBeGreaterThanOrEqual(16384);
+    expect(wtRow!.gc).toContain("3 slot(s) across 1 repo(s) (1 busy, 2 clean");
+    expect(wtRow!.gc).toContain("repo-a-1234");
+    expect(storeRow).toBeDefined();
+    expect(storeRow!.gc).toContain("cargo-target");
+    expect(storeRow!.gc).toContain("deps");
+
+    // Explicit scan of wt/: slot 0 is a reclaimable wt-slot; slot 1 (busy) and slot 2 (fresh) are skipped.
+    const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
+    const o = parseArgs(["--min-age-days", "3", wt]);
+    const ctx = scan(o, snap);
+    expect(ctx.candidates.map((c) => [c.kind, path.basename(c.path)])).toEqual([["wt-slot", "0"]]);
+    expect(byPath(ctx.skipped, path.join(wt, "repo-a-1234", "1"))?.reason).toMatch(/not clean/);
+    expect(byPath(ctx.skipped, path.join(wt, "repo-a-1234", "2"))?.reason).toMatch(/modified/);
+
+    // Lock held by a process also blocks slot 0 even if clean and stale.
+    const lockedSnap = { ...snap, held: [{ pid: 42, path: path.join(wt, "repo-a-1234", "0.lock"), how: "open file" }] };
+    const lockedCtx = scan(o, lockedSnap);
+    expect(lockedCtx.candidates).toEqual([]);
+    expect(byPath(lockedCtx.skipped, path.join(wt, "repo-a-1234", "0"))?.reason).toMatch(/pid 42/);
+
+    // --apply removes slot 0 and its .state/.gitconfig sidecars, preserving slot 1 & 2.
+    const res = applyCandidates(ctx.candidates, { ...o, apply: true }, snap);
+    expect(res.deleted.length).toBe(1);
+    expect(existsSync(path.join(wt, "repo-a-1234", "0"))).toBe(false);
+    expect(existsSync(path.join(wt, "repo-a-1234", "0.state"))).toBe(false);
+    expect(existsSync(path.join(wt, "repo-a-1234", "0.gitconfig"))).toBe(false);
+    expect(existsSync(path.join(wt, "repo-a-1234", "1", "src", "lib.rs"))).toBe(true);
+    expect(existsSync(path.join(wt, "repo-a-1234", "2", "src", "lib.rs"))).toBe(true);
   });
 });
 

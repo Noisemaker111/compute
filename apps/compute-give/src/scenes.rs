@@ -31,7 +31,15 @@ pub fn status(profile: &str, limits: Value, paused: bool, game: Option<&str>, jo
 
 /// A made-up pairing: scenes never read or show a real token.
 pub fn pairing() -> Pairing {
-    Pairing { hub_url: "https://compute.example.com".into(), device_id: "dev-7f3a".into(), device_token: "scene-token-not-real-0000".into(), label: "Office PC".into(), paired_at_ms: NOW_MS }
+    Pairing {
+        hub_url: "https://compute.example.com".into(),
+        device_id: "dev-7f3a".into(),
+        device_token: "scene-token-not-real-0000".into(),
+        label: "Office PC".into(),
+        paired_at_ms: NOW_MS,
+        host_access_expires_at_ms: None,
+        host_access_auto_revoke: false,
+    }
 }
 
 fn fixture(s: &mut App) {
@@ -100,6 +108,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         s.start_naming(Naming::Save);
         s.name_edit = rune::TextEdit::new("Night render");
         s.confirm_name();
+        s.presets_open = true;
     }),
     ("offline", |s| {
         fixture(s);
@@ -128,4 +137,25 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         s.code_error = Some(crate::pairing::RedeemError::Gone.words());
     }),
     ("paired-sandboxed", |s| connect(s, "work", false, None, one_job())),
+    ("unpaired-host-access", |s| {
+        unpaired(s);
+        s.host_access_want = true;
+        s.host_access_minutes = 30;
+        s.host_access_auto_revoke = true;
+    }),
+    ("enter-code-host-access", |s| {
+        unpaired(s);
+        s.host_access_want = true;
+        s.host_access_minutes = 30;
+        s.host_access_auto_revoke = true;
+        s.start_allow();
+        s.code_edit = rune::TextEdit::new("482 913");
+    }),
+    ("paired-host-access", |s| {
+        connect(s, "work", false, None, one_job());
+        if let Some(p) = &mut s.pairing {
+            p.host_access_expires_at_ms = Some(NOW_MS + 27.0 * 60_000.0 + 14_000.0);
+            p.host_access_auto_revoke = true;
+        }
+    }),
 ];

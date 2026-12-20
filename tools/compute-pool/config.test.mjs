@@ -12,6 +12,7 @@ import {
   configuredGcpProject,
   configuredHubUrl,
   configuredVpsAlias,
+  configuredVpsLogin,
   ownerLabel,
   readConfig,
   writeConfig,
@@ -203,4 +204,13 @@ test("initCommand returns exit 2 on unknown flag", async () => {
   } finally {
     cleanup();
   }
+});
+
+test("job SSH target honors the user and an optional separate alias", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-login-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { COMPUTE_STATE_DIR: dir, COMPUTE_VPS_ALIAS: "linux", COMPUTE_VPS_LOGIN: "builder" };
+  assert.equal(configuredVpsLogin(env), "builder@linux");
+  assert.equal(configuredVpsLogin({ ...env, COMPUTE_VPS_JOB_ALIAS: "jobs" }), "jobs");
+  assert.throws(() => configuredVpsLogin({ ...env, COMPUTE_VPS_LOGIN: "-o" }));
 });

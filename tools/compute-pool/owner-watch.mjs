@@ -7,7 +7,7 @@
 // on it first means compute has everything (or let the job go on purpose): nothing to do. A close with no D: the
 // daemon attaches to the job's run dir with remote.mjs's collect (K: stop it), keeps its log, exit and outputs in
 // collected/<id> (runs.mjs), sends them to the Fleet Hub, and lets a VM that was the job's alone go.
-// 2026-12-14 (Jon, of a SIGKILLed compute leaving its remote job running): "i dont think this is a good idea".
+// 2026-12-14 (the owner, of a SIGKILLed compute leaving its remote job running): "i dont think this is a good idea".
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";

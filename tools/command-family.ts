@@ -1,5 +1,5 @@
 // command-family: what command an agent ran, with its wrappers stripped (core) and its family/signature (family, signature), shared by wait-audit and the compute ledger.
-// Pure string functions with no runtime imports, so Bun and Node (type stripping) both load it. Vendored from the canonical copy ~/4thwall/tools/command-family.ts (wait-audit uses it there); re-copy to update, do not fork.
+// Pure string functions with no runtime imports, so Bun and Node (type stripping) both load it. Vendored from the canonical copy tools/command-family.ts (wait-audit uses it there); re-copy to update, do not fork.
 
 // Codex wraps every command in `pwsh -Command '…'`; the command itself is what matters.
 export const unwrap = (s: string) => {

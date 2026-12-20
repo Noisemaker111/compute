@@ -35,7 +35,7 @@ export const DEFAULT_GCP = {
   project: "",
   // Optional extra projects on the same credit: read for inventory and spend only, never written to.
   watchProjects: [],
-  // Optional billing account guard (e.g. "billingAccounts/XXXXXX-XXXXXX-XXXXXX"): when set, projects on any other account are refused.
+  // Optional billing account guard (e.g. "billingAccounts/<account-id>"): when set, projects on any other account are refused.
   billingAccount: "",
   creditUsd: 0,
   creditAsOf: "",
@@ -93,7 +93,7 @@ export const GCP_CPUS = [
 const CPU_IMAGE = ["--image-family=ubuntu-2404-lts-amd64", "--image-project=ubuntu-os-cloud"];
 const GPU_IMAGE = ["--image-family=pytorch-2-9-cu129-ubuntu-2404-nvidia-580", "--image-project=deeplearning-platform-release"];
 
-/** Default name of the baked 4thwall-dev golden CPU image in cfg.project (`compute toolchains bake gcp --apply`). */
+/** Default name of the baked compute-dev golden CPU image in cfg.project (`compute toolchains bake gcp --apply`). */
 export const GCP_GOLDEN_IMAGE_DEFAULT = "compute-dev-v1";
 export const GCP_IMAGE_NAME_RE = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
 
@@ -1374,14 +1374,13 @@ export function gcpHubPayload(inv, downRow = null) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Text for `compute gcp ps`, `compute status` and `compute cost`.
 
-const DETROIT = { timeZone: "America/Detroit" };
-/** "8:28 PM" today, else "Dec 7, 10:54 PM", Detroit time. */
-export function detroitTime(iso, now = Date.now()) {
+/** "8:28 PM" today, else "Dec 7, 10:54 PM", local time. */
+export function localTime(iso, now = Date.now()) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "?";
-  const day = (x) => x.toLocaleDateString("en-US", DETROIT);
-  const time = d.toLocaleTimeString("en-US", { ...DETROIT, hour: "numeric", minute: "2-digit" });
-  return day(d) === day(new Date(now)) ? time : `${d.toLocaleDateString("en-US", { ...DETROIT, month: "short", day: "numeric" })}, ${time}`;
+  const day = (x) => x.toLocaleDateString("en-US");
+  const time = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return day(d) === day(new Date(now)) ? time : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
 }
 const dur = (s) => (s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : `${Math.floor(s / 60)}m`);
 const money = (n) => `$${n < 0.1 && n > 0 ? n.toFixed(3) : n.toFixed(2)}`;
@@ -1396,7 +1395,7 @@ export function gcpInventoryLines(inv, { now = Date.now() } = {}) {
   L.push(
     `GCP ${inv.project}: ${money(inv.remainingUsd)} of ${money(inv.creditUsd)} credit left (${money(inv.usableUsd)} above the $${inv.floorUsd} floor)${gpuQuotaText} | burning ${money(inv.burnUsdH)}/h${inv.hoursToFloor != null ? ` (~${inv.hoursToFloor} h to the floor)` : ""}${inv.onCreditAccount ? "" : " | NOT on the free-credit billing account"}`,
   );
-  if (inv.cached) L.push(`  from the ${detroitTime(inv.probedAt, now)} read (${dur(inv.ageS)} old; uptime and $ rolled forward)`);
+  if (inv.cached) L.push(`  from the ${localTime(inv.probedAt, now)} read (${dur(inv.ageS)} old; uptime and $ rolled forward)`);
   if (inv.watchedProjects?.length) L.push(`  also reading ${inv.watchedProjects.join(", ")} (older project${inv.watchedProjects.length > 1 ? "s" : ""}, read-only; spend counts against the same credit)`);
   for (const s of inv.skippedProjects || []) L.push(`  skipped ${s.project}: ${s.why} (gone? drop it from watchProjects in ~/.compute-fleet/gcp.json)`);
   // Rows from a watched project carry its name; rows in the pool's own project don't.
@@ -1407,7 +1406,7 @@ export function gcpInventoryLines(inv, { now = Date.now() } = {}) {
   for (const v of vms) {
     const gpu = (v.gpus || []).map((g) => `${g.count}x${g.tier}`).join("+");
     const tag = [other(v), v.pool ? `pool job ${v.job}` : null, v.projectTag].filter(Boolean).join(", ");
-    const life = v.running ? `up ${dur(v.uptimeS)} since ${detroitTime(v.lastStart, now)}${v.endsAt ? `, ${v.pastCap ? "past its cap at" : "deletes itself at"} ${detroitTime(v.endsAt, now)}` : ", no time cap"}` : `created ${detroitTime(v.created, now)}`;
+    const life = v.running ? `up ${dur(v.uptimeS)} since ${localTime(v.lastStart, now)}${v.endsAt ? `, ${v.pastCap ? "past its cap at" : "deletes itself at"} ${localTime(v.endsAt, now)}` : ", no time cap"}` : `created ${localTime(v.created, now)}`;
     L.push(`  VM ${v.name}  ${v.machine}${gpu ? ` + ${gpu}` : ""} ${v.spot ? "Spot" : "On-Demand"}  ${v.zone}  ${v.status}  ${life}  ${money(v.usdH.total)}/h  ${money(v.accruedUsd)} so far${tag ? `  [${tag}]` : ""}`);
   }
   const disks = inv.disks || [];
@@ -1419,7 +1418,7 @@ export function gcpInventoryLines(inv, { now = Date.now() } = {}) {
   const none = [!disks.length && "disks", !addrs.length && "static IPs", !(inv.buckets || []).length && "buckets", !(inv.snapshots || []).length && !(inv.images || []).length && "snapshots or images"].filter(Boolean);
   if (none.length) L.push(`  no ${none.join(", no ")}`);
   const p = inv.spendParts || {};
-  L.push(`  spent ${money(inv.spentUsd)} since ${detroitTime(inv.creditAsOf, now)} (VMs ${money(p.vms ?? 0)}, loose disks ${money(p.disks ?? 0)}, idle IPs ${money(p.ips ?? 0)}, storage ${money(p.storage ?? 0)}, egress ${money(p.egress ?? 0)}, plus ${money(Math.max(0, inv.spentUsd - inv.spentAtProbeUsd))} since the read)`);
+  L.push(`  spent ${money(inv.spentUsd)} since ${localTime(inv.creditAsOf, now)} (VMs ${money(p.vms ?? 0)}, loose disks ${money(p.disks ?? 0)}, idle IPs ${money(p.ips ?? 0)}, storage ${money(p.storage ?? 0)}, egress ${money(p.egress ?? 0)}, plus ${money(Math.max(0, inv.spentUsd - inv.spentAtProbeUsd))} since the read)`);
   for (const e of inv.errors || []) L.push(`  could not read ${e}`);
   return L;
 }

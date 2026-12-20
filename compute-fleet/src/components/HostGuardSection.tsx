@@ -31,7 +31,6 @@ function fmtMs(ms: number | null | undefined): string {
 function fmtTime(iso: string): string {
   try {
     return new Date(iso).toLocaleTimeString("en-US", {
-      timeZone: "America/Detroit",
       hour: "numeric",
       minute: "2-digit",
       second: "2-digit",

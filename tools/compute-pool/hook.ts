@@ -1,6 +1,6 @@
 // PreToolUse hook that moves heavy build/test/check commands off the local PC through `compute --`, out of the box; everything else passes through untouched.
 //
-// Jon 2026-12-08 6:35 PM: "no chat is using it my pc is lagging still". The first version moved only commands proven
+// the owner 2026-12-08 6:35 PM: "no chat is using it my pc is lagging still". The first version moved only commands proven
 // by `compute prove-remote` (none were) and bailed on any pipe or `2>&1`, so 0% of agent commands moved. Now it moves:
 //   1. a known cross-platform heavy command (HEAVY: bun test, cargo test, go test, vitest, tsc, gradle, pytest, ...),
 //   2. a command proven for this repo (proven.mjs), or
@@ -32,8 +32,8 @@ import { classifyOsCapability, normalizeForLinux } from "./os-abstraction.mjs";
 import { provenEntry, readProven, UNSAFE } from "./proven.mjs";
 // @ts-ignore plain .mjs module
 import { statePath } from "./state-dir.mjs";
-import { windowsOnlyWhy } from "./windows-only.ts";
-export { hostOverloaded, windowsOnlyWhy }; // 4th Wall's cloud-route.ts reads both
+import { coordinatesJobs, windowsOnlyWhy } from "./windows-only.ts";
+export { coordinatesJobs, hostOverloaded, windowsOnlyWhy };
 
 const SHELL_TOOLS = new Set(["Bash", "bash", "shell", "local_shell", "shell_command", "exec_command"]);
 
@@ -41,7 +41,7 @@ const SHELL_TOOLS = new Set(["Bash", "bash", "shell", "local_shell", "shell_comm
 export const HEAVY = [
   /^bun\s+test\b/,
   /^bun\s+run\s+(?:check|test|build|check-types)(?=[\s:]|$)/,
-  /^bun\s+(?:\.\/)?scripts\/check\.ts\b/,
+  /^bun\s+(?:\.\/)?(?:scripts|tools)\/check\.ts\b/,
   /^(?:(?:bun\s+x|bunx|npx|pnpm\s+exec|pnpm\s+dlx)\s+)?(?:vitest|jest)\b/,
   /^cargo\s+(?:test|build|check|clippy|bench|nextest)\b/,
   /^go\s+(?:test|build|vet)\b/,
@@ -49,8 +49,9 @@ export const HEAVY = [
   /^(?:gradle|mvn)\b/,
   /^(?:(?:npx|bunx)\s+)?tsc\b/,
   /^(?:(?:npx|bunx)\s+)?vite\s+build\b/,
+  /^(?:(?:bun\s+x|bunx|npx|pnpm\s+exec|pnpm\s+dlx)\s+)?vp\s+(?:test|build)\b/,
   /^npm\s+(?:test|t|run\s+(?:test|build|check))(?=[\s:]|$)/,
-  /^pnpm\s+(?:test|build|run\s+(?:test|build|check))(?=[\s:]|$)/,
+  /^pnpm\s+(?:(?:--filter|-F|--dir|-C)\s+\S+\s+)*(?:test|build|run\s+(?:test|build|check))(?=[\s:]|$)/,
   /^(?:python3?\s+-m\s+)?pytest\b/,
   /^node\s+--test\b/,
   /^cmake\s+--build\b/,
@@ -126,7 +127,8 @@ export function splitLine(command: string): Line | null {
   const firstPipe = segs.findIndex((g) => g.op === "|");
   const main = firstPipe < 0 ? segs.length - 1 : firstPipe - 1;
   if (main < 0) return null;
-  if (firstPipe >= 0 && segs.slice(firstPipe).some((g) => g.op !== "|" || !FILTER_RE.test(g.text.trim()))) return null;
+  const filter = (s: string) => FILTER_RE.test(s) || /^(?:select|Tee-Object)(?:\s|$)/i.test(s);
+  if (firstPipe >= 0 && segs.slice(firstPipe).some((g) => g.op !== "|" || !filter(g.text.trim()))) return null;
   const cds: string[] = [];
   for (const g of segs.slice(0, main)) {
     const m = /^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/.exec(g.text.trim());
@@ -165,7 +167,7 @@ const TAIL_BYTES = 1 << 20;
 type Agg = Record<string, [n: number, cpuS: number, procs: number]>;
 const keyOf = (repo: string | null, sig: string) => `${String(repo ?? "").toLowerCase()}\u0000${sig}`;
 // Bumped whenever what the cache sums changes, so an older heavy-cache.json is rebuilt instead of trusted.
-const CACHE_V = 2;
+const CACHE_V = 3;
 /** Never heavy on their own: a history row that says so measured a compound line or a wrapper, not them. */
 const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true sleep tee xargs env time".split(" "));
 // Runs a command needs in this repo's history before its average moves it.
@@ -177,7 +179,9 @@ function foldRows(text: string, agg: Agg) {
     if (!line.startsWith("{")) continue;
     try {
       const r = JSON.parse(line);
-      if (typeof r.cmd !== "string" || r.src === "compute-guard") continue;
+      if (typeof r.cmd !== "string") continue;
+      if (r.src === "compute-guard" && !(r.event === "os-clamp" && r.place === "pc" &&
+          Number.isFinite(r.userS) && Number.isFinite(r.kernelS))) continue;
       const one = splitLine(core(r.cmd)); // core drops the shell wrapper's `cd x; export MSYS_NO_PATHCONV=1;`
       if (!one || one.cds.length || hostOnly(one.body) || LIGHT.has(program(one.body).split(/\s/)[0])) continue;
       const sig = signature(one.body);
@@ -288,6 +292,7 @@ function heavyWhy(body: string, repo: string, seams: Seams): string | null {
  * every pool box is Linux and a run there skips or changes what the command checks.
  */
 export function whyMove(body: string, repo: string, seams: Seams = {}, dir?: string): string | null {
+  if (dir && coordinatesJobs(body, dir)) return null;
   const plat = seams.platform ?? process.platform;
   if (plat === "win32" && classifyOsCapability(body).scope === "linux-only") return "Linux-only command";
   const why = heavyWhy(body, repo, seams);
@@ -304,7 +309,7 @@ export function rewrite(command: string, cwd: string, seams: Seams = {}, quote: 
   const mode = seams.normalizerMode ?? normalizerMode();
   const baseCwd = cwd || process.cwd();
   const inputCmd = mode === "active"
-    ? normalizeForLinux(command, { stripPosixTailHead: false, cwd: baseCwd, repoRoot: repoOf(baseCwd), homeDir: os.homedir() }).cmd
+    ? normalizeForLinux(command, { cwd: baseCwd, repoRoot: repoOf(baseCwd), homeDir: os.homedir() }).cmd
     : command;
   const line = splitLine(inputCmd);
   if (!line || hostOnly(line.body)) return null;
@@ -347,7 +352,7 @@ export function hookOutput(
  * On a Linux game host (build-box): why heavy agent commands should go through `compute --` now, else null. Its game host
  * share is full (host-share.mjs), so placement will send them to Boat/GCP/Colab instead of adding idle-slice work the
  * box has no room for. Read from compute-daemon's host-share.json (no sampling here, well under a millisecond); a stale or
- * missing file is null and the command runs as written. 4th Wall's harness hook asks this on Linux, where it otherwise
+ * missing file is null and the command runs as written. Compute's harness hook asks this on Linux, where it otherwise
  * routes nothing (cloud-route.ts computeDecider hostFull).
  */
 export function hostShareFull(file: string = statePath(HOST_SHARE_STATE), now = Date.now()): string | null {

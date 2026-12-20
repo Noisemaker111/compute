@@ -18,19 +18,20 @@ const NOT_TAUGHT = ["--cloud", "--node", "--no-paid", "--need", "--queue", "--pr
 
 test("short help snapshot: one screen, every line fits, no flag that picks a machine", () => {
   assert.equal(SHORT_HELP, `compute <cmd...>             Run it on the best machine now; output streams, changed files come back
-compute --here <cmd...>      Run it on this machine (dev servers, local ports, local files)
+compute --here <cmd...>      Keep a machine-bound task here (dev server, local port, Windows-only test)
 compute --gpu <cmd...>       On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)
 compute --out <glob> <cmd>   Also bring back files git ignores (build output)
+compute --inputs <json> <cmd>  Cache SHA-256 pinned inputs on a configured Linux SSH host
+compute --file <path|->      Run a Bash script from a file or stdin (-)
 compute --need quiet <cmd>   A machine to itself for a timed run (a fresh VM, never a shared box); fails if none
 compute --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s> <cmd>   End on an event, never a timeout
 compute check | test | build This repo's own check, test or build, routed the same way
 compute status | why last | ps | stop <id> | cost   Machines and load | why it went there | jobs | stop one | spend
-
-Plain \`compute <cmd>\` is enough. It picks the machine (never this PC while a game runs), tries another
-when a place cannot run it, and its exit code is the command's own. Don't add flags to choose a machine.
+Put compute flags first. Use -- before a command that shares a compute name, e.g. compute -- node --help.
+Separate arguments stay literal. For pipes, pass one Bash line, e.g. compute 'make 2>&1 | tail -20' (pipefail).
 compute help all | compute help <command>   Everything else`);
   const lines = SHORT_HELP.split("\n");
-  assert.ok(lines.length <= 12, `${lines.length} lines`);
+  assert.ok(lines.length <= 13, `${lines.length} lines`);
   for (const l of lines) assert.ok(l.length <= 120, `${l.length} chars: ${l}`);
   // `--need quiet` is the one need taught: it says what the job needs (a machine to itself), never which machine.
   for (const flag of NOT_TAUGHT) assert.ok(!new RegExp(`${flag}(?![\\w-])${flag === "--need" ? "(?! quiet )" : ""}`).test(SHORT_HELP), `${flag} in short help`);
@@ -52,6 +53,16 @@ test("compute help, --help, -h and run --help print the short screen; help all p
   }
   for (const gone of ["--cloud", "--gcp-hours", "--keep-warm", "--local-gpu", "--no-wait", "--queue"]) assert.ok(!all.out.includes(gone), `${gone} in help all`);
   assert.match(all.out, /--no-paid skips it for one job, `compute priority off gcp` for all/);
+});
+
+test("mistaken inspection requests explain the built-in without sending a speculative job", () => {
+  for (const args of [["hosts"], ["runs", "--limit", "15"], ["issues", "list"]]) {
+    const r = cli(...args);
+    assert.equal(r.code, 2);
+    assert.equal(r.out, "");
+    assert.ok(r.err.includes("compute -- " + args[0]));
+  }
+  assert.match(cli("node", "-e", "0").err, /compute -- node/);
 });
 
 test("compute help <command>: every subcommand has an entry; an unknown one exits 2 with one line", () => {

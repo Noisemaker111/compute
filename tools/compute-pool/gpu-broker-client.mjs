@@ -1,7 +1,7 @@
 // The `compute run` side of the local GPU broker (tools/gpu-broker/gpu-broker.ts on 127.0.0.1:3778): acquire before a pc:gpu job, point the lease at the spawned command, release after. Fails open: no broker running means the job runs as before.
 //
 // acquire() returns { state: "granted", ms, yielded } | { state: "refused", status, reason, detail } | { state: "absent", error }.
-// "refused" covers an active game (409 jon-game), another GPU job holding the card (409 held) and a tenant that would not
+// "refused" covers an active game (409 owner-game), another GPU job holding the card (409 held) and a tenant that would not
 // unload (503 yield-failed); job.mjs turns those into exit 75 (rerun later or elsewhere) with the broker's reason.
 export const GPU_BROKER_PORT = Number(process.env.COMPUTE_GPU_BROKER_PORT) || 3778;
 export const gpuBrokerUrl = () => process.env.COMPUTE_GPU_BROKER_URL || `http://127.0.0.1:${GPU_BROKER_PORT}`;
@@ -36,7 +36,7 @@ export async function brokerStatus(url = gpuBrokerUrl()) {
     const yieldableVramGb = yieldable.reduce((s, t) => s + (Number(t.vramGb) > 0 ? Number(t.vramGb) : 0), 0);
     return {
       holder: body.holder ?? null,
-      jonGame: body.jonGame ?? null,
+      ownerGame: body.ownerGame ?? Object.entries(body).find(([key]) => key.endsWith("Game"))?.[1] ?? null,
       yieldableTenants: yieldable.map((t) => t.id),
       yieldableVramGb,
     };
@@ -52,7 +52,7 @@ export async function acquireGpu({ jobId, label, pid, summary, graceMs }, { url 
   if (r.status === 200 && r.body.ok) return { state: "granted", ms: r.body.ms ?? null, yielded: r.body.yielded ?? [] };
   if (r.status === 0) return { state: "absent", error: r.body.error };
   const b = r.body;
-  const detail = b.reason === "jon-game" ? `a game is active (${b.game?.name ?? b.error ?? "game"})` : b.reason === "held" ? `${b.holder?.label ?? "another job"} holds the local GPU` : b.reason === "yield-failed" ? `a resident tenant would not unload (${(b.tenants ?? []).map((t) => `${t.id}: ${t.error}`).join(", ")})` : (b.error ?? `broker answered ${r.status}`);
+  const detail = b.reason === "owner-game" ? `a game is active (${b.game?.name ?? b.error ?? "game"})` : b.reason === "held" ? `${b.holder?.label ?? "another job"} holds the local GPU` : b.reason === "yield-failed" ? `a resident tenant would not unload (${(b.tenants ?? []).map((t) => `${t.id}: ${t.error}`).join(", ")})` : (b.error ?? `broker answered ${r.status}`);
   return { state: "refused", status: r.status, reason: b.reason ?? "error", detail };
 }
 

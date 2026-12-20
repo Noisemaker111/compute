@@ -26,9 +26,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getGuardPolicy, getRouting, loadHubConfig, postGuardMetrics, serviceTokenHeaders } from "./compute-pool/hub.mjs";
 import { daemonServer, ownerRoute } from "./compute-pool/owner-watch.mjs";
+import { runJobs } from "./compute-pool/run-jobs.mjs";
 import { meterRuntimeFile, PC_DAEMON_PORT, PcMeter, startProbe } from "./compute-pool/pc-top.mjs";
 import { HISTORY_EVERY_TICKS, historySample, pushHistory, snapshot } from "./compute-pool/top.mjs";
-import { cpuStatusBetween, GAME_SERVICE_ARGS, parseGameServices, readCgroupStatus, readLinuxCpuSample } from "./compute-pool/vps-guard.mjs";
+import { cpuStatusBetween, GAME_SERVICE_ARGS, parseGameServices, readCgroupStatus, readLinuxCpuSample, reapAbandonedZombies } from "./compute-pool/vps-guard.mjs";
 import { HOST_SHARE_STATE, hostShareState, passwdLogins, readHostUsage, rollingSplit } from "./compute-pool/host-share.mjs";
 import { collectGuardMetrics, writeGuardPolicy, writeHostLoad } from "./compute-pool/host-guard.mjs";
 import { statePath } from "./compute-pool/state-dir.mjs";
@@ -231,23 +232,36 @@ async function statusAnswer(base) {
 export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
   const meter = new PcMeter();
   const probe = startProbe(meter);
+  const runs = runJobs(probe, T3_DB);
   let lastLoad = null;
-  const saveWinLoad = () => {
+  let lastLoadWrittenAt = 0;
+  const saveWinLoad = (forceWrite = false) => {
     const totalGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
     const freeGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
     const ramUsedPct = totalGb > 0 ? Math.round(((totalGb - freeGb) / totalGb) * 100) : null;
-    lastLoad = writeHostLoad({
-      host: os.hostname(),
-      platform: "win32",
-      cores: meter.cores,
-      cpuPct: meter.lastCpuPct,
-      ramUsedPct,
-      ramFreeGb: freeGb,
-      ramTotalGb: totalGb,
-    });
+    const cpuPct = meter.lastCpuPct;
+    const now = Date.now();
+    // Write to disk at most every 5s (still 3x fresher than HOST_LOAD_STALE_MS=15s) or on big jumps,
+    // avoiding 86,400 atomic renameSync writes/day on SSD while keeping in-memory /load fresh every 1s.
+    const cpuDelta = lastLoad?.cpuPct != null && cpuPct != null ? Math.abs(cpuPct - lastLoad.cpuPct) : 999;
+    const ramDelta = lastLoad?.ramUsedPct != null && ramUsedPct != null ? Math.abs(ramUsedPct - lastLoad.ramUsedPct) : 999;
+    if (forceWrite || !lastLoad || now - lastLoadWrittenAt >= 5000 || cpuDelta >= 5 || ramDelta >= 2) {
+      lastLoad = writeHostLoad({
+        host: os.hostname(),
+        platform: "win32",
+        cores: meter.cores,
+        cpuPct,
+        ramUsedPct,
+        ramFreeGb: freeGb,
+        ramTotalGb: totalGb,
+      });
+      lastLoadWrittenAt = now;
+    } else {
+      lastLoad = { ...lastLoad, at: now, cpuPct, ramUsedPct, ramFreeGb: freeGb, ramTotalGb: totalGb };
+    }
   };
   probe.ask();
-  saveWinLoad();
+  saveWinLoad(true);
   // Subscribe to hub /ws/dashboard on Windows PC too so GuardPolicy dial edits reach guard-policy.json in <50 ms.
   const hubCfg = loadHubConfig();
   const routingState = hubCfg ? watchRouting({ cfg: hubCfg }) : null;
@@ -260,12 +274,14 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
   };
   let winTicks = 0;
   setInterval(() => {
+    runs.reconcile();
     probe.ask();
     saveWinLoad();
     if (++winTicks === 5 || winTicks % 60 === 0) pushMetrics();
   }, tickMs).unref();
   const startedAt = new Date().toISOString();
   const server = daemonServer((req, res) => {
+    if (runs.route(req, res)) return;
     if (ownerRoute(req, res)) return;
     res.setHeader("Content-Type", "application/json");
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
@@ -279,7 +295,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
       return;
     }
     if (req.method === "GET" && url.pathname === "/health") {
-      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live) }));
+      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status() }));
       return;
     }
     res.statusCode = 404;
@@ -349,7 +365,16 @@ function main() {
         ramTotalGb: v.ramTotalGb,
       });
     }
-    if (++tick % HISTORY_EVERY_TICKS === 0) keepTop();
+    if (++tick % HISTORY_EVERY_TICKS === 0) {
+      keepTop();
+      if (process.platform === "linux") {
+        try {
+          for (const z of reapAbandonedZombies()) {
+            console.error(`compute-daemon: reaped abandoned zombie pid=${z.pid} scope=${z.scope} (${z.cmd})`);
+          }
+        } catch {}
+      }
+    }
   }, 1000).unref();
   const routingState = watchRouting();
 

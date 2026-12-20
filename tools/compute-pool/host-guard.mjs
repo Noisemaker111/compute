@@ -8,9 +8,9 @@
 //   - supervise.mjs + win-supervise.exe (Windows Job Object hard CPU/RAM/priority/I/O ceiling)
 //   - vps-guard.mjs + remote.mjs + compute-worker.mjs (Linux systemd cgroup v2 CPUQuota / MemoryHigh / IOWeight)
 //   - compute-daemon.mjs (writes host-load.json every 1 s, syncs guard-policy.json over WS, pushes live measurements)
-//   - hook.ts + 4thwall/tools/cloud-route.ts + place.mjs (spills OS-agnostic work when host crosses dialed thresholds)
+//   - hook.ts + compute/tools/cloud-route.ts + place.mjs (spills OS-agnostic work when host crosses dialed thresholds)
 //   - ~/.compute-fleet/cmd-history.jsonl (logs os-clamp, spillover, os-normalize, and env-failure rows cleanly)
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { computeStateDir, statePath } from "./state-dir.mjs";
@@ -117,7 +117,7 @@ export function localHostKey(platform = process.platform, hostname = os.hostname
   return "vps";
 }
 
-/** Resolved hand dials for `hostKey` (e.g. "pc", "vps", "cloud-box", "fleet:worker-box", "cloud"). */
+/** Resolved hand dials for `hostKey` (e.g. "pc", "vps", "cloud-box", "fleet:worker-east", "cloud"). */
 export function dialsForHost(hostKey = localHostKey(), policy = null) {
   const p = policy ?? readGuardPolicy();
   const k = String(hostKey || "pc").toLowerCase();
@@ -302,7 +302,8 @@ export function hostOverloaded(loadOrFile = statePath(HOST_LOAD_STATE), now = Da
 
 /**
  * Appends a structured guard event row to ~/.compute-fleet/cmd-history.jsonl.
- * Uses `src: "compute-guard"` so ledger/hook runtime prediction averages ignore audit rows.
+ * The ledger skips these audit rows. The routing hook uses local OS-clamp
+ * measurements when the supervisor reported both user and kernel CPU time.
  */
 export function logGuardEvent(ev, file = process.env.COMPUTE_CMD_HISTORY || process.env.CC_CMD_HISTORY || statePath("cmd-history.jsonl")) {
   if (!file || file === "off") return null;
@@ -322,6 +323,8 @@ export function logGuardEvent(ev, file = process.env.COMPUTE_CMD_HISTORY || proc
     place: ev.place ?? null,
     reason: ev.reason ?? null,
     ...(ev.limits ? { limits: ev.limits } : {}),
+    ...(Number.isFinite(ev.userS) && Number.isFinite(ev.kernelS)
+      ? { userS: ev.userS, kernelS: ev.kernelS, procs: ev.procs } : {}),
     ...(ev.hostLoad ? { hostLoad: ev.hostLoad } : {}),
     ...(ev.wallMs != null ? { wallMs: Math.round(Number(ev.wallMs) * 10) / 10 } : {}),
     ...(ev.exit != null ? { exit: Number(ev.exit) } : {}),
@@ -336,16 +339,59 @@ export function logGuardEvent(ev, file = process.env.COMPUTE_CMD_HISTORY || proc
 function readJsonlSince(file, cutoffMs) {
   if (!existsSync(file)) return [];
   const rows = [];
+  let fd = null;
   try {
-    for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
-      if (!line.startsWith("{")) continue;
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    if (size <= 0) return rows;
+    // Read backwards from EOF in 64 KB chunks so append-only logs (e.g. 34 MB cmd-history.jsonl)
+    // only touch the recent tail instead of scanning the entire file on every call.
+    const CHUNK = 64 * 1024;
+    const buf = Buffer.allocUnsafe(CHUNK);
+    let pos = size;
+    let carry = "";
+    let olderStreak = 0;
+    const OLDER_GRACE = 64;
+    while (pos > 0) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const bytesRead = readSync(fd, buf, 0, len, pos);
+      const chunkStr = buf.toString("utf8", 0, bytesRead) + carry;
+      const parts = chunkStr.split(/\r?\n/);
+      carry = pos > 0 ? parts.shift() || "" : "";
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const line = parts[i];
+        if (!line || !line.startsWith("{")) continue;
+        try {
+          const r = JSON.parse(line);
+          const t = Date.parse(r.ts || r.t || "");
+          if (!Number.isFinite(t)) continue;
+          if (t >= cutoffMs) {
+            rows.push(r);
+            olderStreak = 0;
+          } else if (++olderStreak >= OLDER_GRACE) {
+            pos = 0;
+            carry = "";
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (carry && carry.startsWith("{")) {
       try {
-        const r = JSON.parse(line);
+        const r = JSON.parse(carry);
         const t = Date.parse(r.ts || r.t || "");
         if (Number.isFinite(t) && t >= cutoffMs) rows.push(r);
       } catch {}
     }
-  } catch {}
+    rows.reverse();
+  } catch {} finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
   return rows;
 }
 

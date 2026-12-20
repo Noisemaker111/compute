@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { cpuPctBetween, cpuStatusBetween, ioDelegated, parseCgroupLimits, parseGameServices, parsePsi, poolSliceIsSet, poolSystemdArgs, readCgroupStatus, readCpuTicks, readPsi, renderGuardUnits, slicePath, doorStatus } from "./vps-guard.mjs";
+import { cpuPctBetween, cpuStatusBetween, findAbandonedZombies, ioDelegated, parseCgroupLimits, parseGameServices, parsePsi, poolSliceIsSet, poolSystemdArgs, readCgroupStatus, readCpuTicks, readPsi, renderGuardUnits, slicePath, doorStatus } from "./vps-guard.mjs";
 
 test("aggregate /proc/stat CPU delta excludes guest double-counting and includes I/O wait in idle", () => {
   const before = readCpuTicks("cpu 100 10 30 100 20 1 2 3 10 4\ncpu0 1 2 3 4");
@@ -164,4 +164,41 @@ test("the pool slice is set only when its live cgroup files differ from what poo
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("findAbandonedZombies targets only old abandoned test-client scopes and never daemons, active sessions, or game servers", () => {
+  const scopes = [
+    {
+      scope: "session-5636.scope",
+      subState: "abandoned",
+      ageMs: 22 * 3600_000,
+      procs: [
+        { pid: 4192050, cmd: "Xvfb :99 -screen 0 854x480x24" },
+        { pid: 4192053, cmd: "/srv/t3/.mmt/jdks/temurin-21/bin/java -Djava.library.path=/tmp/mchyper-real-client/natives net.minecraft.client.main.Main --username RealClientTest" },
+      ],
+    },
+    {
+      scope: "session-29.scope",
+      subState: "abandoned",
+      ageMs: 90 * 3600_000,
+      procs: [
+        { pid: 6319, cmd: "/usr/local/bin/kache-engine daemon run" },
+        { pid: 1688521, cmd: "/srv/t3/.local/bin/deadbolt daemon" },
+      ],
+    },
+    {
+      scope: "session-6020.scope",
+      subState: "running",
+      ageMs: 20 * 60_000,
+      procs: [{ pid: 9999, cmd: "Xvfb :103 -screen 0 854x480x24" }],
+    },
+    {
+      scope: "session-6021.scope",
+      subState: "abandoned",
+      ageMs: 30_000, // too fresh (< 5m)
+      procs: [{ pid: 9998, cmd: "Xvfb :104 -screen 0 854x480x24" }],
+    },
+  ];
+  const found = findAbandonedZombies(scopes);
+  assert.deepEqual(found.map((x) => x.pid), [4192050, 4192053]);
 });

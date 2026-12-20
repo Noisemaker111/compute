@@ -279,11 +279,11 @@ class PoolStateHarness {
           startedAt: new Date(this.lockNowMs).toISOString(),
           updatedAt: new Date(this.lockNowMs).toISOString(),
         };
-        writeFileSync(path.join(this.gitDir, "4thwall-writer.lock"), JSON.stringify(lock));
+        writeFileSync(path.join(this.gitDir, "compute-writer.lock"), JSON.stringify(lock));
         return { op: "acquireWriterLock", convId: a.convId };
       }
       case "releaseWriterLock": {
-        rmSync(path.join(this.gitDir, "4thwall-writer.lock"), { force: true });
+        rmSync(path.join(this.gitDir, "compute-writer.lock"), { force: true });
         return { op: "releaseWriterLock" };
       }
       case "checkBusy": {
@@ -298,7 +298,7 @@ class PoolStateHarness {
   }
 
   snapshot(): Snap {
-    const lockPath = path.join(this.gitDir, "4thwall-writer.lock");
+    const lockPath = path.join(this.gitDir, "compute-writer.lock");
     let writerLockConvId: string | null = null;
     if (existsSync(lockPath)) {
       try {
@@ -487,7 +487,7 @@ export default test<Act, ModelState, { pool: typeof pool }>({
       }
     }
 
-    // 4. gitBusyReason ALWAYS returns non-null when MERGE_HEAD exists or another convId holds a live 4thwall-writer.lock,
+    // 4. gitBusyReason ALWAYS returns non-null when MERGE_HEAD exists or another convId holds a live compute-writer.lock,
     // and returns null for the lock's own convId (when no MERGE_HEAD).
     if (snap.hasMergeHead) {
       assert(

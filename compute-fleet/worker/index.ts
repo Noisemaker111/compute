@@ -122,12 +122,14 @@ import {
   cleanPairHardware,
   DEVICE_TOKEN_PREFIX,
   isDeviceTokenShape,
+  isHostAccessActive,
   newDeviceToken,
   PAIR_CODE_TTL_MS,
   PAIR_MAX_ATTEMPTS,
   PAIR_MAX_BODY_BYTES,
   PAIR_RATE,
   PairBook,
+  parseHostAccessRequest,
   readBodyCapped,
   sha256Hex,
   type PairedDevice,
@@ -178,7 +180,7 @@ interface StoredNode {
   pairedFriend?: boolean;
 }
 
-/** A 6-digit code Jon made; deleted the moment it is redeemed or expires. */
+/** A 6-digit code the owner made; deleted the moment it is redeemed or expires. */
 interface StoredInvite {
   id: string;
   kind: InviteKind;
@@ -271,6 +273,7 @@ interface PendingJob {
   cmd: string;
   startedAtMs: number;
   binaryWorker: boolean;
+  hostAccess?: boolean;
   writer: WritableStreamDefaultWriter<Uint8Array>;
   encoder: TextEncoder;
   done: boolean;
@@ -293,7 +296,7 @@ function queueJobDone(job: QueueJob): boolean {
   return job.status === "succeeded" || job.status === "failed" || job.status === "cancelled";
 }
 
-/** The Access JWT the edge injected, or the CF_Authorization cookie Access set when Jon signed in at /admin. */
+/** The Access JWT the edge injected, or the CF_Authorization cookie Access set when the owner signed in at /admin. */
 function accessJwtOf(req: Request): string {
   return (req.headers.get("Cf-Access-Jwt-Assertion") || readCookie(req.headers.get("Cookie"), "CF_Authorization") || "").trim();
 }
@@ -343,9 +346,9 @@ export class FleetHub {
   /** "Allow resource usage" pairing codes and paired friend PCs ("paircode:<id>", "paired:<deviceId>"). */
   private pair = new PairBook();
   private pairLimiter = new RedeemLimiter(PAIR_RATE);
-  /** Jon's routing priority ("routing:policy"), read once with everything else in ensureLoaded. */
+  /** the owner's routing priority ("routing:policy"), read once with everything else in ensureLoaded. */
   private routing: RoutingPolicy = defaultRoutingPolicy();
-  /** Jon's hand-dialed host guard & spillover policy ("guard:policy"), read once in ensureLoaded. */
+  /** the owner's hand-dialed host guard & spillover policy ("guard:policy"), read once in ensureLoaded. */
   private guardPolicy: GuardPolicy = defaultGuardPolicy();
   /** Latest real measurements pushed by machines/CLI (in-memory only, 0 DO storage writes). */
   private guardMetrics: GuardMetricsSnapshot | null = null;
@@ -477,18 +480,85 @@ export class FleetHub {
     return hit;
   }
 
+  /** Schedules the Durable Object alarm for the earliest active host-access expiry across all paired PCs. */
+  private async scheduleHostAccessAlarm(): Promise<void> {
+    if (typeof this.state.storage.setAlarm !== "function") return;
+    let earliest: number | null = null;
+    for (const d of this.pair.devices.values()) {
+      if (!d.hostAccessExpiresAt) continue;
+      const ts = Date.parse(d.hostAccessExpiresAt);
+      if (Number.isFinite(ts) && (earliest === null || ts < earliest)) earliest = ts;
+    }
+    if (earliest !== null) {
+      try {
+        await this.state.storage.setAlarm(earliest);
+      } catch {}
+    }
+  }
+
+  /** Kills every in-flight unsandboxed host-access job on `deviceId` immediately. */
+  private async cancelUnsandboxedJobs(deviceId: string, reason: string): Promise<void> {
+    const sock = this.sockets.get(deviceId);
+    for (const [jobId, pending] of this.jobs) {
+      if (pending.nodeId === deviceId && pending.hostAccess) {
+        try { sock?.send(JSON.stringify({ type: "cancel_job", jobId })); } catch {}
+        void this.finishJob(jobId, { type: "exit", code: 137, error: reason });
+      }
+    }
+  }
+
+  /** Enforces an expired host-access grant: revokes the whole device if autoRevoke, else drops back to sandbox wall. */
+  private async expireHostAccessDevice(device: PairedDevice, reason = "host access timer expired"): Promise<void> {
+    if (device.hostAccessAutoRevoke) {
+      await this.revokeDevice(device.deviceId, reason);
+      return;
+    }
+    device.hostAccessExpiresAt = null;
+    device.hostAccessAutoRevoke = false;
+    const writes: Promise<unknown>[] = [this.state.storage.put(`paired:${device.deviceId}`, device)];
+    const stored = this.nodes.get(device.deviceId);
+    if (stored) {
+      stored.caps = (stored.caps ?? []).filter((c) => c !== "host-access");
+      writes.push(this.persistNode(stored));
+    }
+    await this.cancelUnsandboxedJobs(device.deviceId, reason);
+    try { this.sockets.get(device.deviceId)?.send(JSON.stringify({ type: "host_access_expired", reason })); } catch {}
+    await Promise.all(writes);
+  }
+
+  /** Sweeps any paired devices whose host-access timer has elapsed; safe to call on every request and from DO alarm(). */
+  private async enforceHostAccessExpiry(nowMs = Date.now()): Promise<boolean> {
+    let changed = false;
+    for (const d of [...this.pair.devices.values()]) {
+      if (d.hostAccessExpiresAt && !isHostAccessActive(d.hostAccessExpiresAt, nowMs)) {
+        await this.expireHostAccessDevice(d);
+        changed = true;
+      }
+    }
+    if (changed) await this.scheduleHostAccessAlarm();
+    return changed;
+  }
+
+  /** Durable Object alarm: fires right at the earliest host-access timer deadline even when idle. */
+  async alarm(): Promise<void> {
+    await this.ensureLoaded();
+    await this.enforceHostAccessExpiry(Date.now());
+    await this.scheduleHostAccessAlarm();
+  }
+
   /** Forgets a paired PC: its record, its node, any job it was running (137), and its socket (4003 "Revoked"). */
-  private async revokeDevice(deviceId: string): Promise<boolean> {
+  private async revokeDevice(deviceId: string, reason = "Revoked"): Promise<boolean> {
     if (!this.pair.devices.delete(deviceId)) return false;
     const sock = this.sockets.get(deviceId);
     this.sockets.delete(deviceId);
     if (sock) {
-      try { sock.close(CLOSE_REVOKED, "Revoked"); } catch {}
+      try { sock.close(CLOSE_REVOKED, reason); } catch {}
     }
     this.forgetNodeMemory(deviceId);
     // Not awaited: a runner that is not reading its stream must never hold up the revoke.
-    for (const [jobId, pending] of this.jobs) if (pending.nodeId === deviceId) void this.finishJob(jobId, { type: "exit", code: 137, error: "device revoked" });
+    for (const [jobId, pending] of this.jobs) if (pending.nodeId === deviceId) void this.finishJob(jobId, { type: "exit", code: 137, error: reason === "Revoked" ? "device revoked" : reason });
     await Promise.all([this.state.storage.delete(`paired:${deviceId}`), this.state.storage.delete(`node:${deviceId}`)]);
+    await this.scheduleHostAccessAlarm();
     return true;
   }
 
@@ -518,13 +588,19 @@ export class FleetHub {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
       if (req.method !== "GET") return jsonResponse({ error: "Use GET" }, 405);
       await this.ensureLoaded();
-      const devices: PairedDeviceInfo[] = Array.from(this.pair.devices.values(), (d) => ({
-        deviceId: d.deviceId,
-        label: d.label,
-        createdAt: d.createdAt,
-        online: this.sockets.has(d.deviceId),
-        ...(d.hardware ? { hardware: d.hardware } : {}),
-      })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const nowMs = Date.now();
+      await this.enforceHostAccessExpiry(nowMs);
+      const devices: PairedDeviceInfo[] = Array.from(this.pair.devices.values(), (d) => {
+        const active = isHostAccessActive(d.hostAccessExpiresAt, nowMs);
+        return {
+          deviceId: d.deviceId,
+          label: d.label,
+          createdAt: d.createdAt,
+          online: this.sockets.has(d.deviceId),
+          ...(d.hardware ? { hardware: d.hardware } : {}),
+          ...(active ? { hostAccessExpiresAt: d.hostAccessExpiresAt, hostAccessAutoRevoke: Boolean(d.hostAccessAutoRevoke) } : {}),
+        };
+      }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       return jsonResponse({ devices });
     }
 
@@ -551,8 +627,13 @@ export class FleetHub {
         this.pairLimiter.fail(ip);
         return jsonResponse({ error: "Enter the 6-digit code from the pool owner." }, 400);
       }
+      const hostAccessParsed = parseHostAccessRequest(body.hostAccess);
+      if (!hostAccessParsed.ok) {
+        return jsonResponse({ error: hostAccessParsed.error }, 400);
+      }
+      const nowMs = Date.now();
       // Decided with no await: a match is burned (and a miss counted) before anything else runs in this object.
-      const r = this.pair.attempt(code, Date.now());
+      const r = this.pair.attempt(code, nowMs);
       const writes: Promise<unknown>[] = r.removed.map((id) => this.state.storage.delete(`paircode:${id}`));
       if (!r.ok) {
         this.pairLimiter.fail(ip);
@@ -564,17 +645,27 @@ export class FleetHub {
       const tokenHash = await sha256Hex(deviceToken);
       const deviceId = this.pair.newDeviceId((id) => this.nodes.has(id));
       const hardware = cleanPairHardware(body.hardware);
+      const hostAccessExpiresAt = hostAccessParsed.grant ? new Date(nowMs + hostAccessParsed.grant.durationSec * 1000).toISOString() : null;
+      const hostAccessAutoRevoke = hostAccessParsed.grant ? hostAccessParsed.grant.autoRevoke : false;
       const device: PairedDevice = {
         deviceId,
         tokenHash,
         label: cleanDeviceLabel(body.deviceName),
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(nowMs).toISOString(),
         ...(hardware ? { hardware } : {}),
+        ...(hostAccessExpiresAt ? { hostAccessExpiresAt, hostAccessAutoRevoke } : {}),
       };
       this.pair.devices.set(deviceId, device);
       writes.push(this.state.storage.put(`paired:${deviceId}`, device));
       await Promise.all(writes);
-      return jsonResponse({ deviceId, deviceToken, hubUrl: url.origin, label: device.label } satisfies PairRedeemResponse);
+      if (hostAccessExpiresAt) await this.scheduleHostAccessAlarm();
+      return jsonResponse({
+        deviceId,
+        deviceToken,
+        hubUrl: url.origin,
+        label: device.label,
+        ...(hostAccessExpiresAt ? { hostAccessExpiresAt, hostAccessAutoRevoke } : {}),
+      } satisfies PairRedeemResponse);
     }
 
     if (p === "/api/pair/revoke") {
@@ -817,7 +908,7 @@ export class FleetHub {
     }
 
     // A worker's own machine, by its ownerToken alone (guests' workers have no Access login).
-    const owner = /^\/api\/owner\/([^/]+)(\/limits|\/cancel)?$/.exec(p);
+    const owner = /^\/api\/owner\/([^/]+)(\/limits|\/cancel|\/host-access)?$/.exec(p);
     if (owner) {
       const id = decodeURIComponent(owner[1]);
       const stored = await this.getStored(id);
@@ -833,6 +924,31 @@ export class FleetHub {
         try { this.sockets.get(id)?.send(JSON.stringify({ type: "limits", limits: stored.limits })); } catch {}
         await this.tryDispatchQueue();
         return jsonResponse({ ok: true, node: this.toPublicNode(stored, false, url.origin) });
+      }
+      if (req.method === "PATCH" && sub === "/host-access") {
+        const device = this.pair.devices.get(id);
+        if (!device) return jsonResponse({ error: "Only paired friend PCs use timed host access" }, 404);
+        let body: unknown = {};
+        try { body = await req.json(); } catch { return jsonResponse({ error: "Send JSON" }, 400); }
+        const parsed = parseHostAccessRequest(body);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, 400);
+        if (!parsed.grant) {
+          device.hostAccessExpiresAt = null;
+          device.hostAccessAutoRevoke = false;
+          stored.caps = (stored.caps ?? []).filter((c) => c !== "host-access");
+          await this.cancelUnsandboxedJobs(id, "host access disabled by owner");
+          await Promise.all([this.state.storage.put(`paired:${id}`, device), this.persistNode(stored)]);
+          await this.scheduleHostAccessAlarm();
+          return jsonResponse({ ok: true, hostAccess: { enabled: false, expiresAt: null, autoRevoke: false }, node: this.toPublicNode(stored, false, url.origin) });
+        }
+        const expiresAt = new Date(Date.now() + parsed.grant.durationSec * 1000).toISOString();
+        device.hostAccessExpiresAt = expiresAt;
+        device.hostAccessAutoRevoke = parsed.grant.autoRevoke;
+        const baseCaps = (stored.caps ?? []).filter((c) => c !== "host-access");
+        stored.caps = [...baseCaps, "host-access"];
+        await Promise.all([this.state.storage.put(`paired:${id}`, device), this.persistNode(stored)]);
+        await this.scheduleHostAccessAlarm();
+        return jsonResponse({ ok: true, hostAccess: { enabled: true, expiresAt, autoRevoke: device.hostAccessAutoRevoke }, node: this.toPublicNode(stored, false, url.origin) });
       }
       if (req.method === "POST" && sub === "/cancel") {
         const body = (await req.json()) as { jobId?: string };
@@ -1043,7 +1159,18 @@ export class FleetHub {
     const liveFacts = online ? (this.nodeFacts.get(n.id) ?? null) : null;
     const liveCoreUtil = online ? this.coreUtilByNode.get(n.id) : undefined;
     const rawCaps = n.caps ?? [];
-    const caps = online && liveEnvVerify?.ok === true ? rawCaps : rawCaps.filter((c) => c !== "env-verified");
+    const device = n.pairedFriend ? this.pair.devices.get(n.id) : undefined;
+    const hostAccessActive = Boolean(device && isHostAccessActive(device.hostAccessExpiresAt));
+    const caps = rawCaps.filter((c) => {
+      if (c === "env-verified") return online && liveEnvVerify?.ok === true;
+      if (c === "host-access") return hostAccessActive;
+      return true;
+    });
+    const hostAccess = device
+      ? hostAccessActive
+        ? { enabled: true, expiresAt: device.hostAccessExpiresAt ?? null, autoRevoke: Boolean(device.hostAccessAutoRevoke) }
+        : { enabled: false, expiresAt: null, autoRevoke: false }
+      : undefined;
     const telemetry: NodeTelemetry | null =
       online && n.telemetry
         ? liveCoreUtil
@@ -1067,6 +1194,7 @@ export class FleetHub {
       loadHistory: this.loadHistory.get(n.id) ?? (online && n.telemetry ? [n.telemetry.cpuPct] : []),
       ...(history.length > 0 ? { telemetryHistory: history } : {}),
       ...(n.pairedFriend ? { pairedFriend: true } : {}),
+      ...(hostAccess ? { hostAccess } : {}),
       ...(includeOwnerUrl
         ? { ownerUrl: `${origin}/node/${encodeURIComponent(n.id)}?token=${encodeURIComponent(n.ownerToken)}` }
         : {}),
@@ -1770,13 +1898,14 @@ export class FleetHub {
 
     // 1. Worker WebSocket endpoint
     if (url.pathname === "/ws/worker") {
-      // Jon's machines use the fleet join token; a guest's machine uses the invite token its Give code made,
+      // the owner's machines use the fleet join token; a guest's machine uses the invite token its Give code made,
       // which only ever connects the one node id it first joined as.
       // A paired friend PC uses its own device token (only its SHA-256 is stored), pinned to its deviceId.
       let grant: StoredGrant | null = null;
       let device: PairedDevice | null = null;
       if (!(this.env.JOIN_TOKEN && token && constantTimeEqual(token, this.env.JOIN_TOKEN))) {
         await this.ensureLoaded();
+        await this.enforceHostAccessExpiry(Date.now());
         if (token.startsWith(DEVICE_TOKEN_PREFIX)) {
           device = await this.pairedDeviceFor(token);
           if (!device) return new Response("Unknown or revoked device token", { status: 401 });
@@ -1835,9 +1964,15 @@ export class FleetHub {
           try { server.close(4003, "invite revoked"); } catch {}
           return;
         }
-        if (deviceId && !this.pair.devices.has(deviceId)) {
-          try { server.close(CLOSE_REVOKED, "Revoked"); } catch {}
-          return;
+        if (deviceId) {
+          const curDev = this.pair.devices.get(deviceId);
+          if (curDev?.hostAccessExpiresAt && !isHostAccessActive(curDev.hostAccessExpiresAt, Date.now())) {
+            await this.expireHostAccessDevice(curDev);
+          }
+          if (!this.pair.devices.has(deviceId)) {
+            try { server.close(CLOSE_REVOKED, "Revoked"); } catch {}
+            return;
+          }
         }
         const nowMs = Date.now();
         const now = new Date(nowMs).toISOString();
@@ -1992,7 +2127,7 @@ export class FleetHub {
           };
           const existing = await this.getStored(nodeId);
           if (this.sockets.get(nodeId) !== server) return;
-          // Only Jon's own join token may say "dedicated" (a rented server joining with the whole machine); a guest's is ignored.
+          // Only the owner's own join token may say "dedicated" (a rented server joining with the whole machine); a guest's is ignored.
           const limits = existing ? clampLimits({}, hw, existing.limits) : msg.dedicated === true && !grantId && !deviceId ? dedicatedLimits(hw) : defaultLimits(hw);
           const rawTel = (msg.telemetry as NodeTelemetry) || null;
           const helloCoreUtil = normalizeCoreUtilPct(rawTel?.coreUtilPct);
@@ -2005,7 +2140,10 @@ export class FleetHub {
               })()
             : null;
           const paired = deviceId ? this.pair.devices.get(deviceId) : undefined;
-          const rawCaps = Array.isArray(msg.caps) ? (msg.caps as unknown[]).filter((c): c is string => typeof c === "string").slice(0, 16) : [];
+          const pairedHostActive = Boolean(paired && isHostAccessActive(paired.hostAccessExpiresAt, nowMs));
+          const rawCaps = (Array.isArray(msg.caps) ? (msg.caps as unknown[]).filter((c): c is string => typeof c === "string").slice(0, 16) : []).filter(
+            (c) => c !== "host-access" || pairedHostActive,
+          );
           const envVerify = normalizeEnvVerify(msg.envVerify);
           if (envVerify) this.envVerify.set(nodeId, envVerify);
           else this.envVerify.delete(nodeId);
@@ -2018,7 +2156,7 @@ export class FleetHub {
           const advertised = msg.capabilities && typeof msg.capabilities === "object" && !Array.isArray(msg.capabilities) ? msg.capabilities : {};
           const stored: StoredNode = {
             id: nodeId,
-            // A friend PC shows the name it paired with; it cannot rename itself to look like one of Jon's machines.
+            // A friend PC shows the name it paired with; it cannot rename itself to look like one of the owner's machines.
             label: paired ? paired.label : typeof msg.label === "string" && msg.label.trim() ? msg.label.trim() : hw.hostname,
             ownerToken:
               typeof msg.ownerToken === "string" && msg.ownerToken.length >= 16
@@ -2062,6 +2200,25 @@ export class FleetHub {
             await this.handleActiveGameTransition(stored, null, tel.activeGame, now);
           } else {
             await this.tryDispatchQueue();
+          }
+          return;
+        }
+
+        if (msg.type === "host_access" && deviceId) {
+          // Worker reporting local host-access disable/expiry: hub can only narrow/clear over WS, never extend without owner PATCH.
+          const dev = this.pair.devices.get(deviceId);
+          if (dev && msg.enabled === false) {
+            dev.hostAccessExpiresAt = null;
+            dev.hostAccessAutoRevoke = false;
+            const existing = this.nodes.get(deviceId);
+            if (existing) {
+              existing.caps = (existing.caps ?? []).filter((c) => c !== "host-access");
+              existing.lastSeenAt = now;
+              await this.persistNode(existing);
+            }
+            await this.cancelUnsandboxedJobs(deviceId, "host access disabled by owner");
+            await this.state.storage.put(`paired:${deviceId}`, dev);
+            await this.scheduleHostAccessAlarm();
           }
           return;
         }
@@ -2510,6 +2667,7 @@ export class FleetHub {
     if (req.method === "GET" && url.pathname === "/api/pool") {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
       await this.ensureLoaded();
+      await this.enforceHostAccessExpiry(Date.now());
       return jsonResponse({
         ...this.buildSummary(url.origin),
         routing: this.routing,
@@ -2520,7 +2678,7 @@ export class FleetHub {
       });
     }
 
-    // Jon's routing priority (admin only): GET reads it, PUT replaces it, saves once and tells every open dashboard.
+    // the owner's routing priority (admin only): GET reads it, PUT replaces it, saves once and tells every open dashboard.
     if (url.pathname === "/api/routing") {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
       await this.ensureLoaded();
@@ -2704,6 +2862,8 @@ export class FleetHub {
     // 2. List entire fleet (admin only)
     if (req.method === "GET" && url.pathname === "/api/fleet") {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
+      await this.ensureLoaded();
+      await this.enforceHostAccessExpiry(Date.now());
       const stored = await this.getAllStored();
       return jsonResponse({
         hubUrl: url.origin,
@@ -2773,6 +2933,27 @@ export class FleetHub {
         sock.send(JSON.stringify({ type: "limits", limits: stored.limits }));
       }
       await this.tryDispatchQueue();
+      return jsonResponse({ ok: true, node: this.toPublicNode(stored, isAdmin, url.origin) });
+    }
+
+    // 6a. End timed host access early on a paired PC (admin OR owner — can only disable, never grant/extend).
+    const endHostMatch = /^\/api\/nodes\/([^/]+)\/host-access\/end$/.exec(url.pathname);
+    if (req.method === "POST" && endHostMatch) {
+      const id = decodeURIComponent(endHostMatch[1]);
+      const stored = await this.getStored(id);
+      if (!stored) return jsonResponse({ error: "Node not found" }, 404);
+      const isAdmin = this.isAdminRequest(req, token);
+      const isOwner = Boolean(token && token === stored.ownerToken);
+      if (!isAdmin && !isOwner) return jsonResponse({ error: "Unauthorized" }, 401);
+      const device = this.pair.devices.get(id);
+      if (!device) return jsonResponse({ error: "Not a paired device" }, 404);
+      device.hostAccessExpiresAt = null;
+      device.hostAccessAutoRevoke = false;
+      stored.caps = (stored.caps ?? []).filter((c) => c !== "host-access");
+      await this.cancelUnsandboxedJobs(id, "host access ended");
+      try { this.sockets.get(id)?.send(JSON.stringify({ type: "host_access_expired", reason: "host access ended" })); } catch {}
+      await Promise.all([this.state.storage.put(`paired:${id}`, device), this.persistNode(stored)]);
+      await this.scheduleHostAccessAlarm();
       return jsonResponse({ ok: true, node: this.toPublicNode(stored, isAdmin, url.origin) });
     }
 
@@ -2864,13 +3045,19 @@ export class FleetHub {
         tgz?: string;
         rel?: string;
         outs?: string[];
+        hostAccess?: boolean;
         requireEnvVerified?: boolean;
         requiredEnvDigest?: string | null;
       };
       const cmd = (body.cmd || "").trim();
       const kind = body.kind === "gpu" ? "gpu" : "cpu";
+      const wantHostAccess = body.hostAccess === true;
       if (!cmd) return jsonResponse({ error: "Missing cmd" }, 400);
 
+      await this.enforceHostAccessExpiry(Date.now());
+      if (!this.nodes.has(id)) {
+        return jsonResponse({ error: `Node "${stored.label}" was revoked when its host access timer expired` }, 403);
+      }
       const pub = this.toPublicNode(stored, false, url.origin);
       const allowance = checkNodeAllowance(pub, { kind });
       if (!allowance.allowed || !sock) {
@@ -2883,9 +3070,19 @@ export class FleetHub {
       if ((tgz && !caps.includes("workspace")) || (wantsOuts && !caps.includes("outs"))) {
         return jsonResponse({ error: `Node "${stored.label}" runs a worker without workspace sync; rerun its join command to update it` }, 409);
       }
-      // A friend's PC runs jobs only inside the AppContainer + Job Object wall; its worker must say it has one.
-      if (stored.pairedFriend && !caps.includes("wall")) {
-        return jsonResponse({ error: `Node "${stored.label}" is a friend's PC without the sandbox wall; nothing runs there until it has one` }, 409);
+      // A friend's PC runs jobs inside the AppContainer wall by default; unsandboxed host access is ONLY allowed
+      // while the owner's explicit time-boxed grant is active on BOTH the hub and the worker.
+      let runUnsandboxed = false;
+      if (stored.pairedFriend) {
+        if (wantHostAccess) {
+          const device = this.pair.devices.get(id);
+          if (!device || !isHostAccessActive(device.hostAccessExpiresAt) || !caps.includes("host-access")) {
+            return jsonResponse({ error: `Full PC host access is not active (or timer expired) on "${stored.label}"` }, 403);
+          }
+          runUnsandboxed = true;
+        } else if (!caps.includes("wall")) {
+          return jsonResponse({ error: `Node "${stored.label}" is a friend's PC without the sandbox wall; nothing runs there until it has one` }, 409);
+        }
       }
       const requiredDigest = typeof body.requiredEnvDigest === "string" && body.requiredEnvDigest.trim() ? body.requiredEnvDigest.trim() : null;
       if (body.requireEnvVerified === true || requiredDigest !== null) {
@@ -2904,7 +3101,7 @@ export class FleetHub {
       const startedAtMs = Date.now();
       const binaryWorker = caps.includes("binary-telemetry");
 
-      this.jobs.set(jobId, { nodeId: id, jobNum, kind, repo, cmd, startedAtMs, binaryWorker, writer, encoder, done: false });
+      this.jobs.set(jobId, { nodeId: id, jobNum, kind, repo, cmd, startedAtMs, binaryWorker, ...(runUnsandboxed ? { hostAccess: true } : {}), writer, encoder, done: false });
       this.emit(jobId, { type: "started", jobId });
       if (!binaryWorker) {
         this.recordProcessEvent({
@@ -2921,7 +3118,19 @@ export class FleetHub {
       }
       const chunks = Math.ceil(tgz.length / RELAY_CHUNK);
       const outs = wantsOuts ? (body.outs as unknown[]).filter((o): o is string => typeof o === "string").slice(0, 64) : [];
-      sock.send(JSON.stringify({ type: "run_job", jobId, name: body.name || jobId, kind, cmd, rel: String(body.rel || ""), outs, wsChunks: chunks, ...(stored.pairedFriend ? { wall: true } : {}) }));
+      sock.send(
+        JSON.stringify({
+          type: "run_job",
+          jobId,
+          name: body.name || jobId,
+          kind,
+          cmd,
+          rel: String(body.rel || ""),
+          outs,
+          wsChunks: chunks,
+          ...(stored.pairedFriend ? (runUnsandboxed ? { wall: false, hostAccess: true } : { wall: true }) : {}),
+        }),
+      );
       for (let i = 0; i < chunks; i++) {
         sock.send(JSON.stringify({ type: "job_input", jobId, seq: i, data: tgz.slice(i * RELAY_CHUNK, (i + 1) * RELAY_CHUNK) }));
       }

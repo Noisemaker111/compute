@@ -1,7 +1,7 @@
 // What real use of the pool cost: every pool job in a window, grouped by why it failed and where its time went.
 //
 // Reads ~/.compute-fleet/ledger.jsonl (one row per job, with its phase split), decisions.jsonl (flags, cwd, places
-// passed over, and since Stage 5.4 a failure's last 3 error lines) and 4th Wall's issue ledger (the output tail of a
+// passed over, and since Stage 5.4 a failure's last 3 error lines) and Compute's issue ledger (the output tail of a
 // failure, kept only for the latest occurrence of each fingerprint: the fallback for rows older than the decision tail). Read-only.
 //
 //   node tools/compute-pool/real-use.mjs [--hours 24 | --since <ISO>] [--until <ISO>] [--split <ISO>=<label> ...] [--json [--rows]]

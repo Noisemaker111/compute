@@ -1,6 +1,6 @@
 # Declared needs, machine facts and the preflight
 
-A job's real needs used to live inside its scripts: a JDK major, a user systemd session, a data set, a build profile. compute could only see the command line, so it guessed, and long cloud runs died an hour in. mc-hyper lost 15+ hour-long runs this way ("missing Java, no systemd, broken shell string, missing data step, wrong build profile").
+A job's real needs used to live inside its scripts: a JDK major, a user systemd session, a data set, a build profile. compute could only see the command line, so it guessed, and long cloud runs died an hour in. example-java lost 15+ hour-long runs this way ("missing Java, no systemd, broken shell string, missing data step, wrong build profile").
 
 Now a repo declares what a job needs once, every machine reports what it has, and the two are matched before anything runs:
 
@@ -56,9 +56,9 @@ What the fleet has today (Dec 14):
 
 The toolchains bake list is the union of declared needs: every `java` major any repo declares becomes a `jdk@<major>` row, and a bake installs them side by side (`openjdk-<major>-jdk-headless`). So after the next `bake gcp --apply`, the image carries Java 8, 17 and 21 too, and its facts say so.
 
-## Migration: how mc-hyper would declare its tasks
+## Migration: how example-java would declare its tasks
 
-mc-hyper (`~/.t3/worktrees/mc-hyper/hyper-v1`) already moved its jobs from the inline `compute -- bash -c '...'` recipe to committed recipes (`mc-hyper/tools/jobs.ts`, run by `mc-hyper/tools/job.sh <recipe>`), and its tools run their own in-process preflight (`mc-hyper/tools/lib/machine.ts` `Needs`: `jdks`, `memGb`, `diskGb`, `bins`, `cargo`, `packs`). What compute cannot see is any of that: the hook sees `mc-hyper/tools/job.sh chunk-ab`. Declaring the same needs in `compute.json` lets placement skip machines that would fail, before a VM boots:
+example-java (`~/.t3/worktrees/example-java/hyper-v1`) already moved its jobs from the inline `compute -- bash -c '...'` recipe to committed recipes (`example-java/tools/jobs.ts`, run by `example-java/tools/job.sh <recipe>`), and its tools run their own in-process preflight (`example-java/tools/lib/machine.ts` `Needs`: `jdks`, `memGb`, `diskGb`, `bins`, `cargo`, `packs`). What compute cannot see is any of that: the hook sees `example-java/tools/job.sh chunk-ab`. Declaring the same needs in `compute.json` lets placement skip machines that would fail, before a VM boots:
 
 ```json
 {
@@ -72,10 +72,10 @@ mc-hyper (`~/.t3/worktrees/mc-hyper/hyper-v1`) already moved its jobs from the i
       "steps": ["bun tools/job.ts chunk-ab"]
     },
     "agent-ab": {
-      "description": "MC Hyper agent on ATM10 8.7, stock vs hyper, Load then Super-Heavy",
+      "description": "Java agent on ATM10 8.7, stock vs hyper, Load then Super-Heavy",
       "needs": { "java": [8, 17, 21, 25], "tools": { "cargo": "", "cc": "" }, "ramGb": 16, "diskGb": 12, "quiet": true },
       "setup": "tools/job.sh",
-      "out": ["results/bench-*.jsonl", "build/mc-hyper.jar"],
+      "out": ["results/bench-*.jsonl", "build/example-java.jar"],
       "steps": ["bun tools/job.ts agent-ab"]
     },
     "smoke": {
@@ -88,14 +88,14 @@ mc-hyper (`~/.t3/worktrees/mc-hyper/hyper-v1`) already moved its jobs from the i
 }
 ```
 
-Where each need comes from in mc-hyper's code:
+Where each need comes from in example-java's code:
 
-- `java`: `mc-hyper/tools/lib/manifest.ts` `javaForMc` (1.21.1 runs on 21), `mc-hyper/tools/agent-build.ts` (`jdks: [8, 17, 21, 25]`), `mc-hyper/tools/bench.ts` and `mc-hyper/tools/oracle.ts` (17 builds the probe agent, plus the target's own). mc-hyper's `fetch.ts jdk(major)` can download a pinned Temurin itself, so there are two honest ways to declare a JDK: declare it in `needs.java` (placement goes only where it is already installed: the build-box, or an image baked with it), or leave it out and let `setup` fetch it, then declare the folder as `data` (`~/.mmt/jdks/temurin-21-linux-x64`) so the preflight proves it arrived. Declaring it is cheaper for timed runs: no 0.6 GB download per VM.
-- `systemd`: not declared. mc-hyper's server falls back to a plain child process where there is no user systemd (`mc-hyper/tools/lib/server.ts`, "run without systemd there"); a task that still needs the capped scope would add `"systemd": "user"`, and Colab, Boat and the GCP image would then be refused before booting.
-- `ramGb`, `diskGb`: `mc-hyper/tools/bench.ts` (`memGb` heap + 2, `diskGb` 2 to 4), `mc-hyper/tools/lib/pack.ts` (a pack's zip times 4), and AGENTS.md's `cpu:16g` for timed runs.
-- `quiet`: `mc-hyper/tools/jobs.ts` `Recipe.quiet` (timed A/Bs only run on a machine to themselves).
-- `tools`: `mc-hyper/tools/manifest.toml` pins bun 1.4.5; `agent-build.ts` builds Rust (`cargo` and `cc`, since rustc links through the system C compiler).
-- `setup`: `mc-hyper/tools/job.sh` already is the setup step (puts the pinned Bun on a bare machine, checksum-checked) and replaces the inline `curl | bash` recipe; mc-hyper's `job.ts` then installs the pinned pack and JDKs.
+- `java`: `example-java/tools/lib/manifest.ts` `javaForMc` (1.21.1 runs on 21), `example-java/tools/agent-build.ts` (`jdks: [8, 17, 21, 25]`), `example-java/tools/bench.ts` and `example-java/tools/oracle.ts` (17 builds the probe agent, plus the target's own). example-java's `fetch.ts jdk(major)` can download a pinned Temurin itself, so there are two honest ways to declare a JDK: declare it in `needs.java` (placement goes only where it is already installed: the build-box, or an image baked with it), or leave it out and let `setup` fetch it, then declare the folder as `data` (`~/.mmt/jdks/temurin-21-linux-x64`) so the preflight proves it arrived. Declaring it is cheaper for timed runs: no 0.6 GB download per VM.
+- `systemd`: not declared. example-java's server falls back to a plain child process where there is no user systemd (`example-java/tools/lib/server.ts`, "run without systemd there"); a task that still needs the capped scope would add `"systemd": "user"`, and Colab, Boat and the GCP image would then be refused before booting.
+- `ramGb`, `diskGb`: `example-java/tools/bench.ts` (`memGb` heap + 2, `diskGb` 2 to 4), `example-java/tools/lib/pack.ts` (a pack's zip times 4), and AGENTS.md's `cpu:16g` for timed runs.
+- `quiet`: `example-java/tools/jobs.ts` `Recipe.quiet` (timed A/Bs only run on a machine to themselves).
+- `tools`: `example-java/tools/manifest.toml` pins bun 1.4.5; `agent-build.ts` builds Rust (`cargo` and `cc`, since rustc links through the system C compiler).
+- `setup`: `example-java/tools/job.sh` already is the setup step (puts the pinned Bun on a bare machine, checksum-checked) and replaces the inline `curl | bash` recipe; example-java's `job.ts` then installs the pinned pack and JDKs.
 - Build profile: `cargo build --release -p mchyper` lives inside `agent-build.ts`, so the profile is part of the committed step, not a shell string.
 
-mc-hyper's in-tool `preflight()` stays: it checks things only mc-hyper knows (pins, download hosts). compute's preflight runs before it and only checks what `compute.json` declares.
+example-java's in-tool `preflight()` stays: it checks things only example-java knows (pins, download hosts). compute's preflight runs before it and only checks what `compute.json` declares.

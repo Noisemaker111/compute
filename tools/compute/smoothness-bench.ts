@@ -1,4 +1,4 @@
-// smoothness-bench — measures how smooth Jon's desktop stays under agent load: frames a 60 fps app catches/drops, wake-up lateness p50/p95/p99, CPU/kernel %, CPU cycles, RAM/commit and process spawn rate, idle and under a <=5 s stress at Normal vs BELOW_NORMAL job priority.
+// smoothness-bench — measures how smooth the owner's desktop stays under agent load: frames a 60 fps app catches/drops, wake-up lateness p50/p95/p99, CPU/kernel %, CPU cycles, RAM/commit and process spawn rate, idle and under a <=5 s stress at Normal vs BELOW_NORMAL job priority.
 // Usage: bun tools/compute/smoothness-bench.ts --baseline | --stress [--ms 4000] [--json] [--out <file>] [--procs 12 --threads 4 --spawn-per-s 20 --mem-mb 32]
 // The measuring and the workload live in pc-probe.exe (`pc-probe bench`, tools/compute/smooth.cs; build with build.cmd). Stress refuses
 // (exit 75) while a game we didn't start is running, never runs a phase longer than 5 s, and its kill-on-close job leaves nothing behind.
@@ -73,7 +73,7 @@ export function probeArgs(mode: Phase["mode"], o: Opts): string[] {
   ];
 }
 
-/** Visible games no agent started (pc-probe's "games"): stress must not run while Jon plays. */
+/** Visible games no agent started (pc-probe's "games"): stress must not run while the owner plays. */
 export function gamesFrom(snapshotJson: string): string[] {
   try {
     const p = JSON.parse(snapshotJson);

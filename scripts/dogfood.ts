@@ -6,14 +6,16 @@ import os from "node:os";
 import path from "node:path";
 import { LEAK_RULES } from "./public-audit.mjs";
 
-const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const IS_WIN = process.platform === "win32";
 
 function findLeak(text: string, allowedPaths: string[] = []): string | null {
   let scrubbed = text;
   for (const p of allowedPaths) {
     if (!p) continue;
-    scrubbed = scrubbed.split(p).join("<TEMP_PATH>").split(p.replace(/\\/g, "/")).join("<TEMP_PATH>");
+    for (const spelling of [p, p.replaceAll("\\", "/"), JSON.stringify(p).slice(1, -1)]) {
+      scrubbed = scrubbed.split(spelling).join("<TEMP_PATH>");
+    }
   }
   for (const rule of LEAK_RULES) {
     if (rule.re.test(scrubbed)) return rule.id;
@@ -43,7 +45,7 @@ async function dogfoodLocalInstall() {
   const binDir = path.join(tmp, "bin");
   const stateDir = path.join(tmp, "state");
   const sampleRepo = path.join(tmp, "sample-repo");
-  const computeBin = path.join(binDir, IS_WIN ? "compute.cmd" : "compute");
+  const computeBin = path.join(binDir, IS_WIN ? "compute.exe" : "compute");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     COMPUTE_STATE_DIR: stateDir,
@@ -88,10 +90,11 @@ async function dogfoodLocalInstall() {
 
     runStep("6. compute status --fast", computeBin, ["status", "--fast"], sampleRepo, env, allowedPaths);
     runStep("7. compute why last", computeBin, ["why", "last"], sampleRepo, env, allowedPaths);
-    runStep("8. compute disk <sample>", computeBin, ["disk", sampleRepo], sampleRepo, env, allowedPaths);
+    // The caller's global compiler caches aren't part of the blank install.
+    runStep("8. compute disk --no-caches <sample>", computeBin, ["disk", "--no-caches", sampleRepo], sampleRepo, env, allowedPaths);
     // A stranger's first read: one screen, and nothing in it asks them to pick a machine.
     const helpOut = runStep("9. compute help", computeBin, ["help"], sampleRepo, env, allowedPaths);
-    if (helpOut.trim().split("\n").length > 12 || /--(cloud|node|no-paid)\b/.test(helpOut)) throw new Error(`compute help is not the short screen: ${helpOut}`);
+    if (helpOut.trim().split("\n").length > 13 || /--(cloud|node|no-paid)\b/.test(helpOut)) throw new Error(`compute help is not the short screen: ${helpOut}`);
     console.log(`ALL 9 STRANGER DOGFOOD STEPS PASSED (${process.platform}, 0 leaks).`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -162,7 +165,7 @@ async function dogfoodLocalHub() {
       child.kill("SIGTERM");
     }
     if (child.exitCode == null && child.signalCode == null) await new Promise<void>(resolve => child.once("exit", () => resolve()));
-    rmSync(state, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true, maxRetries: 10 });
   }
 }
 

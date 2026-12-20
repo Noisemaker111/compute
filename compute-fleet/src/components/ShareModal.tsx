@@ -1,4 +1,4 @@
-// Jon's "Share (6-digit code)" dialog: Allow a PC (2-minute pairing code for the Compute Give app, paired PCs with 1-click Revoke), or a Give/View code to read out; revoke codes, machines and sessions.
+// the owner's "Share (6-digit code)" dialog: Allow a PC (2-minute pairing code for the Compute Give app, paired PCs with 1-click Revoke), or a Give/View code to read out; revoke codes, machines and sessions.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -9,7 +9,7 @@ import {
   type PairMintResponse,
   type ViewScope,
 } from "../../shared/types";
-import { formatDetroitDateTime, formatDetroitTime } from "../format";
+import { formatLocalDateTime, formatLocalTime } from "../format";
 import { BigCode } from "./CodeInput";
 
 const FLAG_LABELS: Record<(typeof VIEW_SCOPE_FLAGS)[number], string> = {
@@ -212,8 +212,8 @@ export function ShareModal({ authHeaders, machines, onClose }: ShareModalProps) 
           <ListBlock title="People viewing">
             {data.sessions.map((s) => (
               <Row key={s.id} onRevoke={() => revoke.mutate(s.id)} revokeLabel="Revoke">
-                <span className="text-slate-900">Since {formatDetroitTime(s.createdAt)}</span>
-                <span className="text-slate-500"> · ends {formatDetroitDateTime(s.expiresAt)} · {s.scope.machines === "all" ? "all machines" : `${s.scope.machines.length} machine${s.scope.machines.length === 1 ? "" : "s"}`}</span>
+                <span className="text-slate-900">Since {formatLocalTime(s.createdAt)}</span>
+                <span className="text-slate-500"> · ends {formatLocalDateTime(s.expiresAt)} · {s.scope.machines === "all" ? "all machines" : `${s.scope.machines.length} machine${s.scope.machines.length === 1 ? "" : "s"}`}</span>
               </Row>
             ))}
           </ListBlock>
@@ -328,13 +328,21 @@ function PairPanel({ authHeaders, now }: { authHeaders: (json?: boolean) => Reco
 
       <ListBlock title={`Paired PCs (${list.length})`}>
         {list.length === 0 && <li className="py-2 text-sm text-slate-500">None yet.</li>}
-        {list.map((d) => (
-          <Row key={d.deviceId} onRevoke={() => revoke.mutate(d.deviceId)} revokeLabel="Revoke">
-            <span className="text-slate-900">{d.label}</span>
-            <span className={d.online ? "text-emerald-700" : "text-slate-400"}> · {d.online ? "online" : "offline"}</span>
-            {hardwareLine(d) && <span className="text-slate-500"> · {hardwareLine(d)}</span>}
-          </Row>
-        ))}
+        {list.map((d) => {
+          const hostActive = Boolean(d.hostAccessExpiresAt && Date.parse(d.hostAccessExpiresAt) > now);
+          return (
+            <Row key={d.deviceId} onRevoke={() => revoke.mutate(d.deviceId)} revokeLabel="Revoke">
+              <span className="text-slate-900">{d.label}</span>
+              <span className={d.online ? "text-emerald-700" : "text-slate-400"}> · {d.online ? "online" : "offline"}</span>
+              {hostActive && d.hostAccessExpiresAt && (
+                <span className="ml-1.5 inline-block px-1.5 py-0.5 text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200 tabular-nums">
+                  Full PC · {countdown(d.hostAccessExpiresAt, now)} left
+                </span>
+              )}
+              {hardwareLine(d) && <span className="text-slate-500"> · {hardwareLine(d)}</span>}
+            </Row>
+          );
+        })}
       </ListBlock>
     </>
   );

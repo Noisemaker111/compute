@@ -45,7 +45,7 @@ describe("LiveTrendsPanel", () => {
     expect(html).toContain("<circle");
     expect(html).not.toContain("NaN");
   });
-  it("many samples: real polylines with Detroit times on the axis", () => {
+  it("many samples: real polylines with local times on the axis", () => {
     const hist = Array.from({ length: 40 }, (_, i) => pt(now - (39 - i) * 3000, { cpuPct: 10 + i }));
     const html = renderToStaticMarkup(<LiveTrendsPanel machines={[machine("pc", hist), machine("box", hist)]} nowMs={now} />);
     expect((html.match(/<polyline/g) ?? []).length).toBe(2);
@@ -85,15 +85,15 @@ describe("ServerSquareGrid", () => {
     const html = renderToStaticMarkup(
       <ServerSquareGrid
         place={place({ cpuCoresInUse: 7 })}
-        jobs={[job({ repo: "ark-render", cores: 4 }), ...shells]}
+        jobs={[job({ repo: "renderer", cores: 4 }), ...shells]}
         nowMs={now}
         stoppingJobId={null}
         onStopJob={() => {}}
       />,
     );
-    expect(html).toContain("ark-render");
+    expect(html).toContain("renderer");
     expect(html).toContain("Host load");
-    expect(html).not.toMatch(/conhost|bash\.exe|4thwall/);
+    expect(html).not.toMatch(/conhost|bash\.exe|pool/);
   });
 });
 

@@ -9,6 +9,7 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { serviceTokenHeaders } from "./hub.mjs";
 import { extractOutputs } from "./remote.mjs";
+import { jobLogFile } from "./live.mjs";
 import { statePath } from "./state-dir.mjs";
 import { tarEntries } from "./workspace.mjs";
 
@@ -80,6 +81,9 @@ export async function collectRun(id, { to = null, cfg = null, out = (l) => proce
       await extractOutputs(bundle, dir);
       from = "the Fleet Hub";
     }
+  }
+  if (!from && existsSync(jobLogFile(id))) {
+    return { missing: "no recovery bundle for " + id + ". Read its local log with compute tail " + id + " and exit status with compute why " + id };
   }
   if (!from) return { missing: cfg ? "not on this machine and not on the Fleet Hub" : "not on this machine, and no Fleet Hub is configured (~/.compute-fleet/hub.json)" };
   for (const [name, sink] of [["out.log", out], ["err.log", err], ["pack.log", err]]) {

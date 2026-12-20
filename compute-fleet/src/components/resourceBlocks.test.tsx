@@ -136,7 +136,7 @@ describe("chooseExactRectGrid & 1:1 equal-row hardware geometry", () => {
 
   it("fills 12 GB VRAM with 12 boxes and fractional liquid fill (6.2 GB = 6 full + 20% box #7) + hatched held tail", () => {
     const m = buildVramMatrix(
-      place({ vramTotalGb: 12, vramInUseGb: 6.2, vramHeldForJonGb: 2 }),
+      place({ vramTotalGb: 12, vramInUseGb: 6.2, vramHeldForOwnerGb: 2 }),
       [],
       null,
     );
@@ -198,7 +198,7 @@ describe("Physical cores sectioned into hardware threads + multi-workload stacke
       place: place({ cpuCoresTotal: 8, cpuCoresInUse: 8, cpuPct: 80 }),
       jobs: [
         job({ id: "j1", repo: "compute", cores: 6 }),
-        job({ id: "j2", repo: "ark-render", cores: 6 }),
+        job({ id: "j2", repo: "renderer", cores: 6 }),
       ],
       nowMs: now,
       hardwareMeta: { physicalCores: 4, coreUtilPct: [90, 86, 82, 78, 76, 72, 68, 64] },
@@ -207,7 +207,7 @@ describe("Physical cores sectioned into hardware threads + multi-workload stacke
     expect(sharedThread).toBeDefined();
     const projects = sharedThread!.bands.map((b) => b.project);
     expect(projects).toContain("compute");
-    expect(projects).toContain("ark-render");
+    expect(projects).toContain("renderer");
   });
 });
 

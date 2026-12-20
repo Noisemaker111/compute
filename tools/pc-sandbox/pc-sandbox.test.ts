@@ -1,4 +1,4 @@
-// Proof for pc-sandbox on real Windows: Job Object containment (Lock 2: detached grandchild, Normal priority, hot caps, 0 survivors), the restricted-token wall (Lock 1: no reading Jon's process memory or personal files), and a real `t3 serve` booting behind both. Run: bun test tools/pc-sandbox/pc-sandbox.test.ts
+// Proof for pc-sandbox on real Windows: Job Object containment (Lock 2: detached grandchild, Normal priority, hot caps, 0 survivors), the restricted-token wall (Lock 1: no reading the owner's process memory or personal files), and a real `t3 serve` booting behind both. Run: bun test tools/pc-sandbox/pc-sandbox.test.ts
 // Never touches the live pc-sandbox: the supervisor is compiled to a temp exe (the live daemon holds the default one open),
 // every server uses a temp base dir and a free port, and every wall is ephemeral (its ACEs are revoked at teardown).
 // Lock 1 (user, compute-agent) is proven here up to what needs no admin (plan, DPAPI credential, fail-closed supervisor,
@@ -32,8 +32,11 @@ import {
   hubToLocal,
   localToHub,
   quoteArg,
+  stageSandbox,
   startSupervisor,
   t3AppDir,
+  t3ReadDirs,
+  isT3ServerProcess,
   t3Launcher,
   t3ServeCommandLine,
   t3ServeEnv,
@@ -156,7 +159,7 @@ beforeAll(() => {
   mkdirSync(TOOLS);
   PROBE = buildProbe(path.join(TOOLS, "probe.exe"));
   writeFileSync(path.join(TOOLS, "tool-data.txt"), "tool-data");
-  // A Medium-integrity sibling the wall will try to read: Jon's own process, like a game client would be.
+  // A Medium-integrity sibling the wall will try to read: the owner's own process, like a game client would be.
   const sibling = path.join(root, "sibling.exe");
   copyFileSync(PROBE, sibling);
   target = spawn(sibling, ["sleep", "300000"], { windowsHide: true, stdio: "ignore" });
@@ -180,7 +183,7 @@ describe("pure helpers", () => {
     expect(hubToLocal({ enabled: true, maxCores: 8, maxCpuPct: 90, maxRamGb: 16 }, 16)).toEqual({ cpuPct: 50, ramMb: 16384 });
     expect(localToHub({ cpuPct: 40, ramMb: 24576 }, 16, false)).toEqual({ enabled: true, maxCores: 16, maxCpuPct: 40, maxRamGb: 24 });
   });
-  test("never runs on Jon's main T3 home", () => {
+  test("never runs on the owner's main T3 home", () => {
     expect(() => assertSandboxBaseDir(path.join(HOME, ".t3"))).toThrow();
     expect(() => assertSandboxBaseDir(path.join(HOME, ".t3", "userdata"))).toThrow();
     expect(() => assertSandboxBaseDir(path.join(HOME, ".t3-pc-sandbox"))).not.toThrow();
@@ -197,7 +200,7 @@ describe("pure helpers", () => {
     ensureSandboxSettings(d, "");
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "dark", linkedEnvironmentsEnabled: true });
   });
-  onWindows.gate(test)("wall allowlist: dev trees RW, tools RO, never the profile root, personal folders or Jon's main T3 home", () => {
+  onWindows.gate(test)("wall allowlist: dev trees RW, tools RO, never the profile root, personal folders or the owner's main T3 home", () => {
     const home = "C:\\Users\\someone";
     const base = path.join(home, ".t3-pc-sandbox");
     const pathEnv = [
@@ -233,7 +236,7 @@ describe("pure helpers", () => {
     expect(wallName(base)).toBe(wallName(base.toUpperCase()));
     expect(wallName(base)).not.toBe(wallName(base + "2"));
   });
-  onWindows.gate(test)("the server is launched from the T3 app itself, so the wall never needs Jon's main ~/.t3", () => {
+  onWindows.gate(test)("the server is launched from the T3 app itself, so the wall never needs the owner's main ~/.t3", () => {
     const l = t3Launcher();
     expect(l, `could not read ${T3_CMD}`).not.toBeNull();
     expect(existsSync(l!.exe)).toBe(true);
@@ -302,7 +305,7 @@ onWindows.gate(describe)("Job Object containment (Lock 2)", () => {
 
 onWindows.gate(describe)("security wall (Lock 1)", () => {
   test(
-    "anti-map-hack: OpenProcess(PROCESS_VM_READ) on Jon's process is ERROR_ACCESS_DENIED inside the wall, works without it",
+    "anti-map-hack: OpenProcess(PROCESS_VM_READ) on the owner's process is ERROR_ACCESS_DENIED inside the wall, works without it",
     async () => {
       const job = tmp("pcs-wall-mem-");
       const pid = target!.pid!;
@@ -324,7 +327,7 @@ onWindows.gate(describe)("security wall (Lock 1)", () => {
     "anti-file-snoop: outside the allowlist is ERROR_ACCESS_DENIED (canary, Documents, profile root, ~/.t3); --rw read/write; --ro read-only",
     async () => {
       const job = tmp("pcs-wall-files-");
-      const canary = path.join(tmp("pcs-canary-"), "canary.txt"); // in Jon's %TEMP%, outside every allowlisted dir
+      const canary = path.join(tmp("pcs-canary-"), "canary.txt"); // in the owner's %TEMP%, outside every allowlisted dir
       writeFileSync(canary, "owner-secret");
       const P = `"${PROBE}"`;
       const snoop = [
@@ -364,7 +367,7 @@ onWindows.gate(describe)("security wall (Lock 1)", () => {
         "read ok=tool-data", // --ro is readable (and the probe ran from it: execute works)
         `write io_err=${ERROR_ACCESS_DENIED}`, // --ro is not writable
         "priority=0x20", // NORMAL_PRIORITY_CLASS inside the wall
-        `env TEMP=${path.join(job, ".wall-temp")}`, // a private TEMP, not Jon's
+        `env TEMP=${path.join(job, ".wall-temp")}`, // a private TEMP, not the owner's
       ]);
       expect(readFileSync(canary, "utf8")).toBe("owner-secret");
       expect(existsSync(path.join(TOOLS, "x.txt"))).toBe(false);
@@ -436,13 +439,13 @@ onWindows.gate(describe)("named wall reuse", () => {
 
 onWindows.gate(describe)("real t3 serve inside Lock 1 + Lock 2", () => {
   test(
-    "boots on a free port behind the wall, answers /health from the host, runs restricted at Normal priority, leaves 0 processes and 0 ACEs",
+    "boots on a free port behind the wall, answers /api/auth/session from the host, runs restricted at Normal priority, leaves 0 processes and 0 ACEs",
     async () => {
       expect(existsSync(T3_CMD)).toBe(true);
       const baseDir = tmp("pcs-t3-");
       const port = await freePort();
       const t0 = performance.now();
-      const wall = testWall({ rw: [baseDir], ro: [t3AppDir()], temp: path.join(baseDir, "tmp") });
+      const wall = testWall({ rw: [baseDir], ro: t3ReadDirs(), temp: path.join(baseDir, "tmp") });
       const sup = startSupervisor({
         exe: EXE,
         commandLine: t3ServeCommandLine({ host: "127.0.0.1", port, baseDir }),
@@ -464,18 +467,22 @@ onWindows.gate(describe)("real t3 serve inside Lock 1 + Lock 2", () => {
       } catch (e) {
         throw new Error(`${(e as Error).message}\n${existsSync(path.join(baseDir, "serve.log")) ? readFileSync(path.join(baseDir, "serve.log"), "utf8").slice(-3000) : ""}`);
       }
-      // The host (Jon's Medium-integrity side) reaches the walled server over plain loopback.
-      const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(10_000) });
+      // The host (the owner's Medium-integrity side) reaches the walled server over plain loopback.
+      const health = await fetch(`http://127.0.0.1:${port}/api/auth/session`, { signal: AbortSignal.timeout(10_000) });
       const healthBody = await health.text();
       expect(health.status).toBe(200);
+      expect(typeof JSON.parse(healthBody).authenticated).toBe("boolean");
       const res = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(10_000) });
       expect(res.status).toBe(200);
-      expect((await res.text()).toLowerCase()).toContain("<!doctype html>");
+      const html = await res.text();
+      expect(html.toLowerCase()).toContain("<!doctype html>");
+      const entry = path.join(path.dirname(t3Launcher()!.script), "client", "index.html");
+      if (existsSync(entry)) expect(html).toBe(readFileSync(entry, "utf8"));
 
-      const t: Tick = await sup.next("tick", (x) => x.procs.some((p) => /T3 Code/i.test(p.name)));
+      const t: Tick = await sup.next("tick", (x) => x.procs.some(isT3ServerProcess));
       const names = t.procs.map((p) => `${p.pid}:${p.name}:${p.prio}`);
       const pids = t.procs.map((p) => p.pid);
-      const server = t.procs.find((p) => /T3 Code/i.test(p.name))!;
+      const server = t.procs.find(isT3ServerProcess)!;
       expect(t.procs.every((p) => p.prio === "Normal")).toBe(true);
       expect(priorityClass(server.pid)).toBe("Normal");
       // Independently of the supervisor: Windows says the real server process runs with a restricted token.
@@ -512,9 +519,10 @@ onWindows.gate(describe)("pc-sandbox CLI", () => {
       const stateFile = path.join(dir, "state.json");
       const baseDir = path.join(dir, "base");
       const port = await freePort();
-      // The default wall would grant ACEs on Jon's real dev trees (~/Projects, ...); a test points it at temp dirs instead.
-      const wall = testWall({ rw: [baseDir], ro: [t3AppDir()] });
-      const env = { ...process.env, PC_SANDBOX_STATE: stateFile, PC_SANDBOX_SUPERVISOR_EXE: EXE, PC_SANDBOX_WALL_SPEC: JSON.stringify(wall) };
+      // The default wall would grant ACEs on the owner's real dev trees (~/Projects, ...); a test points it at temp dirs instead.
+      const wall = testWall({ rw: [baseDir], ro: t3ReadDirs() });
+      // This check sets manual limits. Never consult the workstation’s live game session.
+      const env = { ...process.env, PC_SANDBOX_NO_GPU_PROBE: "1", PC_SANDBOX_STATE: stateFile, PC_SANDBOX_SUPERVISOR_EXE: EXE, PC_SANDBOX_WALL_SPEC: JSON.stringify(wall) };
       const cli = (args: string[]) => {
         const r = spawnSync(process.execPath, [path.join(HERE, "pc-sandbox.ts"), ...args], { encoding: "utf8", env, windowsHide: true });
         return { code: r.status, out: r.stdout, err: r.stderr };
@@ -527,44 +535,51 @@ onWindows.gate(describe)("pc-sandbox CLI", () => {
       const daemonExit = new Promise<number>((r) => daemon.once("close", (c) => r(c ?? 1)));
       let up = true;
       void daemonExit.then(() => (up = false));
-      await waitForPort("127.0.0.1", port, () => up, 120_000);
-      // The daemon marks itself ready right after the port opens; wait for that line rather than sleeping.
-      await new Promise<void>((resolve, reject) => {
-        const check = () => (out.includes("T3 server ready") ? resolve() : up ? setTimeout(check, 100) : reject(new Error(out)));
-        check();
-      });
+      try {
+        await waitForPort("127.0.0.1", port, () => up, 120_000);
+        // The daemon marks itself ready right after the port opens; wait for that line rather than sleeping.
+        await new Promise<void>((resolve, reject) => {
+          const check = () => (out.includes("T3 server ready") ? resolve() : up ? setTimeout(check, 100) : reject(new Error(out)));
+          check();
+        });
 
-      const st = JSON.parse(cli(["status", "--json"]).out);
-      expect(st.running).toBe(true);
-      expect(st.baseDir).toBe(baseDir);
-      expect(st.limits).toEqual({ cpuPct: 80, ramMb: 8192 });
-      expect(st.fluid).toEqual({ mode: "manual", ceilingCpuPct: 80, effectiveCpuPct: 80, reason: "manual ceiling" });
-      expect(st.hub.enabled).toBe(false);
-      expect(st.wall.kind).toBe("restricted-token");
-      expect(st.wall.name).toBe(wall.name);
-      expect(cli(["status"]).out).toContain(`wall: on (restricted-token, SID ${st.wall.sid})`);
-      // The real server process, independently of the daemon: restricted token, Normal priority.
-      const server = st.procs.find((p: { name: string }) => /T3 Code/i.test(p.name));
-      expect(execFileSync(PROBE, ["restricted", String(server.pid)], { encoding: "utf8", windowsHide: true }).trim()).toBe("restricted=True");
-      expect(priorityClass(server.pid)).toBe("Normal");
+        const st = JSON.parse(cli(["status", "--json"]).out);
+        expect(st.running).toBe(true);
+        expect(st.baseDir).toBe(baseDir);
+        expect(st.limits).toEqual({ cpuPct: 80, ramMb: 8192 });
+        expect(st.fluid).toEqual({ mode: "manual", ceilingCpuPct: 80, effectiveCpuPct: 80, reason: "manual ceiling" });
+        expect(st.hub.enabled).toBe(false);
+        expect(st.wall.kind).toBe("restricted-token");
+        expect(st.wall.name).toBe(wall.name);
+        expect(cli(["status"]).out).toContain(`wall: on (restricted-token, SID ${st.wall.sid})`);
+        // The real server process, independently of the daemon: restricted token, Normal priority.
+        const server = st.procs.find(isT3ServerProcess);
+        expect(execFileSync(PROBE, ["restricted", String(server.pid)], { encoding: "utf8", windowsHide: true }).trim()).toBe("restricted=True");
+        expect(priorityClass(server.pid)).toBe("Normal");
 
-      const lim = cli(["limits", "--cpu-pct", "40", "--ram-mb", "6144"]);
-      expect(lim.code).toBe(0);
-      expect(lim.out).toContain("applied live");
-      const st2 = JSON.parse(cli(["status", "--json"]).out);
-      expect(st2.limits).toEqual({ cpuPct: 40, ramMb: 6144 });
-      expect(st2.fluid).toEqual({ mode: "manual", ceilingCpuPct: 40, effectiveCpuPct: 40, reason: "manual ceiling" });
-      expect(st2.rootPid).toBe(st.rootPid);
+        const lim = cli(["limits", "--cpu-pct", "40", "--ram-mb", "6144"]);
+        expect(lim.code).toBe(0);
+        expect(lim.out).toContain("applied live");
+        const st2 = JSON.parse(cli(["status", "--json"]).out);
+        expect(st2.limits).toEqual({ cpuPct: 40, ramMb: 6144 });
+        expect(st2.fluid).toEqual({ mode: "manual", ceilingCpuPct: 40, effectiveCpuPct: 40, reason: "manual ceiling" });
+        expect(st2.rootPid).toBe(st.rootPid);
 
-      const stop = cli(["stop"]);
-      expect(stop.code).toBe(0);
-      expect(stop.out).toMatch(/0 survivors/);
-      expect(await daemonExit).toBe(0);
-      console.log(`[proof] CLI: ${stop.out.trim()}`);
-      expect(processesMentioning(baseDir)).toEqual([]);
-      expect(cli(["status"]).out).toContain("stopped");
-      expect(JSON.parse(readFileSync(stateFile, "utf8")).lastExit.wallCleanup).toBe("removed");
-      expect(icacls(t3AppDir())).not.toContain(st.wall.sid);
+        const stop = cli(["stop"]);
+        expect(stop.code).toBe(0);
+        expect(stop.out).toMatch(/0 survivors/);
+        expect(await daemonExit).toBe(0);
+        console.log(`[proof] CLI: ${stop.out.trim()}`);
+        expect(processesMentioning(baseDir)).toEqual([]);
+        expect(cli(["status"]).out).toContain("stopped");
+        expect(JSON.parse(readFileSync(stateFile, "utf8")).lastExit.wallCleanup).toBe("removed");
+        expect(icacls(t3AppDir())).not.toContain(st.wall.sid);
+      } finally {
+        if (up) {
+          if (cli(["stop"]).code !== 0) daemon.kill();
+          await daemonExit;
+        }
+      }
     },
     180_000,
   );
@@ -584,7 +599,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
     const rw = plan.grants.filter((g) => g.access === "rw").map((g) => g.path);
     const ro = plan.grants.filter((g) => g.access === "ro").map((g) => g.path);
     expect(plan.user).toBe(AGENT_USER);
-    expect(rw).toEqual([base, h("Projects"), h("4thwall"), h(".claude"), h(".claude.json"), h(".codex"), h(".agents")]);
+    expect(rw).toEqual([base, h("Projects"), h(".claude"), h(".claude.json"), h(".codex"), h(".agents")]);
     expect(ro).toEqual([
       h("AppData", "Local", "Programs", "t3code"),
       h(".ssh"),
@@ -664,7 +679,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
       expect(read.status).toBe(0);
       const got = JSON.parse(read.stdout);
       expect(got).toEqual({ type: "cred", ok: true, user: nobody, chars: 32, sha256: wrote.sha256 });
-      // On disk: an opaque DPAPI blob that Jon and SYSTEM alone can open.
+      // On disk: an opaque DPAPI blob that the owner and SYSTEM alone can open.
       const blob = readFileSync(file);
       for (const needle of [nobody, "password", "user"]) {
         expect(blob.includes(Buffer.from(needle, "utf8"))).toBe(false);
@@ -689,7 +704,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
   );
 
   test(
-    "supervisor --user fails closed (missing pairing, missing/foreign credential, unknown account, --wall mix); nothing runs as Jon instead",
+    "supervisor --user fails closed (missing pairing, missing/foreign credential, unknown account, --wall mix); nothing runs as the owner instead",
     () => {
       const dir = tmp("pcs-failclosed-");
       const marker = path.join(dir, "ran.txt");
@@ -711,7 +726,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
         expect(r.stdout).not.toContain('"started"');
       }
       expect(existsSync(marker)).toBe(false);
-      // The TS side refuses an exe that predates --user (it would ignore the flag and run as Jon).
+      // The TS side refuses an exe that predates --user (it would ignore the flag and run as the owner).
       expect(userCapable(EXE)).toBe(true);
       expect(userCapable(PROBE)).toBe(false);
     },
@@ -762,7 +777,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
   }, 60_000);
 });
 
-describe("hub telemetry: real GPU, CPU temp and Jon's game on the sandbox card", () => {
+describe("hub telemetry: real GPU, CPU temp and the owner's game on the sandbox card", () => {
   /** A stand-in for `nvidia-smi --loop-ms` that prints the given lines (or fails to spawn). */
   function fakeSpawn(lines: string[] | "enoent") {
     const calls: string[][] = [];
@@ -882,14 +897,14 @@ describe("hub telemetry: real GPU, CPU temp and Jon's game on the sandbox card",
     }
   });
 
-  test("Jon's game comes from the GPU broker's /status, and a missing broker means no game", async () => {
-    expect(brokerGameName({ jonGame: [{ pid: 1, name: "ArkAscended.exe" }] })).toBe("ArkAscended");
-    expect(brokerGameName({ jonGame: null })).toBeNull();
+  test("the owner's game comes from the GPU broker's /status, and a missing broker means no game", async () => {
+    expect(brokerGameName({ ownerGame: [{ pid: 1, name: "ArkAscended.exe" }] })).toBe("ArkAscended");
+    expect(brokerGameName({ ownerGame: null })).toBeNull();
     expect(brokerGameName(null)).toBeNull();
     const prev = process.env.PC_SANDBOX_NO_GPU_PROBE;
     delete process.env.PC_SANDBOX_NO_GPU_PROBE;
     try {
-      const g = new GameProbe({ url: "http://broker.test/status", fetchFn: (async () => new Response(JSON.stringify({ jonGame: [{ name: "FortniteClient-Win64-Shipping.exe" }] }))) as unknown as typeof fetch });
+      const g = new GameProbe({ url: "http://broker.test/status", fetchFn: (async () => new Response(JSON.stringify({ ownerGame: [{ name: "FortniteClient-Win64-Shipping.exe" }] }))) as unknown as typeof fetch });
       g.poke(1);
       await new Promise((r) => setTimeout(r, 5));
       expect(g.latest).toBe("FortniteClient-Win64-Shipping");
@@ -1076,7 +1091,7 @@ describe("fluid smoothness control (FluidController + SmoothnessProbe)", () => {
     expect(held.reason).toContain("holding");
   });
 
-  test("active Jon game steps down to 15% without suspending/freezing and restores once game exits", () => {
+  test("active the owner game steps down to 15% without suspending/freezing and restores once game exits", () => {
     const fc = new FluidController(100);
     const gaming = fc.step({ activeGame: "ArkAscended", sandboxCpuPct: 5 });
     expect(gaming).toEqual({
@@ -1311,7 +1326,7 @@ describe("fluid smoothness control (FluidController + SmoothnessProbe)", () => {
       expect(sent).toHaveLength(0);
       expect(daemon.statusJson().fluid).toEqual({ mode: "fluid", ceilingCpuPct: 100, effectiveCpuPct: 100, reason: "smooth" });
 
-      // 2. Busy + desktop stutter -> steps down kernel cap to 65%, keeps Jon's ceiling (state.limits.cpuPct) at 100%
+      // 2. Busy + desktop stutter -> steps down kernel cap to 65%, keeps the owner's ceiling (state.limits.cpuPct) at 100%
       tick.cpuPct = 60;
       nextSmoothPayload = JSON.stringify({ smooth: { wake: { p99: 6.2 }, frames: { ok: true, dropped: 0 }, dwm: { live: false, dropped: 0 } } });
       await daemon.fluidTick(20_000);
@@ -1320,7 +1335,7 @@ describe("fluid smoothness control (FluidController + SmoothnessProbe)", () => {
       expect(daemon.state.limits.cpuPct).toBe(100);
       expect(daemon.statusJson().fluid).toEqual({ mode: "fluid", ceilingCpuPct: 100, effectiveCpuPct: 65, reason: "backoff (wake p99 6.2 ms)" });
 
-      // 3. Jon launches a game -> steps down to 15% without suspending, spawns 0 pc-probe calls while gaming
+      // 3. the owner launches a game -> steps down to 15% without suspending, spawns 0 pc-probe calls while gaming
       daemon.game.latest = "ArkAscended";
       await daemon.fluidTick(30_000);
       expect(probeSpawns).toBe(1);
@@ -1351,4 +1366,33 @@ describe("fluid smoothness control (FluidController + SmoothnessProbe)", () => {
       else process.env.PC_SANDBOX_NO_GPU_PROBE = prevGpu;
     }
   });
+});
+
+test("T3 readiness rejects the SPA, a 503 and unrelated JSON before accepting the session API", async () => {
+  const paths: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req) {
+      paths.push(new URL(req.url).pathname);
+      if (paths.length === 1) return new Response("<html>loading</html>");
+      if (paths.length === 2) return Response.json({ authenticated: false }, { status: 503 });
+      if (paths.length === 3) return Response.json({ ok: true });
+      return Response.json({ authenticated: false });
+    },
+  });
+  try {
+    await waitForT3Ready("127.0.0.1", server.port!, () => true, 5000);
+    expect(paths).toEqual(Array(4).fill("/api/auth/session"));
+  } finally { server.stop(true); }
+});
+
+onWindows.gate(test)("the staged logon daemon can load its native guard and worker probe without the checkout", () => {
+  const dir = tmp("sandbox-stage-");
+  const entry = stageSandbox(dir);
+  const check = `import {detectSandboxCapabilities} from "./tools/pc-sandbox/pc-sandbox.ts";
+    import {nativeExe} from "./tools/native.mjs";
+    if (!nativeExe("win-supervise").startsWith(process.cwd())) throw Error("unstaged guard");
+    await detectSandboxCapabilities(Promise.resolve(null));`;
+  expect(existsSync(entry)).toBe(true);
+  execFileSync(process.execPath, ["-e", check], { cwd: dir, windowsHide: true });
 });

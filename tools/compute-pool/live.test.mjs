@@ -13,6 +13,7 @@ import { premise } from "../premise.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
 const on_bash = premise("bash", import.meta.url);
 const on_os_linux = premise("os=linux", import.meta.url);
+const onWindows = premise("os=windows", import.meta.url);
 
 const COMPUTE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "compute.mjs");
 const gitBash = process.platform === "win32" ? path.join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "bash.exe") : "bash";
@@ -137,14 +138,16 @@ test("compute tail resolves ids, prefixes and last; -n keeps the last lines", as
 });
 
 /** Runs the real remote script over a local bash; `took` is from the job's last line to the stream's end. */
-async function samplerRun(tag) {
+async function samplerRun(tag, { resident = false } = {}) {
   const id = `cj-${tag}${process.pid}`;
   const base = mkdtempSync(path.join(os.tmpdir(), "compute-proto-")).replace(/\\/g, "/");
   const got = `${base}/got`;
   try {
-    // Wait on the first real STAT sample (event-driven, with a 20 s backstop) rather than a guessed `sleep 0.3`
-    // that races slow /proc scans under heavy parallel Windows test load.
-    const cmd = `i=0; while [ ! -e '${got}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; echo hi`;
+    // The first /proc scan can catch setsid in exec, before the workload has resident pages.
+    // Hold a real allocation through one complete sampling interval on Linux. The second
+    // STAT following "ready" must have started after the allocation, even if a scan was in flight.
+    const setup = resident ? "printf -v payload '%8388608s' x; echo ready; " : "";
+    const cmd = `${setup}i=0; while [ ! -e '${got}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; echo hi`;
     const script = `command -v setsid >/dev/null || setsid() { "$@"; }\n` + remoteScript({ id, nonce: tag, tarBytes: 0, cmd, base });
     const out = [];
     const seen = [];
@@ -155,7 +158,9 @@ async function samplerRun(tag) {
       out: (l) => (out.push(l), (hiAt = performance.now())),
       err: () => {},
       onStat: (s) => {
+        if (resident && !out.includes("ready")) return;
         seen.push(s);
+        if (resident && seen.length < 2) return;
         try { writeFileSync(got, "1"); } catch {}
       },
       transport: [gitBash, "-c"],
@@ -181,11 +186,44 @@ on_bash.gate(test)("the remote sampler reports CPU, I/O and RSS, and its STAT li
 // `if (platform !== "win32")` inside the test above, which then passed on Windows without checking it. Git Bash delivers
 // the TERM to a bash in `wait` late under load (5.1 s in a full check), which no remote job ever runs on.
 on_os_linux.gate(test)("on Linux, the sampler's 5 s sleep never holds the job's stream open, and real /proc gives a resident RSS", async () => {
-  const { r, seen, took } = await samplerRun("sl");
+  const { r, seen, took } = await samplerRun("sl", { resident: true });
   assert.equal(r.code, 0);
   // Bound by the mechanism, measured from the job's last line: a held stream lasts the sampler's 5 s sleep.
   assert.ok(took < 4200, `the 5 s sampler sleep held the stream after the job's last line: ${took.toFixed(0)} ms`);
-  assert.ok(seen[0].rss > 0, JSON.stringify(seen));
+  assert.ok(seen.length >= 2 && seen[1].rss >= 8 * 1024 * 1024, JSON.stringify(seen));
+});
+
+onWindows.gate(test)("offline stop waits for the Windows job and its detached child to die", async () => {
+  const { runJob } = await import("./job.mjs");
+  const { parseNeed } = await import("./place.mjs");
+  const { pidAlive } = await import("./live.mjs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "offline-stop-"));
+  const abort = new AbortController();
+  const ready = Promise.withResolvers();
+  let id;
+  const log = [];
+  const script = 'const child=require("node:child_process").spawn(process.execPath,["-e","setInterval(()=>{},60000)"],{detached:true,stdio:"ignore"});child.unref();console.log("READY",process.pid,child.pid);setInterval(()=>{},60000)';
+  const job = runJob({
+    need: parseNeed("cpu"), cmdParts: ["node", "-e", script], outs: [], sync: false, cwd: dir,
+    here: true, history: false, liveDir: path.join(dir, "jobs"), signal: abort.signal, stall: 30,
+    sink: {
+      out: (s) => { const match = /READY (\d+) (\d+)/.exec(s); if (match) ready.resolve(match.slice(1).map(Number)); },
+      err: (s) => { log.push(s); id ??= /(cj-[0-9a-f]{6}) -> /.exec(s)?.[1]; },
+    },
+  }, { pc: { local: true, ramFreeGb: 40, activeGames: [], heavyLocal: [], gpuApps: [] } });
+  try {
+    const pids = await Promise.race([ready.promise, job.then(() => assert.fail(log.join("")))]);
+    assert.ok(pids.every(pidAlive));
+    const stop = await run(["stop", id, "--json"], { COMPUTE_STATE_DIR: dir });
+    assert.equal(stop.code, 0, stop.stderr);
+    assert.deepEqual(JSON.parse(stop.stdout), { job: id, place: "pc", code: 130 });
+    assert.deepEqual(pids.filter(pidAlive), []);
+    assert.equal((await job).code, 130);
+  } finally {
+    abort.abort();
+    await job;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a silent local job heartbeats with its process tree's CPU/RSS, and another process can ps and tail it while it runs", async () => {
@@ -218,7 +256,7 @@ test("a silent local job heartbeats with its process tree's CPU/RSS, and another
   );
   await sawStart;
   assert.ok(id, err.join(""));
-  // Another process on this machine, the way Jon or a Lead would look: same state dir, no shared memory.
+  // Another process on this machine, the way the owner or a Lead would look: same state dir, no shared memory.
   const follow = run(["tail", id, "-f"]);
   const once = await run(["tail", id]);
   assert.equal(once.code, 0, once.stderr);
@@ -233,7 +271,8 @@ test("a silent local job heartbeats with its process tree's CPU/RSS, and another
   assert.match(f.stdout, / start\n[\s\S]* end\n[\s\S]*compute: .* exited 0 on pc/);
   const beats = err.filter((s) => s.includes(`compute: ${id} still running on pc`));
   assert.ok(beats.length >= 2, `heartbeats: ${beats.length}\n${err.join("")}`);
-  assert.match(beats[0], /job CPU (\d+|\?)% RSS \d+\.\d\d GB \(process tree\), last output \ds ago: start/);
+  // A heartbeat can precede the child's first output during a busy startup.
+  assert.match(beats.join(""), /job CPU (\d+|\?)% RSS \d+\.\d\d GB \(process tree\), last output \d+s ago: start/);
   const ps = await run(["ps"]);
   assert.equal(ps.code, 0, ps.stderr);
   assert.doesNotMatch(ps.stdout, new RegExp(id), "a finished job is not listed as running");

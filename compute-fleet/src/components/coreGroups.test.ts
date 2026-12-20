@@ -13,20 +13,20 @@ describe("buildCpuGroups", () => {
     expect(groups.map((g) => g.id)).toEqual(["system"]);
     expect(groups[0].units).toBe(3);
     expect(groups[0].color).toBe(HOST_LOAD_COLOR);
-    expect(groups.some((g) => /conhost|bash|4thwall/.test(g.label))).toBe(false);
+    expect(groups.some((g) => /conhost|bash|pool/.test(g.label))).toBe(false);
   });
 
   it("gives each real job its project color and puts measured leftovers in host load", () => {
     const groups = buildCpuGroups({
-      place: place({ cpuCoresInUse: 9, cpuCoresHeldForJon: 4 }),
-      jobs: [job({ id: "a", repo: "ark-render", cores: 4 }), job({ id: "b", repo: "modding-accelerator", cores: 2 }), ...shells],
+      place: place({ cpuCoresInUse: 9, cpuCoresHeldForOwner: 4 }),
+      jobs: [job({ id: "a", repo: "renderer", cores: 4 }), job({ id: "b", repo: "build-tools", cores: 2 }), ...shells],
       nowMs: now,
       hostDetail: "T3 Sandbox Server",
     });
     expect(groups.map((g) => [g.id, g.units, g.color])).toEqual([
       ["held", 4, HELD_COLOR],
-      ["job:a", 4, projectColor("ark-render")],
-      ["job:b", 2, projectColor("modding-accelerator")],
+      ["job:a", 4, projectColor("renderer")],
+      ["job:b", 2, projectColor("build-tools")],
       ["system", 3, HOST_LOAD_COLOR],
     ]);
     expect(groups[3].label).toContain("T3 Sandbox Server");
@@ -41,14 +41,14 @@ describe("buildCpuGroups", () => {
   it("legend sums a project's jobs and the layout carries colors through", () => {
     const groups = buildCpuGroups({
       place: place({ cpuCoresInUse: 6 }),
-      jobs: [job({ id: "a", repo: "ark-render", cores: 2 }), job({ id: "b", repo: "ark-render", cores: 2 })],
+      jobs: [job({ id: "a", repo: "renderer", cores: 2 }), job({ id: "b", repo: "renderer", cores: 2 })],
       nowMs: now,
     });
     const legend = legendFromGroups(groups);
-    expect(legend[0]).toMatchObject({ label: "ark-render", cores: 4, color: projectColor("ark-render") });
+    expect(legend[0]).toMatchObject({ label: "renderer", cores: 4, color: projectColor("renderer") });
     expect(legend[1]).toMatchObject({ label: "Host load", cores: 2 });
     const layout = buildGridLayout({ totalUnits: 24, groups });
-    expect(layout.groups.find((g) => g.id === "job:a")?.color).toBe(projectColor("ark-render"));
-    expect(layout.groups.find((g) => g.id === "job:a")?.project).toBe("ark-render");
+    expect(layout.groups.find((g) => g.id === "job:a")?.color).toBe(projectColor("renderer"));
+    expect(layout.groups.find((g) => g.id === "job:a")?.project).toBe("renderer");
   });
 });

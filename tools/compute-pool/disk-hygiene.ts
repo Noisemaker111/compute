@@ -35,7 +35,7 @@ const DAY = 86_400_000;
 const GB = 2 ** 30;
 const MAX_DEPTH = 10;
 
-export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree";
+export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "wt-slot";
 export type Item = { path: string; kind: Kind; bytes: number; newestMs: number; newestPath?: string; reason?: string; repo?: string; measured?: boolean };
 export type Protected = { path: string; why: string; bytes: number };
 export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?: number; gc?: string };
@@ -112,6 +112,7 @@ const BUILD_MARKERS = ["package.json", "Cargo.toml", "build.gradle", "build.grad
 export function candidateKind(name: string, parent: string, siblings: Set<string>, inRepo: boolean, full: string): Kind | null {
   const pb = path.basename(parent);
   if (pb === "work" && path.basename(path.dirname(parent)) === ".compute-worker") return "job-dir";
+  if (path.basename(path.dirname(parent)) === "wt" && /^\d+$/.test(name) && (siblings.has(`${name}.state`) || siblings.has(`${name}.lock`))) return "wt-slot";
   if (/^dev-build(-wt)?-./.test(name) && !existsSync(path.join(full, ".git"))) return "build-copy";
   if (name === ".turbo") return ".turbo";
   if (name === "cache" && pb === ".next") return ".next/cache";
@@ -372,6 +373,27 @@ export function assess(it: Item, repo: RepoState | null, ctx: Pick<Ctx, "cutoffM
     it.measured = o.stopAfterMs === undefined || !(m.protectedHit || m.newestMs > o.stopAfterMs);
     return m;
   };
+  if (it.kind === "wt-slot") {
+    let state = "";
+    try {
+      state = readFileSync(`${it.path}.state`, "utf8").trim();
+    } catch {}
+    if (!/^clean\b/.test(state)) {
+      if (ctx.sizes) fill({});
+      else it.measured = false;
+      return `working-copy slot is not clean (${state || "no state file"})`;
+    }
+    const lockUse = inUse({ path: `${it.path}.lock`, kind: "wt-slot" }, ctx.snap);
+    if (lockUse) {
+      if (ctx.sizes) fill({});
+      else it.measured = false;
+      return lockUse;
+    }
+    const m = fill({ stopAfterMs: ctx.sizes ? undefined : ctx.cutoffMs });
+    if (m.protectedHit) return `contains protected ${m.protectedHit}`;
+    if (m.newestMs > ctx.cutoffMs) return `modified ${ago(ctx.now - m.newestMs)} ago (${path.relative(it.path, m.newestPath) || "."})`;
+    return inUse(it, ctx.snap);
+  }
   // Cheap git checks first; a path they block is only walked for its size when --sizes asks.
   const blocked = repoBlock(repo) ?? (repo && it.kind !== "worktree" && hasTracked(repo, it.path) ? "has files tracked by git (not build output)" : null);
   if (blocked) {
@@ -454,7 +476,80 @@ export function scan(o: Opts, snap = snapshotProcs()): Ctx {
 
 // ---------- caches (report only) ----------
 
-export function cacheReport(): CacheInfo[] {
+/** Accounts for ~/.cache/compute-pool (wt/ working-copy slots plus cargo-target/deps/git/kept stores). Report-only unless wt/ is explicitly passed as a root. */
+export function poolCacheReport(poolDir = process.env.COMPUTE_POOL_CACHE || path.join(os.homedir(), ".cache", "compute-pool")): CacheInfo[] {
+  const out: CacheInfo[] = [];
+  if (!existsSync(poolDir)) return out;
+  const wtDir = path.join(poolDir, "wt");
+  if (existsSync(wtDir)) {
+    let totalBytes = 0;
+    let repos = 0;
+    let slots = 0;
+    let busy = 0;
+    let clean = 0;
+    const perRepo: { name: string; bytes: number; slots: number }[] = [];
+    try {
+      for (const rEnt of readdirSync(wtDir, { withFileTypes: true })) {
+        if (!rEnt.isDirectory() || rEnt.isSymbolicLink()) continue;
+        const rPath = path.join(wtDir, rEnt.name);
+        let rBytes = 0;
+        let rSlots = 0;
+        try {
+          for (const sEnt of readdirSync(rPath, { withFileTypes: true })) {
+            if (!sEnt.isDirectory() || sEnt.isSymbolicLink() || !/^\d+$/.test(sEnt.name)) continue;
+            const sPath = path.join(rPath, sEnt.name);
+            rSlots++;
+            slots++;
+            let st = "";
+            try {
+              st = readFileSync(`${sPath}.state`, "utf8").trim();
+            } catch {}
+            if (st.startsWith("busy ")) busy++;
+            else if (st.startsWith("clean ")) clean++;
+            const b = measure(sPath).bytes;
+            rBytes += b;
+            totalBytes += b;
+          }
+        } catch {}
+        if (rSlots > 0) {
+          repos++;
+          perRepo.push({ name: rEnt.name, bytes: rBytes, slots: rSlots });
+        }
+      }
+    } catch {}
+    perRepo.sort((a, b) => b.bytes - a.bytes);
+    const top = perRepo.slice(0, 2).map((r) => `${r.name} ${gb(r.bytes)}`).join(", ");
+    out.push({
+      name: "compute-pool wt/",
+      path: wtDir,
+      bytes: totalBytes,
+      gc: `${slots} slot(s) across ${repos} repo(s) (${busy} busy, ${clean} clean${top ? `; top: ${top}` : ""}; remote.mjs prunes idle >14 d)`,
+    });
+  }
+  const stores = ["cargo-target", "deps", "git", "kept", "runs"];
+  const parts: string[] = [];
+  let storeBytes = 0;
+  for (const s of stores) {
+    const p = path.join(poolDir, s);
+    if (!existsSync(p)) continue;
+    const b = measure(p).bytes;
+    if (b > 0) {
+      storeBytes += b;
+      parts.push(`${s} ${gb(b)}`);
+    }
+  }
+  if (storeBytes > 0) {
+    out.push({
+      name: "compute-pool store",
+      path: poolDir,
+      bytes: storeBytes,
+      gc: `${parts.join(", ")} (remote.mjs prunes unused >14 d)`,
+    });
+  }
+  return out;
+}
+
+export function cacheReport(poolDir?: string): CacheInfo[] {
   const out: CacheInfo[] = [];
   const k = sh(["kache", "stats", "--json"], undefined, 20_000);
   try {
@@ -465,6 +560,7 @@ export function cacheReport(): CacheInfo[] {
   const local = IS_WIN ? path.join(process.env.LOCALAPPDATA ?? "", "Mozilla", "sccache", "cache") : path.join(os.homedir(), ".cache", "sccache");
   const sdir = process.env.SCCACHE_DIR ?? local;
   if (existsSync(sdir)) out.push({ name: "sccache", path: sdir, bytes: measure(sdir).bytes, gc: "sccache evicts LRU on write past SCCACHE_CACHE_SIZE (default 10 GiB)" });
+  out.push(...poolCacheReport(poolDir));
   return out;
 }
 
@@ -526,6 +622,13 @@ export function applyCandidates(cands: Item[], o: Opts, snap = snapshotProcs()):
     } else {
       try {
         rmSync(aside, { recursive: true, force: true, maxRetries: 2 });
+        if (c.kind === "wt-slot") {
+          for (const side of [`${c.path}.state`, `${c.path}.gitconfig`]) {
+            try {
+              if (existsSync(side)) rmSync(side, { force: true });
+            } catch {}
+          }
+        }
       } catch (e) {
         res.failed.push({ ...c, reason: `partly deleted, rest left at ${aside}: ${(e as Error).message}` });
         continue;

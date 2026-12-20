@@ -57,7 +57,8 @@ export const PC_BUSY_CPU_PCT = 50;
 export const PC_CORES_PER_JOB = 6;
 export const VPS_HEADROOM_GB = 2;
 /** The ssh host a vps candidate runs over (and the box hop's mux connection, compute.mjs startBoxHop). */
-export const VPS_SSH = "t3";
+import { configuredVpsLogin } from "./config.mjs";
+export const VPS_SSH = configuredVpsLogin();
 const VPS_BUSY_CPU_PCT = SPILL_CPU_PCT;
 const VPS_BUSY_RAM_PCT = SPILL_RAM_PCT;
 const FLEET_BUSY_CPU_PCT = SPILL_CPU_PCT;
@@ -91,12 +92,12 @@ export function vpsLimits(vps, slider, guardPolicy = null) {
     ioWeight: POOL_IO_WEIGHT,
   };
 }
-// What Jon feels (smooth.cs sample): a 2 ms timer waking 4 ms late at p99, 2+ dropped 60 Hz frames, or a compositor
+// What the owner feels (smooth.cs sample): a 2 ms timer waking 4 ms late at p99, 2+ dropped 60 Hz frames, or a compositor
 // drop while he's looking at the screen. With that sample, CPU% only counts past PC_BUSY_CPU_PCT_SMOOTH.
 export const PC_WAKE_P99_MS = 4;
 export const PC_FRAMES_DROPPED = 2;
 export const PC_BUSY_CPU_PCT_SMOOTH = 70;
-// Cores always left idle for Jon when a job's measured cores are reserved on the PC.
+// Cores always left idle for the owner when a job's measured cores are reserved on the PC.
 export const PC_CORES_KEPT = 4;
 
 /** Why another job on the local PC would be felt right now, or null. `pc.smooth` is pc-probe's sample; without it, CPU% decides. */
@@ -171,7 +172,7 @@ function fleetPaused(n) {
   return null;
 }
 
-/** Fleet machines that are other people's (or Jon's other) PCs: not the VPS's own node and not the PC's T3 sandbox. */
+/** Fleet machines that are other people's (or the owner's other) PCs: not the VPS's own node and not the PC's T3 sandbox. */
 function fleetMachines(snap) {
   return (snap.fleetNodes || []).filter((n) => n !== snap.vpsNode && n.id !== snap.vpsNode?.id && n.id !== "pc-sandbox" && !n.caps?.includes("t3-sandbox") && !n.caps?.includes("pc-sandbox"));
 }
@@ -234,7 +235,7 @@ export function cpuRoutingOrder(snap = {}) {
 export const cpuPlaceOrder = cpuRoutingOrder;
 export const orderedCpuPlaces = cpuRoutingOrder;
 
-/** Drops places Jon switched off and sorts the rest by his CPU or GPU order (stable: same-key candidates keep their order). */
+/** Drops places the owner switched off and sorts the rest by his CPU or GPU order (stable: same-key candidates keep their order). */
 export function applyRouting(need, snap, candidates, notes) {
   // No policy from the hub (never set, or the hub is down) is the built-in order, not whatever order buildRaw wrote.
   const r = snap.routing ?? {};
@@ -396,6 +397,12 @@ export function buildCandidates(need, snap) {
   const raw = buildRaw(need, s);
   const notes = raw.notes;
   const candidates = need.local ? raw.candidates : applyRouting(need, s, raw.candidates, notes);
+  // Only relax routing preference. buildRaw already enforced headroom and
+  // presence, and this candidate must pass all the same checks below.
+  if (snap.localFallback && !need.local && !need.gpu && !need.quiet && s.routing?.disabled?.includes("pc")) {
+    const pc = raw.candidates.find((c) => c.place === "pc" && c.kind === "local");
+    if (pc) candidates.push({ ...pc, localFallback: true });
+  }
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   const out = [];
   for (const c of [...candidates.filter((c) => !c.pressureFallback), ...candidates.filter((c) => c.pressureFallback)]) {
@@ -463,6 +470,12 @@ export function buildCandidates(need, snap) {
   const fitted = need.local ? { candidates: out, notes: [] }
     : orderByFit(out, need, { ...s, hist: snap.hist, cmd: commands.join("\n"), leases: snap.leases }, FIT_RESERVE);
   notes.push(...fitted.notes);
+  const fallback = fitted.candidates.find((c) => c.localFallback);
+  if (fallback) {
+    fitted.candidates = fitted.candidates.filter((c) => c !== fallback);
+    if (snap.localFallback === "lastTry") fitted.candidates.unshift(fallback);
+    else fitted.candidates.push(fallback);
+  }
   // The FleetHub queue only reaches shared machines, so a quiet job never waits there.
   const queueNodes = need.quiet ? new Set() : new Set([...fleetMachines(s), s.vpsNode].filter(Boolean));
   const queueTargets = [...queueNodes].map((n) => queueNode(n, need, s)).filter(Boolean);
@@ -908,7 +921,7 @@ function pcGpuCheck(pc, need) {
   const g = pc.gpu;
   const b = pc.gpuBroker ?? null;
   const rawFreeGb = g ? (g.vramTotalMb - g.vramUsedMb) / 1024 : 0;
-  const yieldGb = !b?.holder && !b?.jonGame && Number(b?.yieldableVramGb) > 0 ? Number(b.yieldableVramGb) : 0;
+  const yieldGb = !b?.holder && !b?.ownerGame && Number(b?.yieldableVramGb) > 0 ? Number(b.yieldableVramGb) : 0;
   const totalGb = g ? g.vramTotalMb / 1024 : 0;
   const freeGb = Math.min(totalGb, rawFreeGb + yieldGb);
   const wantGb = need.vramGb || 1;
@@ -917,7 +930,7 @@ function pcGpuCheck(pc, need) {
   const utilBusy = g && (g.utilPct >= 70 || (g.utilPct >= 30 && (g.powerW == null || g.powerW >= 60)));
   if (!g) return { note: "no NVIDIA GPU found" };
   if (need.card && !String(g.name).toUpperCase().includes(need.card.replace(/^RTX /, ""))) return { note: `has ${g.name}, not ${need.card}` };
-  if (b?.jonGame) return { note: `a game is active (${b.jonGame.name ?? "game"})` };
+  if (b?.ownerGame) return { note: `a game is active (${b.ownerGame.name ?? "game"})` };
   if (b?.holder) return { note: `${g.name} is held by ${b.holder.label ?? b.holder.id} (pid ${b.holder.pid})` };
   if (freeGb < wantGb || (utilBusy && !yieldGb)) {
     const holders = [

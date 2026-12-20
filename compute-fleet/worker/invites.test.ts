@@ -212,14 +212,14 @@ describe("2. a Give code", () => {
 
   it("cannot take over a machine id that is already in the fleet", async () => {
     const { viaWorker, asAdmin } = makeHub();
-    const jons = (await viaWorker("/ws/worker?id=jons-box&token=join-secret", { headers: { Upgrade: "websocket" } })) as unknown as { webSocket: MockSocket };
-    jons.webSocket.send(JSON.stringify({ type: "hello", label: "Jon box", hardware: HW, telemetry: null }));
+    const owners = (await viaWorker("/ws/worker?id=owner-box&token=join-secret", { headers: { Upgrade: "websocket" } })) as unknown as { webSocket: MockSocket };
+    owners.webSocket.send(JSON.stringify({ type: "hello", label: "the owner box", hardware: HW, telemetry: null }));
     await new Promise((r) => setImmediate(r));
     const { code } = (await (await asAdmin("/api/invites", { method: "POST", body: JSON.stringify({ kind: "give" }) })).json()) as { code: string };
     const { downloadUrl } = (await (await viaWorker("/api/give/redeem", post({ code, os: "linux" }))).json()) as { downloadUrl: string };
     const sh = await (await viaWorker(downloadUrl)).text();
     const token = /INVITE_TOKEN='([0-9a-f]{32})'/.exec(sh)![1];
-    expect((await viaWorker(`/ws/worker?id=jons-box&token=${token}`, { headers: { Upgrade: "websocket" } })).status).toBe(409);
+    expect((await viaWorker(`/ws/worker?id=owner-box&token=${token}`, { headers: { Upgrade: "websocket" } })).status).toBe(409);
   });
 
   it("lets a worker change only its own limits with its owner token, through the guest-reachable owner route", async () => {
@@ -238,7 +238,7 @@ describe("2. a Give code", () => {
 });
 
 describe("3. a View code", () => {
-  it("shows only the machines and sections Jon picked, and stops working when revoked", async () => {
+  it("shows only the machines and sections the owner picked, and stops working when revoked", async () => {
     const { viaWorker, asAdmin } = makeHub();
     await asAdmin("/api/pool/snapshot", {
       method: "POST",

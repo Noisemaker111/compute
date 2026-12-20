@@ -3,7 +3,7 @@
 
 import { useId, useState } from "react";
 import type { FleetNode, PoolPlaceSummary } from "../../shared/types";
-import { formatDetroitTime, formatNumber, thermalLevel, type ThermalLevel } from "../format";
+import { formatLocalTime, formatNumber, thermalLevel, type ThermalLevel } from "../format";
 import { projectsMatch, summarizeCommand, withAlpha, type GpuServiceLease, type GpuServiceLeaseStatus } from "../liveTypes";
 import { MiniGpuSliceShell } from "./HardwareShells";
 import { chooseCapacityScale, VRAM_COLOR } from "./resourceBlocks";
@@ -282,7 +282,7 @@ function LeaseRow({
           </span>
           <span className="text-[#c8cdd8]" aria-hidden="true">·</span>
           <span className="font-mono text-[#585e6c] tabular-nums whitespace-nowrap">
-            {tsPrefix} {formatDetroitTime(tsIso)}
+            {tsPrefix} {formatLocalTime(tsIso)}
           </span>
           {lease.status === "queued" && lease.waitingReason && (
             <>

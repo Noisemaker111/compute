@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { historyAgg, hookOutput, rewrite, splitLine } from "./hook.ts";
 import { readProven, recordProof } from "./proven.mjs";
+import { logGuardEvent } from "./host-guard.mjs";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "compute-hook-"));
 const repo = path.join(tmp, "repo");
@@ -30,12 +31,40 @@ const seams = { proven, agg: historyAgg(histFile) };
 const ev = (command: string, extra = {}) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command, description: "d" }, cwd: repo, ...extra });
 const moved = (c: string, cwd = repo) => rewrite(c, cwd, seams);
 
+test("repeated measured PC work teaches the router, remote and wall-only receipts do not", () => {
+  const file = path.join(tmp, "measurements", "cmd-history.jsonl");
+  for (let n = 0; n < 2; n++) {
+    const base = { repo, event: "os-clamp", place: "pc", wallMs: 90000 };
+    logGuardEvent({ ...base, cmd: "python local_work.py", userS: 8, kernelS: 1, procs: 2 }, file);
+    logGuardEvent({ ...base, cmd: "python idle.py" }, file);
+    logGuardEvent({ ...base, cmd: "python other.py", place: "vps", event: "spillover", userS: 20, kernelS: 1 }, file);
+  }
+  const context = { agg: historyAgg(file), hostLoad: false as const };
+  expect(rewrite("python local_work.py", repo, context)).toContain("compute --");
+  expect(rewrite("python idle.py", repo, context)).toBeNull();
+  expect(rewrite("python other.py", repo, context)).toBeNull();
+  expect(rewrite("compute --here -- python local_work.py", repo, context)).toBeNull();
+});
+
+test("a coordinator reads local inputs while its ordinary build commands still move", () => {
+  const script = path.join(repo, "app", "coordinator.ts");
+  writeFileSync(script, "// compute: coordinator — prepares data and submits its own work\n");
+  const loaded = { ...seams, hostLoad: { cpuPct: 100, ramUsedPct: 80 } };
+  expect(rewrite("bun app/coordinator.ts .runs/sample", repo, loaded)).toBeNull();
+  expect(rewrite("cargo test --locked", repo, loaded)).toContain("compute --");
+});
+
 test("known heavy build/test/check commands move to compute off-PC first, cd steps, 2>&1 and filters kept outside", () => {
   expect(moved("bun test")).toBe("compute -- 'bun test'");
   // Default normalizerMode is "active": PowerShell/Windows syntax & in-repo paths remap cleanly to POSIX.
-  expect(moved('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20')).toBe("compute -- 'CI=1 bun test tools/foo.test.ts'");
+  expect(moved('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20')).toBe("compute -- 'CI=1 bun test tools/foo.test.ts' | Select-Object -Last 20");
   expect(moved("cargo.exe check --manifest-path crates\\engine\\Cargo.toml")).toBe("compute -- 'cargo check --manifest-path crates/engine/Cargo.toml'");
-  expect(moved("node.exe --test tools\\a.test.mjs 2>&1 | Tee-Object out.log")).toBe("compute -- 'node --test tools/a.test.mjs'");
+  expect(moved('"C:\\Users\\alice\\.cargo\\bin\\cargo.exe" test -p mchyper-jvmrt')).toBe("compute -- 'cargo test -p mchyper-jvmrt'");
+  expect(moved('& "C:\\Users\\alice\\.cargo\\bin\\cargo.exe" clippy -p mchyper-ir')).toBe("compute -- 'cargo clippy -p mchyper-ir'");
+  expect(moved("pnpm --filter @t3tools/web build")).toBe("compute -- 'pnpm --filter @t3tools/web build'");
+  expect(moved("vp test run")).toBe("compute -- 'vp test run'");
+  expect(moved("cargo.exe build --target x86_64-pc-windows-gnu")).toBeNull();
+  expect(moved("node.exe --test tools\\a.test.mjs 2>&1 | Tee-Object out.log")).toBe("compute -- 'node --test tools/a.test.mjs' 2>&1 | Tee-Object out.log");
   // In explicit "log-only" mode, Windows/PowerShell syntax is NOT mutated.
   expect(rewrite('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20', repo, { ...seams, normalizerMode: "log-only" })).toBeNull();
   // Linux-only commands typed on Windows automatically move to Linux via compute -- with zero os=linux tag.
@@ -165,7 +194,7 @@ test("Codex: heavy lines come back with allow and Codex's own schema; on Windows
   };
   for (const c of ["bun x vitest run", "cargo test", "go test ./...", "bun test"])
     expect(codex(c)).toEqual({ hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: `compute -- '${c}'` } });
-  expect(codex("cd app && bun test -t 'a b' 2>&1 | Select-Object -Last 20")?.updatedInput.command).toBe("cd app && compute -- 'bun test -t ''a b'''");
+  expect(codex("cd app && bun test -t 'a b' 2>&1 | Select-Object -Last 20")?.updatedInput.command).toBe("cd app && compute -- 'bun test -t ''a b''' 2>&1 | Select-Object -Last 20");
   expect(codex("cd app && bun test -t 'a b' 2>&1 | Select-Object -Last 20", "win32", { normalizerMode: "log-only" })?.updatedInput.command).toBe("cd app && compute -- 'bun test -t ''a b''' 2>&1 | Select-Object -Last 20");
   expect(codex("bun test -t 'a b'", "linux")?.updatedInput.command).toBe(`compute -- 'bun test -t '\\''a b'\\'''`);
   expect(codex('bun test -t "a b"', "linux")?.updatedInput.command).toBe(`compute -- 'bun test -t "a b"'`);
@@ -253,14 +282,14 @@ test("from a Windows PC, a command the repo marks Windows-only stays here; the s
   };
   mkdirSync(path.join(w, ".git"), { recursive: true });
   writeFileSync(path.join(w, "Cargo.toml"), `[workspace]\nmembers = ["crates/payload", "crates/server", "crates/symbols", "crates/plain"]\n`);
-  crate("crates/payload", "payload", `\n[package.metadata.openark]\ntest-os = ["windows"]\n`);
-  crate("crates/server", "server", `\n[package.metadata.openark]\ntest-os = ["linux"]\n`);
+  crate("crates/payload", "payload", `\n[package.metadata.game-test]\ntest-os = ["windows"]\n`);
+  crate("crates/server", "server", `\n[package.metadata.game-test]\ntest-os = ["linux"]\n`);
   crate("crates/symbols", "symbols");
   writeFileSync(path.join(w, "crates", "symbols", "src", "pdb.rs"), `const P: &str = "ShooterGame.pdb";\n`);
   crate("crates/plain", "plain");
   mkdirSync(path.join(w, "tools"), { recursive: true });
   writeFileSync(path.join(w, "tools", "check.ts"), `// gate\nconst pdb = "ShooterGame.pdb";\n`);
-  writeFileSync(path.join(w, "tools", "host.test.ts"), `// 4thwall check: this PC\n`);
+  writeFileSync(path.join(w, "tools", "host.test.ts"), `// compute check: this PC\n`);
   writeFileSync(path.join(w, "tools", "plain.test.ts"), `// nothing special\n`);
   writeFileSync(path.join(w, "package.json"), JSON.stringify({ scripts: { check: "bun tools/check.ts", test: "bun test tools/plain.test.ts" } }));
   const win = (c: string, cwd = w) => {

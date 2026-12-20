@@ -14,7 +14,7 @@
 // Windows but can be renamed, so a stale exe that the GPU broker or a compute job still runs is moved aside
 // (<exe>.old-<pid>), and the next start runs the new one. Two processes rebuilding at once both end with a fresh exe.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,13 +22,32 @@ const SELF = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SELF), "..");
 const CSC = path.join(process.env.WINDIR || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 
-/** Each helper: its exe and the C# sources compiled into it (repo-relative). The only list; add a source here. */
+/** Each helper: its exe and the sources compiled into it (repo-relative). The only list; add a source here. */
 export const HELPERS = {
   "pc-probe": {
+    kind: "csc",
     exe: "tools/compute/pc-probe.exe",
-    sources: ["tools/compute/pc-probe.cs", "tools/compute/smooth.cs", "tools/compute/watch.cs", "tools/compute/procs.cs", "tools/compute/specs.cs"],
+    sources: ["tools/compute/pc-probe.cs", "tools/compute/smooth.cs", "tools/compute/watch.cs", "tools/compute/console-guard.cs", "tools/compute/procs.cs", "tools/compute/specs.cs", "tools/compute/run-job.cs"],
   },
-  "win-supervise": { exe: "tools/compute-pool/win-supervise.exe", sources: ["tools/compute-pool/win-supervise.cs"] },
+  "win-supervise": {
+    kind: "cargo",
+    exe: "tools/compute-pool/win-supervise.exe",
+    manifest: "tools/compute-supervise/Cargo.toml",
+    bin: "compute-supervise",
+    sources: [
+      "tools/compute-supervise/Cargo.toml",
+      "tools/compute-supervise/src/main.rs",
+      "tools/compute-supervise/src/b64.rs",
+      "tools/compute-supervise/src/direct.rs",
+      "tools/compute-supervise/src/sieve.rs",
+      "tools/compute-supervise/src/stack.rs",
+      "tools/compute-supervise/src/symbol.rs",
+      "tools/compute-supervise/src/win_job.rs",
+      "tools/compute-supervise/src/win_stack.rs",
+      "tools/compute-supervise/src/linux_sup.rs",
+      "tools/compute-supervise/src/linux_stack.rs",
+    ],
+  },
 };
 
 const abs = (rel) => path.join(ROOT, rel);
@@ -57,7 +76,21 @@ export function build(name, out = abs(HELPERS[name].exe)) {
   }
   const tmp = `${out}.${process.pid}.tmp.exe`;
   try {
-    execFileSync(CSC, ["/nologo", "/optimize+", "/target:exe", "/platform:x64", `/out:${tmp}`, ...h.sources.map(abs)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    if (h.kind === "cargo") {
+      const manifestAbs = abs(h.manifest);
+      const cargo = process.platform === "win32" ? "cargo.exe" : "cargo";
+      const env = { ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || "4" };
+      execFileSync(cargo, ["build", "--release", "--manifest-path", manifestAbs, "--bin", h.bin], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env });
+      const targetDir = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(path.dirname(manifestAbs), "target");
+      const builtBin = path.join(targetDir, "release", `${h.bin}${process.platform === "win32" ? ".exe" : ""}`);
+      copyFileSync(builtBin, tmp);
+      // Windows preserves the cached Cargo artifact's mtime. Record when this
+      // copy was validated, or a newer build manifest triggers Cargo on every call.
+      const now = new Date();
+      utimesSync(tmp, now, now);
+    } else {
+      execFileSync(CSC, ["/nologo", "/optimize+", "/target:exe", "/platform:x64", `/out:${tmp}`, ...h.sources.map(abs)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    }
   } catch (e) {
     rmSync(tmp, { force: true });
     throw new Error(`native: ${h.exe} did not compile:\n${String(e.stdout ?? "")}${String(e.stderr ?? "")}`.trim());

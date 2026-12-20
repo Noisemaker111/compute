@@ -1,40 +1,17 @@
-#!/usr/bin/env node
-// Fail-closed open-source leak gate: scans tracked/source files for personal domains, IPs, emails, account/policy IDs, and personal copy.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import path from "node:path";
+// Audit Git objects, including staged content that differs from the working tree.
+// Diagnostics never echo the matching text.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import path from "node:path";
+import os from "node:os";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_TARGETS = ["tools", "compute-fleet", "apps", "scripts", "package.json", "docs", "README.md"];
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const git = (args, input) => execFileSync("git", args, { cwd: root, input, maxBuffer: 128 * 1024 * 1024 });
+const publicRoot = "47aa996700f41732819fd0fb70ede002ca5ed877";
+const localFile = process.env.COMPUTE_PRIVACY_RULES || path.join(os.homedir(), ".compute-fleet", "privacy-rules.json");
+const privateNames = /(^|\/)(?:\.env(?:\..*)?|\.dev\.vars.*|\.npmrc|\.agents|\.compute-fleet|AGENTS\.md|COMMANDS\.md|STATE\.md|PERF\.md|HISTORY\.md|potholes\.json|compute\.json|hosts\.json|hub\.json|credentials\.json|privacy-rules\.json|.*\.private\.json|id_(?:rsa|ed25519)|.*\.(?:key|p12|pfx|pem|exe|dll|pdb|sqlite|log))(?:\/|$)/i;
 
-const IGNORE_DIRS = new Set([
-  "node_modules",
-  "dist",
-  "target",
-  ".git",
-  ".alchemy",
-  ".wrangler",
-  "build",
-]);
-
-const IGNORE_FILES = new Set([
-  "STATE.md",
-  "HISTORY.md",
-  "AGENTS.md",
-  "COMMANDS.md",
-  "PERF.md",
-  "public-audit.mjs",
-  "public-audit.private.json",
-]);
-
-const TEXT_EXTS = new Set([
-  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
-  ".rs", ".cs", ".ps1", ".sh", ".cmd", ".bat",
-  ".json", ".toml", ".yml", ".yaml",
-  ".md", ".txt", ".html", ".css", ".svg",
-]);
-
-/** Generic patterns that must NEVER appear in public source files. */
 export const GENERIC_LEAK_RULES = [
   { id: "card-last4", re: /\b(visa|mastercard|amex|card)\s*(ending\s*(in)?\s*)?[*x•]+\s*(?!4242\b|0000\b)\d{4}\b/i },
   { id: "tailscale-ip", re: /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/ },
@@ -44,140 +21,92 @@ export const GENERIC_LEAK_RULES = [
   { id: "secret-openai-key", re: /\bsk-(proj-|ant-)?[A-Za-z0-9_-]{24,}/ },
   { id: "secret-aws-key", re: /\bAKIA[0-9A-Z]{16}\b/ },
   { id: "secret-hex-assignment", re: /(TOKEN|SECRET|API_KEY)["']?\s*[:=]\s*["'][A-Fa-f0-9]{32,}["']/ },
+
+  { id: "cloud-key", re: /\b(?:AIza[\w-]{35}|xox[baprs]-[\w-]{18,}|eyJhbG[\w-]+\.[\w-]{8,}\.[\w-]{12,})\b/ },
+  { id: "worker-id", re: /\bbuild-box-[a-f0-9]{6}\b/i },
+  { id: "billing-id", re: /billingAccounts\/[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}/i },
+  { id: "credential-url", re: /https?:\/\/[^/\s:@]+:[^/\s@]+@(?!example\.com\b)/i },
 ];
-
-/** Owner-identifying patterns live in a private, never-exported file so the rule list itself cannot leak them. */
-const PRIVATE_RULES_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "public-audit.private.json");
-function loadPrivateRules(file = PRIVATE_RULES_FILE) {
-  if (!existsSync(file)) return [];
-  const { rules = [] } = JSON.parse(readFileSync(file, "utf8"));
-  return rules.map((r) => ({ id: r.id, re: new RegExp(r.source, r.flags) }));
+function localRules() {
+  if (!existsSync(localFile) && !process.env.COMPUTE_PRIVACY_RULES) return [];
+  const { rules } = JSON.parse(readFileSync(localFile, "utf8"));
+  return rules.map(({ id, source, flags }) => ({ id, re: new RegExp(source, flags) }));
 }
-export const LEAK_RULES = [...loadPrivateRules(), ...GENERIC_LEAK_RULES];
-
-/** Binary files a public tree may carry (README screenshots and GIFs). */
-const ALLOWED_BINARY_DIRS = ["docs/media/"];
-const ALLOWED_BINARY_EXTS = new Set([".png", ".gif", ".jpg", ".jpeg", ".webp"]);
-
-function looksBinary(abs) {
-  const buf = readFileSync(abs);
-  const n = Math.min(buf.length, 8192);
-  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
-  return false;
-}
-
-/**
- * Full-tree audit for an exported public copy: every file, no ignore list.
- * Binary files fail unless they are images under docs/media/. `allow` lists exact
- * strings (e.g. the public repo slug) that may appear even if a rule matches them.
- */
-export function auditTree(root, { allow = [] } = {}) {
-  const findings = [];
-  let filesScanned = 0;
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === ".git" || ent.name === "node_modules") continue;
-      const abs = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(abs);
-        continue;
-      }
-      if (!ent.isFile()) continue;
-      const rel = path.relative(root, abs).replace(/\\/g, "/");
-      const ext = path.extname(ent.name).toLowerCase();
-      if (!TEXT_EXTS.has(ext) && looksBinary(abs)) {
-        const ok = ALLOWED_BINARY_EXTS.has(ext) && ALLOWED_BINARY_DIRS.some((d) => rel.startsWith(d));
-        if (!ok) findings.push({ file: rel, line: 0, rule: "binary-file", text: "binary file outside docs/media/" });
-        continue;
-      }
-      filesScanned++;
-      const lines = readFileSync(abs, "utf8").split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        let line = lines[i];
-        for (const a of allow) line = line.split(a).join("");
-        for (const rule of LEAK_RULES) {
-          if (rule.re.test(line)) {
-            findings.push({ file: rel, line: i + 1, rule: rule.id, text: lines[i].trim().slice(0, 140) });
-            break;
-          }
-        }
-      }
-    }
-  };
-  walk(root);
-  return { filesScanned, findings };
-}
-
-function collectFiles(targetPath) {
-  if (!existsSync(targetPath)) return [];
-  const st = statSync(targetPath);
-  if (st.isFile()) {
-    const base = path.basename(targetPath);
-    if (IGNORE_FILES.has(base)) return [];
-    const ext = path.extname(base).toLowerCase();
-    return TEXT_EXTS.has(ext) ? [targetPath] : [];
+export const LEAK_RULES = [...GENERIC_LEAK_RULES, ...localRules()];
+export function inspect(file, data, rules = LEAK_RULES) {
+  if (privateNames.test(file)) return "private-file";
+  if (data.includes(0)) {
+    // Only media that has already had a manual review can bypass the text scanner.
+    return "unreviewed-binary";
   }
-  if (!st.isDirectory()) return [];
-  const out = [];
-  for (const ent of readdirSync(targetPath, { withFileTypes: true })) {
-    if (ent.isDirectory()) {
-      if (IGNORE_DIRS.has(ent.name)) continue;
-      out.push(...collectFiles(path.join(targetPath, ent.name)));
-    } else if (ent.isFile()) {
-      if (IGNORE_FILES.has(ent.name)) continue;
-      const ext = path.extname(ent.name).toLowerCase();
-      if (TEXT_EXTS.has(ext)) out.push(path.join(targetPath, ent.name));
+  const text = (file + "\n" + data.toString("utf8")).replaceAll("Noisemaker111/compute", "");
+  for (const { id, re } of rules) {
+    re.lastIndex = 0;
+    if (re.test(text)) return id;
+  }
+  return null;
+}
+const reviewed = new Map([
+  ["docs/media/app-allow.png", "e01b84935da2e408b436f326178592219727827a"],
+  ["docs/media/app-allowed.png", "4c8e31d621220757429f72a0b5676f523e824c46"],
+  ["docs/media/demo.gif", "69742170825d0ee215fa0fca5e8979e39f69e652"],
+  ["docs/media/hub-basic.png", "c8edf814ecc2b4a5f46a2f8d012523f812931121"],
+]);
+
+const seen = new Set();
+function auditTree(commit) {
+  const listing = git(commit ? ["ls-tree", "-rz", commit] : ["ls-files", "--stage", "-z"]).toString();
+  const entries = [];
+  for (const row of listing.split("\0").filter(Boolean)) {
+    const tab = row.indexOf("\t");
+    const file = row.slice(tab + 1);
+    const [mode, type, id] = row.slice(0, tab).split(" ");
+    const hash = commit ? id : type;
+    if (!/^100(644|755)$/.test(mode) || (!commit && id !== "0")) throw Error("Unmerged file, link or submodule: " + file);
+    if (seen.has(row)) continue;
+    seen.add(row);
+    if (reviewed.get(file) !== hash) entries.push({ file, hash });
+  }
+  if (!entries.length) return;
+  const blobs = git(["cat-file", "--batch"], entries.map(e => e.hash + "\n").join(""));
+  let cursor = 0;
+  for (const { file, hash } of entries) {
+    const end = blobs.indexOf(10, cursor);
+    const [oid, type, size] = blobs.toString("ascii", cursor, end).split(" ");
+    if (end < 0 || oid !== hash || type !== "blob" || !/^\d+$/.test(size)) throw Error("Cannot read staged blob");
+    cursor = end + 1;
+    const reason = inspect(file, blobs.subarray(cursor, cursor + Number(size)));
+    cursor += Number(size) + 1;
+    if (reason) {
+      console.error(file + " [" + reason + "]");
+      process.exitCode = 1;
     }
   }
-  return out;
 }
-
-export function scanTargets(targets = DEFAULT_TARGETS, root = ROOT) {
-  const files = [];
-  for (const rel of targets) {
-    files.push(...collectFiles(path.resolve(root, rel)));
+function auditRange(tip, base) {
+  if (!/^[a-f0-9]{40}$/.test(tip)) throw Error("Expected a commit ID");
+  const roots = git(["rev-list", "--max-parents=0", tip]).toString().trim();
+  if (roots !== publicRoot) throw Error("History outside the original public repository is blocked");
+  const start = base && /^[a-f0-9]{40}$/.test(base) && !/^0+$/.test(base) ? base : publicRoot;
+  const commits = git(["rev-list", start + ".." + tip]).toString().trim().split("\n").filter(Boolean);
+  for (const commit of commits) {
+    const message = git(["show", "-s", "--format=%B", commit]);
+    const reason = inspect("commit message", message);
+    if (reason) throw Error("Commit message blocked: " + reason);
+    auditTree(commit);
   }
-  const findings = [];
-  for (const abs of files) {
-    const rel = path.relative(root, abs).replace(/\\/g, "/");
-    const lines = readFileSync(abs, "utf8").split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      for (const rule of LEAK_RULES) {
-        if (rule.re.test(line)) {
-          findings.push({
-            file: rel,
-            line: i + 1,
-            rule: rule.id,
-            text: line.trim().slice(0, 140),
-          });
-          break;
-        }
-      }
-    }
-  }
-  return { filesScanned: files.length, findings };
 }
-
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isMain) {
-  const args = process.argv.slice(2);
-  const jsonMode = args.includes("--json");
-  const explicitTargets = args.filter((a) => !a.startsWith("--"));
-  const targets = explicitTargets.length ? explicitTargets : DEFAULT_TARGETS;
-  // --tree <dir>: audit an exported public copy in full (every file, no ignore list).
-  const treeIdx = args.indexOf("--tree");
-  const result = treeIdx >= 0 ? auditTree(path.resolve(args[treeIdx + 1] ?? ".")) : scanTargets(targets);
-
-  if (jsonMode) {
-    console.log(JSON.stringify(result, null, 2));
-  } else if (result.findings.length === 0) {
-    console.log(`public-audit: PASS (0 findings across ${result.filesScanned} files)`);
-  } else {
-    console.error(`public-audit: FAIL (${result.findings.length} finding(s) across ${result.filesScanned} files):`);
-    for (const f of result.findings) {
-      console.error(`  ${f.file}:${f.line} [${f.rule}] ${f.text}`);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [mode, tip, base] = process.argv.slice(2);
+  if (mode === "--pre-push") {
+    for (const row of readFileSync(0, "utf8").trim().split("\n").filter(Boolean)) {
+      const [, local, , remote] = row.split(" ");
+      if (/^0+$/.test(local)) continue;
+      if (git(["cat-file", "-t", local]).toString().trim() !== "commit") throw Error("Only audited commits can be pushed");
+      auditRange(local, remote);
     }
-  }
-  process.exit(result.findings.length === 0 ? 0 : 1);
+  } else if (mode === "--range") auditRange(tip, base);
+  else if (!mode || mode === "--staged") auditTree();
+  else throw Error("Unknown audit mode");
+  if (!process.exitCode) console.log("Privacy audit passed (" + seen.size + " file versions checked)");
 }

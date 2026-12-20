@@ -142,7 +142,7 @@ describe("persistence and CRUD", () => {
   });
   test("validation blocks secrets, bad enums, dates, duplicates", () => {
     const base = sampleFixtures(NOW)[0];
-    expect(validateHost({ ...base, fleetNodeId: "worker-box" }).fleetNodeId).toBe("worker-box");
+    expect(validateHost({ ...base, fleetNodeId: "worker-east" }).fleetNodeId).toBe("worker-east");
     expect(() => validateHost({ ...base, password: "x" } as unknown as HostRecord)).toThrow(/unknown field "password"/);
     expect(() => validateHost({ ...base, provider: "aws" as never })).toThrow(/provider/);
     expect(() => validateHost({ ...base, status: "gone" as never })).toThrow(/status/);

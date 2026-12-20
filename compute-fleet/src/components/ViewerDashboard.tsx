@@ -1,8 +1,8 @@
-// Read-only page for someone who redeemed a View code: only the machines and sections Jon chose (the hub strips the rest).
+// Read-only page for someone who redeemed a View code: only the machines and sections the owner chose (the hub strips the rest).
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import type { ViewMachine, ViewStateResponse } from "../../shared/types";
-import { formatBalanceAmount, formatDetroitDateTime, formatDetroitTime, formatDurationMs, formatNumber } from "../format";
+import { formatBalanceAmount, formatLocalDateTime, formatLocalTime, formatDurationMs, formatNumber } from "../format";
 
 export function ViewerDashboard({ onEnded }: { onEnded: () => void }) {
   const [leaving, setLeaving] = useState(false);
@@ -38,7 +38,7 @@ export function ViewerDashboard({ onEnded }: { onEnded: () => void }) {
           <h1 className="font-display text-lg font-bold text-[#14161a]">Shared view</h1>
           <p className="font-mono text-xs text-[#585e6c] mt-0.5 tabular-nums">
             {data
-              ? `Read-only · updated ${formatDetroitTime(data.generatedAt)} · ends ${formatDetroitDateTime(data.expiresAt)}`
+              ? `Read-only · updated ${formatLocalTime(data.generatedAt)} · ends ${formatLocalDateTime(data.expiresAt)}`
               : "Loading…"}
           </p>
         </div>
@@ -131,7 +131,7 @@ function MachineCard({ m }: { m: ViewMachine }) {
           <ul className="mt-1 space-y-1 text-xs text-slate-600">
             {m.running.map((j, i) => (
               <li key={`${j.startedAt}-${i}`} className="truncate">
-                {j.name} · since {formatDetroitTime(j.startedAt)}
+                {j.name} · since {formatLocalTime(j.startedAt)}
                 {j.cmd ? <span className="font-mono"> · {j.cmd}</span> : null}
               </li>
             ))}
@@ -147,7 +147,7 @@ function MachineCard({ m }: { m: ViewMachine }) {
               .reverse()
               .map((ev, i) => (
                 <li key={`${ev.ts}-${i}`} className="truncate tabular-nums">
-                  {formatDetroitTime(ev.ts)} · {ev.kind} {ev.phase}
+                  {formatLocalTime(ev.ts)} · {ev.kind} {ev.phase}
                   {ev.durationMs != null ? ` · ${formatDurationMs(ev.durationMs)}` : ""}
                   {ev.exitCode != null && ev.exitCode !== 0 ? ` · exit ${ev.exitCode}` : ""}
                   {ev.cmd ? <span className="font-mono"> · {ev.cmd}</span> : null}

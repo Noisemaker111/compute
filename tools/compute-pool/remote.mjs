@@ -23,6 +23,8 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { boxLeaseAcquireSnippet } from "./box-lease.mjs";
 import { LINUX_CPU_CAP_PCT, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT, linuxParallelismSnippet } from "./host-guard.mjs";
 import { poolSystemdArgs, slicePath, USER_CGROUP } from "./vps-guard.mjs";
 import { extractPlainSshHost, spawnViaMux } from "./ssh-mux.mjs";
@@ -47,7 +49,8 @@ export function shQuote(s) {
 /** One shell line from the words after `--`: a single word is already a shell line; several are quoted each. */
 export function commandLine(parts) {
   if (parts.length === 1) return parts[0];
-  return parts.map((p) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(p) ? p : shQuote(p))).join(" ");
+  // A literal %NAME% argument must not look like a request for batch expansion to placement.
+  return parts.map((p) => (/^[A-Za-z0-9_@+=:,./-]+$/.test(p) ? p : shQuote(p))).join(" ");
 }
 
 // Dependencies ready before the command runs, from the nearest package.json + lockfile at or above its folder.
@@ -66,15 +69,33 @@ export const PYTHON_SHIM_SH = String.raw`if ! command -v python >/dev/null 2>&1 
 const DEPS_SH = String.raw`deps() {
   local d=$PWD lock= pm= install
   while :; do
-    if [ -f "$d/package.json" ]; then
-      for l in bun.lock bun.lockb package-lock.json; do [ -f "$d/$l" ] && { lock=$l; break; }; done
+    if [ -f "$d/package.json" ] || [ -f "$d/pnpm-workspace.yaml" ]; then
+      for l in pnpm-lock.yaml pnpm-workspace.yaml bun.lock bun.lockb package-lock.json; do [ -f "$d/$l" ] && { lock=$l; break; }; done
       [ -n "$lock" ] && break
     fi
     { [ "$d" = "$D" ] || [ "$d" = / ]; } && return 0
     up "$d"; d=$UP
   done
-  [ -e "$d/node_modules" ] && return 0
   NM="$d/node_modules"
+  # pnpm links workspace members and a virtual store relative to this checkout.
+  # Let pnpm reuse its content store, never transplant those links between jobs.
+  if [[ $lock == pnpm-* ]]; then
+    PNPM_DEPS=1
+    STATUS_PATHS=(-- . ':(exclude,glob)**/node_modules/**')
+    if command -v pnpm >/dev/null; then pm=pnpm
+    elif command -v corepack >/dev/null; then
+      # Expose pnpm to the command and its children without global Corepack changes.
+      mkdir -p "$R/bin" && printf '%s\n' '#!/bin/sh' 'exec corepack pnpm "$@"' > "$R/bin/pnpm" && chmod +x "$R/bin/pnpm" || return 69
+      export PATH="$R/bin:$PATH"
+      pm=pnpm
+    else echo "compute: deps: $lock requires pnpm or Corepack" >&2; return 69; fi
+    install="$pm install --frozen-lockfile"
+    [ "$lock" = pnpm-workspace.yaml ] && install="$pm install --lockfile=false"
+    echo "compute: deps: $lock, $install in place" >&2
+    (cd "$d" && CI=true $install </dev/null) >&2 || { echo "compute: deps: $install failed" >&2; return 69; }
+    return 0
+  fi
+  [ -e "$d/node_modules" ] && return 0
   case $lock in package-lock.json) pm=npm; install="npm ci --no-audit --no-fund";; *) pm=bun; install="bun install --frozen-lockfile";; esac
   command -v $pm >/dev/null 2>&1 || { echo "compute: deps: $lock found but $pm is not installed here; skipping" >&2; return 0; }
   us; local t=$US
@@ -165,14 +186,22 @@ function scopeVars(limits) {
 function remoteDefaultCeilingScope() {
   return `export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$UID}"
 if [ "\${COMPUTE_LINUX_UNCAP:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-  _cw_q=$(( $(nproc 2>/dev/null || echo 2) * ${LINUX_CPU_CAP_PCT} ))
-  [ "$_cw_q" -lt 10 ] && _cw_q=10
-  _cw_io=()
-  if grep -qw io "${USER_CGROUP}$UID.slice/user@$UID.service/cgroup.subtree_control" 2>/dev/null; then
-    _cw_io=(-p "IOWeight=${LINUX_IO_WEIGHT}")
+  _cw_sc="${USER_CGROUP}$UID.slice/user@$UID.service/cgroup.subtree_control"
+  _cw_p=()
+  if grep -qw cpu "$_cw_sc" 2>/dev/null; then
+    _cw_q=$(( $(nproc 2>/dev/null || echo 2) * ${LINUX_CPU_CAP_PCT} ))
+    [ "$_cw_q" -lt 10 ] && _cw_q=10
+    _cw_p+=(-p "CPUQuota=\${_cw_q}%")
+  fi
+  if grep -qw memory "$_cw_sc" 2>/dev/null; then
+    _cw_p+=(-p "MemoryHigh=${LINUX_MEM_HIGH_PCT}%")
+  fi
+  if grep -qw io "$_cw_sc" 2>/dev/null; then
+    _cw_p+=(-p "IOWeight=${LINUX_IO_WEIGHT}")
   fi
   UNIT="cw-$J-$$"
-  RUN=(systemd-run --user --scope --quiet --collect --unit="$UNIT" -p "CPUQuota=\${_cw_q}%" -p "MemoryHigh=${LINUX_MEM_HIGH_PCT}%" "\${_cw_io[@]}" -- bash -o pipefail -c "$CMD")
+  CG="${USER_CGROUP}$UID.slice/user@$UID.service/app.slice/$UNIT.scope"
+  RUN=(systemd-run --user --scope --quiet --collect --unit="$UNIT" --slice=app.slice --working-directory="$PWD" "\${_cw_p[@]}" -- bash -o pipefail -c "$CMD")
 fi`;
 }
 
@@ -235,8 +264,7 @@ export function normalizeRemoteShellCmd(cmd) {
   );
 }
 
-export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null }) {
-  cmd = normalizeRemoteShellCmd(cmd);
+export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null }) {
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shQuote(v)}`)
     .join("\n");
@@ -253,7 +281,7 @@ B="${base}"
 R="$C/runs/$J"
 EPH=${endHost ? 1 : "''"}
 UPU=${shQuote(upload?.url ?? "")}; UPT=${shQuote(upload?.token ?? "")}
-NM=
+NM=; PNPM_DEPS=0; STATUS_PATHS=()
 H=${shQuote(git?.head ?? "")}; BR=${shQuote(git?.branch ?? "")}; KEY=${shQuote(git?.key ?? "")}
 DEL=(${(git?.deleted ?? []).map(shQuote).join(" ")})
 if [ -n "\${EPOCHREALTIME:-}" ]; then us() { US=\${EPOCHREALTIME//[.,]/}; }; else us() { US=$(( $(date +%s%N) / 1000 )); }; fi
@@ -270,6 +298,8 @@ FLOCK=0; command -v flock >/dev/null 2>&1 && FLOCK=1
 # archive this script names is a local file. (The script's own tar only; the job's command is not affected.)
 tar() { command tar --force-local "$@"; }
 SLOT=0; [ -n "$H" ] && [ $FLOCK = 1 ] && SLOT=1
+BLF=; BLC=1; BLR=0
+${boxLease ? boxLeaseAcquireSnippet({ id, ...boxLease }) : ""}
 watcher=; D=; pw=
 # What a place that exists only for this job (a GCP VM) runs once the caller's connection is gone, whoever closed it:
 # a caller killed with no handler running leaves nobody to delete the VM, so the VM ends itself. Runs once.
@@ -326,6 +356,7 @@ cleanup() {
     if clean_slot "$H"; then printf 'clean %s\\n' "$H" > "$D.state"; else wipe "$D"; rm -f "$D.state"; fi
   elif [ -n "$D" ]; then wipe "$D"; rm -f "$D.lock"
   fi
+  [ -n "$BLF" ] && rm -f "$BLF"
   rm -rf "/tmp/cw-$J".* "/tmp/.cw-pybin-$J"
 }
 # What jobs killed before their cleanup left: a fresh dir whose lock nobody holds (or, from before the locks, a day
@@ -527,10 +558,10 @@ if [ -n "$H" ] && [ ${back ? 1 : 0} = 1 ] && cp .git/index "$IX" 2>/dev/null; th
   { [ $ok = 1 ] || GIT_INDEX_FILE="$IX" git add -A . 2>/dev/null; } && T0=1
 fi
 st index0
-cd ${shQuote(rel || ".")} 2>/dev/null || { mkdir -p ${shQuote(rel || ".")} && cd ${shQuote(rel || ".")}; }
+cd ${shQuote(rel || ".")} 2>/dev/null || { mkdir -p ${shQuote(rel || ".")} && cd ${shQuote(rel || ".")}; } || { echo "compute: failed to enter working directory ${rel || "."} from $PWD" >&2; printf '\\n%s 70 0 0m0s 0m0s\\n' "__CW_\${N}_EXIT"; exit 70; }
 ${DEPS_SH}
 us; dep_start=$US
-deps
+deps || { printf '\\n%s 69 0 0m0s 0m0s\\n' "__CW_\${N}_EXIT"; exit 69; }
 cargo_target
 us; dep_ms=$(( (US - dep_start) / 1000 ))
 st deps
@@ -621,7 +652,7 @@ if [ -n "$T0" ]; then
           case \${fl[5]} in 100644|100755) chg+=("$f"); old+=("\${fl[7]}");; esac;;
         "? "*) f=\${e#? }; [ -f "$f" ] && [ ! -L "$f" ] && { chg+=("$f"); old+=(-); };;
       esac
-    done < <(GIT_INDEX_FILE="$IX" git status --porcelain=v2 -z -uall --no-renames --ignore-submodules=all 2>/dev/null)
+    done < <(GIT_INDEX_FILE="$IX" git status --porcelain=v2 -z -uall --no-renames --ignore-submodules=all "\${STATUS_PATHS[@]}" 2>/dev/null)
     bytes=0
     if [ \${#chg[@]} -gt 0 ]; then while read -r s; do bytes=$((bytes + s)); done < <(stat -c %s -- "\${chg[@]}"); fi
     if [ \${#chg[@]} -gt ${AUTO_BACK_MAX_FILES} ] || [ $bytes -gt ${AUTO_BACK_MAX_BYTES} ]; then
@@ -639,7 +670,9 @@ if [ -n "$T0" ]; then
     while IFS= read -r -d '' e; do
       case $e in "! "*)
         f=\${e#! }; f=\${f%/}; k=\${f#${shQuote(rel ? `${rel.replace(/\/+$/, "")}/` : "")}}
-        [ "$D/$f" = "$NM" ] || { [ -n "$k" ] && [ -n "\${seen[$k]+x}" ]; } || ign+=("$f");;
+        [ "$D/$f" = "$NM" ] && continue
+        if [ "$PNPM_DEPS" = 1 ]; then case /$f/ in */node_modules/*) continue;; esac; fi
+        { [ -n "$k" ] && [ -n "\${seen[$k]+x}" ]; } || ign+=("$f");;
       esac
     done < <(GIT_INDEX_FILE="$IX" git status --porcelain=v2 -z --ignored=traditional -unormal --ignore-submodules=all 2>/dev/null)
     if [ \${#ign[@]} -gt 0 ]; then
@@ -689,6 +722,13 @@ set -m
   # Before the changed files are listed: nothing of the command may still be writing them.
   reap "$pid"
   wait "$t1" "$t2"
+  if [ "$rc" != 0 ] && [ -n "$UNIT" ] && [ ! -s "$R/out.log" ] && [ ! -s "$R/err.log" ]; then
+    _cw_j=$(journalctl --user -p warning -u "$UNIT.scope" -n 8 --no-pager --output=cat 2>/dev/null | tr '\\n' ' ' | sed 's/[[:space:]]*$//')
+    if [ -n "$_cw_j" ]; then
+      printf 'compute: scope %s exited %s with no output: %s\\n' "$UNIT.scope" "$rc" "$_cw_j" >> "$R/err.log"
+      printf 'compute: scope %s exited %s with no output: %s\\n' "$UNIT.scope" "$rc" "$_cw_j" >&2
+    fi
+  fi
   us; cmd_ms=$(( (US - cmd_start) / 1000 ))
   st cmd
   pack >> "$R/pack.log" 2>&1
@@ -699,6 +739,7 @@ set -m
   [ ! -s "$R/pack.log" ] || cat "$R/pack.log" >&2 ) &
 sup=$!
 set +m
+[ -n "$BLF" ] && read -r -a _bl_sup 2>/dev/null < "/proc/$sup/stat" && printf '%s %s %s %s %s\\n' "$sup" "\${_bl_sup[21]}" "$BLC" "$BLR" "$J" > "$BLF" || true
 [ $FLOCK = 0 ] || exec 9>&-
 read -r pid < "$R/p"
 # TERM waits for a running awk (a trap runs after the foreground command) and cuts the sleep short, so no STAT line
@@ -761,7 +802,7 @@ exit "$rc"
  * onExit(rc, outBytes); after EXIT, raw bytes go to onBinary(buf).
  */
 export class MarkerStream {
-  constructor(nonce, { onLine, onHave, onNeed, onSynced, onExit, onBinary, onStat, onPreempted, onKept, onGone }) {
+  constructor(nonce, { onLine, onHave, onNeed, onSynced, onExit, onBinary, onStat, onPreempted, onKept, onGone, onLeased, onFull }) {
     this.have = `__CW_${nonce}_HAVE`;
     this.need = `__CW_${nonce}_NEED`;
     this.synced = `__CW_${nonce}_SYNCED`;
@@ -770,9 +811,11 @@ export class MarkerStream {
     this.preempted = `__CW_${nonce}_PREEMPTED`;
     this.kept = `__CW_${nonce}_KEPT `;
     this.gone = `__CW_${nonce}_GONE`;
+    this.leased = `__CW_${nonce}_LEASED `;
+    this.full = `__CW_${nonce}_FULL `;
     this.statB = Buffer.from(this.stat);
     this.preemptedB = Buffer.from(this.preempted);
-    Object.assign(this, { onLine, onHave, onNeed, onSynced, onExit, onBinary, onStat, onPreempted, onKept, onGone });
+    Object.assign(this, { onLine, onHave, onNeed, onSynced, onExit, onBinary, onStat, onPreempted, onKept, onGone, onLeased, onFull });
     this.buf = Buffer.alloc(0);
     this.binary = false;
     this.pendingBlank = 0;
@@ -826,6 +869,11 @@ export class MarkerStream {
       this.counting = true;
       return this.onSynced?.();
     }
+    if (text.startsWith(this.leased)) {
+      const [jobs, usedCores, usedGb] = text.slice(this.leased.length).trim().split(/\s+/).map(Number);
+      return this.onLeased?.({ jobs: jobs || 0, usedCores: usedCores || 0, usedGb: usedGb || 0 });
+    }
+    if (text.startsWith(this.full)) return this.onFull?.(text.slice(this.full.length).trim());
     if (text.startsWith(this.kept)) return this.onKept?.(text.slice(this.kept.length));
     if (text === this.gone) return this.onGone?.();
     if (text === this.have) return this.onHave?.();
@@ -982,10 +1030,15 @@ export function bashTime(t) {
 
 /** Line splitter for stderr (no markers). */
 export function lineSplitter(onLine) {
+  const decoder = new StringDecoder("utf8");
   let buf = "";
+  let afterCR = false;
   return {
     push(chunk) {
-      buf += chunk.toString("utf8");
+      const text = decoder.write(chunk);
+      if (!text) return;
+      buf += afterCR && text.startsWith("\n") ? text.slice(1) : text;
+      afterCR = text.endsWith("\r");
       let i;
       while ((i = buf.search(/\r?\n|\r/)) >= 0) {
         onLine(buf.slice(0, i));
@@ -993,6 +1046,7 @@ export function lineSplitter(onLine) {
       }
     },
     end() {
+      buf += decoder.end();
       if (buf) onLine(buf);
       buf = "";
     },
@@ -1016,7 +1070,7 @@ export function lineSplitter(onLine) {
  * does; stop sends K once attached (owner-watch.mjs: the compute that owned the job died).
  * Returns { code, exited, syncMs, runMs, outTgz, kept, runDir, reattached }.
  */
-export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, err, onSynced, onHave, onNeed, onStat, onPreempted, transport, mux, canReconnect, collectOnly = null }) {
+export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, err, info, onSynced, onHave, onNeed, onStat, onPreempted, onLeased, transport, mux, canReconnect, collectOnly = null }) {
   const directTransport = transport ?? ["ssh"];
   // The script goes first on stdin, not on the command line: Windows cuts a command line at 8191 characters.
   const scriptBytes = Buffer.from(script ?? "", "utf8");
@@ -1040,6 +1094,8 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
       let settled = false;
       let gone = false;
       let kept = null;
+      let boxFull = null;
+      let boxLeased = null;
       let doneSent = false;
       const pendingOut = [];
       const pendingErr = [];
@@ -1072,6 +1128,13 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
         onHave,
         onKept: (dir) => (kept = dir),
         onGone: () => (gone = true),
+        onLeased: (info) => {
+          boxLeased = { ...info, ms: performance.now() - t0 };
+          onLeased?.(boxLeased);
+        },
+        onFull: (reason) => {
+          boxFull = reason;
+        },
         onNeed: (tips) => {
           let pack = null;
           try {
@@ -1101,7 +1164,12 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
           finishIfDone();
         },
       });
-      const es = new ErrStream(nonce, emitErr);
+      // Only setup messages before the RUN marker are ours. A program can
+      // print "compute: ..." too, including when the program is compute.
+      const es = new ErrStream(nonce, (line) => {
+        if (info && !es.counting && line.startsWith("compute: ")) info(line.slice(9));
+        else emitErr(line);
+      });
       child.stdout.on("data", (c) => ms.push(c));
       child.stderr.on("data", (c) => es.push(c));
       child.stdin.on("error", () => {});
@@ -1136,19 +1204,21 @@ export async function runOverSsh({ id, sshArgs, script, tgz, env, signal, out, e
         }
         shown.out += ms.bodyBytes;
         shown.err += es.bodyBytes;
-        if (fallbackBeforeSynced && !synced && rc === null && !signal?.aborted) {
+        if (fallbackBeforeSynced && !synced && rc === null && !boxFull && !signal?.aborted) {
           resolve({ fallback: true });
           return;
         }
         flushPending();
         resolve({
-          code: rc ?? (signal?.aborted ? 130 : code === 255 ? 69 : code ?? 1),
+          code: boxFull ? 69 : (rc ?? (signal?.aborted ? 130 : code === 255 ? 69 : code ?? 1)),
           transportCode: code ?? sig,
           // The command's own exit marker arrived: false means the connection (or the place) went first.
           exited: rc !== null,
           synced,
           gone,
           kept,
+          boxFull,
+          boxLeased,
           syncMs,
           // Preserve the full post-sync interval for usage accounting.
           runMs: runStart ? performance.now() - runStart : null,
@@ -1280,7 +1350,6 @@ const AUTO_DIR = ".cw-auto";
 const AUTO_MANIFEST = ".cw-auto.manifest";
 const ART_DIR = ".cw-art";
 const ART_MANIFEST = ".cw-art.manifest";
-const WRITER_LOCK = "4thwall-writer.lock";
 const WRITER_LOCK_TTL_MS = 5 * 60_000;
 const lf = (buf) => Buffer.from(buf.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
 const crlf = (buf) => (buf.includes(0) ? buf : Buffer.from(buf.toString("latin1").replace(/\r?\n/g, "\r\n"), "latin1"));
@@ -1312,7 +1381,7 @@ function isPidAlive(pid) {
 
 /**
  * Returns a human-readable reason why `.cw-auto/` must not mutate `rootAbs` right now (active git merge/rebase/
- * cherry-pick/revert, `index.lock`, or a live `<gitdir>/4thwall-writer.lock` held by a different conversation),
+ * cherry-pick/revert, `index.lock`, or a live `<gitdir>/compute-writer.lock` held by a different conversation),
  * or null when the checkout is safe to update.
  */
 export function gitBusyReason(rootAbs, { callerConvId = null, nowMs = Date.now(), lockTtlMs = WRITER_LOCK_TTL_MS, pidAlive = isPidAlive } = {}) {
@@ -1331,11 +1400,11 @@ export function gitBusyReason(rootAbs, { callerConvId = null, nowMs = Date.now()
   for (const [file, reason] of markers) {
     if (existsSync(path.join(gitDir, file))) return reason;
   }
-  const lockPath = path.join(gitDir, WRITER_LOCK);
-  if (existsSync(lockPath)) {
+  for (const file of readdirSync(gitDir).filter(name => name.endsWith("-writer.lock"))) {
+    const lockPath = path.join(gitDir, file);
     try {
       const lock = JSON.parse(readFileSync(lockPath, "utf8"));
-      if (callerConvId && lock?.convId && lock.convId === callerConvId) return null;
+      if (callerConvId && lock?.convId && lock.convId === callerConvId) continue;
       const updatedMs = Date.parse(lock?.updatedAt ?? lock?.startedAt ?? "") || statSync(lockPath).mtimeMs;
       const fresh = nowMs - updatedMs <= lockTtlMs;
       const pidLive = Number.isInteger(lock?.pid) ? pidAlive(lock.pid) : fresh;
@@ -1357,7 +1426,7 @@ export function gitBusyReason(rootAbs, { callerConvId = null, nowMs = Date.now()
  * have put them and overwrite, as that build would: `builds[i].localTargetDir` (or <root>/<workspace>/target) / `local`.
  * Returns { outs, auto, built: [{ path, bytes }], kept: [{ path, saved, reason? }] }.
  */
-export async function applyOutputs(tgz, { dest, root = dest, conflictDir, builds = [], callerConvId = process.env.FOURTHWALL_CONV_ID || null }) {
+export async function applyOutputs(tgz, { dest, root = dest, conflictDir, builds = [], callerConvId = process.env.COMPUTE_CONV_ID || null }) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "compute-back-"));
   try {
     const listed = await extractOutputs(tgz, tmp);

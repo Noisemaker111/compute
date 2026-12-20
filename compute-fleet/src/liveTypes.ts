@@ -221,7 +221,7 @@ interface ProcessRole {
   category: JobCategory;
 }
 
-/** Plain-English roles for the processes Jon's machines actually run. */
+/** Plain-English roles for the processes the owner's machines actually run. */
 export const PROCESS_ROLES: ProcessRole[] = [
   { match: /^t3(-server|code)?$/, label: "T3 Sandbox Server", category: "server" },
   { match: /^claude(-code)?$/, label: "Claude Code", category: "agent" },
@@ -324,7 +324,7 @@ export function commandIsAbbreviated(job: PoolRunningJob): boolean {
 /** Project for a job: the hub's repo, unless it fell back to its catch-all for a command whose path names a repo. */
 export function jobProject(job: Pick<PoolRunningJob, "repo" | "cmd">): string {
   const repo = (job.repo || "").trim();
-  if (repo && repo !== "4thwall") return repo;
+  if (repo && repo !== "pool") return repo;
   const projectDir = /[\\/](?:srv|Projects|projects|repos)[\\/]([\w.-]+)/;
   const m = projectDir.exec(job.cmd || "") ?? projectDir.exec(decodedInlineScript(job.cmd) ?? "");
   if (m) return m[1];
@@ -344,22 +344,9 @@ export const PROJECT_PALETTE = ["#2563EB", "#059669", "#EA580C", "#0891B2", "#E1
 export const HOST_LOAD_COLOR = "#475569";
 export const HELD_COLOR = "#D97706";
 
-/** Known projects keep the same color forever; others hash into the palette. */
-const FIXED_PROJECT_COLORS: Record<string, string> = {
-  "ark-render": "#2563EB",
-  "modding-accelerator": "#059669",
-  "4thwall": "#EA580C",
-  appforgutters: "#0891B2",
-  vigil: "#E11D48",
-  jgengine: "#65A30D",
-  qwen4: "#0369A1",
-  robrun: "#0F766E",
-  compute: "#1E40AF",
-};
-
 export function projectColor(project: string): string {
   const key = (project || "").toLowerCase();
-  if (FIXED_PROJECT_COLORS[key]) return FIXED_PROJECT_COLORS[key];
+  if (key === "compute") return "#1E40AF";
   let h = 0;
   for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
   return PROJECT_PALETTE[h % PROJECT_PALETTE.length];

@@ -6,7 +6,7 @@ import { GcpInventory } from "./GcpInventory";
 const base: GcpLive = {
   probedAt: "2026-12-09T02:47:00Z",
   project: "demo-project",
-  creditUsd: 153.05,
+  creditUsd: 150.00,
   creditAsOf: "2026-12-08T03:54:52Z",
   floorUsd: 5,
   spentAtProbeUsd: 0.03,
@@ -43,7 +43,7 @@ describe("GCP card inventory", () => {
     });
     expect(t).toContain("VMs (3)");
     expect(t).toContain("render-1 g2-standard-8 · 1× L4 · Spot · us-central1-a");
-    expect(t).toMatch(/up 18m · \$0\.094 so far · deletes itself 11:29 PM EST \$0\.312\/h/);
+    expect(t).toMatch(/up 18m · \$0\.094 so far · deletes itself \d{1,2}:\d{2} [AP]M \S+ \$0\.312\/h/);
     expect(t).toContain("od-box e2-standard-4 · On-Demand · us-east4-c");
     expect(t).toMatch(/up 2h · \$0\.283 so far \$0\.142\/h/);
     expect(t).toMatch(/parked .* terminated · not billing compute \$0\/h/);

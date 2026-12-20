@@ -142,7 +142,7 @@ test("logGuardEvent appends os-clamp/spillover rows to cmd-history.jsonl without
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const hist = path.join(dir, "cmd-history.jsonl");
   logGuardEvent({ event: "os-clamp", cmd: "cargo build", place: "pc", limits: { cpuPct: 70, ramMb: 38000 }, wallMs: 420, exit: 0 }, hist);
-  logGuardEvent({ event: "spillover", cmd: "cargo test", place: "fleet:worker-box", reason: "host CPU 78% >= 70%", wallMs: 3100, exit: 0 }, hist);
+  logGuardEvent({ event: "spillover", cmd: "cargo test", place: "fleet:worker-east", reason: "host CPU 78% >= 70%", wallMs: 3100, exit: 0 }, hist);
   const raw = readFileSync(hist, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(raw.length, 2);
   assert.equal(raw[0].event, "os-clamp");

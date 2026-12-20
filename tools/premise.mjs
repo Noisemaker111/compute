@@ -13,16 +13,17 @@
 //   bash          Git Bash on Windows (Program Files\Git\bin\bash.exe), any bash elsewhere
 //   cmd:<name>    a program on PATH (flock, setsid, rsync, zstd, tar, python3, systemctl...)
 //   systemd-user  `systemd-run --user --scope` works (the Linux box's job scopes)
-//   4thwall       ~/4thwall/env/verify.ts and mise.toml exist (4th Wall's env manifest)
+//   compute       the environment verifier and its manifest are installed
 //   unelevated    this Windows process is not elevated
 // Why (Dec 14): a Windows-only race test was routed to a Linux Boat and "passed" there, where its race could not
 // happen; the check's false greens and false reds were all a test running where its premise did not hold.
 import { appendFileSync, existsSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { release } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { nativeExe } from "./native.mjs";
+import { resolveEnvFiles } from "./compute-pool/env-gate.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IS_WIN = process.platform === "win32";
@@ -35,6 +36,7 @@ const onPath = (name) => spawnSync(IS_WIN ? "where" : "sh", IS_WIN ? [name] : ["
 /** Each word's check: true when this machine has it. Run once per process (a word's answer cannot change mid-run). */
 const CHECKS = {
   "os=windows": () => IS_WIN,
+  "windowless-console": () => IS_WIN && Number(release().split(".")[2]) >= 26100,
   "os=linux": () => process.platform === "linux",
   "os=darwin": () => process.platform === "darwin",
   // A display attached to this desktop: the vblank waits need one. Only Windows display tests exist.
@@ -42,7 +44,7 @@ const CHECKS = {
   gpu: () => onPath("nvidia-smi"),
   bash: () => (IS_WIN ? existsSync(GIT_BASH) : onPath("bash")),
   "systemd-user": () => !IS_WIN && spawnSync("systemd-run", ["--user", "--scope", "--quiet", "true"], { stdio: "ignore" }).status === 0,
-  "4thwall": () => ["verify.ts", "mise.toml"].every((f) => existsSync(path.join(os.homedir(), "4thwall", "env", f))),
+  "compute": () => Boolean(resolveEnvFiles().verifyTs),
   unelevated: () => IS_WIN && spawnSync("net", ["session"], { stdio: "ignore", windowsHide: true }).status !== 0,
 };
 const answers = new Map();
@@ -64,7 +66,7 @@ export function parsePremise(text) {
 
 /**
  * The `compute run --need` that puts a premise's test on a machine where it holds, or null when no pool machine can
- * (4thwall, unelevated: this PC's own state). `accepts(word)` says whether parseNeed knows a word (display arrives with
+ * (compute, unelevated: this PC's own state). `accepts(word)` says whether parseNeed knows a word (display arrives with
  * S3; until then a display means the Windows PC). Tool words (bash, cmd:*, systemd-user) are on every Linux place.
  */
 export function needFor(words, accepts = () => false) {
@@ -78,11 +80,13 @@ export function needFor(words, accepts = () => false) {
   for (const w of words) {
     if (w.startsWith("os=")) {
       if (!setOs(w.slice(3))) return null;
+    } else if (w === "windowless-console") {
+      if (!setOs("windows")) return null;
     } else if (w === "display") {
       if (accepts("display")) out.add("display");
       if (!setOs("windows")) return null;
     } else if (w === "gpu") out.add("gpu");
-    else if (w === "4thwall" || w === "unelevated") return null;
+    else if (w === "compute" || w === "unelevated") return null;
     else if (w === "bash") {
       if (!os) os = "linux";
     } else if (!setOs("linux")) return null; // cmd:*, systemd-user

@@ -110,12 +110,20 @@ const HardwareS = t.object({
 });
 const _hw: Same<Static<typeof HardwareS>, NodeHardware> = true;
 
+export const HostAccessS = t.object({
+  enabled: t.boolean(),
+  expiresAt: t.nullable(t.string()),
+  autoRevoke: t.boolean(),
+});
+
 export const NodeS = t.object({
   id: t.string(),
   label: t.string(),
   online: t.boolean(),
   hardware: HardwareS,
   limits: NodeLimitsS,
+  pairedFriend: t.optional(t.boolean()),
+  hostAccess: t.optional(t.nullable(HostAccessS)),
 });
 const NodeRef = t.string({ description: "Node id or label (compute node list)", minLength: 1 });
 
@@ -210,6 +218,59 @@ export const OPS = [
     summary: "Forget a machine on the hub (its card and allowance); a worker still running there joins again as new",
     input: t.object({ node: NodeRef, json }), args: ["node"], output: t.object({ removed: t.string() }),
   }),
+  op({
+    name: "node.run", path: ["node", "run"], group: "machines", runsOn: "hub", mutates: true,
+    summary: "Run a command directly on one named fleet node (uses timed unsandboxed host access when active on a paired PC)",
+    details: [
+      "Targets one machine by id or label (`compute node` lists them). On a paired PC with an active Full PC Access timer,",
+      "runs directly on the host OS unless --sandbox is passed; passes --host-access to require active host access (fails closed if expired).",
+    ],
+    input: t.object({
+      node: NodeRef,
+      cmd: t.array(t.string(), { minItems: 1, description: "Command (or script words) to run on the target machine" }),
+      hostAccess: t.optional(t.boolean({ description: "Require timed unsandboxed host access (default: auto when active on target)" })),
+      sandbox: t.optional(t.boolean({ description: "Force sandboxed wall even when host access is active" })),
+      timeoutSec: t.optional(t.integer({ minimum: 1, maximum: 3600, default: 120, description: "Client wait timeout in seconds" })),
+      json,
+    }),
+    args: ["node", "cmd"],
+    output: t.object({
+      nodeId: t.string(),
+      label: t.string(),
+      hostAccess: t.boolean(),
+      exitCode: t.integer(),
+      runMs: t.nullable(t.number()),
+      stdout: t.string(),
+      stderr: t.string(),
+    }),
+  }),
+  op({
+    name: "pair.mint", path: ["pair", "mint"], group: "machines", runsOn: "hub", mutates: true,
+    summary: "Mint a single-use 2-minute 6-digit pairing code for Compute Give",
+    input: t.object({ json }),
+    output: t.object({ code: t.string(), expiresAt: t.string(), ttlSeconds: t.integer(), maxAttempts: t.integer() }),
+  }),
+  op({
+    name: "pair.list", path: ["pair"], aliases: [["pair", "list"], ["pair", "ls"]], group: "machines", runsOn: "hub",
+    summary: "List paired friend PCs, online state, and any active Full PC Access timer",
+    input: t.object({ json }),
+    output: t.object({
+      devices: t.array(t.object({
+        deviceId: t.string(),
+        label: t.string(),
+        createdAt: t.string(),
+        online: t.boolean(),
+        hostAccessExpiresAt: t.optional(t.nullable(t.string())),
+        hostAccessAutoRevoke: t.optional(t.boolean()),
+      })),
+    }),
+  }),
+  op({
+    name: "pair.revoke", path: ["pair", "revoke"], group: "machines", runsOn: "hub", mutates: true,
+    summary: "Revoke a paired PC immediately (stops jobs, closes socket, deletes device token)",
+    input: t.object({ device: NodeRef, json }), args: ["device"],
+    output: t.object({ revoked: t.string() }),
+  }),
 
   op({
     name: "credits.list", path: ["credits"], aliases: [["credits", "list"]], group: "inspect", runsOn: "here",
@@ -277,9 +338,9 @@ export const OPS = [
   }),
   op({
     name: "stop", path: ["stop"], group: "run", runsOn: "hub", mutates: true,
-    summary: "Stop a pool job from any machine",
+    summary: "Stop a local job and wait for exit, or request a stop through the hub",
     input: t.object({ job: t.string({ minLength: 1, description: "Job id (compute ps)" }), json }), args: ["job"],
-    output: t.object({ job: t.string(), place: t.string() }),
+    output: t.object({ job: t.string(), place: t.string(), code: t.optional(t.integer()) }),
   }),
   op({
     name: "collect", path: ["collect"], group: "run", runsOn: "here", mutates: true,
@@ -385,6 +446,7 @@ export const RUN_USAGE = [
   "compute --here <cmd...>            Run it on this machine at normal priority, still logged and timed",
   "compute --gpu[=<GB>|=<tier>|=3070!] <cmd...>   A GPU (any, with GB of VRAM, a Colab tier like h100); 3070! pins the local GPU",
   "compute --out <glob> <cmd...>      Also bring back files git ignores (build output); repeatable; compute.json `artifacts` saves typing it",
+  "compute --inputs <json> <cmd...>   Cache pinned files by SHA-256 under $COMPUTE_INPUTS on a configured Linux SSH host",
   "compute --until-log <re> | --until-port <port> | --until-http <url> [--detach <log>] [--fail-on <re>] [--stall <s>] <cmd...>",
   "                                    End on the OS event, never a guessed timeout (tools/compute-pool/supervise.mjs): a local job",
   "                                    runs in a Job Object / cgroup scope and its whole tree goes the moment its command exits.",
@@ -393,7 +455,7 @@ export const RUN_USAGE = [
   "                                    --fail-on: exit 1 on a matching line. --stall <s>: exit 124 only when CPU, I/O and output of",
   "                                    the whole tree are ALL flat for s seconds (a quiet compile never trips it). A crash reporter",
   "                                    (WerFault, CrashReportClient) in the job: exit 125. Exited before the --until event: 126.",
-  "                                    A failure is logged to 4th Wall's issue ledger (~/.4thwall-issues.jsonl; ISSUES_OFF=1 skips it).",
+  "                                    A failure is logged to Compute's issue ledger (~/.compute-issues.jsonl; ISSUES_OFF=1 skips it).",
   "compute --dry-run <cmd...>         Where it would go now, without running it",
   "compute --each <N|a,b,c|file> <cmd with {}>   One job per item, in parallel (compute map: the same, with --out <glob with {}>)",
   "compute check | test | build | do <task> [--list] [--dry-run]   Discover and route repo tasks (compute do --help for options)",

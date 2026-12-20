@@ -8,9 +8,37 @@ compute-fleet/worker/agent-bundle.ts
 compute-fleet/public/downloads/*.exe
 tools/compute/pc-probe.exe
 tools/compute-pool/win-supervise.exe
+tools/compute-pool/compute-supervise
+tools/compute-supervise/target/
 
 # scripts/check.mjs: a placed test run's own state dir (never shipped back)
 .compute-check-state/
 # tools/native.mjs: a stale helper a running process still held, moved aside at rebuild
 tools/**/*.exe.old-*
 tools/**/*.tmp.exe
+
+# Local operations, task overrides, credentials and machine configuration
+.env
+.env.*
+.dev.vars*
+.compute-fleet/
+.agents/
+AGENTS.md
+COMMANDS.md
+PERF.md
+HISTORY.md
+STATE.md
+potholes.json
+compute.json
+*.private.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.sqlite
+hosts.json
+hub.json
+credentials.json
+privacy-rules.json
+/tools/compute/expired-ark-rigs.ps1

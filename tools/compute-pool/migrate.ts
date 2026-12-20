@@ -21,7 +21,7 @@
 //              steam | clean-git | toolchain | cold), smallFileTraps marks subtrees tar|zstd streams faster than rsync, and a 2 s
 //              link probe (ping src->dest, dest->Cloudflare CDN) gives stream count and the physics-floor ETA. Fails fast on a
 //              different Ubuntu release, a UID/GID clash or a dest disk that cannot hold what will be sent + 15 GB.
-//   bootstrap  bootstrap-fast (~3 s): the same logins with the same UID/GID, Jon's key, rsync + zstd, the ephemeral migration key
+//   bootstrap  bootstrap-fast (~3 s): the same logins with the same UID/GID, the owner's key, rsync + zstd, the ephemeral migration key
 //              (source root -> dest, allowed only from the source IP). Then system setup: apt repos + every hand-installed package,
 //              /usr/local, sysctl/tmpfiles, sudoers (visudo-checked), swap, UFW (OpenSSH before enable, always).
 //   sync       warm copy while the source runs: /srv over N parallel streams (N from the measured RTT), small-file traps as
@@ -1408,7 +1408,7 @@ export type Ctx = {
   toUser: string;
   /** Units seen running on the source (manifest + whatever cutover stopped before), the set to start on the dest. */
   startSet: StartSet;
-  jonPubKey?: string;
+  ownerPubKey?: string;
   /** Resolved copy flags (smart defaults decided, or the ones sync ran with on a resume). */
   flags: CopyFlags;
   /** Parallel /srv streams (from the measured RTT; STREAMS until measured). */
@@ -1681,7 +1681,7 @@ export function parseLinkProbe(out: string): { handshakeMs: number; mbps: number
 
 /**
  * The bootstrap + warm-sync work as branches that can overlap:
- *   fast   logins (same UID/GID), Jon's key, rsync + zstd, migration key: all the /srv copy needs (~3 s)
+ *   fast   logins (same UID/GID), the owner's key, rsync + zstd, migration key: all the /srv copy needs (~3 s)
  *   setup  apt repos + packages, /usr/local, sysctl/tmpfiles/sudoers, groups, swap, UFW (minutes; runs beside the copy)
  *   data0  steamcmd's own folder (tiny), so steamcmd can start on the dest the moment setup has its i386 libs
  *   data   the warm /srv copy (traps as tar|zstd)
@@ -1707,8 +1707,8 @@ ${groupLines.join("\n")}
 ${userLines.join("\n")}
 getent passwd ${src.users.map((u) => shq(u.name)).join(" ")}`,
   });
-  if (ctx.jonPubKey) {
-    const key = ctx.jonPubKey.trim();
+  if (ctx.ownerPubKey) {
+    const key = ctx.ownerPubKey.trim();
     fast.push({
       stage: "bootstrap",
       where: "to",
@@ -2111,7 +2111,7 @@ export type Deps = {
   cfToken?: () => string | null;
   ping?: (ip: string) => Promise<number | null>;
   runLocal?: (argv: string[]) => number;
-  jonPubKey?: string | null;
+  ownerPubKey?: string | null;
   now?: () => Date;
   /** Waits between verify polls (tests pass an instant one). */
   sleep?: (ms: number) => Promise<void>;
@@ -2554,7 +2554,7 @@ export async function runMigration(opts: MigrateOptions, deps: Deps): Promise<Mi
     toIp: dest.host.ip,
     toUser,
     startSet: mergeStartSets(startSetOf(src), state.stoppedOnSource),
-    ...(deps.jonPubKey ? { jonPubKey: deps.jonPubKey } : {}),
+    ...(deps.ownerPubKey ? { ownerPubKey: deps.ownerPubKey } : {}),
     flags,
     streams: streamsFor(link?.rttMs),
     ...(link ? { link } : {}),
@@ -3111,7 +3111,7 @@ if (import.meta.main) {
       const r = await runMigration(o, {
         runner: sshRunner({ from: { target: o.from }, to: { target: o.to, ...(key ? { key } : {}) } }, log),
         log,
-        jonPubKey: existsSync(pub) ? readFileSync(pub, "utf8").trim() : null,
+        ownerPubKey: existsSync(pub) ? readFileSync(pub, "utf8").trim() : null,
         kit: true,
       });
       if (o.dryRun) {

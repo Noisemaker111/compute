@@ -53,6 +53,8 @@ export function placeKind(c) {
 /** The place class history is kept under (ledger.mjs placeClass): "vps", "pc", "boat", "fleet", ... */
 const histClass = (c) => String(c?.place ?? "").split(":")[0];
 
+export const LOAD_BALANCE_MARGIN = 0.2;
+
 /**
  * The job's expected weight at a candidate whose machine has `machineCores` cores.
  * Returns { cores, ramGb, from } (cores capped at the machine: a job cannot use cores that are not there).
@@ -72,9 +74,15 @@ export function jobWeight(need, hist, cmd, c, machineCores) {
   // Runs without a CPU reading are as unknown as no runs: same default, said plainly.
   const unseen = hist?.n ? `${hist.n} run(s), CPU never measured` : "first run";
   if (ALL_CORES_RE.test(` ${cmd ?? ""}`)) {
-    return machineCores > 0
-      ? { cores: machineCores, ramGb, from: `${unseen}; a compiler or test runner: every core` }
-      : { cores: 1, ramGb, from: unseen };
+    if (machineCores > 0) {
+      // Dedicated fleet nodes (e.g. Cloud-box) have no live game servers and run under host-guard's thread/CPU caps:
+      // demanding 100% of physical cores caused even 1% daemon CPU to bounce every first-seen build past them to Boat.
+      if (placeKind(c) === "fleet") {
+        return { cores: Math.max(1, Math.ceil(machineCores * 0.5)), ramGb, from: `${unseen}; a compiler or test runner: half the machine` };
+      }
+      return { cores: machineCores, ramGb, from: `${unseen}; a compiler or test runner: every core` };
+    }
+    return { cores: 1, ramGb, from: unseen };
   }
   return { cores: 1, ramGb, from: unseen };
 }
@@ -112,14 +120,15 @@ export function roomFor(c, snap, reserve, leased = { cores: 0, ramGb: 0 }) {
     const s = v.hostSplit;
     if (s && num(s.gameCores) != null) {
       const others = Math.max(0, (num(s.idleCores) ?? 0) - pool);
+      const nonPoolReserved = s.gameCores + (s.measureCores ?? 0) + (s.systemCores ?? 0) + reserve.vpsKeptCores;
       const used = s.gameCores + (s.measureCores ?? 0) + (s.systemCores ?? 0) + others;
       const parts = [`games ${fmt(s.gameCores)}`, `testmaps ${fmt(s.measureCores ?? 0)}`, `system ${fmt(s.systemCores ?? 0)}`, `other work ${fmt(others)}`, `${reserve.vpsKeptCores} kept`];
-      return { cores, roomCores: r1(Math.max(0, cores - used - reserve.vpsKeptCores)), roomGb, parts, measured: `cgroups over ${s.windowS ?? "?"} s` };
+      return { cores, usableCores: r1(Math.max(0, cores - nonPoolReserved)), roomCores: r1(Math.max(0, cores - used - reserve.vpsKeptCores)), roomGb, parts, measured: `cgroups over ${s.windowS ?? "?"} s` };
     }
     const busy = num(v.cpuPct) != null ? (v.cpuPct / 100) * cores : num(v.load1) != null ? Math.min(cores, Number(v.load1)) : null;
     if (busy == null) return null;
     const other = Math.max(0, busy - pool);
-    return { cores, roomCores: r1(Math.max(0, cores - other)), roomGb, parts: [`busy ${fmt(other)}`], measured: num(v.cpuPct) != null ? "CPU%" : "load" };
+    return { cores, usableCores: cores, roomCores: r1(Math.max(0, cores - other)), roomGb, parts: [`busy ${fmt(other)}`], measured: num(v.cpuPct) != null ? "CPU%" : "load" };
   }
   if (kind === "pc") {
     const pc = snap?.pc;
@@ -128,6 +137,7 @@ export function roomFor(c, snap, reserve, leased = { cores: 0, ramGb: 0 }) {
     const busy = (pc.cpuPct / 100) * cores;
     return {
       cores,
+      usableCores: r1(Math.max(0, cores - reserve.pcKeptCores)),
       roomCores: r1(Math.max(0, cores - busy - reserve.pcKeptCores)),
       roomGb: r1((num(pc.ramFreeGb) ?? 0) - reserve.pcHeadroomGb),
       parts: [`busy ${fmt(busy)}`, `${reserve.pcKeptCores} kept for the desktop`],
@@ -142,11 +152,13 @@ export function roomFor(c, snap, reserve, leased = { cores: 0, ramGb: 0 }) {
     const busy = (pct / 100) * cores;
     const slider = num(n.limits?.maxCores);
     const free = cores - busy;
+    const usableCores = slider != null && slider > 0 ? Math.min(cores, slider) : cores;
     const roomCores = slider != null && slider > 0 ? Math.min(slider, free) : free;
     const allow = num(c.capacityGb);
     const freeGb = num(n.telemetry?.ramFreeGb) ?? 0;
     return {
       cores,
+      usableCores: r1(Math.max(0, usableCores)),
       roomCores: r1(Math.max(0, roomCores)),
       roomGb: r1(allow != null ? Math.min(allow, freeGb) : freeGb),
       parts: [`busy ${fmt(busy)}`, ...(slider != null ? [`slider ${fmt(slider)}`] : [])],
@@ -157,36 +169,81 @@ export function roomFor(c, snap, reserve, leased = { cores: 0, ramGb: 0 }) {
 }
 
 /**
- * Whether candidate `c` takes this job now. Returns { fits, why, weight, room, leased }; `fits` is null when the place
+ * Whether candidate `c` takes this job now. Returns { fits, why, weight, room, leased, util }; `fits` is null when the place
  * was not measured (it keeps its routing position). Cloud VMs always fit: each is sized for and given to the job.
  */
 export function fitFor(c, need, snap, reserve) {
   const kind = placeKind(c);
   if (kind === "cloud" || kind === "here") {
     const weight = jobWeight(need, snap?.hist, snap?.cmd, c, 0);
-    return { fits: true, why: `${c.place}: a machine of its own`, weight, room: null, leased: null };
+    return { fits: true, why: `${c.place}: a machine of its own`, weight, room: null, leased: null, util: null };
   }
   const leased = leasedAt(snap?.leases, c.place);
   const room = roomFor(c, snap, reserve, leased);
   const weight = jobWeight(need, snap?.hist, snap?.cmd, c, room?.cores ?? 0);
-  if (!room) return { fits: null, why: `${c.place}: no live measurement, kept in routing order`, weight, room: null, leased };
+  if (!room) return { fits: null, why: `${c.place}: no live measurement, kept in routing order`, weight, room: null, leased, util: null };
   const coreFree = r1(room.roomCores - leased.cores);
   const ramFree = r1(room.roomGb - leased.ramGb);
+  const usable = room.usableCores ?? room.cores;
+  const util = usable > 0 ? Math.max(0, Math.min(1, 1 - coreFree / usable)) : 1;
   const leasedTxt = leased.n ? `, leased ${fmt(leased.cores)} to ${leased.n} job(s)` : "";
   const parts = `${room.parts.join(", ")}${leasedTxt}`;
   if (weight.cores > coreFree + 1e-9) {
-    return { fits: false, why: `${c.place}: needs ${fmt(weight.cores)} cores (${weight.from}), ${fmt(Math.max(0, coreFree))} free of ${room.cores} (${parts})`, weight, room, leased };
+    return { fits: false, why: `${c.place}: needs ${fmt(weight.cores)} cores (${weight.from}), ${fmt(Math.max(0, coreFree))} free of ${room.cores} (${parts})`, weight, room, leased, util };
   }
   if (weight.ramGb > ramFree + 1e-9) {
-    return { fits: false, why: `${c.place}: needs ${fmt(weight.ramGb)} GB RAM, ${fmt(Math.max(0, ramFree))} GB free (${leased.n ? `leased ${fmt(leased.ramGb)} GB to ${leased.n} job(s)` : "after headroom"})`, weight, room, leased };
+    return { fits: false, why: `${c.place}: needs ${fmt(weight.ramGb)} GB RAM, ${fmt(Math.max(0, ramFree))} GB free (${leased.n ? `leased ${fmt(leased.ramGb)} GB to ${leased.n} job(s)` : "after headroom"})`, weight, room, leased, util };
   }
-  return { fits: true, why: `${c.place}: needs ${fmt(weight.cores)} cores (${weight.from}), ${fmt(coreFree)} free of ${room.cores} (${parts})`, weight, room, leased };
+  return { fits: true, why: `${c.place}: needs ${fmt(weight.cores)} cores (${weight.from}), ${fmt(coreFree)} free of ${room.cores} (${parts})`, weight, room, leased, util };
+}
+
+/**
+ * Reorder contiguous runs of fitting shared flat hosts (`vps` and `fleet:*`) coolest-first when their pool utilization
+ * differs by more than `margin` (default LOAD_BALANCE_MARGIN = 20%), while preserving routing priority within the band.
+ * This spreads load smoothly across Cloud-box and build-box instead of hammering one host to 90% while the other sits idle.
+ */
+export function balanceFittingFlatHosts(entries, margin = LOAD_BALANCE_MARGIN) {
+  const isFlat = (e) => {
+    const k = placeKind(e.cand);
+    return (k === "vps" || k === "fleet") && e.util != null && Number.isFinite(e.util);
+  };
+  const out = [];
+  for (let i = 0; i < entries.length; ) {
+    if (!isFlat(entries[i])) {
+      out.push(entries[i++]);
+      continue;
+    }
+    let j = i + 1;
+    while (j < entries.length && isFlat(entries[j])) j++;
+    const slice = entries.slice(i, j);
+    if (slice.length < 2) {
+      out.push(slice[0]);
+      i = j;
+      continue;
+    }
+    const remaining = slice.map((e, idx) => ({ ...e, idx }));
+    while (remaining.length) {
+      const minUtil = Math.min(...remaining.map((e) => e.util));
+      const pickAt = remaining.findIndex((e) => e.util <= minUtil + margin + 1e-9);
+      const [picked] = remaining.splice(pickAt >= 0 ? pickAt : 0, 1);
+      // If a lower-ranked host jumped ahead of an earlier hotter host, note why in its decision string.
+      const jumped = pickAt > 0 ? remaining[0] : null;
+      if (jumped) {
+        const note = `balanced ahead of busier ${jumped.cand.place} (${Math.round(picked.util * 100)}% vs ${Math.round(jumped.util * 100)}% pool load)`;
+        picked.cand = { ...picked.cand, why: `${picked.cand.why ?? ""}${picked.cand.why ? "; " : ""}${note}` };
+      }
+      out.push(picked);
+    }
+    i = j;
+  }
+  return out;
 }
 
 /**
  * The candidates with every place the job does not fit moved behind every place it fits, each group in its given
- * (routing) order. Unmeasured places stay with the fitting ones. Shared candidates carry the job's expected cores and
- * RAM (what its lease will record), and a fitting one its room as capacity, so the lease check is atomic.
+ * (routing) order, with contiguous fitting flat hosts (`vps` / `fleet:*`) load-balanced coolest-first past a 15% gap.
+ * Unmeasured places stay with the fitting ones. Shared candidates carry the job's expected cores and RAM (what its
+ * lease will record), and a fitting one its room as capacity, so the lease check is atomic.
  * Returns { candidates, notes, fit: [{ place, fits, why }] }.
  */
 export function orderByFit(candidates, need, snap, reserve) {
@@ -197,7 +254,7 @@ export function orderByFit(candidates, need, snap, reserve) {
     const f = fitFor(c, need, snap, reserve);
     fit.push({ place: c.place, fits: f.fits, why: f.why });
     if (f.room == null) {
-      (f.fits === false ? behind : fitting).push(c);
+      (f.fits === false ? behind : fitting).push({ cand: c, util: null });
       continue;
     }
     const weighted = { ...c, cores: Math.max(1, Math.ceil(f.weight.cores)), ramGb: Math.max(Number(c.ramGb) || 0, Math.ceil(f.weight.ramGb)) };
@@ -207,11 +264,13 @@ export function orderByFit(candidates, need, snap, reserve) {
       const roomGb = Math.max(weighted.ramGb, Math.floor(f.room.roomGb + 1e-9));
       weighted.capacityCores = c.capacityCores != null ? Math.min(c.capacityCores, roomCores) : roomCores;
       weighted.capacityGb = c.capacityGb != null ? Math.min(c.capacityGb, roomGb) : roomGb;
-      fitting.push({ ...weighted, why: `${c.why ?? ""}${c.why ? "; " : ""}fits: ${f.why.slice(c.place.length + 2)}` });
-    } else behind.push({ ...weighted, fit: false, why: `${c.why ?? ""}${c.why ? "; " : ""}does not fit: ${f.why.slice(c.place.length + 2)}` });
+      fitting.push({ cand: { ...weighted, why: `${c.why ?? ""}${c.why ? "; " : ""}fits: ${f.why.slice(c.place.length + 2)}` }, util: f.util });
+    } else behind.push({ cand: { ...weighted, fit: false, why: `${c.why ?? ""}${c.why ? "; " : ""}does not fit: ${f.why.slice(c.place.length + 2)}` }, util: f.util });
   }
+  const balancedFitting = balanceFittingFlatHosts(fitting).map((e) => e.cand);
+  const behindCands = behind.map((e) => e.cand);
   const notes = [];
-  const firstFit = fitting[0]?.place;
+  const firstFit = balancedFitting[0]?.place;
   for (const f of fit) if (f.fits === false) notes.push(`${f.why}${firstFit ? ` -> ${firstFit} first` : "; nothing else can take it, kept last"}`);
-  return { candidates: [...fitting, ...behind], notes, fit };
+  return { candidates: [...balancedFitting, ...behindCands], notes, fit };
 }

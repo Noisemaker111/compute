@@ -65,7 +65,7 @@ static class PcProbe
     static readonly HashSet<string> KnownGames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "marathon.exe", "shootergame.exe", "factorio.exe", "subnautica2.exe", "subnautica.exe",
-        "borderlands2.exe", "rob run.exe", "robrun.exe", "cs2.exe",
+        "borderlands2.exe", "rob run.exe", "simulator.exe", "cs2.exe",
         "valorant-win64-shipping.exe", "eldenring.exe", "helldivers2.exe"
     };
 
@@ -145,6 +145,7 @@ static class PcProbe
 
     static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "guard-consoles") return Watch.GuardConsoles();
         if (args.Length > 0 && args[0] == "watch") return Watch.Run();
         if (args.Length > 0 && args[0] == "cpu") return Procs.Run();
         if (args.Length > 0 && args[0] == "specs") return Specs.Run(Arg(args, "--drive", "C"));

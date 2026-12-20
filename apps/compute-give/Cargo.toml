@@ -11,19 +11,21 @@ name = "compute-give"
 path = "src/main.rs"
 
 [dependencies]
-# Rune is pre-release: the same dev-branch rev as ~/Projects/modding-accelerator/app, and every crate its own
-# [patch.crates-io] patches, at that rev. `tooling` keeps headless --snap/--tree/--script in the shipped exe.
-# Default features off: no Linux dbus, no macOS Metal, no audio; Inter stays embedded (no font files to ship).
-rune = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1", default-features = false, features = ["accessibility", "embedded-fonts", "tooling"] }
+# Rune is pre-release: pinned to a green `anomalyco/rune` `dev` commit.
+# `cpu-boot` enables `CpuFirst::Only` software rendering so the tray app never initializes D3D12
+# or holds GPU driver memory while gaming. `tooling` keeps headless --snap/--tree/--script in the
+# shipped exe. Default features off: no Linux dbus, no macOS Metal, no audio; Inter stays embedded.
+rune = { git = "https://github.com/anomalyco/rune", rev = "b7b1a11b3700c0e564c0d91a0a31635088abe16b", default-features = false, features = ["accessibility", "cpu-boot", "embedded-fonts", "tooling"] }
 serde_json = "1"
 
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "30c564251a9c0e2687720a5b12c903af04d5f2b1" }
+[target.'cfg(target_os = "windows")'.dependencies]
+# Upstream rune@b7b1a11b references `PROPVARIANT` in `platform::win32::jump_list` without enabling
+# `Win32_System_Variant` when `rune` is built with `default-features = false`.
+windows = { version = "0.62", default-features = false, features = ["Win32_System_Variant"] }
 
 [profile.release]
-codegen-units = 16
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
 strip = true

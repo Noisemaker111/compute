@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { evaluateEnvGate, manifestDigest, parseVerifyJson, probeLocalEnvVerify } from "./env-gate.mjs";
-import { premise } from "../premise.mjs";
 
 function makeTempDir(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "compute-env-gate-"));
@@ -39,7 +38,7 @@ test("parseVerifyJson parses passing and failing verify.ts --json payloads and f
     passed: 2,
     total: 2,
     platform: "linux-x64",
-    manifest: "/opt/4thwall-env/mise.toml",
+    manifest: "/opt/compute-env/mise.toml",
     results: [
       { name: "python", ok: true, path: "/usr/bin/python", got: "3.12.16", want: "= 3.12.16" },
       { name: "bun", ok: true, path: "/usr/bin/bun", got: "1.4.5", want: "= 1.4.5" },
@@ -169,12 +168,19 @@ test("probeLocalEnvVerify handles missing files, passing/failing fake runners, a
   assert.match(crashed.reason ?? "", /EACCES/);
 });
 
-premise("4thwall", import.meta.url).gate(test)("probeLocalEnvVerify runs real ~/4thwall/env/verify.ts --json", async () => {
-  const realDir = path.join(os.homedir(), "4thwall", "env");
-  const res = await probeLocalEnvVerify({ envDir: realDir });
-  assert.equal(res.digest, manifestDigest(path.join(realDir, "mise.toml")));
+test("probeLocalEnvVerify runs a real verifier with the selected manifest", async (t) => {
+  const envDir = makeTempDir(t);
+  const manifest = path.join(envDir, "mise.toml");
+  writeFileSync(manifest, "[tools]\n");
+  writeFileSync(path.join(envDir, "verify.ts"), `
+    import { existsSync } from "node:fs";
+    const [flag, file, format] = process.argv.slice(2);
+    if (flag !== "--manifest" || !existsSync(file) || format !== "--json") process.exit(2);
+    console.log(JSON.stringify({ ok: true, passed: 1, total: 1, failed: [] }));
+  `);
+  const res = await probeLocalEnvVerify({ envDir });
+  assert.equal(res.digest, manifestDigest(manifest));
   assert.match(res.digest ?? "", /^sha256:[0-9a-f]{16}$/);
-  // How many tools 4th Wall's manifest checks is 4th Wall's call (it went 17 -> 16 on Dec 13); this pins the contract.
   assert.ok(res.total > 0, `expected verify.ts to check some tools, got ${res.total}`);
   assert.equal(res.passed + res.failed.length, res.total, `passed + failed must equal total: ${JSON.stringify(res)}`);
   assert.equal(res.ok, res.failed.length === 0, `ok must match failed.length === 0: ${JSON.stringify(res)}`);

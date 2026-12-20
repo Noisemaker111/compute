@@ -5,8 +5,8 @@ import type { ExpiringBalance, PoolPlaceSummary, PoolRunningJob } from "../../sh
 import {
   formatBalanceAmount,
   formatBalanceRate,
-  formatDetroitDate,
-  formatDetroitTime,
+  formatLocalDate,
+  formatLocalTime,
   formatNumber,
   placeClassOf,
 } from "../format";
@@ -337,11 +337,11 @@ export function OnDemandSection({ places, expiring, runningJobs }: OnDemandSecti
               </span>
             </div>
             <div className="mt-1 font-mono text-base font-bold text-[#14161a] tabular-nums">
-              {boatExp ? formatBalanceAmount(boatExp.remaining, "plan-h") : "550.5 h"}
+              {boatExp ? formatBalanceAmount(boatExp.remaining, "plan-h") : "—"}
               <span className="ml-1.5 font-sans text-[11px] font-normal text-[#585e6c]">plan left</span>
             </div>
             <div className="mt-0.5 text-[11px] text-[#585e6c] tabular-nums">
-              Expires {boatExp ? formatDetroitDate(boatExp.deadlineIso) : "Jan 7, 2027"} · ~4 s boot
+              {boatExp ? "Expires " + formatLocalDate(boatExp.deadlineIso) : "No plan reported"} · ~4 s boot
             </div>
 
             <CapacityBlockStrip
@@ -354,7 +354,7 @@ export function OnDemandSection({ places, expiring, runningJobs }: OnDemandSecti
               unitLabel="VM"
             />
 
-            {boatExp && <PaceStrip item={boatExp} totalCap={555.6} />}
+            {boatExp && <PaceStrip item={boatExp} />}
             {boatPlace && boatPlace.missingToolchains.length > 0 && (
               <div className="mt-1.5 text-[11px] text-[#585e6c]">
                 Missing on image: {boatPlace.missingToolchains.join(", ")}
@@ -378,7 +378,7 @@ export function OnDemandSection({ places, expiring, runningJobs }: OnDemandSecti
               </span>
             </div>
             <div className="mt-1 font-mono text-base font-bold text-[#14161a] tabular-nums">
-              {colabExp ? formatBalanceAmount(colabExp.remaining, "CU") : "2,464.7 CU"}
+              {colabExp ? formatBalanceAmount(colabExp.remaining, "CU") : "—"}
               <span className="ml-1.5 font-sans text-[11px] font-normal text-[#585e6c]">remaining</span>
             </div>
             <div className="mt-0.5 text-[11px] text-[#585e6c] tabular-nums">
@@ -416,16 +416,16 @@ export function OnDemandSection({ places, expiring, runningJobs }: OnDemandSecti
             <div className="mt-1 font-mono text-base font-bold text-[#14161a] tabular-nums">
               {gcpExp
                 ? formatBalanceAmount(Math.max(0, gcpExp.remaining - (gcpExp.floor ?? 0)), "USD")
-                : "$148.05"}
+                : "—"}
               <span className="ml-1.5 font-sans text-[11px] font-normal text-[#585e6c]">usable credit</span>
             </div>
             <div className="mt-0.5 text-[11px] text-[#585e6c] tabular-nums">
-              ${gcpExp ? gcpExp.remaining.toFixed(2) : "153.05"} total · ${gcpExp?.floor ?? 5} floor
-              {gcpLive ? ` · burning $${gcpLive.burnUsdH.toFixed(3)}/h` : " · 32 vCPU / 1 GPU"}
+              {gcpExp ? "$" + gcpExp.remaining.toFixed(2) + " total · $" + (gcpExp.floor ?? 5) + " floor" : "No credit reported"}
+              {gcpLive ? ` · burning $${gcpLive.burnUsdH.toFixed(3)}/h` : ""}
             </div>
             <div className="mt-0.5 text-[11px] text-[#585e6c] tabular-nums">
               {gcpLive
-                ? `Read ${formatDetroitTime(gcpLive.probedAt)}, $${gcpLive.spentUsd.toFixed(2)} spent since ${formatDetroitDate(gcpLive.creditAsOf)}`
+                ? `Read ${formatLocalTime(gcpLive.probedAt)}, $${gcpLive.spentUsd.toFixed(2)} spent since ${formatLocalDate(gcpLive.creditAsOf)}`
                 : "No live read pushed yet"}
             </div>
 

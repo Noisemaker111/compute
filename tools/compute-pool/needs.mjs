@@ -170,13 +170,13 @@ const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
 /**
  * Bash that lists every JDK on this machine as "<major> <java path>" lines, without starting a JVM when the JDK has a
- * `release` file: $JAVA_HOME, java on PATH, ~/.cache/compute/jdk (shared compute store), ~/.mmt/jdks (mc-hyper/mmt),
+ * `release` file: $JAVA_HOME, java on PATH, ~/.cache/compute/jdk (shared compute store), ~/.mmt/jdks (example-java/mmt),
  * /usr/lib/jvm (apt), mise, sdkman, /opt. Shared by the facts probe, the provisioner and the preflight.
  */
 export const JDK_SCAN_SH = [
   "cw_jdks() {",
   '  local d r v seen=" " _store="${COMPUTE_TOOL_STORE:-$HOME/.cache/compute}/jdk"',
-  '  for d in "${JAVA_HOME:-}" "$(dirname "$(dirname "$(readlink -f "$(command -v java 2>/dev/null)" 2>/dev/null)" 2>/dev/null)" 2>/dev/null)" "$_store"/* "$HOME"/.mmt/jdks/* /usr/lib/jvm/* "$HOME"/.local/share/mise/installs/java/* "${LOCALAPPDATA:-/nonexistent}"/mise/installs/java/* "$HOME"/.sdkman/candidates/java/* /opt/java/* /opt/4thwall-env/java /opt/mise/installs/java/*; do',
+  '  for d in "${JAVA_HOME:-}" "$(dirname "$(dirname "$(readlink -f "$(command -v java 2>/dev/null)" 2>/dev/null)" 2>/dev/null)" 2>/dev/null)" "$_store"/* "$HOME"/.mmt/jdks/* /usr/lib/jvm/* "$HOME"/.local/share/mise/installs/java/* "${LOCALAPPDATA:-/nonexistent}"/mise/installs/java/* "$HOME"/.sdkman/candidates/java/* /opt/java/* /opt/compute-env/java /opt/mise/installs/java/*; do',
   '    [ -n "$d" ] && [ -x "$d/bin/java" ] || continue',
   '    r=$(readlink -f "$d/bin/java" 2>/dev/null || echo "$d/bin/java")',
   '    case $seen in *" $r "*) continue;; esac',

@@ -1,6 +1,6 @@
 import "./compute-pool/test-env.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import http from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { choosePlace } from "../compute-fleet/shared/lease.ts";
-import { findVpsNode, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";
+import { findVpsNode, localEntry, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";
 import { expandEach, substitute, waitSshReady } from "./compute-pool/job.mjs";
 import { buildCandidates, gpuCascade, leasedPcCores, leasedVpsCores, mergeRoutingOrder, parseNeed, pcPressure, routingKeyOf, vpsCapacityCores } from "./compute-pool/place.mjs";
 import { findDecision, formatWhy, logDecision } from "./compute-pool/decisions.mjs";
@@ -47,7 +47,7 @@ const pc = (extra = {}) => ({
   ...extra,
 });
 const vps = (extra = {}) => ({ reachable: true, cores: 12, load1: 5.3, ramAvailGb: 9.8, diskFreeGb: 131, arkMapsRunning: 6, ...extra });
-const vpsNode = { id: "worker-box", label: "build-box", online: true, hardware: { hostname: "build-box" }, limits: { enabled: true, maxCores: 6, maxRamGb: 18 } };
+const vpsNode = { id: "worker-west", label: "vps", online: true, hardware: { hostname: "vps" }, limits: { enabled: true, maxCores: 6, maxRamGb: 18 } };
 const colab = (sessions = []) => ({ available: true, sessions });
 
 // ---- the hub's atomic take (compute-fleet/shared/lease.ts) ----
@@ -119,7 +119,7 @@ test("CPU work goes off the local PC first (VPS, then Colab) and to the idle PC 
   assert.ok(gaming.notes.includes("pc: a game is active (Marathon)"));
 });
 
-test("six parallel CPU jobs fill the VPS to its RAM capacity first, then spill to prepaid Boat VMs; with Boat refusing, they fill the VPS, then Colab; Jon's idle PC takes none while an off-PC place has room (the hub's take, one at a time)", () => {
+test("six parallel CPU jobs fill the VPS to its RAM capacity first, then spill to prepaid Boat VMs; with Boat refusing, they fill the VPS, then Colab; the owner's idle PC takes none while an off-PC place has room (the hub's take, one at a time)", () => {
   const snap = { vps: vps({ ramAvailGb: 7 }), vpsNode: null, fleetNodes: [], boat: { available: true, billing: boatBilling() }, colab: colab(), pc: pc({ cores: 24, cpuPct: 5 }), now: Date.parse("2026-12-08T04:00:00Z") };
   const take = (s) => {
     const cands = buildCandidates(parseNeed("cpu"), s).candidates.map(({ place, exclusive, ramGb, capacityGb, cores, capacityCores }) => ({ place, exclusive, ramGb, capacityGb, cores, capacityCores }));
@@ -166,10 +166,10 @@ test("GPU work never lands on the local GPU unless asked; a warm pool session co
   assert.deepEqual(cpuWork.candidates.map((c) => c.place), ["colab:pool-bb", "colab:new", "pc"]);
 });
 
-test("the 3070 answers at once when busy or while Jon plays, naming what holds it", () => {
-  const busy = buildCandidates(parseNeed("rtx3070"), { pc: pc({ gpu: { name: "RTX 3070", utilPct: 52, vramUsedMb: 7000, vramTotalMb: 8192 }, heavyLocal: [{ name: "strata-poly", ramGb: 20.5 }] }) });
+test("the 3070 answers at once when busy or while the owner plays, naming what holds it", () => {
+  const busy = buildCandidates(parseNeed("rtx3070"), { pc: pc({ gpu: { name: "RTX 3070", utilPct: 52, vramUsedMb: 7000, vramTotalMb: 8192 }, heavyLocal: [{ name: "sample-model", ramGb: 20.5 }] }) });
   assert.equal(busy.candidates.length, 0);
-  assert.match(busy.notes[0], /busy.*strata-poly/);
+  assert.match(busy.notes[0], /busy.*sample-model/);
   const gaming = buildCandidates(parseNeed("local"), { pc: pc({ activeGames: [{ name: "Marathon" }] }) });
   assert.equal(gaming.candidates.length, 0);
   assert.match(gaming.notes[0], /game is active \(Marathon\)/);
@@ -177,7 +177,7 @@ test("the 3070 answers at once when busy or while Jon plays, naming what holds i
   assert.deepEqual(free.candidates.map((c) => [c.place, c.exclusive]), [["pc:gpu", true]]);
 });
 
-test("nobody plays → CPU fallback to the PC; Jon plays → the PC is never offered", () => {
+test("nobody plays → CPU fallback to the PC; the owner plays → the PC is never offered", () => {
   const gaming = buildCandidates(parseNeed("cpu"), { vps: vps({ ramAvailGb: 1 }), colab: { available: false }, pc: pc({ activeGames: [{ name: "Marathon" }] }) });
   assert.equal(gaming.candidates.length, 0);
 });
@@ -222,7 +222,7 @@ test("run flags: need, outs, sync; removed flags exit with one line naming what 
   // Debug overrides stay out of help but keep working.
   const dbg = parseRunArgs(["--node", "build-box", "--cwd", ".", "--no-warm", "--no-wait", "x"]);
   assert.deepEqual([dbg.node, dbg.noWarm, dbg.noWait, path.isAbsolute(dbg.cwd)], ["build-box", true, true, true]);
-  assert.equal(parseRunArgs(["--no-paid", "x"]).noPaid, true, "--no-paid stays: turning GCP off pool-wide is Jon's money call");
+  assert.equal(parseRunArgs(["--no-paid", "x"]).noPaid, true, "--no-paid stays: turning GCP off pool-wide is the owner's money call");
   assert.equal(commandLine(["echo", "a b", "$HOME"]), "echo 'a b' '$HOME'");
   assert.equal(commandLine(["echo $HOME && ls"]), "echo $HOME && ls");
   assert.deepEqual(expandEach("3"), ["1", "2", "3"]);
@@ -251,6 +251,27 @@ test("zero-flag CLI: the first non-flag word starts the command; --cloud parses 
   assert.equal(routeArgs(["why", "last"]).sub, "why");
   assert.equal(routeArgs(["disk", "--apply", "/srv/ark"]).sub, "disk");
   assert.equal(routeArgs(["migrate", "--from", "vps", "--to", "ubuntu@198.51.100.20", "--dry-run"]).sub, "migrate");
+});
+
+test("run and map help ends at the command boundary, including option values and --", () => {
+  assert.equal(parseRunArgs(["--here", "-h"]).help, true);
+  assert.deepEqual(parseRunArgs(["--each", "2", "node", "--help"]).cmdParts, ["node", "--help"]);
+  assert.deepEqual(parseRunArgs(["--out", "--help", "--", "node", "-h"]).cmdParts, ["node", "-h"]);
+  assert.deepEqual(parseRunArgs(["--", "--help"]).cmdParts, ["--help"]);
+});
+
+premise("os=windows,cmd:pwsh", import.meta.url).gate(test)("installed PowerShell launcher passes literal arguments, stdin and status to Node", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute launcher "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const entry = path.join(dir, "echo args.mjs");
+  writeFileSync(entry, 'import fs from "node:fs"; console.log(JSON.stringify([process.argv.slice(2),fs.readFileSync(0,"utf8").trim()])); process.exitCode=17;');
+  const installer = path.resolve(import.meta.dirname, "../scripts/install-launcher.ps1");
+  execFileSync("pwsh", ["-NoProfile", "-File", installer, "-BinDir", dir, "-Entry", entry]);
+  const args = ["--here", "--", "node", "-e", 'console.log("ok")', "--", "two words", "A&B", "$HOME", "*.mjs", "--help", "", "%PATH%", "it's", "C:\\one two\\"];
+  const line = args.map((s) => "'" + s.replaceAll("'", "''") + "'").join(" ");
+  const r = spawnSync("pwsh", ["-NoProfile", "-Command", `'payload' | ./compute.exe ${line}; exit $LASTEXITCODE`], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 17, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [args, "payload"]);
 });
 
 test("compute migrate: listed in help, --help prints its flags, bad flags exit 2 before touching any host", () => {
@@ -437,6 +458,21 @@ test("history: RAM and cores from past runs, a p50 per place, and a place that n
   const { candidates, notes } = buildCandidates(need, snap);
   assert.ok(!candidates.some((c) => c.place === "vps"));
   assert.ok(notes.some((n) => /failed to start/.test(n)));
+});
+
+test("why last and tail last prefer this thread even when another job just finished", async () => {
+  const { resolveJob } = await import("./compute-pool/live.mjs");
+  const file = path.join(testFleet, "thread-why.jsonl");
+  const mine = { id: "cj-aaaa", thread: "mine", cmd: "node.exe -v", executedCmd: "node -v", need: "cpu" };
+  const other = { id: "cj-bbbb", thread: "other", cmd: "true", need: "cpu" };
+  for (const row of [mine, other]) logDecision(row, file);
+  const jobs = [other, mine];
+  for (const [thread, expected] of [["mine", mine], ["other", other], [undefined, other]]) {
+    assert.equal(findDecision("last", file, thread)?.id, expected.id);
+    assert.equal(resolveJob("last", { jobs, thread }).job.id, expected.id);
+  }
+  assert.equal(findDecision(other.id, file, "mine")?.id, other.id);
+  assert.match(formatWhy(mine).join("\n"), /executed: `node -v`/);
 });
 
 test("compute why reads back the newest decision or one by id, in plain lines", () => {
@@ -787,8 +823,8 @@ on_bash.gate(test)("applyOutputs never mutates a checkout mid-merge, mid-rebase,
     assert.equal(readFileSync(path.join(repo.dir, "bun.lock"), "utf8"), "lock-v1\n");
     rmSync(mergeHead, { force: true });
 
-    // 2. Live 4thwall-writer.lock held by another conversation blocks .cw-auto, while same convId or stale PID passes.
-    const lockFile = path.join(repo.dir, ".git", "4thwall-writer.lock");
+    // 2. Live compute-writer.lock held by another conversation blocks .cw-auto, while same convId or stale PID passes.
+    const lockFile = path.join(repo.dir, ".git", "compute-writer.lock");
     writeFileSync(lockFile, JSON.stringify({ convId: "thread-other", pid: process.pid, updatedAt: new Date().toISOString() }));
     assert.match(gitBusyReason(repo.dir, { callerConvId: "thread-mine" }) ?? "", /thread-other/);
     assert.equal(gitBusyReason(repo.dir, { callerConvId: "thread-other" }), null, "same conversation owns the lock");
@@ -850,6 +886,63 @@ on_os_windows_bash.gate(test)("two jobs on one repo at once each get their own t
     settle(cache);
     rmSync(repo.dir, { recursive: true, force: true });
     rmSync(cache, { recursive: true, force: true });
+  }
+});
+
+test("local entry points stay here for shell lines and argv, including pnpm store paths", (t) => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "compute entry "));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, "node_modules/.bin"), { recursive: true });
+  writeFileSync(path.join(cwd, "node_modules/.bin/vp"), "");
+  const resolve = (...args) => localEntry(parseRunArgs(["--cwd", cwd, "--", ...args]));
+  assert.match(resolve("vp test run x").cmdParts[0], /node_modules\/\.bin\/vp' test run x$/);
+  assert.equal(resolve("vitest", "run").here, true);
+  assert.equal(resolve("node", "C:\\work\\node_modules\\.pnpm\\vitest@5_hash\\vitest.mjs").here, true);
+  assert.equal(resolve("node ./node_modules/vitest/vitest.mjs run").here, true);
+  assert.equal(resolve("pnpm test").here, false);
+  assert.throws(() => localEntry({ ...resolve("vitest run"), cloud: true }), /require local execution/);
+});
+
+on_bash.gate(test)("disabled PC is a local fallback only after eligible remotes run out", async () => {
+  const cmd = 'echo "$COMPUTE_PLACE"; exit 17';
+  const out = [], err = [];
+  const snap = { pc: pc(), routing: { disabled: ["pc"] }, vps: vps() };
+  const rows = [1, 2].map(() => makeRow({ place: "vps", cmd, exit: 127, wallMs: 100 }));
+  const result = await runWithRetry(parseRunArgs(["--no-wait", "--no-sync", "--", cmd]), {
+    history: { rows }, supervise: false, sink: { out: (s) => out.push(s.replace(/^\[[^\]]+\] /, "").trim()), err: (s) => err.push(s) },
+  }, (_, probe) => {
+    assert.equal(probe.hop, false);
+    assert.equal(probe.tier, "full");
+    return snap;
+  });
+  assert.deepEqual(out, ["pc"]);
+  assert.equal(result.code, 17);
+  assert.match(err.join(""), /falling back to local execution/);
+  const candidates = (extra) => places(buildCandidates(parseNeed("cpu"), { ...snap, localFallback: "reserve", ...extra }));
+  assert.deepEqual(candidates({}), ["vps", "pc"]);
+  assert.deepEqual(candidates({ localFallback: "lastTry" }), ["pc", "vps"]);
+  for (const guard of [{ cloud: true }, { pc: pc({ activeGames: [{ name: "game" }] }) }, { pc: pc({ ramFreeGb: 1 }) }, { exclude: ["pc"] }])
+    assert.ok(!candidates(guard).includes("pc"));
+});
+
+on_bash.gate(test)("pnpm remote deps install at the workspace root before a nested command", async () => {
+  const repo = makeRepo({ "package.json": "{}", "pnpm-lock.yaml": "lockfileVersion: '9.0'", "pnpm-workspace.yaml": "packages: ['apps/*']", "apps/a/package.json": "{}" });
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-pnpm-"));
+  try {
+    const ws = await gitSnapshot(path.join(repo.dir, "apps/a"));
+    const prelude = 'pnpm() { test -f pnpm-workspace.yaml && test "$*" = "install --frozen-lockfile" && mkdir -p apps/a/node_modules && echo ready > apps/a/node_modules/marker; }';
+    const r = await runRemote(ws, "cat node_modules/marker && echo done > result.txt", { cache, prelude });
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.deepEqual(r.out, ["ready"]);
+    const { applyOutputs } = await import("./compute-pool/remote.mjs");
+    const back = await applyOutputs(r.outTgz, { dest: path.join(repo.dir, "apps/a"), root: repo.dir, conflictDir: cache });
+    assert.deepEqual(back.auto, ["apps/a/result.txt"]);
+    const fail = await runRemote(ws, "echo should-not-run", { cache, prelude: "pnpm() { return 1; }" });
+    assert.equal(fail.code, 69);
+    assert.deepEqual(fail.out, []);
+  } finally {
+    settle(cache);
+    for (const d of [repo.dir, cache]) rmSync(d, { recursive: true, force: true });
   }
 });
 
@@ -977,7 +1070,7 @@ test("parses Colab usage, sessions.json and the VPS probe", () => {
 });
 
 test("GPU holders: only processes with VRAM (Windows lists every desktop app as N/A)", () => {
-  assert.deepEqual(parseGpuApps("1804, [Insufficient Permissions], [N/A]\n4242, C:\\bin\\strata-poly.exe, 6800\n"), [{ pid: 4242, name: "strata-poly.exe", usedMb: 6800 }]);
+  assert.deepEqual(parseGpuApps("1804, [Insufficient Permissions], [N/A]\n4242, C:\\bin\\sample-model.exe, 6800\n"), [{ pid: 4242, name: "sample-model.exe", usedMb: 6800 }]);
 });
 
 test("threads go to the linked VPS T3 host when it is up, and spill to Linux fleet when build-box is protected", () => {
@@ -989,7 +1082,7 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   assert.equal(d.target, "vps-t3");
   assert.match(d.how, /env-test-1234/);
   const cloud-box = {
-    id: "worker-box", label: "cloud-box", online: true, caps: ["workspace"],
+    id: "worker-east", label: "cloud-box", online: true, caps: ["workspace"],
     hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 386 },
     limits: { enabled: true, maxCores: 12, maxRamGb: 42 }, telemetry: { cpuPct: 1, ramFreeGb: 44, diskFreeGb: 238 },
   };
@@ -1006,11 +1099,11 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
     vps: vps({ t3Active: true, cpuPct: 25, ramAvailGb: 40 }),
     t3: { tunnelUp: true, vpsEnvironmentId: "env-test-1234", vpsWorkspaceProjectId: "p" },
     fleetNodes: [cloud-box],
-    routing: { cpuOrder: ["boat", "fleet:worker-box", "colab", "gcp", "vps", "pc"], gpuOrder: [], disabled: [] },
+    routing: { cpuOrder: ["boat", "fleet:worker-east", "colab", "gcp", "vps", "pc"], gpuOrder: [], disabled: [] },
   });
   assert.equal(e.target, "linux-pool");
   assert.equal(e.ready, true);
-  assert.match(e.reason, /fleet:worker-box/);
+  assert.match(e.reason, /fleet:worker-east/);
   // Explicit Windows-only commands skip Linux places before running.
   const winOnly = buildCandidates(parseNeed("cpu"), {
     vps: vps({ ramAvailGb: 40 }),
@@ -1022,7 +1115,7 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   assert.ok(winOnly.notes.some((n) => /vps:.*Windows-only/.test(n)), winOnly.notes.join("\n"));
 });
 
-test("a job on the RTX 3070 gives the card back mid-run when Jon starts a game or the card runs hot", async () => {
+test("a job on the RTX 3070 gives the card back mid-run when the owner starts a game or the card runs hot", async () => {
   const { runJob, yieldReason, EXIT_YIELD } = await import("./compute-pool/job.mjs");
   const { parseNeed } = await import("./compute-pool/place.mjs");
   assert.equal(yieldReason({ activeGames: [], gpu: { tempC: 60 } }), null);
@@ -1264,7 +1357,7 @@ test("the live GCP inventory lists every VM, disk, IP, bucket and snapshot with 
   const fx = gcpFixture(now);
   const calls = [];
   const run = async (args) => (args.join(" ") === "auth print-access-token" ? { ok: true, code: 0, out: "tok\n", err: "" } : { ok: false, code: 1, out: "", err: "only the token comes from gcloud" });
-  const cfg = { ...g.DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 153.05, creditAsOf: new Date(now - 2 * 3.6e6).toISOString(), recorded: true };
+  const cfg = { ...g.DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 150.00, creditAsOf: new Date(now - 2 * 3.6e6).toISOString(), recorded: true };
   const inv = await g.gcpInventory({ run, fetchImpl: fakeGcpFetch(fx, calls), cfg, prices: P, rows: [], now });
   assert.equal(inv.available, true, inv.error);
   assert.ok(calls.every((c) => c.method === "GET" || c.url.endsWith("/v2/entries:list")), "read-only: GETs plus the audit-log query");
@@ -1301,12 +1394,12 @@ test("the live GCP inventory lists every VM, disk, IP, bucket and snapshot with 
   assert.ok(Math.abs(inv.burnUsdH - want) < 1e-3, `${inv.burnUsdH} vs ${want}`);
   // spend: every VM from its start (no audit entries yet), loose disk and idle IP for the hour they existed
   assert.ok(Math.abs(inv.spendParts.ips - P.ip.idleStaticH) < 1e-6);
-  assert.ok(Math.abs(inv.remainingUsd - (153.05 - inv.spentUsd)) < 0.01);
+  assert.ok(Math.abs(inv.remainingUsd - (150.00 - inv.spentUsd)) < 0.01);
   assert.deepEqual([inv.gpuQuota, inv.onCreditAccount, inv.billingEnabled], [{ used: 1, limit: 1 }, true, true]);
   const lines = g.gcpInventoryLines(inv, { now }).join("\n");
   for (const want of [/VM render-proto {2}e2-standard-4 Spot/, /VM od-box {2}n1-standard-4 \+ 1xT4 On-Demand/, /\[pool job cj-abc\]/, /disk scratch {2}pd-standard 200 GB {2}unattached/, /IP idle-ip .*idle static IP/, /bucket gs:\/\/art-bucket .*5\.0 GB, 3 objects/, /could not read images/])
     assert.match(lines, want);
-  assert.doesNotMatch(lines, /\d\d:\d\d:\d\d|T\d\d:/, "Detroit 12-hour times, no ISO stamps");
+  assert.doesNotMatch(lines, /\d\d:\d\d:\d\d|T\d\d:/, "local 12-hour times, no ISO stamps");
 });
 
 /**
@@ -1366,7 +1459,7 @@ test("GCP inventory reads the pool's project plus older watched ones: their VMs,
     ],
   };
   const calls = [];
-  const cfg = { ...g.DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", watchProjects: ["legacy-proj"], creditUsd: 153.05, creditAsOf: ago(18), recorded: true };
+  const cfg = { ...g.DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", watchProjects: ["legacy-proj"], creditUsd: 150.00, creditAsOf: ago(18), recorded: true };
   assert.equal(cfg.project, "example-compute-proj", "the pool's own project");
   const inv = await g.gcpInventory({ run, fetchImpl: fakeProjectsFetch({ "example-compute-proj": {}, "legacy-proj": legacy }, calls), cfg, prices: P, rows: [], now });
   assert.equal(inv.available, true, inv.error);
@@ -1384,7 +1477,7 @@ test("GCP inventory reads the pool's project plus older watched ones: their VMs,
   assert.deepEqual([old.project, old.running, old.hours], ["legacy-proj", false, 2]);
   assert.ok(Math.abs(inv.spendParts.vms - (2 * rate + 0.7 * ark.usdH.total)) < 1e-3, `${inv.spendParts.vms}`);
   assert.ok(Math.abs(inv.burnUsdH - ark.usdH.total) < 1e-4, "the older project's VM burns the shared credit");
-  assert.ok(Math.abs(inv.remainingUsd - (153.05 - inv.spentUsd)) < 0.01);
+  assert.ok(Math.abs(inv.remainingUsd - (150.00 - inv.spentUsd)) < 0.01);
   assert.ok(inv.spentUsd > 0.24, "historical spend counted");
   const lines = g.gcpInventoryLines(inv, { now }).join("\n");
   assert.match(lines, /^GCP example-compute-proj: /);
@@ -1400,7 +1493,7 @@ test("a watched project that was deleted or can't be read is skipped once; the p
   const now = Date.parse("2026-12-09T03:11:06Z");
   const run = async (args) => (args.join(" ") === "auth print-access-token" ? { ok: true, code: 0, out: "tok\n", err: "" } : { ok: false, code: 1, out: "", err: "no" });
   const mine = { instances: [{ name: "pool-1", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/us-central1-a/machineTypes/e2-standard-2", creationTimestamp: new Date(now - 6e5).toISOString(), lastStartTimestamp: new Date(now - 6e5).toISOString(), scheduling: { provisioningModel: "SPOT" }, labels: { "compute-pool": "1", job: "cj-1" } }] };
-  const cfg = { ...g.DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", watchProjects: ["gone-proj"], creditUsd: 153.05, creditAsOf: new Date(now - 3.6e6).toISOString() };
+  const cfg = { ...g.DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", watchProjects: ["gone-proj"], creditUsd: 150.00, creditAsOf: new Date(now - 3.6e6).toISOString() };
   const inv = await g.gcpInventory({ run, fetchImpl: fakeProjectsFetch({ "example-compute-proj": mine }), cfg, prices: g.FALLBACK_PRICES, rows: [], now });
   assert.equal(inv.available, true, inv.error);
   assert.deepEqual(inv.vms.map((v) => [v.name, v.project]), [["pool-1", "example-compute-proj"]]);
@@ -1419,7 +1512,7 @@ test("--fast rolls the cached inventory forward: uptime, accrued $, credit, and 
   const g = await import("./compute-pool/gcp.mjs");
   const now = Date.parse("2026-12-09T02:00:00Z");
   const fx = gcpFixture(now);
-  const cfg = { ...g.DEFAULT_GCP, creditUsd: 153.05, creditAsOf: new Date(now - 2 * 3.6e6).toISOString() };
+  const cfg = { ...g.DEFAULT_GCP, creditUsd: 150.00, creditAsOf: new Date(now - 2 * 3.6e6).toISOString() };
   const inv = g.buildInventory({ instances: fx.instances, disks: fx.disks, addresses: fx.addresses }, { cfg, now });
   g.writeGcpStatus(inv);
   const half = g.cachedGcpStatus({ now: now + 0.5 * 3.6e6 });
@@ -1448,7 +1541,7 @@ test("compute gcp record up/down writes usage.jsonl and gcp-status.json, and the
   const env = { ...process.env, COMPUTE_USAGE_FILE: path.join(dir, "usage.jsonl"), COMPUTE_GCP_STATUS_FILE: path.join(dir, "gcp-status.json") };
   try {
     const t0 = Date.now() - 60_000;
-    const cfg = { ...g.DEFAULT_GCP, creditUsd: 153.05, creditAsOf: new Date(t0 - 3.6e6).toISOString() };
+    const cfg = { ...g.DEFAULT_GCP, creditUsd: 150.00, creditAsOf: new Date(t0 - 3.6e6).toISOString() };
     g.writeGcpStatus(g.buildInventory({ instances: [], disks: [] }, { cfg, now: t0 }), env.COMPUTE_GCP_STATUS_FILE);
     const cli = (...a) => JSON.parse(execFileSync(process.execPath, [path.join(import.meta.dirname, "compute.mjs"), "gcp", "record", ...a, "--fast", "--no-push", "--json"], { env, encoding: "utf8" }));
     const up = cli("--event", "up", "--name", "render-1", "--zone", "us-central1-a", "--machine", "g2-standard-8", "--disk-gb", "150", "--project-tag", "ark");
@@ -1543,7 +1636,7 @@ test("opening a GCP VM sweeps pool VMs whose job lost its lease, then makes a ca
     listed: [
       { name: "pool-dead", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-dead" } },
       { name: "pool-live", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-live" } },
-      { name: "qwen4-dec", zone: "zones/us-east4-c", status: "RUNNING", machineType: "zones/z/machineTypes/g2-standard-16", labels: {} },
+      { name: "model-server-dec", zone: "zones/us-east4-c", status: "RUNNING", machineType: "zones/z/machineTypes/g2-standard-16", labels: {} },
     ],
   });
   const log = [];
@@ -1803,23 +1896,32 @@ test("a fleet job streams through the hub: output live, --out bundle back, and a
   assert.equal(sent[0].url, "https://hub.test/api/nodes/box-1/run");
   assert.deepEqual({ ...sent[0].body, tgz: Buffer.from(sent[0].body.tgz, "base64").toString() }, { cmd: "make", name: "cj-1", kind: "cpu", outs: ["o/**"], rel: "sub", tgz: "fake-tgz" });
 
-  // stopping mid-run asks the hub to cancel that job on the machine
+  // Stop while the job id is still in flight. Cancel must reach the right
+  // machine and keep the original stream open for the worker's final event.
   const ac = new AbortController();
   const calls = [];
+  let controller;
   const slow = async (url, init) => {
     calls.push(url);
-    if (url.endsWith("/cancel")) return new Response("{}");
     const enc = new TextEncoder();
+    if (url.endsWith("/cancel")) {
+      assert.equal(JSON.parse(init.body).jobId, "job-2");
+      controller.enqueue(enc.encode('{"type":"stdout","data":"stopping"}\n{"type":"exit","code":130}\n'));
+      controller.close();
+      return new Response("{}");
+    }
     return new Response(new ReadableStream({
       start(c) {
+        controller = c;
+        ac.abort();
+        assert.equal(init.signal.aborted, false);
         c.enqueue(enc.encode(`${JSON.stringify({ type: "started", jobId: "job-2" })}\n`));
-        init.signal.addEventListener("abort", () => c.error(new Error("aborted")));
-        setTimeout(() => ac.abort(), 20);
       },
     }));
   };
   const r2 = await runOnFleetNode({ hubUrl: "https://hub.test", adminToken: "t" }, "box-1", "cj-2", "sleep 99", p, ac.signal, { fetchImpl: slow });
   assert.equal(r2.code, 130);
+  assert.equal(out.at(-1), "stopping");
   assert.ok(calls.includes("https://hub.test/api/nodes/box-1/cancel"));
 });
 
@@ -1863,7 +1965,7 @@ test("the fleet worker unpacks a sent workspace, runs in its folder, returns --o
 const boatBilling = (extra = {}) => ({
   plan: "box_20",
   planEnd: "2030-06-01T14:30:00.000Z",
-  planHoursLeft: 550.54,
+  planHoursLeft: 500.25,
   planHours: 555.56,
   cancelsAtEnd: true,
   walletUsd: 5,
@@ -1910,11 +2012,11 @@ test("Boat spend guard: refuses past the deadline, with plan hours used up, or w
 
 test("boat billing JSON parses into the guard's numbers", async () => {
   const { parseBilling, parseJsonLines } = await import("./compute-pool/boat.mjs");
-  const raw = `{"event":"billing.status","limits":{"canStart":true,"keepGoing":{"enabled":false},"nextStartDollars":0,"planIncluded":{"periodEnd":"2030-06-01T14:30:00.000Z","vmHours":555.56,"vmHoursRemaining":550.54},"sandboxPlanKey":"box_20","startBlockedReason":null,"blockedReason":null,"wallet":{"balanceDollars":5},"machineTypes":[{"available":true,"type":"large"},{"available":false,"type":"xlarge"}],"starts":{"day":{"remaining":200}}}}`;
+  const raw = `{"event":"billing.status","limits":{"canStart":true,"keepGoing":{"enabled":false},"nextStartDollars":0,"planIncluded":{"periodEnd":"2030-06-01T14:30:00.000Z","vmHours":555.56,"vmHoursRemaining":500.25},"sandboxPlanKey":"box_20","startBlockedReason":null,"blockedReason":null,"wallet":{"balanceDollars":5},"machineTypes":[{"available":true,"type":"large"},{"available":false,"type":"xlarge"}],"starts":{"day":{"remaining":200}}}}`;
   const b = parseBilling(parseJsonLines(`noise\n${raw}\n`)[0]);
   assert.deepEqual(
     { planEnd: b.planEnd, left: b.planHoursLeft, wallet: b.walletUsd, keep: b.keepGoing, next: b.nextStartUsd, large: b.types.large, xl: b.types.xlarge },
-    { planEnd: "2030-06-01T14:30:00.000Z", left: 550.54, wallet: 5, keep: false, next: 0, large: true, xl: false },
+    { planEnd: "2030-06-01T14:30:00.000Z", left: 500.25, wallet: 5, keep: false, next: 0, large: true, xl: false },
   );
 });
 
@@ -1929,6 +2031,20 @@ test("CPU overflow order: VPS, then prepaid Boat, then Colab, then GCP; Boat nev
   assert.ok(expired.notes.some((n) => /^boat: the paid Boat period is over/.test(n)));
   const noCli = buildCandidates(parseNeed("cpu"), { ...snap, boat: { available: false, error: "boat CLI not installed on this machine" } });
   assert.ok(noCli.notes.includes("boat: boat CLI not installed on this machine"));
+});
+
+test("a hub-only worker cannot silently drop a requested stall or spin detector", async () => {
+  const { runJob, EXIT_POOL } = await import("./compute-pool/job.mjs");
+  const laptop = { ...vpsNode, id: "laptop-1", label: "laptop", hardware: { hostname: "laptop" }, telemetry: { ramFreeGb: 10 }, limits: { enabled: true, maxRamGb: 8 } };
+  for (const detector of ["stall", "spin"]) {
+    const logs = [];
+    const r = await runJob({
+      need: parseNeed("cpu"), cmdParts: ["echo ok"], outs: [], cwd: os.tmpdir(), sync: false, dryRun: true,
+      history: false, [detector]: 10, sink: { out: () => {}, err: (s) => logs.push(s) },
+    }, { fleetNodes: [laptop], vps: vps({ reachable: false }), pc: null });
+    assert.equal(r.code, EXIT_POOL, logs.join(""));
+    assert.match(logs.join(""), new RegExp("cannot enforce --" + detector));
+  }
 });
 
 test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU work; first only for --here, local or a Windows-only command", () => {
@@ -2905,7 +3021,7 @@ test("cost lines: VPS flat monthly, Boat's plan hours and expiry", async () => {
   const boat = { available: true, ...boatBilling(), sandboxes: [], guard: { ok: true } };
   const L = costLines({ vps: null, colab: null, gcp: null, boat, gcpPrices: FALLBACK_PRICES, rows: [] });
   assert.ok(L.some((l) => l.startsWith("Remote Linux host: $30/mo flat")));
-  assert.ok(L.some((l) => /^Boat\.dev: 550\.5 plan h left \(~275 h of large 8 vCPU\/16 GB\), \$0 extra, Ends Jun 1, 2030 \| wallet \$5\.00 never used/.test(l)));
+  assert.ok(L.some((l) => /^Boat\.dev: 500\.3 plan h left \(~250 h of large 8 vCPU\/16 GB\), \$0 extra, Ends Jun 1, 2030 \| wallet \$5\.00 never used/.test(l)));
   const refused = costLines({ boat: { ...boat, guard: { ok: false, reason: "plan hours exhausted" } }, gcpPrices: FALLBACK_PRICES, rows: [] });
   assert.ok(refused.some((l) => l.includes("REFUSING: plan hours exhausted")));
   assert.equal(receipt({ place: "boat:bx_1 (small)", tier: "small", billedMs: 3.6e6, rate: 0.5 }).planH, 0.5);
@@ -2929,6 +3045,16 @@ test("Cloudflare: the cycle runs from the 20th; past 25 B rows read is a loud WA
   const L = cloudflareLines(cf, { now });
   assert.match(L[0], /^WARNING Cloudflare Durable Objects: 193\.00 B rows read of 25 B included .*~\$168\.00 over so far, burning ~\$23\.00\/day/);
   assert.match(L[1], /^Cloudflare D1: 0\.01 B rows read .*\$0 over$/);
+  // Prior spike already fixed (<= $0.25/day now) drops the urgent WARNING so agents stop nagging about old cycles.
+  const fixedSpike = cloudflareLines({
+    ...cf,
+    dos: sumRows([
+      { dimensions: { date: "2026-12-01" }, sum: { rowsRead: 193e9 } },
+      { dimensions: { date: "2026-12-07" }, sum: { rowsRead: 0.04e9 } },
+    ]),
+  }, { now });
+  assert.match(fixedSpike[0], /^Cloudflare Durable Objects \(prior spike fixed, ~\$0\.04\/day now\):/);
+  assert.ok(!fixedSpike[0].startsWith("WARNING"));
   // Under the allowance but on pace to pass it before the cycle ends still warns.
   const pace = cloudflareLines({ ...cf, dos: sumRows([{ dimensions: { date: "2026-12-07" }, sum: { rowsRead: 5e9 } }]) }, { now });
   assert.match(pace[0], /^WARNING .*on pace to pass 25 B before 2026-12-20/);
@@ -3088,7 +3214,7 @@ on_os_windows.gate(test)("uninstall.ps1 run for real: deletes the worker's folde
   }
 });
 
-test("a CPU job on Jon's idle PC stops the moment he starts a game (exit 75), so the game gets the machine", async () => {
+test("a CPU job on the owner's idle PC stops the moment he starts a game (exit 75), so the game gets the machine", async () => {
   const { runJob, EXIT_YIELD } = await import("./compute-pool/job.mjs");
   let probes = 0;
   const t0 = performance.now();
@@ -3165,7 +3291,7 @@ test("pc-sandbox is skipped by the pool router (T3 sandbox, never a remote pool 
 });
 
 
-// ---- routing priority: Jon's CPU / GPU order and the Give app's live sliders (place.mjs applyRouting) ----
+// ---- routing priority: the owner's CPU / GPU order and the Give app's live sliders (place.mjs applyRouting) ----
 
 const friendHw = { hostname: "friend-pc", platform: "win32", arch: "x64", cores: 16, ramTotalGb: 32, diskTotalGb: 500, gpuName: "RTX 4080", vramTotalGb: 16 };
 const friend = (limits = {}, telemetry = {}, extra = {}) => ({
@@ -3188,7 +3314,7 @@ test("routing keys: one per place class, fleet keeps its node id; unranked place
   assert.deepEqual(mergeRoutingOrder(defaults, []), defaults);
   assert.deepEqual(mergeRoutingOrder(defaults, ["boat", "vps"]), ["boat", "vps", "fleet:a", "fleet:b", "colab", "gcp", "pc"]);
   assert.deepEqual(mergeRoutingOrder(defaults, ["fleet:gone", "gcp", "gcp"]), ["gcp", "vps", "fleet:a", "fleet:b", "boat", "colab", "pc"]);
-  // A machine that joined after Jon saved his order lands above his PC, not below it.
+  // A machine that joined after the owner saved his order lands above his PC, not below it.
   assert.deepEqual(mergeRoutingOrder(defaults, ["gcp", "vps", "boat", "colab", "pc"]), ["gcp", "vps", "boat", "colab", "fleet:a", "fleet:b", "pc"]);
   assert.deepEqual(mergeRoutingOrder(defaults, ["pc", "vps"]), ["pc", "vps", "fleet:a", "fleet:b", "boat", "colab", "gcp"]);
 });
@@ -3239,11 +3365,13 @@ test("GPU: Gaming / Off, GPU slider 0%, too hot, or a game up skips the friend's
   assert.equal(places(buildCandidates(parseNeed("gpu"), gpuSnap(friend({ autoPauseOnGame: false }, { activeGame: "Marathon" }), routing)))[0], "fleet:friend-pc-1a2b");
 });
 
-test("CPU: the friend's CPU 0%, a game, or a RAM % slider below the need is skipped; Jon's CPU order and disabled list reorder places", () => {
-  const snap = (n, routing) => ({ vps: vps(), vpsNode, fleetNodes: [vpsNode, n], boat: { available: true, billing: boatBilling() }, colab: colab(), pc: pc({ cores: 24, cpuPct: 5 }), now: Date.parse("2026-12-08T04:00:00Z"), routing });
+test("CPU: the friend's CPU 0%, a game, or a RAM % slider below the need is skipped; the owner's CPU order and disabled list reorder places", () => {
+  const snap = (n, routing, vpsExtra = { load1: 0.5 }) => ({ vps: vps(vpsExtra), vpsNode, fleetNodes: [vpsNode, n], boat: { available: true, billing: boatBilling() }, colab: colab(), pc: pc({ cores: 24, cpuPct: 5 }), now: Date.parse("2026-12-08T04:00:00Z"), routing });
   assert.deepEqual(places(buildCandidates(parseNeed("cpu"), snap(friend()))), ["vps", "boat:new", "fleet:friend-pc-1a2b", "colab:new", "pc"], "built-in CPU order: VPS, Boat, fleet, Colab, idle PC");
   assert.deepEqual(places(buildCandidates(parseNeed("cpu"), snap(friend(), { cpuOrder: ["fleet:friend-pc-1a2b", "vps"], gpuOrder: [], disabled: [] }))), ["fleet:friend-pc-1a2b", "vps", "boat:new", "colab:new", "pc"]);
   assert.deepEqual(places(buildCandidates(parseNeed("cpu"), snap(friend(), { cpuOrder: ["boat", "vps"], gpuOrder: [], disabled: [] }))), ["boat:new", "vps", "fleet:friend-pc-1a2b", "colab:new", "pc"]);
+  // When the VPS is materially busier than an adjacent idle fleet node (44% vs 4%), load-balancing puts the cooler fleet node first.
+  assert.deepEqual(places(buildCandidates(parseNeed("cpu"), snap(friend(), { cpuOrder: ["boat", "vps"], gpuOrder: [], disabled: [] }, {}))), ["boat:new", "fleet:friend-pc-1a2b", "vps", "colab:new", "pc"]);
   const off = buildCandidates(parseNeed("cpu"), snap(friend(), { cpuOrder: [], gpuOrder: [], disabled: ["boat", "pc"] }));
   assert.deepEqual(places(off), ["vps", "fleet:friend-pc-1a2b", "colab:new"]);
   assert.ok(off.notes.includes("boat:new: disabled in Compute routing priority"));
@@ -3381,30 +3509,30 @@ test("compute catalog: deltas still compare against the current server when a fi
   assert.equal(lines.at(-1), "2 of 5 offers; * = current server (Cloud-box VPS 12, $30/mo); ! = no NVMe");
 });
 
-test("rtx3070 placement: counts VRAM held by a yieldable Tier-2 gpu-broker tenant (Qwen4) as available, and refuses when a Tier-1 holder or Jon's game holds the card", () => {
+test("rtx3070 placement: counts VRAM held by a yieldable Tier-2 gpu-broker tenant (Qwen4) as available, and refuses when a Tier-1 holder or the owner's game holds the card", () => {
   const fullVramGpu = { name: "NVIDIA GeForce RTX 3070", utilPct: 0, vramUsedMb: 7680, vramTotalMb: 8192, tempC: 44, powerW: 20 };
   // Without gpu-broker, 0.5 GB free < 1 GB -> rejected
   const noBroker = buildCandidates(parseNeed("rtx3070"), { pc: pc({ gpu: fullVramGpu, gpuBroker: null }) });
   assert.deepEqual(places(noBroker), []);
   assert.ok(noBroker.notes.some((n) => /0\.5 GB VRAM free < 1 GB/.test(n)), noBroker.notes.join(" | "));
-  // With gpu-broker reporting qwen4 (6.5 GB yieldable, no Tier-1 holder, no Jon game) -> picked!
+  // With gpu-broker reporting model-server (6.5 GB yieldable, no Tier-1 holder, no the owner game) -> picked!
   const withQwen = buildCandidates(parseNeed("rtx3070"), {
-    pc: pc({ gpu: fullVramGpu, gpuBroker: { holder: null, jonGame: null, yieldableTenants: ["qwen4"], yieldableVramGb: 6.5 } }),
+    pc: pc({ gpu: fullVramGpu, gpuBroker: { holder: null, ownerGame: null, yieldableTenants: ["model-server"], yieldableVramGb: 6.5 } }),
   });
   assert.deepEqual(places(withQwen), ["pc:gpu"]);
-  assert.match(withQwen.candidates[0].why, /yieldable \(qwen4\)/);
+  assert.match(withQwen.candidates[0].why, /yieldable \(model-server\)/);
   // With another Tier-1 job holding the card -> rejected naming the holder
   const held = buildCandidates(parseNeed("rtx3070"), {
-    pc: pc({ gpu: fullVramGpu, gpuBroker: { holder: { id: "cj-1", label: "ark-bench", pid: 999 }, jonGame: null, yieldableTenants: [], yieldableVramGb: 0 } }),
+    pc: pc({ gpu: fullVramGpu, gpuBroker: { holder: { id: "cj-1", label: "ark-bench", pid: 999 }, ownerGame: null, yieldableTenants: [], yieldableVramGb: 0 } }),
   });
   assert.deepEqual(places(held), []);
   assert.ok(held.notes.some((n) => /held by ark-bench \(pid 999\)/.test(n)), held.notes.join(" | "));
-  // With Jon playing -> rejected
-  const jonGame = buildCandidates(parseNeed("rtx3070"), {
-    pc: pc({ gpu: fullVramGpu, gpuBroker: { holder: null, jonGame: { name: "Marathon", pid: 777 }, yieldableTenants: [], yieldableVramGb: 0 } }),
+  // With the owner playing -> rejected
+  const ownerGame = buildCandidates(parseNeed("rtx3070"), {
+    pc: pc({ gpu: fullVramGpu, gpuBroker: { holder: null, ownerGame: { name: "Marathon", pid: 777 }, yieldableTenants: [], yieldableVramGb: 0 } }),
   });
-  assert.deepEqual(places(jonGame), []);
-  assert.ok(jonGame.notes.some((n) => /a game is active \(Marathon\)/.test(n)), jonGame.notes.join(" | "));
+  assert.deepEqual(places(ownerGame), []);
+  assert.ok(ownerGame.notes.some((n) => /a game is active \(Marathon\)/.test(n)), ownerGame.notes.join(" | "));
 });
 
 test("colab SSH readiness: retries banner-exchange exit 255 with --force and ConnectTimeout=20 (iss-5eeb1585)", async () => {

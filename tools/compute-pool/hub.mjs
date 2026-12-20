@@ -92,7 +92,7 @@ export async function hubFetch(cfg, urlPath, init = {}, serviceTokenFile) {
   return json;
 }
 
-/** Jon's routing priority ({ cpuOrder, gpuOrder, disabled, updatedAt }), or null from a hub too old to have one. */
+/** the owner's routing priority ({ cpuOrder, gpuOrder, disabled, updatedAt }), or null from a hub too old to have one. */
 export async function getRouting(cfg, init = {}) {
   try {
     return await hubFetch(cfg, "/api/routing", init);

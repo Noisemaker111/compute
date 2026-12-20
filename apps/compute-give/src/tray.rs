@@ -18,19 +18,28 @@ pub struct Look {
     pub tip: String,
     pub paired: bool,
     pub paused: bool,
+    pub host_access: bool,
 }
 
 pub fn look(s: &App) -> Look {
     let base = |t: &str| format!("{} — {t}", crate::TITLE);
     if s.pairing.is_none() {
-        return Look { tip: base("Not connected (Offline)"), paired: false, paused: false };
+        return Look { tip: base("Not connected (Offline)"), paired: false, paused: false, host_access: false };
     }
+    let host_rem = s.host_access_remaining_sec().filter(|&r| r > 0);
+    let host_access = host_rem.is_some();
     let Some(st) = &s.status else {
         let setting_up = matches!(s.worker_phase, Some(crate::worker::Phase::Preparing(_) | crate::worker::Phase::Running(_)));
-        return Look { tip: base(if setting_up { "Setting up sandboxed worker" } else { "Allowed · Waiting for the worker" }), paired: true, paused: false };
+        return Look { tip: base(if setting_up { "Setting up worker" } else { "Allowed · Waiting for the worker" }), paired: true, paused: false, host_access };
     };
     let paused = st.paused || !s.limits.enabled;
-    let side = if st.wall { "Sandboxed" } else { "Allowed" };
+    let side = if let Some(sec) = host_rem {
+        format!("FULL PC ACCESS ({} left)", crate::model::format_countdown_sec(sec))
+    } else if st.wall {
+        "Sandboxed".into()
+    } else {
+        "Allowed".into()
+    };
     let tip = if paused {
         base("Paused")
     } else if st.active_game.is_some() && s.limits.auto_pause_on_game {
@@ -42,12 +51,15 @@ pub fn look(s: &App) -> Look {
     } else {
         base(&format!("{side} · Idle · {}% CPU", s.limits.cpu))
     };
-    Look { tip, paired: true, paused }
+    Look { tip, paired: true, paused, host_access }
 }
 
 pub fn menu(l: &Look) -> Vec<TrayItem> {
     let mut m = vec![TrayItem::action("open", "Open Compute Give")];
     if l.paired {
+        if l.host_access {
+            m.push(TrayItem::action("lock-sandbox", "Lock back to sandbox now"));
+        }
         m.push(if l.paused { TrayItem::action("resume", "Resume") } else { TrayItem::action("pause", "Pause") });
         m.push(TrayItem::action("revoke", "Revoke access"));
     } else {
@@ -122,7 +134,7 @@ fn live() -> std::sync::MutexGuard<'static, Option<Live>> {
 /// Puts the icon in the tray, answering through `handle`. False when the shell has no tray; the
 /// window then quits when closed instead of hiding.
 pub fn start(handle: AppHandle<App>) -> bool {
-    let shown = Look { tip: format!("{} — Not connected (Offline)", crate::TITLE), paired: false, paused: false };
+    let shown = Look { tip: format!("{} — Not connected (Offline)", crate::TITLE), paired: false, paused: false, host_access: false };
     let spec = TraySpec::new("dev.compute-pool.compute-give", crate::TITLE, TrayIcon::rgba(32, 32, icon_rgba())).tooltip(shown.tip.clone()).menu(menu(&shown));
     let tray = Tray::new(spec, move |ev| match ev {
         TrayEvent::Activate { .. } => handle.open(),
@@ -135,6 +147,7 @@ pub fn start(handle: AppHandle<App>) -> bool {
                 });
                 handle.open();
             }
+            "lock-sandbox" => handle.update(|s: &mut App, _| s.end_host_access(false)),
             "pause" => handle.update(|s: &mut App, _| s.action("/pause")),
             "resume" => handle.update(|s: &mut App, _| s.action("/resume")),
             "revoke" => handle.update(|s: &mut App, _| s.revoke()),
@@ -164,7 +177,7 @@ pub fn sync(s: &App) {
     if now == l.shown {
         return;
     }
-    if now.paired != l.shown.paired || now.paused != l.shown.paused {
+    if now.paired != l.shown.paired || now.paused != l.shown.paused || now.host_access != l.shown.host_access {
         l.tray.set_menu(menu(&now));
     }
     if now.tip != l.shown.tip {

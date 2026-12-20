@@ -1,4 +1,4 @@
-// sandbox-bench — measures what real agent workloads cost Jon's desktop (Windows: bun test, cargo check/test, javac+java, each <=15 s in a kill-on-close job, with frame drops, wake-up jitter, CPU, RAM, GPU temp/VRAM and a 0-ghost proof) and what local copy-on-write sandboxes cost on the Linux VPS (overlayfs vs loopback XFS reflink, cgroup v2 kill).
+// sandbox-bench — measures what real agent workloads cost the owner's desktop (Windows: bun test, cargo check/test, javac+java, each <=15 s in a kill-on-close job, with frame drops, wake-up jitter, CPU, RAM, GPU temp/VRAM and a 0-ghost proof) and what local copy-on-write sandboxes cost on the Linux VPS (overlayfs vs loopback XFS reflink, cgroup v2 kill).
 // Usage: bun tools/compute/sandbox-bench.ts windows [--only bun-test,cargo-check] [--json] [--out <file>]
 //        sudo bun tools/compute/sandbox-bench.ts cow [--sandboxes 5] [--files 2000] [--json] [--out <file>]   (Linux, root, everything under one mktemp dir in /tmp, removed at exit)
 // Windows measuring lives in pc-probe.exe (`pc-probe bench --mode cmd`, tools/compute/smooth.cs; build with build.cmd). Refuses (exit 75)
@@ -46,7 +46,7 @@ export type Tool = "bun" | "cargo" | "javac" | "go";
 export type Fixture = "bun" | "rust" | "java" | "go";
 export type Workload = { name: string; fixture: Fixture; needs: Tool[]; what: string; argv: (dir: string) => string[]; env?: (dir: string) => Record<string, string> };
 
-/** Fresh target dir and no rustc wrapper: Jon's ~/.cargo/config.toml routes rustc through kache, which would turn every run after
+/** Fresh target dir and no rustc wrapper: the owner's ~/.cargo/config.toml routes rustc through kache, which would turn every run after
  *  the first into a cache hit (and its daemon would be born inside, and die with, the job). Cold numbers are the worst case. */
 const cold = (d: string, t: string) => ({ CARGO_TARGET_DIR: path.join(d, t), RUSTC_WRAPPER: "", CARGO_BUILD_RUSTC_WRAPPER: "" });
 
@@ -246,7 +246,7 @@ export function toolchains(): Record<string, string | null> {
     javac: toolVersion(["javac", "-version"]),
     java: toolVersion(["java", "-version"]),
     go: toolVersion(["go", "version"]),
-    vitest: null, // not installed globally; bun test is the JS runner Jon's repos use
+    vitest: null, // not installed globally; bun test is the JS runner the owner's repos use
   };
 }
 

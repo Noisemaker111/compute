@@ -17,7 +17,7 @@ import {
   type XY,
   yTicks,
 } from "../chartMath";
-import { CPU_TEMP_CEILING_C, formatDetroitClock, formatNumber } from "../format";
+import { CPU_TEMP_CEILING_C, formatLocalClock, formatNumber } from "../format";
 import { MACHINE_LINE_COLORS, type TelemetryPoint } from "../liveTypes";
 
 export type TrendMetric = "cpu" | "ram" | "temps" | "gpu";
@@ -295,7 +295,7 @@ export function LiveTrendsPanel({
           ))}
           {timeTicks(domain, box.width < 420 ? 3 : 5).map((t) => (
             <text key={`x${t}`} x={scaleX(t, domain, box)} y={box.height - 8} textAnchor="middle" fontSize="10" fill="#585e6c">
-              {formatDetroitClock(t, { seconds: domain.t1 - domain.t0 <= 3 * 60_000 })}
+              {formatLocalClock(t, { seconds: domain.t1 - domain.t0 <= 3 * 60_000 })}
             </text>
           ))}
           {thresholds.map((th) => (
@@ -340,7 +340,7 @@ export function LiveTrendsPanel({
             style={{ left: tipLeft }}
             data-testid="trend-tooltip"
           >
-            <div className="font-mono font-semibold text-[#14161a] tabular-nums mb-1">{formatDetroitClock(hover.t, { seconds: true, zone: true })}</div>
+            <div className="font-mono font-semibold text-[#14161a] tabular-nums mb-1">{formatLocalClock(hover.t, { seconds: true, zone: true })}</div>
             {hover.rows.map((r) => (
               <div key={r.s.key} className="flex items-center justify-between gap-2 tabular-nums">
                 <span className="inline-flex items-center gap-1.5 min-w-0 text-[#353942]">

@@ -676,7 +676,16 @@ pub mod sys {
 
     /// This app's environment minus other fleet tokens, plus `extra`, as a sorted UTF-16 block.
     fn env_block(extra: &[(&str, &OsStr)]) -> Vec<u16> {
-        let drop = ["COMPUTE_TOKEN", "COMPUTE_INVITE_TOKEN", "COMPUTE_EPHEMERAL", "COMPUTE_DEVICE_TOKEN", "COMPUTE_WORKER_DIR"];
+        let drop = [
+            "COMPUTE_TOKEN",
+            "COMPUTE_INVITE_TOKEN",
+            "COMPUTE_EPHEMERAL",
+            "COMPUTE_DEVICE_TOKEN",
+            "COMPUTE_WORKER_DIR",
+            "COMPUTE_HOST_ACCESS_UNTIL_MS",
+            "COMPUTE_HOST_ACCESS_DURATION_MS",
+            "COMPUTE_HOST_ACCESS_AUTO_REVOKE",
+        ];
         let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(k, _)| !drop.iter().any(|d| k.eq_ignore_ascii_case(d))).collect();
         vars.extend(extra.iter().map(|(k, v)| (OsString::from(k), v.to_os_string())));
         vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
@@ -726,7 +735,20 @@ pub mod sys {
         }
         cmdline.push(0);
         let token = OsString::from(&plan.pairing.device_token);
-        let mut env = env_block(&[("COMPUTE_DEVICE_TOKEN", &token), ("COMPUTE_WORKER_DIR", state_dir.as_os_str())]);
+        let mut owned_extra: Vec<(&str, OsString)> = vec![
+            ("COMPUTE_DEVICE_TOKEN", token),
+            ("COMPUTE_WORKER_DIR", state_dir.as_os_str().to_os_string()),
+        ];
+        let now_ms = crate::pairing::now_ms();
+        if let Some(rem_ms) = plan.pairing.host_access_remaining_ms(now_ms) {
+            if let Some(until_ms) = plan.pairing.host_access_expires_at_ms {
+                owned_extra.push(("COMPUTE_HOST_ACCESS_UNTIL_MS", OsString::from((until_ms.round() as i64).to_string())));
+                owned_extra.push(("COMPUTE_HOST_ACCESS_DURATION_MS", OsString::from(rem_ms.to_string())));
+                owned_extra.push(("COMPUTE_HOST_ACCESS_AUTO_REVOKE", OsString::from(if plan.pairing.host_access_auto_revoke { "1" } else { "0" })));
+            }
+        }
+        let extra_refs: Vec<(&str, &OsStr)> = owned_extra.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+        let mut env = env_block(&extra_refs);
         let (app, cwd) = (wide(runtime.as_os_str()), wide(state_dir.as_os_str()));
         let handles = [null.0, out.0, err.0];
 

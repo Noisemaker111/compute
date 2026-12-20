@@ -2,7 +2,13 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { commandLine } from "./remote.mjs";
 import { classifyOsCapability, isPortableExe, normalizeForLinux, stripPortableExe } from "./os-abstraction.mjs";
+
+test("a literal percent-delimited argument does not pin a portable program to Windows", () => {
+  assert.equal(classifyOsCapability(commandLine(["node", "print.js", "%PATH%"])).scope, "os-agnostic");
+  assert.equal(classifyOsCapability("echo %PATH%").scope, "windows-only");
+});
 
 test("explicit OS capability table: OS-agnostic tools route to Linux; tiny Windows-only allowlist stays on Windows", () => {
   for (const cmd of [
@@ -41,11 +47,11 @@ test("explicit OS capability table: OS-agnostic tools route to Linux; tiny Windo
   }
 });
 
-test("normalizeForLinux translates PowerShell $env, portable .exe/.cmd, repo-relative backslashes, and trailing truncation/tee wrappers", () => {
-  assert.equal(normalizeForLinux('$env:CI="1"; bun.exe test tools\\compute-pool\\live.test.mjs | Select-Object -Last 20').cmd, "CI=1 bun test tools/compute-pool/live.test.mjs");
-  assert.equal(normalizeForLinux('$env:RUST_BACKTRACE=1; $env:RUST_LOG="debug warn"; cargo.exe test --manifest-path=crates\\foo\\Cargo.toml 2>&1 | Tee-Object out.log | tail -n 50').cmd, "RUST_BACKTRACE=1 RUST_LOG='debug warn' cargo test --manifest-path=crates/foo/Cargo.toml");
-  assert.equal(normalizeForLinux("node.exe --test tools\\compute.test.mjs && git.exe status | head -20").cmd, "node --test tools/compute.test.mjs && git status");
-  assert.equal(normalizeForLinux("npm.cmd test 2>&1 | select -first 10").cmd, "npm test");
+test("normalizeForLinux translates PowerShell $env, portable .exe/.cmd, repo-relative backslashes, and preserves output pipelines", () => {
+  assert.equal(normalizeForLinux('$env:CI="1"; bun.exe test tools\\compute-pool\\live.test.mjs | Select-Object -Last 20').cmd, "CI=1 bun test tools/compute-pool/live.test.mjs | Select-Object -Last 20");
+  assert.equal(normalizeForLinux('$env:RUST_BACKTRACE=1; $env:RUST_LOG="debug warn"; cargo.exe test --manifest-path=crates\\foo\\Cargo.toml 2>&1 | Tee-Object out.log | tail -n 50').cmd, "RUST_BACKTRACE=1 RUST_LOG='debug warn' cargo test --manifest-path=crates/foo/Cargo.toml 2>&1 | Tee-Object out.log | tail -n 50");
+  assert.equal(normalizeForLinux("node.exe --test tools\\compute.test.mjs && git.exe status | head -20").cmd, "node --test tools/compute.test.mjs && git status | head -20");
+  assert.equal(normalizeForLinux("npm.cmd test 2>&1 | select -first 10").cmd, "npm test 2>&1 | select -first 10");
   assert.equal(normalizeForLinux("cargo.exe build --release 2>&1 | grep error").cmd, "cargo build --release 2>&1 | grep error", "keeps real content filters like grep");
 });
 
@@ -56,6 +62,12 @@ test("normalizeForLinux never corrupts regexes, inline code, Windows drive paths
   assert.equal(normalizeForLinux("ShooterGame.exe -log").cmd, "ShooterGame.exe -log");
   assert.equal(normalizeForLinux("cat C:\\Users\\dev\\file.txt").cmd, "cat C:\\Users\\dev\\file.txt");
   assert.equal(normalizeForLinux('$env:PATH = "$env:PATH;C:\\bin"; bun test').cmd, '$env:PATH = "$env:PATH;C:\\bin"; bun test', "does not mangle dynamic $env expressions");
+  for (const line of [
+    "printf 'a\\nb\\n' 2>&1 | tee out.log | tail -1",
+    "node -e 'console.log(\"a > NUL b | head -20\")'",
+    "node -e 'console.log(1)' -- 'a > $null b'",
+    "node -e 'console.log(1)' -- 'it'\\''s' 'a > NUL b'",
+  ]) assert.equal(normalizeForLinux(line).cmd, line);
   assert.equal(isPortableExe("bun.exe"), true);
   assert.equal(isPortableExe("ShooterGame.exe"), false);
   assert.equal(stripPortableExe("cargo.exe"), "cargo");

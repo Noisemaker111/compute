@@ -1,5 +1,5 @@
 // A remote job lives exactly as long as the compute run that owns it (owner-watch.mjs), and its output is never lost
-// when nobody is attached to take it (runs.mjs, remote.mjs upload): 2026-12-14, Jon on a SIGKILLed compute leaving
+// when nobody is attached to take it (runs.mjs, remote.mjs upload): 2026-12-14, the owner on a SIGKILLed compute leaving
 // its remote job running, and on a VM that finished, powered off and lost its output ("thats dumb").
 import "./test-env.mjs";
 import assert from "node:assert/strict";

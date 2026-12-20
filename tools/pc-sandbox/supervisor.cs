@@ -8,25 +8,25 @@
 // everything runs at Normal priority (priority throttling is a rejected fix).
 //
 // Lock 1 (--wall, no Hyper-V, no admin): the root runs with a restricted copy of this process's token (Wall below,
-// which also records why this is not an AppContainer). Jon's own processes are ERROR_ACCESS_DENIED to OpenProcess and his
+// which also records why this is not an AppContainer). the owner's own processes are ERROR_ACCESS_DENIED to OpenProcess and his
 // profile files are ERROR_ACCESS_DENIED to open; only --rw (full), --ro (read+execute), --temp (full, becomes TEMP/TMP)
 // and what Windows grants Everyone/Users (C:\Windows, Program Files, HKCU read) are reachable. The wall SID is derived
 // from --wall-name, its ACEs stay in place between boots, and a grant is skipped when the DACL already holds it, so a
 // warm start never re-walks ~/Projects. --wall-ephemeral revokes the ACEs after teardown (tests).
 // Known limit (why pc-sandbox.ts keeps the wall opt-in): a named pipe created without a security descriptor gets a fixed
-// DACL (SYSTEM, Administrators, owner = Jon full; Everyone read), so a walled process cannot open the write end of its
+// DACL (SYSTEM, Administrators, owner = the owner full; Everyone read), so a walled process cannot open the write end of its
 // own pipe (ERROR_ACCESS_DENIED). libuv (Node, Electron, Bun) builds every piped child's stdio that way.
 //
-// Lock 1 (--user <name> --cred-file <dpapi>, Jon's pick 2026-12-09): the root runs as a dedicated standard local
-// Windows user (compute-agent, made once by setup-agent-user.ps1). The kernel then walls it like any other account: Jon's
+// Lock 1 (--user <name> --cred-file <dpapi>, the owner's pick 2026-12-09): the root runs as a dedicated standard local
+// Windows user (compute-agent, made once by setup-agent-user.ps1). The kernel then walls it like any other account: the owner's
 // processes and profile are ERROR_ACCESS_DENIED, and its own pipes are its own (no libuv EPERM). The password is read
-// from Jon's DPAPI (CurrentUser) file into memory only. Launch: CreateProcessWithLogonW (Secondary Logon service; the only
+// from the owner's DPAPI (CurrentUser) file into memory only. Launch: CreateProcessWithLogonW (Secondary Logon service; the only
 // way without admin: LogonUser + CreateProcessAsUser needs SeAssignPrimaryToken, CreateProcessWithToken needs
-// SeImpersonate, and Jon's filtered token has neither), suspended, assigned to the job, then resumed. Its 1024-char
-// command line runs this exe again as a shim (--shim --grant-sid <Jon's SID>): the shim adds Jon's SID to its own process
+// SeImpersonate, and the owner's filtered token has neither), suspended, assigned to the job, then resumed. Its 1024-char
+// command line runs this exe again as a shim (--shim --grant-sid <the owner's SID>): the shim adds the owner's SID to its own process
 // DACL and its token's default DACL, so every process the agent starts stays visible to this supervisor (telemetry,
 // pause, killpid), then runs the real command. Profile vars (USERPROFILE, APPDATA, TEMP...) point at the agent's own
-// profile; everything else is this process's environment. Missing user, profile or credential = exit 6, never Jon.
+// profile; everything else is this process's environment. Missing user, profile or credential = exit 6, never the owner.
 //
 // Usage: pc-sandbox-supervisor.exe --cpu-pct <5..100> --ram-mb <MB> [--cwd <dir>] [--log <file>] [--interval-ms <ms>]
 //          [--wall [--wall-name <name>] [--wall-ephemeral] [--rw <dir>]... [--ro <dir>]... [--temp <dir>]]
@@ -709,9 +709,9 @@ static class PcSandboxSupervisor
     }
 
     // Lock 1: a restricted copy of this process's own token (no admin needed: CreateProcessAsUser accepts a restricted
-    // version of the caller's primary token). Every access check then runs twice, once for Jon's normal groups and once
-    // for the restricting SIDs only: the wall SID, Everyone, BUILTIN\Users and RESTRICTED. Neither Jon's user SID nor his
-    // logon SID is in that list, so Jon's processes (DACL: user, SYSTEM, logon SID) and his profile tree (DACL: user,
+    // version of the caller's primary token). Every access check then runs twice, once for the owner's normal groups and once
+    // for the restricting SIDs only: the wall SID, Everyone, BUILTIN\Users and RESTRICTED. Neither the owner's user SID nor his
+    // logon SID is in that list, so the owner's processes (DACL: user, SYSTEM, logon SID) and his profile tree (DACL: user,
     // SYSTEM, Administrators) fail the second check with ERROR_ACCESS_DENIED. --rw / --ro dirs get an inheritable ACE for
     // the wall SID. Loopback is ordinary TCP (no AppContainer network isolation), so the host reaches the server and the
     // server reaches CLIProxyAPI. Why not an AppContainer here (measured 2026-12-09 on this PC, non-admin): Node/Electron
@@ -859,7 +859,7 @@ static class PcSandboxSupervisor
                     return "CreateRestrictedToken failed: " + Marshal.GetLastWin32Error();
 
                 // Objects the walled processes create (their own processes, threads, pipes) must pass the restricted check
-                // too, so the default DACL names the wall SID next to Jon (who supervises) and SYSTEM.
+                // too, so the default DACL names the wall SID next to the owner (who supervises) and SYSTEM.
                 uint need;
                 GetTokenInformation(self, TokenUser, IntPtr.Zero, 0, out need);
                 IntPtr userBuf = Marshal.AllocHGlobal((int)need);
@@ -1114,7 +1114,7 @@ static class PcSandboxSupervisor
         string password;
         double logonMs;
 
-        /// <summary>Decrypts the credential file with Jon's DPAPI key; null + err when it is missing, foreign or malformed.</summary>
+        /// <summary>Decrypts the credential file with the owner's DPAPI key; null + err when it is missing, foreign or malformed.</summary>
         static bool ReadCred(string credFile, out string user, out string pw, out string err)
         {
             user = pw = null;
@@ -1207,7 +1207,7 @@ static class PcSandboxSupervisor
         {
             var vars = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) vars[(string)e.Key] = (string)e.Value;
-            foreach (string k in new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" }) vars.Remove(k); // Jon's, and walled off anyway
+            foreach (string k in new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" }) vars.Remove(k); // the owner's, and walled off anyway
             vars["USERPROFILE"] = Profile;
             vars["HOMEDRIVE"] = Profile.Substring(0, 2);
             vars["HOMEPATH"] = Profile.Substring(2);

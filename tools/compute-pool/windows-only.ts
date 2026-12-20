@@ -1,14 +1,14 @@
 // Windows-only commands stay on the Windows PC: the hook never moves a command to a Linux box when the repo marks what
-// it runs as Windows-only. Used by whyMove (hook.ts), so compute's own hook and 4th Wall's cloud-route.ts both obey it.
+// it runs as Windows-only. Used by whyMove (hook.ts), so compute's own hook and Compute's cloud-route.ts both obey it.
 //
-// Why: the Dec 14 OpenARK worker trace found `bun run check` and `cargo test -p <crate>` moved to the VPS, where there is
+// Why: the Dec 14 game worker trace found `bun run check` and `cargo test -p <crate>` moved to the VPS, where there is
 // no ShooterGame.pdb: the prologue and symbol checks skipped themselves and the run came back green (a false green), and
 // one run's log overwrote a local proof. Learning by failing on Linux was rejected (STATE.md 2026-12-12, rejected-fixes
 // #1, #16): the decision is made from the repo's own marks before anything runs.
 //
 // A repo marks Windows-only work in its own files (MARKERS, data, not per-repo code):
-//   - a Cargo crate with `test-os = [...]` (any table) that does not list "linux" (OpenARK `[package.metadata.openark]`);
-//   - a script or test file whose first 1 KB says `4thwall check: this PC` or `windows-only` (4th Wall's host mark);
+//   - a Cargo crate with `test-os = [...]` (any table) that does not list "linux" (game `[package.metadata.game-test]`);
+//   - a script or test file whose first 1 KB says `[\w-]+ check: this PC` or `windows-only` (Compute's host mark);
 //   - a script, test file or crate source that reads a Windows-only artifact, such as ARK's client `ShooterGame.pdb`.
 // `cargo` resolves `-p`/`--package`, `--manifest-path`, `--workspace` and the cwd's crate or workspace; `bun`/`node`
 // resolve the script, the named test files, or a test sweep's files; `bun run`/`npm test` follow package.json scripts.
@@ -19,7 +19,7 @@ import path from "node:path";
 import { classifyOsCapability } from "./os-abstraction.mjs";
 
 /** First-lines marks: a file that only runs on the Windows PC says so near its top. */
-const HEAD_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*(?:4thwall check: this PC\b|windows-only\b)/im;
+const HEAD_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*(?:[\w-]+ check: this PC\b|windows-only\b)/im;
 /** Windows-only artifacts a file may read: a Linux box has none of these, so a run there skips or fakes the check. */
 const READS_WINDOWS_ARTIFACT = /\bShooterGame\.pdb\b/;
 /** `test-os = ["windows"]` (or any list without "linux") in a Cargo.toml. */
@@ -42,6 +42,16 @@ const readHead = (file: string, bytes = 65536): string => {
     if (fd >= 0) closeSync(fd);
   }
 };
+
+// A controller needs the caller's files and submits its own worker jobs.
+// This is independent of the OS. Don't move the controller with those jobs.
+export function coordinatesJobs(body: string, dir: string): boolean {
+  const [runner, ...args] = wordsOf(body);
+  if (!/^(bun|node)(?:\.exe)?$/i.test(runner ?? "")) return false;
+  const script = args[0] === "run" ? args[1] : args[0];
+  if (!script || !/\.[cm]?[jt]s$/i.test(script)) return false;
+  return /^\s*\/\/\s*compute: coordinator\b/im.test(readHead(path.resolve(dir, script), 1024));
+}
 
 /** Why this one file is Windows-only (its head mark or a Windows artifact it reads), else null. */
 export function fileWhy(file: string): string | null {

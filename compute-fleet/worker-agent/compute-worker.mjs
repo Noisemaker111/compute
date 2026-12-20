@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * compute-worker — portable zero-dependency Windows & Linux worker for Jon's compute fleet.
+ * compute-worker — portable zero-dependency Windows & Linux worker for the owner's compute fleet.
  *
  * Connects OUTBOUND over WebSocket to the Cloudflare Fleet Hub (works behind any home router/NAT),
  * reports live hardware & telemetry, obeys the owner's live CPU / RAM / GPU / Disk sliders with
@@ -26,7 +26,7 @@
  * machine from the hub and deletes that folder. `uninstall.ps1` / `uninstall.sh` on the hub remove a normal install.
  *
  * Give (a guest's machine): --invite-token <token> instead of --token. The token is good for this one machine only; the
- * worker quits for good when Jon revokes it (close 4003, or 401 on reconnect).
+ * worker quits for good when the owner revokes it (close 4003, or 401 on reconnect).
  * Friend PC ("Allow resource usage" in the Give app): a paired device token (`cg_...`, from COMPUTE_DEVICE_TOKEN or
  * --device-token, never written to config.json) plus --device-id. Every job runs inside worker-exec.exe --wall (Lock 1
  * AppContainer + Lock 2 Job Object) with no opt-out; with no wall (not Windows, helper missing, self-test failed) every
@@ -145,7 +145,7 @@ function runEnvVerifyExec(cmd, args, { timeoutMs = ENV_VERIFY_TIMEOUT_MS } = {})
 }
 
 /**
- * Boot-time Layer-0 verification against 4thwall's env/mise.toml + env/verify.ts --json.
+ * Boot-time Layer-0 verification against compute's env/mise.toml + env/verify.ts --json.
  * Returns null when COMPUTE_SKIP_ENV_VERIFY=1; never throws; fails closed on any error.
  */
 export async function probeEnvVerify({ envDir = null, bunBin = process.env.BUN_BIN || "bun", timeoutMs = ENV_VERIFY_TIMEOUT_MS, run = runEnvVerifyExec, env = process.env } = {}) {
@@ -154,7 +154,7 @@ export async function probeEnvVerify({ envDir = null, bunBin = process.env.BUN_B
   try {
     const dirs = envDir
       ? [envDir]
-      : [env?.FOURTHWALL_ENV_DIR, path.join(os.homedir(), "4thwall", "env"), "/opt/4thwall-env", "/srv/t3/Projects/4thwall/env"].filter(
+      : [env?.COMPUTE_ENV_DIR, path.join(os.homedir(), ".compute-fleet", "env"), "/opt/compute-env"].filter(
           (d) => typeof d === "string" && d.trim().length > 0,
         );
     let found = null;
@@ -282,10 +282,74 @@ export function buildHelloMessage({ nodeId, label, ownerToken, hardware, telemet
 export const DEVICE_TOKEN_PREFIX = "cg_";
 /** A job refused before it started because the sandbox wall it needs is not here (nothing ran). */
 export const EXIT_NO_WALL = 126;
+/** Strict bounds for owner-granted unsandboxed host access (1 min .. 8 hours; never indefinite). */
+export const HOST_ACCESS_MIN_SEC = 60;
+export const HOST_ACCESS_MAX_SEC = 8 * 3600;
 /** null = not tested, true/false = the last `worker-exec.exe --wall` self-test result. */
 let wallReady = null;
 export function setWallReady(v) {
   wallReady = v;
+}
+
+/** Local authoritative timed host-access state; checked against BOTH wall-clock and monotonic clock. */
+let hostAccessState = { enabled: false, expiresAtMs: 0, deadlineMonoMs: 0, autoRevoke: false };
+export function setHostAccessState(next) {
+  hostAccessState = next
+    ? {
+        enabled: Boolean(next.enabled),
+        expiresAtMs: Number(next.expiresAtMs) || 0,
+        deadlineMonoMs: Number(next.deadlineMonoMs) || 0,
+        autoRevoke: Boolean(next.autoRevoke),
+      }
+    : { enabled: false, expiresAtMs: 0, deadlineMonoMs: 0, autoRevoke: false };
+  syncHostAccessCap();
+}
+
+export function isHostAccessActive(state = hostAccessState, nowMs = Date.now(), monoMs = performance.now()) {
+  return Boolean(state?.enabled && nowMs < state.expiresAtMs && monoMs < state.deadlineMonoMs);
+}
+
+export function hostAccessSnapshot(state = hostAccessState, nowMs = Date.now(), monoMs = performance.now()) {
+  if (!isHostAccessActive(state, nowMs, monoMs)) {
+    return { enabled: false, expiresAt: null, remainingSec: 0, autoRevoke: false };
+  }
+  const remMs = Math.max(0, Math.min(state.expiresAtMs - nowMs, state.deadlineMonoMs - monoMs));
+  return {
+    enabled: true,
+    expiresAt: new Date(state.expiresAtMs).toISOString(),
+    remainingSec: Math.ceil(remMs / 1000),
+    autoRevoke: Boolean(state.autoRevoke),
+  };
+}
+
+function syncHostAccessCap(nowMs = Date.now(), monoMs = performance.now()) {
+  const active = isHostAccessActive(hostAccessState, nowMs, monoMs);
+  const idx = CAPS.indexOf("host-access");
+  if (active && idx < 0) CAPS.push("host-access");
+  else if (!active && idx >= 0) CAPS.splice(idx, 1);
+}
+
+/** Reads the Compute Give app's host-access env vars and clamps strictly to [0, HOST_ACCESS_MAX_SEC]. */
+export function parseHostAccessEnv(env = process.env, nowMs = Date.now(), monoMs = performance.now()) {
+  const untilMs = Number(env?.COMPUTE_HOST_ACCESS_UNTIL_MS || 0);
+  const durMs = Number(env?.COMPUTE_HOST_ACCESS_DURATION_MS || 0);
+  const autoRevoke = env?.COMPUTE_HOST_ACCESS_AUTO_REVOKE !== "0";
+  if (!Number.isFinite(untilMs) || untilMs <= 0) {
+    return { enabled: false, expiresAtMs: 0, deadlineMonoMs: 0, autoRevoke: false, expiredOnBoot: false };
+  }
+  const remWall = untilMs - nowMs;
+  const remDur = Number.isFinite(durMs) && durMs > 0 ? durMs : remWall;
+  const remMs = Math.min(remWall, remDur, HOST_ACCESS_MAX_SEC * 1000);
+  if (!Number.isFinite(remMs) || remMs <= 0) {
+    return { enabled: false, expiresAtMs: 0, deadlineMonoMs: 0, autoRevoke, expiredOnBoot: true };
+  }
+  return {
+    enabled: true,
+    expiresAtMs: nowMs + remMs,
+    deadlineMonoMs: monoMs + remMs,
+    autoRevoke,
+    expiredOnBoot: false,
+  };
 }
 
 /** A friend PC: joined with a paired device token, or forced with COMPUTE_FRIEND_WALL=1. */
@@ -294,17 +358,32 @@ export function isFriendMode({ token = "", env = process.env } = {}) {
 }
 
 /**
- * How one job may run. requireWall (friend PC, or the hub asked): only behind worker-exec.exe --wall on Windows, and
- * if that is impossible the job is refused, never run unsandboxed. Otherwise the wall is used when asked and possible.
+ * How one job may run. requireWall (friend PC, or the hub asked): only behind worker-exec.exe --wall on Windows,
+ * UNLESS this specific job requested hostAccess AND the owner's local strict timer is active. If the wall is needed
+ * and unavailable (or hostAccess was requested without an active timer), the job is refused, never run unsandboxed.
  */
-export function jobSandboxPlan({ requireWall = false, wantWall = false, isWin = IS_WIN, winExecExe = null, wallOk = wallReady } = {}) {
+export function jobSandboxPlan({
+  requireWall = false,
+  wantWall = false,
+  hostAccessAllowed = false,
+  requestHostAccess = false,
+  isWin = IS_WIN,
+  winExecExe = null,
+  wallOk = wallReady,
+} = {}) {
+  if (requestHostAccess) {
+    if (requireWall && !hostAccessAllowed) {
+      return { ok: false, reason: "full PC host access is not enabled or its timer has expired on this PC" };
+    }
+    return { ok: true, wall: false };
+  }
   if (requireWall) {
     if (!isWin) return { ok: false, reason: "this friend PC only runs jobs inside the Windows AppContainer wall, which this OS does not have" };
     if (!winExecExe) return { ok: false, reason: "worker-exec.exe (the sandbox wall) is missing" };
     if (wallOk === false) return { ok: false, reason: "the sandbox wall failed its self-test on this PC" };
     return { ok: true, wall: true };
   }
-  // Jon's machines and legacy Give scripts: the wall where asked and possible (Windows with the helper), as before.
+  // the owner's machines and legacy Give scripts: the wall where asked and possible (Windows with the helper), as before.
   return { ok: true, wall: Boolean(wantWall && isWin && winExecExe) };
 }
 
@@ -989,7 +1068,7 @@ async function detectPlatformSpecs() {
   return { physicalCores: null, ramModel: null, diskModel: null };
 }
 
-const KNOWN_GAMES_RE = /^(marathon|shootergame|factorio|subnautica2?|borderlands2|rob run|robrun|cs2|valorant-win64-shipping|eldenring|helldivers2)$/i;
+const KNOWN_GAMES_RE = /^(marathon|shootergame|factorio|subnautica2?|borderlands2|rob run|simulator|cs2|valorant-win64-shipping|eldenring|helldivers2)$/i;
 let lastWinGameAt = 0;
 let lastWinGame = null;
 
@@ -1073,6 +1152,12 @@ function killTree(child) {
   } catch {}
 }
 
+export function windowsShell(cmd) {
+  // Match worker-exec.cs. Node's normal argv escaping adds backslashes to
+  // quotes, which cmd.exe passes through to the program as literal quotes.
+  return { args: ["/d", "/s", "/c", '"' + cmd + '"'], windowsVerbatimArguments: true };
+}
+
 // ---- Linux sandbox: one systemd user scope (one cgroup) per job, plus an optional overlayfs view of a shared store.
 
 /** The transient systemd unit a job runs in. */
@@ -1085,8 +1170,10 @@ export function scopeUnit(jobId) {
  * is born in the job's own scope, which killScope() empties with cgroup.kill. Without one, the command leads its own
  * process group (spawn detached) and only that group can be killed: a `setsid` child escapes, so CAPS stays honest.
  */
-export function linuxJobArgv({ unit, cmd, cpuQuotaPct, memMaxMb, memHighPct = 75, ioWeight = 50, systemd, bindTo = null }) {
-  if (!systemd) return ["bash", ["-lc", cmd]];
+export function linuxJobArgv({ unit, cmd, cpuQuotaPct, memMaxMb, memHighPct = 75, ioWeight = 50, systemd, bindTo = null, cwd = null, controllers = null }) {
+  const shell = ["bash", "-o", "pipefail", "-lc", cmd];
+  if (!systemd) return [shell[0], shell.slice(1)];
+  const has = (c) => controllers == null || controllers.has(c);
   return [
     "systemd-run",
     [
@@ -1095,18 +1182,16 @@ export function linuxJobArgv({ unit, cmd, cpuQuotaPct, memMaxMb, memHighPct = 75
       "--quiet",
       "--collect",
       `--unit=${unit}`,
+      ...(cwd ? [`--working-directory=${cwd}`] : []),
       "-p", "KillMode=control-group",
       "-p", "TimeoutStopSec=5s",
       // The scope is its own cgroup, outside the worker's: if the worker's service stops or restarts, so does the job.
       ...(bindTo ? ["-p", `BindsTo=${bindTo}`, "-p", `After=${bindTo}`] : []),
-      "-p", `CPUQuota=${Math.max(1, Math.round(cpuQuotaPct))}%`,
-      "-p", `MemoryHigh=${Math.max(30, Math.min(95, Math.round(memHighPct)))}%`,
-      "-p", `MemoryMax=${Math.max(64, Math.round(memMaxMb))}M`,
-      "-p", `IOWeight=${Math.max(1, Math.min(10000, Math.round(ioWeight)))}`,
+      ...(has("cpu") ? ["-p", `CPUQuota=${Math.max(1, Math.round(cpuQuotaPct))}%`] : []),
+      ...(has("memory") ? ["-p", `MemoryHigh=${Math.max(30, Math.min(95, Math.round(memHighPct)))}%`, "-p", `MemoryMax=${Math.max(64, Math.round(memMaxMb))}M`] : []),
+      ...(has("io") ? ["-p", `IOWeight=${Math.max(1, Math.min(10000, Math.round(ioWeight)))}`] : []),
       "--",
-      "bash",
-      "-lc",
-      cmd,
+      ...shell,
     ],
   ];
 }
@@ -1130,12 +1215,14 @@ export function overlayUnmountArgv(kind, merged, lazy = false) {
 /** "kernel" | "fuse" | null: how this host can mount a job overlay, set once by probeOverlay() at start. */
 let overlayKind = null;
 let hasUserSystemd = false;
+/** Delegated cgroup v2 controllers under user@$UID.service (null when unknown/unprobed). */
+let delegatedControllers = null;
 /** The systemd user service this worker runs as (compute-worker.service), which job scopes are bound to. */
 let ownUnit = null;
 
 /** What initSandbox() learned about this host (for logs and the live proof). */
 export function sandboxInfo() {
-  return { hasUserSystemd, overlayKind, ownUnit, scopePrefix: SCOPE_PREFIX, caps: [...CAPS] };
+  return { hasUserSystemd, delegatedControllers: delegatedControllers ? [...delegatedControllers] : null, overlayKind, ownUnit, scopePrefix: SCOPE_PREFIX, caps: [...CAPS] };
 }
 
 function runArgv([file, args], timeout = 10_000) {
@@ -1260,8 +1347,23 @@ export function initSandbox() {
   sandboxInit ??= (async () => {
     if (IS_WIN) return;
     const sys = await runAsync("systemctl", ["--user", "is-system-running"], 3000);
-    // "degraded" (one failed unit somewhere) still runs scopes fine.
-    hasUserSystemd = /^(running|degraded|starting|initializing)$/m.test(sys.stdout);
+    // "degraded" (one failed unit somewhere) still runs scopes fine; probe systemd-run itself so broken D-Bus/containers fall back cleanly.
+    if (/^(running|degraded|starting|initializing)$/m.test(sys.stdout)) {
+      const probe = await runAsync("systemd-run", ["--user", "--scope", "--quiet", "--", "true"], 5000);
+      hasUserSystemd = probe.ok;
+      if (!probe.ok) {
+        console.warn(`compute-worker: systemd-run --user --scope probe failed (${(probe.stderr || probe.stdout || `exit ${probe.code}`).trim().slice(0, 200)}); falling back to process-group isolation`);
+      }
+      try {
+        const uid = process.getuid?.();
+        const sub = readFileSync(`/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.subtree_control`, "utf8").trim();
+        delegatedControllers = new Set(sub.split(/\s+/).filter(Boolean));
+      } catch {
+        delegatedControllers = null;
+      }
+    } else {
+      hasUserSystemd = false;
+    }
     try {
       ownUnit = /\/([^/]+\.service)$/m.exec(readFileSync("/proc/self/cgroup", "utf8").trim())?.[1] ?? null;
       if (ownUnit?.startsWith("user@")) ownUnit = null; // a login shell, not a worker service
@@ -1510,8 +1612,8 @@ export async function acquireGpuBroker(
   }
   if (r.status === 0) return { state: "absent", error: r.body?.error || "gpu-broker unreachable" };
   const b = r.body || {};
-  const preempted = r.status === 409 || r.status === 423 || b.reason === "jon-game" || b.reason === "owner-game" || b.reason === "held";
-  const detail = b.reason === "jon-game" || b.reason === "owner-game"
+  const preempted = r.status === 409 || r.status === 423 || b.reason === "owner-game" || b.reason === "held";
+  const detail = b.reason === "owner-game"
     ? `owner game is active (${b.game?.name ?? b.error ?? "game"})`
     : b.reason === "held"
       ? `${b.holder?.label ?? "another job"} holds the local GPU`
@@ -1549,8 +1651,17 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
   };
   const onProcessEvent = opts?.onProcessEvent ?? null;
 
-  // Fail closed: a job that needs the wall (friend PC, or the hub said so) never starts without it.
-  const plan = jobSandboxPlan({ requireWall: Boolean(opts?.requireWall || msg.wall === true), wantWall: Boolean(opts?.wall), winExecExe });
+  // Fail closed: a job that needs the wall (friend PC, or the hub said so) never starts without it unless the owner's strict host-access timer is active.
+  const requestHostAccess = msg.hostAccess === true;
+  const hostAccessAllowed =
+    typeof opts?.hostAccessAllowed === "function" ? Boolean(opts.hostAccessAllowed()) : Boolean(opts?.hostAccessAllowed);
+  const plan = jobSandboxPlan({
+    requireWall: Boolean(opts?.requireWall || msg.wall === true),
+    wantWall: Boolean(opts?.wall),
+    hostAccessAllowed,
+    requestHostAccess,
+    winExecExe,
+  });
   if (!plan.ok) {
     const reason = `Refused: ${plan.reason}; nothing ran (jobs here only run inside the sandbox wall)`;
     send({ type: "job_error", jobId, message: reason });
@@ -1721,6 +1832,14 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     await cleanup();
     return;
   }
+  if (!existsSync(cwd)) {
+    const reason = `working directory does not exist: ${cwd}`;
+    send({ type: "job_chunk", jobId, stream: "stderr", data: `compute: ${reason}\n` });
+    send({ type: "job_error", jobId, message: reason });
+    emitExit(1, reason);
+    await cleanup();
+    return;
+  }
   if (IS_WIN && winExecExe) {
     const nodeDir = path.dirname(process.execPath);
     const execArgs = winExecArgs({ wall: plan.wall, nodeDir: nodeDir && existsSync(nodeDir) ? nodeDir : null, cpuPct, ramMb, cores: lim.maxCores, cwd, cmd });
@@ -1730,7 +1849,8 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
       stdio: ["ignore", "pipe", "pipe"],
     });
   } else if (IS_WIN) {
-    child = spawn("cmd.exe", ["/d", "/s", "/c", cmd], { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const { args, windowsVerbatimArguments } = windowsShell(cmd);
+    child = spawn("cmd.exe", args, { cwd, env, windowsVerbatimArguments, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   } else {
     const cappedCpuPct = Math.min(cpuPct, 70);
     const parCap = String(Math.max(1, Math.floor(totalCores * 0.6)));
@@ -1739,7 +1859,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
       if (!Number.isFinite(cur) || cur <= 0 || cur > Number(parCap)) env[k] = parCap;
     }
     if (!String(env.MAKEFLAGS || "").includes("-j")) env.MAKEFLAGS = env.MAKEFLAGS ? `${env.MAKEFLAGS} -j${parCap}` : `-j${parCap}`;
-    const [file, argv] = linuxJobArgv({ unit, cmd, cpuQuotaPct: cappedCpuPct * totalCores, memMaxMb: ramMb, memHighPct: 75, ioWeight: 50, systemd: hasUserSystemd, bindTo: ownUnit });
+    const [file, argv] = linuxJobArgv({ unit, cmd, cpuQuotaPct: cappedCpuPct * totalCores, memMaxMb: ramMb, memHighPct: 75, ioWeight: 50, systemd: hasUserSystemd, bindTo: ownUnit, cwd, controllers: delegatedControllers });
     // Without a scope the command leads its own process group, the most that can be killed as one.
     child = spawn(file, argv, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: !hasUserSystemd });
   }
@@ -1766,7 +1886,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
   };
 
   const startedAtMs = Date.now();
-  const entry = { jobId, jobNum, name, kind, cmd, startedAt: new Date(startedAtMs).toISOString(), child, hot: null, kill: killAll };
+  const entry = { jobId, jobNum, name, kind, cmd, walled: plan.wall, startedAt: new Date(startedAtMs).toISOString(), child, hot: null, kill: killAll };
   runningProcs.set(jobId, entry);
   let finish;
   entry.done = new Promise((resolve) => (finish = resolve));
@@ -1800,8 +1920,15 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     }, Number(process.env.COMPUTE_TEMP_POLL_MS) || 3000);
   }
 
-  child.stdout.setEncoding("utf8").on("data", (data) => send({ type: "job_chunk", jobId, stream: "stdout", data }));
-  child.stderr.setEncoding("utf8").on("data", (data) => send({ type: "job_chunk", jobId, stream: "stderr", data }));
+  let sawOutput = false;
+  child.stdout.setEncoding("utf8").on("data", (data) => {
+    if (data.length) sawOutput = true;
+    send({ type: "job_chunk", jobId, stream: "stdout", data });
+  });
+  child.stderr.setEncoding("utf8").on("data", (data) => {
+    if (data.length) sawOutput = true;
+    send({ type: "job_chunk", jobId, stream: "stderr", data });
+  });
 
   // The command is done: whatever it left running (a `setsid -f` daemon, a build server) dies now, which also closes
   // the output pipes those leftovers were holding. Windows does this inside worker-exec.exe.
@@ -1836,6 +1963,20 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
       }
     }
     const exitCode = entry.revoked ? EXIT_PREEMPTED : entry.hot ? EXIT_HOT : entry.cancelled ? 130 : (code ?? 1);
+    if (exitCode !== 0 && !sawOutput && !entry.cancelled && !entry.hot && !entry.revoked) {
+      let detail = "";
+      if (!IS_WIN && inScope) {
+        const j = await runAsync("journalctl", ["--user", "-p", "warning", "-u", unit, "--lines=8", "--no-pager", "--output=cat"], 2000);
+        const lines = (j.stdout || "").trim().replace(/\s+/g, " ");
+        if (lines) detail = `: ${lines.slice(0, 400)}`;
+      }
+      send({
+        type: "job_chunk",
+        jobId,
+        stream: "stderr",
+        data: `compute: job exited ${exitCode} with no output (cwd=${cwd}${inScope ? `, unit=${unit}` : ""})${detail}\n`,
+      });
+    }
     onProcessEvent?.({
       phase: entry.revoked || entry.hot || entry.cancelled ? "stop" : "exit",
       jobNum,
@@ -1907,7 +2048,7 @@ async function main() {
   const saved = loadConfig();
   const hubUrl = (args.hub || process.env.COMPUTE_HUB || saved.hubUrl || "").replace(/\/$/, "");
   // A friend PC joins with its paired device token (cg_..., kept out of config.json: the Give app holds it under DPAPI),
-  // a Give machine with its own invite token, Jon's machines with the fleet join token.
+  // a Give machine with its own invite token, the owner's machines with the fleet join token.
   const tokenArg = String(args.token || "");
   const deviceToken = String(args["device-token"] || process.env.COMPUTE_DEVICE_TOKEN || (tokenArg.startsWith(DEVICE_TOKEN_PREFIX) ? tokenArg : ""));
   const inviteToken = deviceToken ? "" : String(args["invite-token"] || process.env.COMPUTE_INVITE_TOKEN || (args.token ? "" : saved.inviteToken) || "");
@@ -1970,15 +2111,26 @@ async function main() {
           : "process group only (no systemd user manager: a setsid child can outlive its job)"
     }; copy-on-write store: ${overlayKind ? `overlayfs (${overlayKind})` : "off"}`,
   );
+  let bootHostExpiredAutoRevoke = false;
   if (friend) {
     // Prove the wall works here before saying so: the hub sends a friend PC jobs only if CAPS lists "wall".
     wallReady = await probeWall(winExecExe);
     if (wallReady && !CAPS.includes("wall")) CAPS.push("wall");
-    console.log(
-      wallReady
-        ? "Friend PC: every job runs inside the AppContainer wall (Lock 1) + Job Object (Lock 2); no opt-out"
-        : "Friend PC: the sandbox wall is not available here, so every job will be refused (nothing runs unsandboxed)",
-    );
+    const bootHost = parseHostAccessEnv(process.env);
+    setHostAccessState(bootHost);
+    if (bootHost.expiredOnBoot) {
+      console.log("Friend PC: timed full PC host access already expired before start");
+      bootHostExpiredAutoRevoke = Boolean(bootHost.autoRevoke);
+    } else if (isHostAccessActive()) {
+      const snap = hostAccessSnapshot();
+      console.log(`Friend PC: FULL PC HOST ACCESS active until ${snap.expiresAt} (${snap.remainingSec}s left, autoRevoke=${snap.autoRevoke})`);
+    } else {
+      console.log(
+        wallReady
+          ? "Friend PC: every job runs inside the AppContainer wall (Lock 1) + Job Object (Lock 2); no opt-out"
+          : "Friend PC: the sandbox wall is not available here, so every job will be refused (nothing runs unsandboxed)",
+      );
+    }
   }
   cachedEnvVerify = await initEnvVerify();
   if (cachedEnvVerify === null) {
@@ -2021,6 +2173,7 @@ async function main() {
   async function leave(why) {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearHostAccessTimers();
     console.log(`compute-worker: ${why}; stopping ${runningProcs.size} job(s) and leaving the fleet`);
     gpuChild?.kill();
     await stopAllJobs();
@@ -2033,6 +2186,74 @@ async function main() {
     process.exit(0);
   }
 
+  let hostExpiryTimeout = null;
+  let hostExpiryWatchdog = null;
+  function clearHostAccessTimers() {
+    if (hostExpiryTimeout) { clearTimeout(hostExpiryTimeout); hostExpiryTimeout = null; }
+    if (hostExpiryWatchdog) { clearInterval(hostExpiryWatchdog); hostExpiryWatchdog = null; }
+  }
+
+  async function stopUnsandboxedJobs() {
+    const ids = [...runningProcs.entries()].filter(([, e]) => !e.walled).map(([id]) => id);
+    await Promise.all(ids.map(cancelJob));
+    return ids.length;
+  }
+
+  async function pushHostAccess(payload) {
+    try {
+      const res = await fetch(`${ownerApi}/host-access`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function enforceHostAccessEnd(reason, { fromExpiry = false } = {}) {
+    const wasAutoRevoke = fromExpiry && Boolean(hostAccessState.autoRevoke);
+    clearHostAccessTimers();
+    setHostAccessState(null);
+    const killed = await stopUnsandboxedJobs();
+    if (liveWs?.readyState === WebSocket.OPEN) {
+      try { liveWs.send(JSON.stringify({ type: "host_access", enabled: false, reason })); } catch {}
+    }
+    console.log(`compute-worker: host access ended (${reason}); stopped ${killed} unsandboxed job(s)`);
+    if (wasAutoRevoke) {
+      await leave(reason);
+      return;
+    }
+    await pushHostAccess({ enabled: false });
+    if (fromExpiry) {
+      currentLimits = applyLimitPatch(currentLimits || defaultLimits(cachedHardware), { enabled: false });
+      await pushLimits({ enabled: false });
+    }
+  }
+
+  function armHostAccessTimers() {
+    clearHostAccessTimers();
+    if (!isHostAccessActive()) return;
+    const remMs = Math.max(10, Math.min(hostAccessState.expiresAtMs - Date.now(), hostAccessState.deadlineMonoMs - performance.now()));
+    hostExpiryTimeout = setTimeout(() => {
+      void enforceHostAccessEnd("full PC access timer expired", { fromExpiry: true });
+    }, remMs);
+    hostExpiryTimeout.unref?.();
+    hostExpiryWatchdog = setInterval(() => {
+      if (!isHostAccessActive()) {
+        void enforceHostAccessEnd("full PC access timer expired", { fromExpiry: true });
+      }
+    }, 1000);
+    hostExpiryWatchdog.unref?.();
+  }
+  if (bootHostExpiredAutoRevoke) {
+    await leave("full PC access timer already expired");
+    return;
+  }
+  armHostAccessTimers();
+
   const control = createControlServer({
     controlToken,
     async getStatus() {
@@ -2041,6 +2262,7 @@ async function main() {
         connected: liveWs?.readyState === WebSocket.OPEN,
         paused: currentLimits ? currentLimits.enabled === false : false,
         wall: wallReady === true,
+        hostAccess: hostAccessSnapshot(),
         hubUrl,
         nodeId,
         label,
@@ -2055,6 +2277,28 @@ async function main() {
       const pushed = await pushLimits(patch);
       return { ok: true, pushed, limits: currentLimits };
     },
+    async setHostAccess(body) {
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Send a JSON object");
+      if (body.enabled !== true) {
+        await enforceHostAccessEnd("disabled from the Give app", { fromExpiry: false });
+        return { ok: true, hostAccess: hostAccessSnapshot() };
+      }
+      const dur = Number(body.durationSec);
+      if (!Number.isFinite(dur) || !Number.isInteger(dur) || dur < HOST_ACCESS_MIN_SEC || dur > HOST_ACCESS_MAX_SEC) {
+        throw new Error(`durationSec must be an integer between ${HOST_ACCESS_MIN_SEC} and ${HOST_ACCESS_MAX_SEC}`);
+      }
+      const autoRevoke = body.autoRevoke !== false;
+      const nowMs = Date.now();
+      const monoMs = performance.now();
+      setHostAccessState({ enabled: true, expiresAtMs: nowMs + dur * 1000, deadlineMonoMs: monoMs + dur * 1000, autoRevoke });
+      if (bootHostExpiredAutoRevoke) {
+    await leave("full PC access timer already expired");
+    return;
+  }
+  armHostAccessTimers();
+      const pushed = await pushHostAccess({ enabled: true, durationSec: dur, autoRevoke });
+      return { ok: true, pushed, hostAccess: hostAccessSnapshot() };
+    },
     async stopJob(jobId) {
       const ids = jobId ? [jobId].filter((id) => runningProcs.has(id)) : [...runningProcs.keys()];
       await Promise.all(ids.map(cancelJob));
@@ -2066,11 +2310,12 @@ async function main() {
   saveConfig({ ...loadConfig(), controlPort, controlToken });
   console.log(`Local control API on 127.0.0.1:${controlPort} (token in ${CONFIG_FILE})`);
 
-  /** Friend PCs: the wall is required (no --no-wall). Give scripts: the wall unless --no-wall. */
+  /** Friend PCs: the wall is required unless the owner's strict local host-access timer is active. */
   const jobOpts = (ws) => ({
     onProcessEvent: ws._emitProcessEvent,
     requireWall: friend,
     wall: friend || (Boolean(inviteToken) && !args["no-wall"]),
+    hostAccessAllowed: () => isHostAccessActive(),
   });
 
   async function connect() {
@@ -2178,6 +2423,8 @@ async function main() {
       } else if (msg.type === "cancel_job") {
         inputs.delete(msg.jobId);
         cancelJob(msg.jobId);
+      } else if (msg.type === "host_access_expired") {
+        void enforceHostAccessEnd(String(msg.reason || "host access ended by hub"), { fromExpiry: false });
       } else if (msg.type === "gpu_service_start") {
         startGpuService(msg, ws, winExecExe, jobOpts(ws));
       } else if (msg.type === "gpu_service_stop") {
@@ -2305,7 +2552,7 @@ function safeEqual(a, b) {
  * The Give app's local API. Bound to 127.0.0.1 only; every call needs the Bearer control token from config.json, and a
  * request from a web page (an Origin header, or a Host that is not loopback) is refused, so no site can drive it.
  */
-export function createControlServer({ controlToken, getStatus, setLimits, stopJob, leave }) {
+export function createControlServer({ controlToken, getStatus, setLimits, setHostAccess, stopJob, leave }) {
   return http.createServer((req, res) => {
     const send = (code, body) => {
       res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -2327,6 +2574,7 @@ export function createControlServer({ controlToken, getStatus, setLimits, stopJo
         const body = raw ? JSON.parse(raw) : {};
         if (route === "GET /status") return send(200, await getStatus());
         if (route === "POST /limits") return send(200, await setLimits(parseLimitPatch(body)));
+        if (route === "POST /host-access" && setHostAccess) return send(200, await setHostAccess(body));
         if (route === "POST /pause") return send(200, await setLimits({ enabled: false }));
         if (route === "POST /resume") return send(200, await setLimits({ enabled: true }));
         if (route === "POST /stop-job") return send(200, await stopJob(typeof body.jobId === "string" ? body.jobId : null));

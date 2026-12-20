@@ -6,7 +6,7 @@ import type { FinishedJobRecord, PoolRunningJob } from "../../shared/types";
 import { commandIsAbbreviated, jobDisplayCmd, jobProject, projectColor, projectsMatch, summarizeCommand } from "../liveTypes";
 import {
   estimatedStartMs,
-  formatDetroitTime,
+  formatLocalTime,
   formatDurationMs,
   formatFinishedCost,
   isEphemeralPlace,
@@ -313,7 +313,7 @@ export function RunsTimeline({
                   className="py-1.5 grid grid-cols-1 md:grid-cols-[minmax(0,1.45fr)_minmax(140px,1fr)_210px] items-center gap-x-3 gap-y-1 text-xs"
                 >
                   <div className="min-w-0 flex items-baseline gap-2 overflow-hidden">
-                    <span className="shrink-0 font-mono text-[11px] text-[#585e6c] tabular-nums">{formatDetroitTime(j.ts)}</span>
+                    <span className="shrink-0 font-mono text-[11px] text-[#585e6c] tabular-nums">{formatLocalTime(j.ts)}</span>
                     <ProjectName project={j.repo} />
                     <span className="min-w-0 font-mono text-[11px] text-[#353942] truncate" title={j.cmd}>
                       {summarizeCommand(j.cmd, 80)}

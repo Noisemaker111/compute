@@ -5,15 +5,15 @@
 //   serve [--port 3778] [--state-file F] [--log F]   run the broker here (loopback HTTP on 127.0.0.1)
 //   start [same flags]   launch `serve` detached from the caller (WMI Win32_Process.Create) and wait until it answers
 //   stop                 stop the running broker (its watcher exits with it; parked tenants are resumed on next start)
-//   status [--json]      what holds the card, tenants, parked tenants, Jon's game, last latencies
+//   status [--json]      what holds the card, tenants, parked tenants, the owner's game, last latencies
 //   install | uninstall  per-user logon entry (HKCU Run, no admin) that runs `serve` headless
 // Port: --port or COMPUTE_GPU_BROKER_PORT (default 3778). Tenants: --state-file or COMPUTE_GPU_BROKER_STATE (default
 // ~/.compute-fleet/gpu-tenants.json). The running broker's pid/port: ~/.compute-fleet/gpu-broker.json.
 //
 // Tiers:
-//   0  Jon's own game, by process ancestry (games.ts): a visible game nothing agent/Compute/lease-owned started. It always
+//   0  the owner's own game, by process ancestry (games.ts): a visible game nothing agent/Compute/lease-owned started. It always
 //      wins at once: urgent yield to every loaded tenant, the Tier 1 job's process tree is stopped, and when the last of
-//      Jon's games exits, parked tenants get resume. Seen through `pc-probe watch` (watch.cs): a snapshot on every
+//      the owner's games exits, parked tenants get resume. Seen through `pc-probe watch` (watch.cs): a snapshot on every
 //      foreground-window change, and a kernel wait on each game PID for its exit.
 //   1  POST /acquire {jobId,label,pid,summary?,resource?,graceMs?}: 409 when a game is active or another job holds the
 //      card; otherwise every loaded tenant gets POST yieldUrl {reason:"job:<label>",summary,urgent:false,graceMs} and the
@@ -164,7 +164,7 @@ export type Tenant = {
 export type Lease = { tier: 1; id: string; label: string; pid: number; created: number; summary: string | null; since: string; graceMs: number; granted: boolean; revoked: string | null };
 /** Does the card read free enough to load the given tenants? Production: nvidia-smi VRAM; tests inject their own. */
 export type CardProbe = (tenants: Tenant[]) => Promise<{ free: boolean; why: string }>;
-type JonGame = Game & { since: string };
+type OwnerGame = Game & { since: string };
 export type BrokerEvent = { t: string; what: string };
 
 export type BrokerOptions = {
@@ -235,7 +235,7 @@ export class GpuBroker {
   private server: ReturnType<typeof Bun.serve> | null = null;
   tenants = new Map<string, Tenant>();
   holder: Lease | null = null;
-  jonGames = new Map<number, JonGame>();
+  ownerGames = new Map<number, OwnerGame>();
   /** Games on screen that an agent, Compute or a lease started (not Tier 0), from the last process table. */
   agentGames: Array<{ pid: number; name: string; why: string }> = [];
   events: BrokerEvent[] = [];
@@ -327,7 +327,7 @@ export class GpuBroker {
     this.watcher.onExit((pid) => this.onExit(pid));
     this.server = Bun.serve({ hostname: "127.0.0.1", port: this.port, fetch: (req) => this.handle(req) });
     this.log(`broker up on ${this.url} (${this.tenants.size} tenant(s) from ${this.stateFile})`);
-    // Boot: one fresh look at the machine (is Jon playing?), then one probe per persisted tenant; no polling after.
+    // Boot: one fresh look at the machine (is the owner playing?), then one probe per persisted tenant; no polling after.
     // (Every table, snap() included, reaches onProcs through the watcher callback before snap() resolves.)
     await this.watcher.snap();
     await Promise.all([...this.tenants.values()].map((t) => this.bootProbe(t)));
@@ -386,24 +386,24 @@ export class GpuBroker {
   }
 
   cardFree() {
-    return !this.holder && this.jonGames.size === 0;
+    return !this.holder && this.ownerGames.size === 0;
   }
 
-  // ----- Tier 0: Jon's games -----
+  // ----- Tier 0: the owner's games -----
   private onProcs(procs: Proc[]) {
-    this.restoreHolder(procs); // first table only: before classifying, so the restored lease's own game is not Jon's
+    this.restoreHolder(procs); // first table only: before classifying, so the restored lease's own game is not the owner's
     const leasePids = new Set<number>(this.holder ? [this.holder.pid] : []);
-    const { jon, agent } = classify(procs, { leasePids, extraLibraries: this.extraLibraries, memory: this.memory });
+    const { owner, agent } = classify(procs, { leasePids, extraLibraries: this.extraLibraries, memory: this.memory });
     this.agentGames = agent.map((g) => ({ pid: g.pid, name: g.name, why: g.why }));
     if (this.retry.loop) this.watchForeignGames();
-    const fresh = jon.filter((g) => !this.jonGames.has(g.pid));
+    const fresh = owner.filter((g) => !this.ownerGames.has(g.pid));
     if (!fresh.length) return;
     for (const g of fresh) {
-      this.jonGames.set(g.pid, { ...g, since: now() });
+      this.ownerGames.set(g.pid, { ...g, since: now() });
       this.watcher.watch(g.pid);
       this.log(`tier 0: The PC owner started ${g.name} (pid ${g.pid}${g.path ? `, ${g.path}` : ""})`);
     }
-    const names = [...this.jonGames.values()].map((g) => g.name).join(", ");
+    const names = [...this.ownerGames.values()].map((g) => g.name).join(", ");
     if (this.holder) {
       const h = this.clearHolder()!;
       h.revoked = `The PC owner started ${names}`;
@@ -413,8 +413,8 @@ export class GpuBroker {
       this.killTree(h.pid);
     }
     this.cancelResumeSettle();
-    this.retry.kick?.(); // a pending resume retry ends: the card is Jon's
-    const why = { reason: `jon:${fresh[0].name}`, summary: `The PC owner started ${names}`, urgent: true, graceMs: 0 };
+    this.retry.kick?.(); // a pending resume retry ends: the card is the owner's
+    const why = { reason: `owner:${fresh[0].name}`, summary: `The PC owner started ${names}`, urgent: true, graceMs: 0 };
     const yieldLoaded = () => Promise.all([...this.tenants.values()].filter((t) => !t.parked).map((t) => this.yieldTenant(t, why, { autoResumeIfFree: true })));
     const t0 = performance.now();
     void yieldLoaded().then(async () => {
@@ -424,7 +424,7 @@ export class GpuBroker {
         const pending: Promise<unknown>[] = [...this.activeResumes];
         if (this.retry.inFlight) pending.push(this.retry.inFlight);
         await Promise.all(pending);
-        if (this.jonGames.size) await yieldLoaded();
+        if (this.ownerGames.size) await yieldLoaded();
         else break;
       }
     });
@@ -434,11 +434,11 @@ export class GpuBroker {
     const tExit = performance.now();
     this.retry.foreign.delete(pid);
     this.retry.kick?.(); // any watched exit (a foreign GPU holder included) is a reason to look at the card again
-    const g = this.jonGames.get(pid);
+    const g = this.ownerGames.get(pid);
     if (g) {
-      this.jonGames.delete(pid);
+      this.ownerGames.delete(pid);
       this.log(`tier 0: ${g.name} (pid ${pid}) exited`);
-      if (this.cardFree()) void this.scheduleResumeAll(`jon:${g.name}`, tExit);
+      if (this.cardFree()) void this.scheduleResumeAll(`owner:${g.name}`, tExit);
       return;
     }
     if (this.holder && this.holder.pid === pid) {
@@ -585,7 +585,7 @@ export class GpuBroker {
     this.retry.loop = this.resumeRetryLoop().finally(() => {
       this.retry.loop = null;
       this.retry.kick = null;
-      for (const pid of this.retry.foreign) if (pid !== this.holder?.pid && !this.jonGames.has(pid)) this.watcher.unwatch(pid);
+      for (const pid of this.retry.foreign) if (pid !== this.holder?.pid && !this.ownerGames.has(pid)) this.watcher.unwatch(pid);
       this.retry.foreign.clear();
     });
   }
@@ -593,7 +593,7 @@ export class GpuBroker {
   /** Games an agent started without a lease may be what still holds VRAM: their exits wake the retry at once. */
   private watchForeignGames() {
     for (const g of this.agentGames) {
-      if (this.retry.foreign.has(g.pid) || g.pid === this.holder?.pid || this.jonGames.has(g.pid)) continue;
+      if (this.retry.foreign.has(g.pid) || g.pid === this.holder?.pid || this.ownerGames.has(g.pid)) continue;
       this.retry.foreign.add(g.pid);
       this.watcher.watch(g.pid);
     }
@@ -665,13 +665,13 @@ export class GpuBroker {
       }
       return { status: 200, body: { ok: true, lease: h, repointed: true } };
     }
-    // A fresh look before deciding: Jon may have started a game since the last foreground change.
+    // A fresh look before deciding: the owner may have started a game since the last foreground change.
     const procs = await this.watcher.snap();
     const badPid = checkLeasePid(procs, b.pid);
     if (badPid) return { status: 400, body: { ok: false, reason: "bad-request", error: badPid } };
-    if (this.jonGames.size) {
-      const g = [...this.jonGames.values()][0];
-      return { status: 409, body: { ok: false, reason: "jon-game", game: { pid: g.pid, name: g.name, since: g.since } } };
+    if (this.ownerGames.size) {
+      const g = [...this.ownerGames.values()][0];
+      return { status: 409, body: { ok: false, reason: "owner-game", game: { pid: g.pid, name: g.name, since: g.since } } };
     }
     if (this.holder) return { status: 409, body: { ok: false, reason: "held", holder: this.publicHolder() } };
     const label = b.label || b.jobId;
@@ -690,7 +690,7 @@ export class GpuBroker {
     }
     const loaded = [...this.tenants.values()].filter((t) => !t.parked);
     const results = await Promise.all(loaded.map((t) => this.yieldTenant(t, { reason: `job:${label}`, summary: lease.summary, urgent: false, graceMs })));
-    /** Not granted after all: put back every tenant this acquire unloaded (unless Jon's game now holds the card). */
+    /** Not granted after all: put back every tenant this acquire unloaded (unless the owner's game now holds the card). */
     const abort = async (status: number, body: Record<string, unknown>) => {
       if (this.holder === lease) this.holder = null;
       if (!lease.revoked) this.watcher.unwatch(b.pid);
@@ -700,7 +700,7 @@ export class GpuBroker {
       if (resumed.length) this.log(`tier 1: ${label} not granted (${status}); resumed ${resumed.join(", ")} it had yielded`);
       return { status, body: { ok: false, ...body, resumed } };
     };
-    if (lease.revoked) return abort(409, { reason: "jon-game", error: lease.revoked });
+    if (lease.revoked) return abort(409, { reason: "owner-game", error: lease.revoked });
     if (this.holder !== lease) return abort(410, { reason: "holder-exited", error: `pid ${b.pid} exited before the lease was granted` });
     const refused = loaded.filter((_, i) => results[i] === "refused");
     if (refused.length) return abort(503, { reason: "yield-failed", tenants: refused.map((t) => ({ id: t.id, error: t.lastError })) });
@@ -751,7 +751,7 @@ export class GpuBroker {
     this.log(`tier 2: ${t.id} registered${t.vramGb ? ` (${t.vramGb} GB VRAM)` : ""}`);
     // A tenant that (re)starts while the card is taken is told to stand aside right away.
     if (!this.cardFree() && !t.parked) {
-      const why = this.holder ? { reason: `job:${this.holder.label}`, summary: this.holder.summary, urgent: false, graceMs: this.holder.graceMs } : { reason: `jon:${[...this.jonGames.values()][0].name}`, summary: "Owner is gaming", urgent: true, graceMs: 0 };
+      const why = this.holder ? { reason: `job:${this.holder.label}`, summary: this.holder.summary, urgent: false, graceMs: this.holder.graceMs } : { reason: `owner:${[...this.ownerGames.values()][0].name}`, summary: "Owner is gaming", urgent: true, graceMs: 0 };
       void this.yieldTenant(t, why, { autoResumeIfFree: true });
     } else if (this.cardFree() && t.parked) void this.resume(t, "register");
     return { status: 200, body: { ok: true, tenant: t, cardFree: this.cardFree() } };
@@ -771,8 +771,8 @@ export class GpuBroker {
       const h = this.holder;
       return { tier: 1, id: h.id, label: h.label, pid: h.pid, summary: h.summary, since: h.since, granted: h.granted };
     }
-    const g = [...this.jonGames.values()][0];
-    return g ? { tier: 0, id: "jon", label: g.name, pid: g.pid, summary: `Owner is gaming (${g.name})`, since: g.since } : null;
+    const g = [...this.ownerGames.values()][0];
+    return g ? { tier: 0, id: "owner", label: g.name, pid: g.pid, summary: `Owner is gaming (${g.name})`, since: g.since } : null;
   }
 
   status() {
@@ -786,7 +786,7 @@ export class GpuBroker {
       tenants,
       parked: tenants.filter((t) => t.parked).map((t) => ({ id: t.id, reason: t.parked!.reason, summary: t.parked!.summary, since: t.parked!.since, resumePending: !!t.resumePending })),
       agentGames: this.agentGames,
-      jonGame: this.jonGames.size ? [...this.jonGames.values()].map((g) => ({ pid: g.pid, name: g.name, path: g.path, since: g.since })) : null,
+      ownerGame: this.ownerGames.size ? [...this.ownerGames.values()].map((g) => ({ pid: g.pid, name: g.name, path: g.path, since: g.since })) : null,
       metrics: this.metrics,
       events: this.events.slice(-20),
     };
@@ -944,7 +944,7 @@ export async function main(argv: string[]): Promise<number> {
         return 0;
       }
       const h = s.holder;
-      const at = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { timeZone: "America/Detroit", hour: "numeric", minute: "2-digit", second: "2-digit" });
+      const at = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", second: "2-digit" });
       console.log(`gpu-broker on ${s.url} (pid ${s.pid}): ${h ? `held by tier ${h.tier} ${h.label} (pid ${h.pid}) since ${at(h.since)}` : "card free"}`);
       for (const t of s.tenants) console.log(`  tenant ${t.id}${t.vramGb ? ` ${t.vramGb} GB` : ""}: ${t.parked ? `parked (${t.parked.reason}) since ${at(t.parked.since)}${t.resumePending ? `, resume pending (answered ${t.lastResumeStatus}; retried when the card reads free)` : ""}` : "loaded"}${t.lastError ? `  [${t.lastError}]` : ""}`);
       const m = s.metrics;

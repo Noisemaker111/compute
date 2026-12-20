@@ -10,7 +10,38 @@ pub const RAM_RANGE: (u32, u32) = (0, 95);
 pub const GPU_RANGE: (u32, u32) = (0, 100);
 pub const TEMP_RANGE: (u32, u32) = (60, 90);
 /// One press of a step button.
+#[allow(dead_code)]
 pub const STEP: u32 = 5;
+
+/// Strict bounds for owner-granted unsandboxed host access (5 min .. 8 hours; never indefinite).
+pub const HOST_ACCESS_MIN_MIN: u32 = 5;
+pub const HOST_ACCESS_MAX_MIN: u32 = 480;
+pub const HOST_ACCESS_DEFAULT_MIN: u32 = 30;
+pub const HOST_ACCESS_STEP_MIN: u32 = 5;
+pub const HOST_ACCESS_PRESETS_MIN: &[u32] = &[15, 30, 60, 120, 240];
+
+pub fn clamp_host_minutes(mins: i64) -> u32 {
+    mins.clamp(HOST_ACCESS_MIN_MIN as i64, HOST_ACCESS_MAX_MIN as i64) as u32
+}
+
+/// Short human label for a duration in minutes (`15m`, `30m`, `1h`, `1h 30m`).
+pub fn format_duration_min(mins: u32) -> String {
+    if mins < 60 {
+        format!("{mins}m")
+    } else if mins % 60 == 0 {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{}h {}m", mins / 60, mins % 60)
+    }
+}
+
+/// Live countdown label (`29:45` or `1:14:02`).
+pub fn format_countdown_sec(total_sec: u64) -> String {
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Knob {
@@ -178,6 +209,7 @@ pub fn gb(v: f32) -> String {
 }
 
 /// The detail beside each slider's percent: what the percent means on this machine.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn detail(k: Knob, l: &Limits, hw: &Hardware) -> String {
     match k {
         Knob::Cpu if l.cpu == 0 => "Off".into(),
@@ -192,6 +224,23 @@ pub fn detail(k: Knob, l: &Limits, hw: &Hardware) -> String {
             None => format!("no GPU reported · cap {}°C", l.gpu_temp),
         },
         Knob::Temp => format!("{}°C", l.gpu_temp),
+    }
+}
+
+/// Timed unsandboxed host-access state as the worker reports it in `GET /status`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostAccessStatus {
+    pub enabled: bool,
+    pub expires_at_ms: Option<f64>,
+    pub auto_revoke: bool,
+}
+
+impl HostAccessStatus {
+    pub fn from_json(v: &Value) -> HostAccessStatus {
+        let enabled = v["enabled"].as_bool() == Some(true);
+        let expires_at_ms = v["expiresAt"].as_f64().or_else(|| v["expiresAt"].as_str().and_then(parse_iso_ms));
+        let auto_revoke = v["autoRevoke"].as_bool().unwrap_or(false);
+        HostAccessStatus { enabled: enabled && expires_at_ms.is_some(), expires_at_ms, auto_revoke }
     }
 }
 
@@ -212,6 +261,8 @@ pub struct Status {
     /// The worker says every job runs behind the Sandbox Wall (AppContainer + Job Object).
     /// Only `"wall": true` counts; missing means not confirmed.
     pub wall: bool,
+    /// Timed unsandboxed host access, when the worker reports it.
+    pub host_access: HostAccessStatus,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +305,7 @@ impl Status {
             limits,
             jobs,
             wall: v["wall"].as_bool() == Some(true),
+            host_access: HostAccessStatus::from_json(&v["hostAccess"]),
         }
     }
 }

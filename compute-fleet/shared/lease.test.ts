@@ -10,7 +10,7 @@ function makeLease(id: string, place: string, extra: Partial<Lease> = {}): Lease
     cores: 0,
     need: "cpu",
     thread: "t1",
-    host: "my-pc",
+    host: "owner-pc",
     pid: 100,
     cmd: `cmd ${id}`,
     startedAt: "2026-12-08T18:00:00Z",

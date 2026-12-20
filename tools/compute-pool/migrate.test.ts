@@ -93,7 +93,7 @@ const UFW_NUMBERED = `Status: active
 [ 7] OpenSSH (v6)               ALLOW IN    Anywhere (v6)
 [ 8] 7777:7778/udp (v6)         ALLOW IN    Anywhere (v6)              # game
 [ 9] 9000/tcp (v6)              DENY IN     Anywhere (v6)
-[10] 6000/udp (v6)              ALLOW IN    Anywhere (v6)              # Jon's v6-only
+[10] 6000/udp (v6)              ALLOW IN    Anywhere (v6)              # the owner's v6-only
 `;
 
 describe("UFW", () => {
@@ -114,7 +114,7 @@ describe("UFW", () => {
     expect(commands).toContain("ufw allow 7777:7778/udp comment 'game'");
     expect(commands).toContain("ufw allow in from 10.0.0.0/8 to any port 5432 proto tcp comment 'db from lan'");
     expect(commands).toContain("ufw deny 9000/tcp");
-    expect(commands).toContain(`ufw allow in from ::/0 to any port 6000 proto udp comment 'Jon'\\''s v6-only'`);
+    expect(commands).toContain(`ufw allow in from ::/0 to any port 6000 proto udp comment 'the owner'\\''s v6-only'`);
     expect(commands.slice(-3)).toEqual(["ufw default deny incoming", "ufw default allow outgoing", "ufw --force enable"]);
     expect(commands).toHaveLength(9);
   });
@@ -425,7 +425,7 @@ function ctxFor(over: Partial<Ctx["flags"]> = {}, opts: Partial<Ctx["opts"]> = {
     toIp: NEW,
     toUser: "ubuntu",
     startSet: startSetOf(src),
-    jonPubKey: "ssh-ed25519 AAAAJON jon@pc",
+    ownerPubKey: "ssh-ed25519 AAAAEXAMPLE owner@pc",
     flags: { skipCaches: false, skipSteam: false, recloneClean: false, cold: "include", skipToolchains: false, excludes: [], ...over },
     streams: 6,
   };
@@ -499,7 +499,7 @@ describe("stage plans", () => {
 describe("overlapped pipeline branches", () => {
   const b = planBranches(ctxFor(SMART()));
   const titles = (xs: { title: string }[]) => xs.map((x) => x.title);
-  test("bootstrap-fast holds only what the /srv copy needs: logins, Jon's key, rsync + zstd, the migration key", () => {
+  test("bootstrap-fast holds only what the /srv copy needs: logins, the owner's key, rsync + zstd, the migration key", () => {
     expect(titles(b.fast)).toEqual([
       "3 logins with the source's UID/GID (game:997, agent:993, old:990)",
       "SSH public key (~/.ssh/vps.pub) on ubuntu and every /srv login",

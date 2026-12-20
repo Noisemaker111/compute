@@ -412,7 +412,8 @@ export function cloudflareLines(cf, { now = Date.now() } = {}) {
     const head = `Cloudflare ${name}: ${b(bill.rows)} rows read of 25 B included this cycle (${cycle.start}..${cycle.end}), ${b(bill.perDay)} yesterday`;
     const top = Object.entries(cf[key]?.byScript ?? {}).sort((x, y) => y[1] - x[1]).slice(0, 3);
     const who = top.length ? `By Worker: ${top.map(([n, v]) => `${n} ${b(v)}`).join(", ")}` : "Find the Worker reading it (dashboard: Workers > Durable Objects > Metrics)";
-    if (bill.usdSoFar > 0) L.push(`WARNING ${head}: ~$${bill.usdSoFar.toFixed(2)} over so far, burning ~$${bill.usdPerDay.toFixed(2)}/day, ~$${bill.usdProjected.toFixed(2)} by ${cycle.end}. ${who}; set a spend limit.`);
+    if (bill.usdSoFar > 0 && bill.usdPerDay > 0.25) L.push(`WARNING ${head}: ~$${bill.usdSoFar.toFixed(2)} over so far, burning ~$${bill.usdPerDay.toFixed(2)}/day, ~$${bill.usdProjected.toFixed(2)} by ${cycle.end}. ${who}; set a spend limit.`);
+    else if (bill.usdSoFar > 0) L.push(`Cloudflare ${name} (prior spike fixed, ~$${bill.usdPerDay.toFixed(2)}/day now): ${b(bill.rows)} rows read of 25 B included this cycle (${cycle.start}..${cycle.end}), ~$${bill.usdSoFar.toFixed(2)} accrued prior to fix. ${who}`);
     else if (bill.usdProjected > 0) L.push(`WARNING ${head}: on pace to pass 25 B before ${cycle.end} (~$${bill.usdProjected.toFixed(2)} over at this rate)`);
     else L.push(`${head}, $0 over`);
   }

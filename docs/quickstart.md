@@ -34,7 +34,7 @@ Offline / local checkout install:
 irm https://raw.githubusercontent.com/Noisemaker111/compute/main/install.ps1 | iex
 ```
 
-Installs into `%LOCALAPPDATA%\compute`, writes `%LOCALAPPDATA%\compute\bin\compute.cmd` (plus a POSIX shim for Git Bash), and adds `%LOCALAPPDATA%\compute\bin` to your User `PATH`.
+Installs into `%LOCALAPPDATA%\compute` and adds its `bin` folder to your User `PATH`. In PowerShell, use `compute` to run the native `compute.exe` launcher. Calling the compatibility `compute.cmd` directly lets the Windows command interpreter expand special characters a second time. The installer also writes a Git Bash launcher.
 
 Offline / local checkout install:
 

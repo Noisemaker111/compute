@@ -2,7 +2,7 @@
 //
 // Opening an elastic place can fail (Boat's spend guard, Colab out of capacity); the job then overflows to the next
 // elastic candidate (Colab, then a GCP Spot VM from free credit) on the same lease. A Boat or GCP VM is deleted in the
-// finally block whatever happened, and openVms / openBoats let compute.mjs fire a detached delete if Jon hits Ctrl-C twice. Every job ends with a receipt line
+// finally block whatever happened, and openVms / openBoats let compute.mjs fire a detached delete if the owner hits Ctrl-C twice. Every job ends with a receipt line
 // (time and estimated $ or CU) that is also appended to the usage ledger (cost.mjs).
 //
 // Every step prints one line with its time. Exit code is the command's own; 69 means the pool could not run it,
@@ -57,11 +57,12 @@ import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
 import { logGuardEvent, normalizerMode, parallelismEnv, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
 import { recordRunAsync } from "./issue-log.mjs";
-import { applyOutputs, commandLine, remoteScript, runLocal, runOverSsh, windowsBash } from "./remote.mjs";
+import { applyOutputs, commandLine, normalizeRemoteShellCmd, remoteScript, runLocal, runOverSsh, windowsBash } from "./remote.mjs";
 import { holdOwnership } from "./owner-watch.mjs";
 import { runUploadToken } from "./runs.mjs";
-import { ensureWinSupervise, EXIT as SUP_EXIT, Liveness, supervise, toRegex } from "./supervise.mjs";
+import { ensureWinSupervise, EXIT as SUP_EXIT, Liveness, OutputSieve, SpinDetector, supervise, toRegex, tryDirectExec, windowsCommandLine } from "./supervise.mjs";
 import { assertCloudAllowed, isRealCloudBlocked, statePath } from "./state-dir.mjs";
+import { inputHost, readInputs, syncInputs } from "./inputs.mjs";
 import { gitSnapshot, snapshotWorkspace } from "./workspace.mjs";
 import { JobLive } from "./live.mjs";
 
@@ -136,8 +137,13 @@ function makePrinter(label, sink = null, quiet = null, tee = null) {
   if (quiet && !sink && !label) {
     return {
       out: (line) => (tee?.(`${line}\n`), process.stdout.write(`${line}\n`)),
-      // The remote script reports its own steps (git, deps, cargo target) as "compute: ..." on stderr: pool lines too.
-      err: (line) => (tee?.(`${line}\n`), line.startsWith("compute: ") ? quiet.held.push(`${line}\n`) : process.stderr.write(`${line}\n`)),
+      err: (line) => {
+        tee?.(`${line}\n`);
+        // Provisioning runs inside the job, after SSH's setup marker. Keep
+        // its timing receipts in the log, but surface errors from any tool.
+        if (line.startsWith("compute: provision: ") && parseProvisionTimings(line).length) quiet.held.push(`${line}\n`);
+        else process.stderr.write(`${line}\n`);
+      },
       info: (line, always = false) => (tee?.(`compute: ${line}\n`), always ? process.stderr.write(`compute: ${line}\n`) : quiet.held.push(`compute: ${line}\n`)),
     };
   }
@@ -162,7 +168,7 @@ function makePrinter(label, sink = null, quiet = null, tee = null) {
  *   cloud?, here?, exclude?, ramGiven?, flags?, retryOf?, history? (false skips it; or { rows, caps } as a test seam),
  *   ledgerFile?, decisionsFile?, conflictDir?, gcp? (test seam: { open, run, transport }), boat? (test seam: { open, run, transport }),
  *   untilLog?, untilPort?, untilHttp?, failOn?, stall? (s), detach? (log file), supervise? (false: the old unsupervised local run),
- *   issueLog? (the CLI turns it on: a failure goes to 4th Wall's issue ledger, issue-log.mjs), issueWarm? (issueLogWarm: Bun already
+ *   issueLog? (the CLI turns it on: a failure goes to Compute's issue ledger, issue-log.mjs), issueWarm? (issueLogWarm: Bun already
  *   loaded run.ts, so that write costs a few ms), repro?, task? { commands, sig }, gitSnap? (a timedGitSnapshot already
  *   started beside placement), prestart? (Windows: a win-supervise.exe started beside placement, supervise.mjs) }
  * snap: { vps, vpsNode, fleetNodes, colab, pc, onVps, boxHop? (box-lease.mjs openBoxHop: step 1 takes the vps lease on it) }
@@ -196,20 +202,21 @@ async function runJobLive(opts, snap, id, live) {
   const p0 = makePrinter(opts.label, opts.sink, opts.quiet, live && ((s) => live.print(s)));
   const t0 = performance.now();
   const cmd = commandLine(opts.cmdParts);
-  // Respect hand-dialed normalizerMode ("off" | "log-only" | "active"; default "log-only").
-  // In "log-only", we compute and record what would have changed without mutating the command.
-  const normMode = normalizerMode();
+  // A Bash script can contain arbitrary data (including here-documents).
+  // Only adapt a command line where token boundaries are known.
+  const literalScript = Boolean(opts.scriptFile) || cmd.includes("\n");
+  const normMode = literalScript ? "off" : normalizerMode();
   const repoRoot = repoOf(opts.cwd);
   const linuxNorm = normMode === "off"
     ? { cmd, changed: false, changes: [] }
     : normalizeForLinux(cmd, { cwd: opts.cwd, repoRoot, homeDir: os.homedir() });
-  const linuxCmd = normMode === "active" ? linuxNorm.cmd : cmd;
+  const linuxCmd = literalScript ? cmd : normalizeRemoteShellCmd(normMode === "active" ? linuxNorm.cmd : cmd);
   // A cargo build typed on Windows means this PC's target ONLY when the crate itself is Windows-targeted
   // (explicit --target *windows*, .cargo/config.toml windows target, Cargo.toml Windows deps/metadata, or synthetic
   // unit-test dir with no Cargo.toml). Pure cross-platform/Linux crates build, check, and clippy natively on Linux
   // cloud (Boat/Cloud-box/Colab/GCP) with zero `os=linux` flag required.
   const explicitWinTarget = /--target(?:=|\s+)\S*windows/i.test(linuxCmd);
-  const host = opts.need?.os === "linux" ? null : (/\bcargo\b/.test(linuxCmd) ? (opts.hostTriple ?? (process.platform === "win32" ? hostTriple() : null)) : null);
+  const host = literalScript || opts.need?.os === "linux" ? null : (/\bcargo\b/.test(linuxCmd) ? (opts.hostTriple ?? (process.platform === "win32" ? hostTriple() : null)) : null);
   let cross = host ? cargoForPlace(linuxCmd, { hostTriple: host, placeOs: "linux", cwd: opts.cwd }) : null;
   if (cross && !explicitWinTarget && opts.need?.os !== "windows") {
     const mp = /--manifest-path(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(linuxCmd);
@@ -240,11 +247,16 @@ async function runJobLive(opts, snap, id, live) {
   // A heartbeat always prints, even for a quiet (agent) caller: silence is what it exists to end.
   // Print through p0.info (not p.info) so a heartbeat never overwrites live.lastInfo and nests itself on the next minute.
   live?.start((l) => p0.info(l, true));
-  const decision = { id, cmd: cmd.slice(0, 300), cwd: opts.cwd, need: opts.need.text, flags: opts.flags ?? [], retryOf: opts.retryOf ?? null };
+  const requested = opts.requestedCmd ?? cmd;
+  const decision = { id, cmd: requested.slice(0, 300), cwd: opts.cwd, need: opts.need.text, flags: opts.flags ?? [], retryOf: opts.retryOf ?? null };
+  const recordCommand = (actual) => {
+    if (actual !== requested) decision.executedCmd = actual.slice(0, 300);
+    return actual;
+  };
   const logTo = opts.decisionsFile ?? decisionsFile();
   // The box hop placementSnapshot started (box-lease.mjs): step 1 takes the vps lease on it; any other way out lets it go.
   const hop = snap.boxHop ?? null;
-  const hist = opts.history === false ? null : historyFor({ cmd, sig: opts.task?.sig, cwd: opts.cwd, rows: opts.history?.rows });
+  const hist = opts.history === false ? null : opts.hist ?? historyFor({ cmd, sig: opts.task?.sig, cwd: opts.cwd, rows: opts.history?.rows });
   const need = needWithHistory(opts.need, hist, { ramGiven: opts.ramGiven });
   // The preflight (needs.mjs): the task's setup script, then a check of the declared needs (or, for a job that declares
   // none, the tools its command line names) on the target, before the command; a miss exits 78 in about a second and
@@ -270,11 +282,20 @@ async function runJobLive(opts, snap, id, live) {
       (snap.vps?.reachable || (need.cores && snap.pc?.local && !opts.cloud)))
     leases = await listLeases(opts.hubCfg).catch(() => []);
   const placement = buildCandidates(need, {
-    ...snap, sync: opts.sync, noPaid: opts.noPaid, cloud: opts.cloud, here: opts.here, exclude: opts.exclude, queueExclude: opts.queueExclude,
+    ...snap, sync: opts.sync, noPaid: opts.noPaid, cloud: opts.cloud, here: opts.here, exclude: opts.exclude, queueExclude: opts.queueExclude, localFallback: opts.localFallback,
     cmd, routingCommands: opts.task?.commands, hist, caps, leases, facts: snap.facts ?? (opts.history === false ? null : placeFactsNow()), thisHost: os.hostname(), cross: cross?.needs,
   });
-  const { candidates, notes } = placement;
-  queueTargets = placement.queueTargets ?? [];
+  const { notes } = placement;
+  const candidates = placement.candidates.filter((c) => {
+    if (opts.inputFile && (!inputHost(c) || opts.fetchImpl)) {
+      notes.push(c.place + ": input bundles require a locally configured SSH connection");
+      return false;
+    }
+    if (!(opts.stall || opts.spin) || c.kind !== "fleet" || (c.ssh && !opts.fetchImpl)) return true;
+    notes.push(`${c.place} cannot enforce ${opts.stall ? "--stall" : "--spin"} without process samples over SSH`);
+    return false;
+  });
+  queueTargets = opts.inputFile ? [] : placement.queueTargets ?? [];
   decision.hist = hist;
   decision.pc = describePc(snap.pc);
   decision.candidates = candidates.map(({ place, why, predict }) => ({ place, why, predict: predict ?? null }));
@@ -295,6 +316,10 @@ async function runJobLive(opts, snap, id, live) {
     return degraded(`vps cannot take it now (${notes.find((n) => n.startsWith("vps")) ?? "not a candidate"})`, null, true, { record: false });
   if (opts.dryRun) {
     hop?.drop();
+    p.info(`requested: ${requested}`);
+    if (cmd !== requested) p.info(`workspace command: ${cmd}`);
+    if (linuxCmd !== cmd) p.info(`Linux command: ${linuxCmd}`);
+    if (cross) p.info(`Linux cross-build: ${cross.cmd}`);
     candidates.forEach((c, i) => p.info(`${i === 0 ? "would use" : "then"} ${c.place}: ${c.why}${predictText(c)}`));
     if (snap.deferredPlaces?.length) p.info(`not probed (vps is first and has room): ${snap.deferredPlaces.join(", ")}`);
     return { id, code: 0, place: candidates[0].place, tried: candidates[0].place, ms: performance.now() - t0, files: [], kept: [] };
@@ -347,7 +372,27 @@ async function runJobLive(opts, snap, id, live) {
     },
   });
   const downFor = opts.hubCfg ? hubDownRecently() : null;
-  let box = candidates[0].place === "vps" ? await takeBox(candidates[0]) : null;
+  // When vps is first over SSH (from the PC), fold box-lease acquisition straight into remoteScript START instead of
+  // spending a separate ~45 ms `hop.take()` RTT before shipping the script/workspace. Local vps (--here) and custom
+  // test holders keep the standing hop/holder path unchanged.
+  let inlineBoxLease = null;
+  const firstIsInlineSshVps = Boolean(
+    candidates[0].place === "vps" &&
+    candidates[0].kind === "ssh" &&
+    typeof opts.boxLease !== "function" &&
+    opts.boxLease !== false &&
+    opts.inlineBoxLease !== false &&
+    (boxHolderFor(candidates[0], opts) || hop),
+  );
+  const hopViewMs = hop?.ms ?? null;
+  if (firstIsInlineSshVps) {
+    const c = candidates[0];
+    const extra = hubOnlyVpsUse(leases);
+    inlineBoxLease = { id, cores: c.cores, ramGb: c.ramGb, capacityCores: c.capacityCores, capacityGb: c.capacityGb, extraCores: extra.cores, extraGb: extra.gb };
+    boxTried = true;
+    hop?.drop();
+  }
+  let box = !firstIsInlineSshVps && candidates[0].place === "vps" ? await takeBox(candidates[0]) : null;
   if (box?.type === "full") {
     const full = `vps ${box.reason}`;
     p.info(`overflow: ${full}`);
@@ -359,7 +404,9 @@ async function runJobLive(opts, snap, id, live) {
     if (!hubCandidates.length || snap.deferredPlaces?.length) return degraded(`every place is taken: ${full}`);
     chosen = hubCandidates[0];
   }
-  if (box) {
+  if (inlineBoxLease) {
+    // Admission runs inside remoteScript START; onLeased reports to the hub in the background and full overflows cleanly.
+  } else if (box) {
     decision.lease = { by: "box", ms: Math.round(box.ms), jobs: box.jobs, usedCores: box.usedCores, ...(box.viewMs != null && { hopMs: Math.round(box.viewMs) }) };
     p.info(`vps lease taken on the box in ${Math.round(box.ms)} ms (${box.jobs} other pool job(s) there, ${box.usedCores} cores)`);
     const report = opts.hubCfg && downFor == null ? (opts.reportLease ?? reportLease)(opts.hubCfg, leaseJob(true), asCandidate(chosen)) : null;
@@ -401,10 +448,14 @@ async function runJobLive(opts, snap, id, live) {
   }
   // The hop now holds this job's vps lease, or it is not needed: a drop after a take changes nothing.
   hop?.drop();
-  p.info(`${id} -> ${chosen.place}: ${chosen.why}${predictText(chosen)}`);
-  live?.setPlace(chosen.place, { remote: chosen.kind !== "local" });
-
+  if (chosen.localFallback) p.info("remote placement exhausted; falling back to local execution despite PC routing priority", true);
   const ac = new AbortController();
+  if (chosen.kind === "local") live?.listenForStop(() => {
+    p.info("stop requested locally");
+    ac.abort();
+  });
+  live?.setPlace(chosen.place, { remote: chosen.kind !== "local" });
+  p.info(`${id} -> ${chosen.place}: ${chosen.why}${predictText(chosen)}`);
   const onOuterAbort = () => ac.abort();
   if (opts.signal?.aborted) onOuterAbort();
   opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
@@ -413,7 +464,9 @@ async function runJobLive(opts, snap, id, live) {
     ac.abort();
   });
   // The event flags, handed to the local supervisor as is; off this machine (remoteWatch) they are matched here.
-  const events = { untilLog: opts.untilLog, untilPort: opts.untilPort, untilHttp: opts.untilHttp, failOn: opts.failOn, stall: opts.stall, detach: opts.detach };
+  const events = { untilLog: opts.untilLog, untilPort: opts.untilPort, untilHttp: opts.untilHttp, failOn: opts.failOn, stall: opts.stall, spin: opts.spin, detach: opts.detach, sift: opts.sift, directExec: opts.directExec };
+  const useRemoteSift = chosen.kind !== "local" && Boolean(opts.sift) && opts.sift !== false && process.env.COMPUTE_SIFT !== "0";
+  const remoteSieve = useRemoteSift ? new OutputSieve() : null;
   let fired = null; // a remote job ended by an event: { code, reason, detail }
   const remoteWatch = remoteEvents(events, (f) => {
     if (fired) return;
@@ -623,6 +676,7 @@ async function runJobLive(opts, snap, id, live) {
 
     // 4. Run.
     if (chosen.kind === "local") {
+      recordCommand(cmd);
       // On the local PC the job yields mid-run: a game starting (or, on the GPU, a hot card) stops it; the place check only ran at start.
       let watch = null;
       let gpu = null;
@@ -664,11 +718,16 @@ async function runJobLive(opts, snap, id, live) {
           const env = { ...process.env, ...parEnv, COMPUTE_JOB_ID: id, COMPUTE_PLACE: chosen.place };
           const winLimits = process.platform === "win32" ? winJobLimits({ env }) : null;
           const built = opts.supervise === false ? { ok: false, error: "supervise: false" } : process.platform === "win32" ? ensureWinSupervise() : { ok: true };
+          if (!built.ok && (events.stall || events.spin)) return degraded(`cannot enforce ${events.stall ? "--stall" : "--spin"} without a supervisor (${built.error})`, chosen.place, false);
           if (!built.ok && opts.supervise !== false) p.info(`supervisor unavailable (${built.error}); running unsupervised`);
           if (built.ok) {
             if (winLimits) p.info(`os-clamp: Job Object ceiling CPU ${winLimits.cpuPct}%, RAM ${winLimits.ramMb} MB, ${winLimits.belowNormal ? "below-normal" : "normal"} prio, ${winLimits.bgIo ? "low" : "normal"} I/O, jobs=${parEnv.CARGO_BUILD_JOBS ?? "default"}`);
             const onEvent = (ev) => ev.t === "stat" && live?.stat(ev);
-            const r = await supervise({ cmd: preflighted(cmd, process.platform !== "win32" || Boolean(windowsBash())), cwd: opts.cwd, env, limits: chosen.limits ?? null, winLimits, signal: ac.signal, out: p.out, err: p.err, onSpawn, onEvent, info: p.info, prestart: opts.prestart, ...events });
+            // Direct-exec fast path for local jobs with no declared needs/setup: skip bash preflight wrapping so simple
+            // commands launch straight via CreateProcess/execvp (0 ms pwsh/bash boot).
+            const directCandidate = !hasDeclaredNeeds(need) && !opts.task?.setup && opts.directExec !== false && Boolean(tryDirectExec(cmd, { cwd: opts.cwd, env }));
+            const localCmd = directCandidate ? cmd : preflighted(cmd, process.platform !== "win32" || Boolean(windowsBash()));
+            const r = await supervise({ cmd: localCmd, cwd: opts.cwd, env, limits: chosen.limits ?? null, winLimits, signal: ac.signal, out: p.out, err: p.err, onSpawn, onEvent, info: p.info, prestart: opts.prestart, ...events });
             // The kernel's whole-tree accounting (Job Object / cgroup) is the job's cost, pc and pc:gpu alike.
             const cpu = r.acct?.userS != null ? { userS: r.acct.userS, sysS: r.acct.kernelS } : null;
             result = { code: r.code, syncMs: 0, runMs: r.ms, outTgz: null, sup: r, cpu, acct: r.acct, winLimits };
@@ -687,11 +746,11 @@ async function runJobLive(opts, snap, id, live) {
         }
       }
     } else if (chosen.kind === "fleet" && !useFleetSsh) {
-      if (events.stall) p.info("--stall is not read on fleet machines yet (no CPU/I/O feed through the hub); --until-log and --fail-on still apply");
       const fleetNode = (snap.fleetNodes || []).find((n) => n.id === chosen.nodeId);
       const fleetBash = nodeOs(fleetNode) !== "windows";
       if (fleetBash && linuxNorm.changes.length) p.info(`os-normalize [${normMode}] (${linuxNorm.changes.join(", ")}): ${linuxNorm.cmd.slice(0, 200)}`);
-      result = await runOnFleetNode(opts.hubCfg, chosen.nodeId, id, preflighted(fleetBash ? linuxCmd : cmd, fleetBash), { ...p, out: remoteWatch.out(p.out), err: remoteWatch.out(p.err) }, ac.signal, { ws, outs: opts.outs, fetchImpl: opts.fetchImpl, kind: chosen.gpu ? "gpu" : "cpu" });
+      const fleetCmd = fleetBash ? linuxCmd : windowsCommandLine(opts.cmdParts);
+      result = await runOnFleetNode(opts.hubCfg, chosen.nodeId, id, preflighted(recordCommand(fleetCmd), fleetBash), { ...p, out: remoteWatch.out(p.out), err: remoteWatch.out(p.err) }, ac.signal, { ws, outs: opts.outs, fetchImpl: opts.fetchImpl, kind: chosen.gpu ? "gpu" : "cpu" });
     } else {
       const nonce = randomBytes(8).toString("hex");
       let sshArgs;
@@ -759,18 +818,26 @@ async function runJobLive(opts, snap, id, live) {
           return null;
         });
       }
+      if (opts.inputFile) {
+        if (!inputHost(chosen)) throw Error("Refusing to transfer inputs to an unconfigured host");
+        const start = performance.now();
+        const transfer = await syncInputs(readInputs(opts.inputFile), sshArgs, ac.signal, p.info);
+        decision.inputs = { ...transfer, ms: Math.round(performance.now() - start) };
+      }
       const script = remoteScript({
         upload,
         id,
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
-        cmd: preflighted(crossUsed ? crossUsed.cmd : linuxCmd),
+        cmd: (opts.inputFile ? 'export COMPUTE_INPUTS="$HOME/.cache/compute-pool/inputs-v1"\n' : "") +
+          preflighted(recordCommand(crossUsed ? crossUsed.cmd : linuxCmd)),
         builds: crossUsed?.builds ?? [],
         rel: ws?.rel ?? "",
         outs: opts.outs,
         limits: chosen.limits ?? null,
         git: ws?.head ? { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted } : null,
-        stat: Boolean(events.stall),
+        stat: Boolean(events.stall || events.spin),
+        ...(inlineBoxLease ? { boxLease: inlineBoxLease } : {}),
         // A GCP VM exists for this job alone: it powers itself off once the job's connection is gone, and says when
         // Google reclaims it (gcp.mjs gcpEndHost, GCP_PREEMPTED_URL). A test transport gets neither unless it asks.
         ...(chosen.kind === "gcp" && {
@@ -779,6 +846,19 @@ async function runJobLive(opts, snap, id, live) {
         }),
       });
       const onStat = (s) => (live?.stat(s), remoteWatch.stat(s));
+      const onLeased = inlineBoxLease
+        ? (info) => {
+            decision.lease = { by: "remote-start", ms: Math.round(info.ms), jobs: info.jobs, usedCores: info.usedCores, ...(hopViewMs != null && { hopMs: Math.round(hopViewMs) }) };
+            p.info(`vps lease taken in remote START in ${Math.round(info.ms)} ms (${info.jobs} other pool job(s) there, ${info.usedCores} cores)`);
+            if (opts.hubCfg && downFor == null) {
+              lease = (opts.reportLease ?? reportLease)(opts.hubCfg, leaseJob(true), asCandidate(chosen));
+              lease?.onStop(() => {
+                p.info("stop requested through the hub");
+                ac.abort();
+              });
+            }
+          }
+        : undefined;
       const onSynced = (ms) => p.info(`connected${ws ? " and synced" : ""} in ${secs(ms)}; running`);
       const onHave = () => p.info(`git: ${ws.head.slice(0, 9)} already on ${chosen.place}, sending only changed files`);
       const onNeed = (tips) => {
@@ -815,13 +895,25 @@ async function runJobLive(opts, snap, id, live) {
         // A dropped connection reconnects to collect the job (remote.mjs); a Spot VM Google reclaimed has nothing left to reach.
         let reclaimed = null;
         const canReconnect = chosen.kind === "gcp" ? async () => !(notice || (reclaimed ??= await wasPreempted({ name: vm.name, zone: vm.zone, project: vm.project, run: opts.gcp?.run ?? gcloudRun }))) : undefined;
-        result = await runOverSsh({ id, sshArgs, script, tgz: ws?.tgz, env, signal: runAc.signal, out: remoteWatch.out(p.out), err: remoteWatch.out(errLine), onStat, onSynced, onHave, onNeed, onPreempted, canReconnect, ...transport });
+        const remoteOut = remoteSieve ? (l) => (keep(tail, l), live?.output(l), remoteSieve.pushLine(l)) : p.out;
+        const remoteErr = remoteSieve ? (l) => (keep(tail, l), keep(stderr, l), live?.output(l), remoteSieve.pushLine(l)) : errLine;
+        result = await runOverSsh({ id, sshArgs, script, tgz: ws?.tgz, env, signal: runAc.signal, out: remoteWatch.out(remoteOut), err: remoteWatch.out(remoteErr), info: p.info, onStat, onSynced, onHave, onNeed, onPreempted, onLeased, canReconnect, ...transport });
+        if (remoteSieve) {
+          const sum = remoteSieve.summary(fired?.code ?? result.code ?? 1, result.runMs ?? performance.now() - t0);
+          for (const sl of sum.trimEnd().split("\n")) p0.out(sl);
+        }
         if (reclaimed) result.preemptedSeen = true;
         // Collected, stopped, or given up as unreachable: this compute is done with the job (on a throw it stays held,
         // so the daemon still takes it when this process ends).
         hold?.release();
       } finally {
         ac.signal.removeEventListener("abort", onJobAbort);
+      }
+      if (result.boxFull) {
+        const full = `vps ${result.boxFull}`;
+        p.info(`overflow: ${full}`);
+        decision.overflow.push(full);
+        return degraded(full, snap.deferredPlaces?.length ? null : chosen.place);
       }
       // The connection broke before the command's exit marker: ask GCP once whether it reclaimed the VM.
       if (chosen.kind === "gcp" && !ac.signal.aborted && (notice || result.preemptedSeen || (!result.exited && (await wasPreempted({ name: vm.name, zone: vm.zone, project: vm.project, run: opts.gcp?.run ?? gcloudRun }))))) {
@@ -1036,6 +1128,11 @@ async function runJobLive(opts, snap, id, live) {
         place: where.split(" ")[0],
         reason: chosen.why,
         limits: result?.winLimits ?? chosen.limits ?? undefined,
+        // The routing hook needs measured local cost, never wait time or a
+        // remote machine's CPU. Do not learn from a truncated shell line.
+        ...(isLocal && chosen.place === "pc" && cmd.length <= 300 && result.cpu ? {
+          userS: result.cpu.userS, kernelS: result.cpu.sysS, procs: result.acct?.procs,
+        } : {}),
         hostLoad: hl ? { cpuPct: hl.cpuPct, ramUsedPct: hl.ramUsedPct } : undefined,
         wallMs: ms,
         exit: code,
@@ -1058,7 +1155,7 @@ async function runJobLive(opts, snap, id, live) {
     }
   }
   mark("usage");
-  // Leases and the RTX 3070 are already released above; a real failure goes to 4th Wall's issue ledger, a pass closes its issue.
+  // Leases and the RTX 3070 are already released above; a real failure goes to Compute's issue ledger, a pass closes its issue.
   // A Spot reclaim is Google's, not the command's: the rerun is what passes or fails.
   if (opts.issueLog && !preempted) {
     const rec = await recordRunAsync({ cmd, cwd: opts.cwd, code, reason: sup?.reason ?? "exit", detail: sup?.detail ?? null, place: where, tail, repro: opts.repro }, { dryRun: opts.dryRun, warm: opts.issueWarm });
@@ -1106,10 +1203,11 @@ function describeSupervised(r, info) {
  * --until-log / --fail-on / --stall for a job that runs elsewhere: lines are matched as they stream in, STAT markers
  * (remote.mjs) feed the stall clock. fire({ code, reason, detail }) stops the job; out(sink) wraps a line sink.
  */
-export function remoteEvents({ untilLog, failOn, stall }, fire) {
+export function remoteEvents({ untilLog, failOn, stall, spin, spinCpuPct = 80 }, fire) {
   const until = untilLog instanceof RegExp ? untilLog : toRegex("--until-log", untilLog);
   const fail = failOn instanceof RegExp ? failOn : toRegex("--fail-on", failOn);
   const live = stall ? new Liveness(stall * 1000) : null;
+  const spinDet = spin ? new SpinDetector(spin * 1000, spinCpuPct) : null;
   let done = false;
   const hit = (f) => {
     if (done) return;
@@ -1119,13 +1217,17 @@ export function remoteEvents({ untilLog, failOn, stall }, fire) {
   return {
     out: (sink) => (line) => {
       if (line == null) return sink(line);
-      live?.output(Buffer.byteLength(line) + 1);
+      const n = Buffer.byteLength(line) + 1;
+      live?.output(n);
+      spinDet?.output(n);
       sink(line);
       if (done) return;
       if (fail?.test(line)) hit({ code: SUP_EXIT.failOn, reason: "fail-on", detail: `--fail-on ${fail} matched: ${line.slice(0, 300)}` });
       else if (until?.test(line)) hit({ code: 0, reason: "until-log", detail: `--until-log ${until} matched: ${line.slice(0, 300)}` });
     },
     stat: (s) => {
+      const sp = spinDet?.sample(s);
+      if (sp) hit({ code: SUP_EXIT.stall, reason: "spin-loop", detail: `sustained ${sp.cpuPct.toFixed(0)}% CPU with 0 output for ${(sp.streakMs / 1000).toFixed(1)} s (--spin ${spin}): totals CPU ${sp.cpuMs.toFixed(0)} ms, output ${sp.out} B` });
       const st = live?.sample(s);
       if (st) hit({ code: SUP_EXIT.stall, reason: "stall", detail: `no progress for ${(st.flatMs / 1000).toFixed(1)} s (--stall ${stall}): the remote process group's CPU, I/O and output all flat; totals CPU ${st.cpuMs.toFixed(0)} ms, I/O ${st.io} B, output ${st.out} B` });
     },
@@ -1143,28 +1245,47 @@ export function remoteEvents({ untilLog, failOn, stall }, fire) {
  * machine unpacks it into its job dir; --out files come back as `out` chunks before `exit`. Stopping the job
  * asks the hub to cancel it on the machine. Returns { code, runMs, outTgz }.
  */
-export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = null, outs = [], fetchImpl = fetch, kind = "cpu" } = {}) {
+export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = null, outs = [], fetchImpl = fetch, kind = "cpu", hostAccess = false } = {}) {
   const t0 = performance.now();
   const base = cfg.hubUrl.replace(/\/$/, "");
   const headers = { ...serviceTokenHeaders(cfg), "Content-Type": "application/json", Authorization: `Bearer ${cfg.adminToken}` };
-  const body = { cmd, name, kind, outs, rel: ws?.rel ?? "" };
+  const body = { cmd, name, kind, outs, rel: ws?.rel ?? "", ...(hostAccess ? { hostAccess: true } : {}) };
   if (ws) body.tgz = ws.tgz.toString("base64");
   let jobId = null;
+  if (signal?.aborted) return { code: 130, runMs: null, outTgz: null };
+  // Keep reading after a stop, including one that races the hub's first
+  // "started" message. Aborting the HTTP stream immediately loses the job id.
+  const stream = new AbortController();
+  let backstop, cancellation, exited = false;
   const cancel = () => {
-    if (jobId) fetchImpl(`${base}/api/nodes/${encodeURIComponent(nodeId)}/cancel`, { method: "POST", headers, body: JSON.stringify({ jobId }) }).catch(() => {});
+    backstop ??= setTimeout(() => stream.abort(), 30_000);
+    if (!jobId || cancellation || exited) return;
+    cancellation = fetchImpl(`${base}/api/nodes/${encodeURIComponent(nodeId)}/cancel`, {
+      method: "POST", headers, body: JSON.stringify({ jobId }), signal: AbortSignal.timeout(10_000),
+    }).then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    }).catch((e) => {
+      p.info(`fleet: could not send stop for ${jobId} (${e.message})`);
+      stream.abort();
+    });
   };
   signal?.addEventListener("abort", cancel, { once: true });
+  const cleanup = () => {
+    clearTimeout(backstop);
+    signal?.removeEventListener("abort", cancel);
+    if (signal?.aborted && !exited) p.info(`fleet: exit unconfirmed for ${jobId ?? name} on ${nodeId}`);
+  };
   let resp;
   try {
-    resp = await fetchImpl(`${base}/api/nodes/${encodeURIComponent(nodeId)}/run`, { method: "POST", headers, body: JSON.stringify(body), signal });
+    resp = await fetchImpl(`${base}/api/nodes/${encodeURIComponent(nodeId)}/run`, { method: "POST", headers, body: JSON.stringify(body), signal: stream.signal });
   } catch (e) {
-    signal?.removeEventListener("abort", cancel);
+    cleanup();
     if (signal?.aborted) return { code: 130, runMs: null, outTgz: null };
     p.info(`degraded: hub unreachable (${e.message})`);
     return { code: EXIT_POOL, runMs: null, outTgz: null };
   }
   if (!resp.ok) {
-    signal?.removeEventListener("abort", cancel);
+    cleanup();
     p.info(`degraded: fleet node refused (${resp.status}) ${(await resp.text()).slice(0, 160)}`);
     return { code: EXIT_POOL, runMs: null, outTgz: null };
   }
@@ -1179,13 +1300,19 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
     } catch {
       return;
     }
-    if (ev.type === "started") jobId = ev.jobId;
+    if (ev.type === "started") {
+      jobId = ev.jobId;
+      if (signal?.aborted) cancel();
+    }
     else if (ev.type === "synced") p.info(`fleet: workspace unpacked on the machine (${secs(performance.now() - t0)}); running`);
     else if (ev.type === "stdout") String(ev.data).split(/\r?\n/).filter(Boolean).forEach(p.out);
     else if (ev.type === "stderr") String(ev.data).split(/\r?\n/).filter(Boolean).forEach(p.err);
     else if (ev.type === "out") outChunks.push(Buffer.from(String(ev.data), "base64"));
     else if (ev.type === "error") p.err(ev.message || "remote error");
-    else if (ev.type === "exit") code = Number(ev.code ?? 1);
+    else if (ev.type === "exit") {
+      exited = !ev.error;
+      code = Number(ev.code ?? 1);
+    }
   };
   try {
     for await (const chunk of resp.body) {
@@ -1201,7 +1328,8 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
   } catch (e) {
     if (!signal?.aborted) p.info(`fleet: the hub's stream broke (${e.message})`);
   } finally {
-    signal?.removeEventListener("abort", cancel);
+    await cancellation;
+    cleanup();
   }
   return { code: signal?.aborted ? 130 : code, runMs: performance.now() - t0, outTgz: outChunks.length ? Buffer.concat(outChunks) : null };
 }
@@ -1267,6 +1395,7 @@ export async function runMap(opts, items, snap) {
           label: item,
           workspace: ws,
           cmdParts: opts.cmdParts.map((c) => substitute(c, item)),
+          ...(opts.requestedCmd && { requestedCmd: substitute(opts.requestedCmd, item) }),
           outs: opts.outs.map((o) => substitute(o, item)),
         },
         snap,

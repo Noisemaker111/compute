@@ -12,31 +12,37 @@
 // - stall: deadlock detection only. Aggregate CPU of the whole tree, its I/O bytes and its output bytes are sampled; any
 //   one moving resets the clock, so a quiet compile or download is never killed. Only all three flat for `stall`
 //   seconds ends the job (exit 124) with the numbers.
-// Exit codes follow 4th Wall's watch-run: 1 fail-on, 124 stall, 125 crash reporter, 126 the command exited before the
+// Exit codes follow Compute's watch-run: 1 fail-on, 124 stall, 125 crash reporter, 126 the command exited before the
 // until-event, 127 could not start, 130 stopped (signal). Otherwise the command's own exit code.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, watch, writeFileSync, writeSync } from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeExe } from "../native.mjs";
 import { lineSplitter, windowsBash } from "./remote.mjs";
 import { cgroupPaths, ioDelegated, poolSliceIsSet, poolSystemdArgs, slicePath } from "./vps-guard.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WIN_SUPERVISE = path.join(HERE, "win-supervise.exe");
+export const LINUX_SUPERVISE = path.join(HERE, "compute-supervise");
 export const EXIT = { failOn: 1, stall: 124, crash: 125, beforeEvent: 126, spawn: 127, stopped: 130 };
 export const CRASH_REPORTERS = ["WerFault.exe", "WerFaultSecure.exe", "CrashReportClient.exe"];
-/** How often aggregate CPU / I/O are sampled for --stall (the kernel has no "went quiet" event; exits and new processes are events). */
+/** How often aggregate CPU / I/O are sampled for --stall / --spin (the kernel has no "went quiet" event; exits and new processes are events). */
 export const STAT_MS = 250;
 /** Gap between TCP connect attempts for untilPort/untilHttp. Windows retries SYNs to a closed loopback port for ~2 s, so attempts overlap. */
 export const PROBE_MS = 20;
 
-/** Builds win-supervise.exe when it is missing or older than its source (build-supervise.cmd, csc.exe from Windows). */
+/** Builds the native Rust win-supervise.exe via tools/native.mjs when it is missing or older than tools/compute-supervise/. */
 export function ensureWinSupervise() {
-  const src = path.join(HERE, "win-supervise.cs");
-  if (existsSync(WIN_SUPERVISE) && statSync(WIN_SUPERVISE).mtimeMs >= statSync(src).mtimeMs) return { ok: true, exe: WIN_SUPERVISE };
-  const r = spawnSync("cmd", ["/d", "/s", "/c", path.join(HERE, "build-supervise.cmd")], { encoding: "utf8", windowsHide: true });
-  return r.status === 0 && existsSync(WIN_SUPERVISE) ? { ok: true, exe: WIN_SUPERVISE } : { ok: false, error: `build-supervise.cmd failed: ${(r.stdout + r.stderr).trim().slice(-400)}` };
+  if (process.platform !== "win32") return { ok: false, error: "win-supervise.exe is Windows-only" };
+  try {
+    const exe = nativeExe("win-supervise");
+    return existsSync(exe) ? { ok: true, exe } : { ok: false, error: "win-supervise.exe missing after build" };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 }
 
 /**
@@ -95,8 +101,8 @@ export function startLines({ cmdline, cwd, env, baseEnv, winLimits = null }) {
 }
 
 /** One Windows command-line argument, quoted the way CreateProcess / the MSVC runtime (and MSYS bash) read it back. */
-export function quoteWinArg(a) {
-  if (a !== "" && !/[\s"]/.test(a)) return a;
+export function quoteWinArg(a, force = false) {
+  if (!force && a !== "" && !/[\s"]/.test(a)) return a;
   let out = '"';
   for (let i = 0; i < a.length; i++) {
     let bs = 0;
@@ -106,6 +112,183 @@ export function quoteWinArg(a) {
     else out += "\\".repeat(bs) + a[i];
   }
   return out + '"';
+}
+
+/** Windows workers accept cmd.exe source, not POSIX shell quoting. The
+ * outer /s /c quotes belong to the worker. cmd still expands %...% inside
+ * quotes and does not treat backslash as an escape for a double quote. */
+export function windowsCommandLine(parts) {
+  if (parts.length === 1) return parts[0];
+  if (/%[^%]+%/.test(parts.join(" ")) || parts.some((arg) =>
+    /[\r\n]/.test(arg) || (arg.includes('"') && (/[&|<>^]/.test(arg) || arg.split('"').length % 2 === 0))
+  )) {
+    throw new Error("cmd.exe cannot safely forward this argument. Pass one complete cmd.exe command line after --.");
+  }
+  return parts.map((arg) => quoteWinArg(arg, /[&|<>^()]/.test(arg))).join(" ");
+}
+
+const DIRECT_SHELL_BUILTINS = new Set(
+  "cd pushd popd dirs export unset set shopt alias unalias source . eval exec exit return true false test [ [[ echo printf pwd read shift trap wait kill jobs fg bg umask ulimit type command builtin hash help history times let local declare typeset readonly for while until if case select function time coproc cls dir del erase copy move ren rename md mkdir rd rmdir ver vol assoc ftype mklink start call rem title color prompt path pause chcp".split(" "),
+);
+const DIRECT_PWSH_CMDLET = /^(?:Get|Set|New|Remove|Invoke|Stop|Start|Restart|Add|Clear|Copy|Move|Rename|Test|Out|Write|Read|Format|Measure|Where|ForEach|Select|ConvertFrom|ConvertTo|Export|Import|Resolve|Enable|Disable|Wait|Join|Split|Push|Pop|Show|Enter|Exit|Find|Install|Uninstall|Update|Save|Register|Unregister|Compare|Sort|Group|Tee)-[A-Za-z0-9]+$/i;
+const WRAPPER_SHELLS = new Set(["bash", "bash.exe", "sh", "sh.exe", "dash", "cmd", "cmd.exe", "conhost.exe", "pwsh", "pwsh.exe", "powershell.exe", "systemd-run"]);
+
+/** True when `cmd` uses shell plumbing (pipes, redirects, vars, globs, subshells, newlines) that needs a real shell. */
+export function hasShellSyntax(cmd) {
+  let q = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q) {
+      if (c === q) q = null;
+      else if (q === '"') {
+        if (c === "$" || c === "`") return true;
+        if (c === "\\" && i + 1 < cmd.length && '"\\$`\n'.includes(cmd[i + 1])) i++;
+      }
+      continue;
+    }
+    // shQuote encodes an embedded apostrophe as a closing quote, an
+    // escaped apostrophe and a new opening quote. Keep all three in sync
+    // with tokenizeSimple, even when the argument has two apostrophes.
+    if (c === "\\" && cmd[i + 1] === "'") i++;
+    else if (c === "'" || c === '"') q = c;
+    else if ("|&;<>$`(){}\n\r*?[]#!%".includes(c)) return true;
+    else if (c === "~" && (i === 0 || /\s/.test(cmd[i - 1]))) return true;
+  }
+  return q !== null;
+}
+
+/** Tokenize a simple command string (verified free of shell metacharacters) preserving Windows literal backslashes. */
+function tokenizeSimple(cmd) {
+  const tokens = [];
+  let cur = "";
+  let inTok = false;
+  let q = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q) {
+      if (c === q) {
+        q = null;
+        inTok = true;
+      } else if (q === '"' && c === "\\" && (cmd[i + 1] === '"' || cmd[i + 1] === "\\")) {
+        cur += cmd[++i];
+      } else {
+        cur += c;
+      }
+      continue;
+    }
+    if (/\s/.test(c)) {
+      if (inTok) {
+        tokens.push(cur);
+        cur = "";
+        inTok = false;
+      }
+      continue;
+    }
+    if (c === "\\" && cmd[i + 1] === "'") {
+      cur += cmd[++i];
+      inTok = true;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      inTok = true;
+      continue;
+    }
+    cur += c;
+    inTok = true;
+  }
+  if (q) return null;
+  if (inTok) tokens.push(cur);
+  return tokens;
+}
+
+function isFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveDirectExe(prog, { platform, cwd, env }) {
+  const isWin = platform === "win32";
+  const hasSep = prog.includes("/") || prog.includes("\\");
+  const exts = isWin
+    ? String(env?.PATHEXT || env?.PathExt || ".COM;.EXE;.BAT;.CMD")
+        .split(";")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => [".exe", ".com", ".cmd", ".bat"].includes(s))
+    : [];
+  const check = (p) => {
+    if (!isFile(p)) return null;
+    if (!isWin) {
+      try {
+        return (statSync(p).mode & 0o111) !== 0 ? { exe: p, viaCmd: false } : null;
+      } catch {
+        return null;
+      }
+    }
+    const ext = path.extname(p).toLowerCase();
+    if (ext === ".exe" || ext === ".com") return { exe: p, viaCmd: false };
+    if (ext === ".cmd" || ext === ".bat") return { exe: p, viaCmd: true };
+    return null;
+  };
+  const tryBase = (base) => {
+    const hit = check(base);
+    if (hit) return hit;
+    if (isWin && !path.extname(base)) {
+      for (const ext of exts) {
+        const h = check(`${base}${ext}`);
+        if (h) return h;
+      }
+    }
+    return null;
+  };
+  if (hasSep) return tryBase(path.isAbsolute(prog) ? prog : path.resolve(cwd, prog));
+  const pathVal = env?.PATH ?? env?.Path ?? process.env.PATH ?? process.env.Path ?? "";
+  for (const dir of String(pathVal).split(isWin ? ";" : ":")) {
+    if (!dir) continue;
+    const h = tryBase(path.join(dir, prog));
+    if (h) return h;
+  }
+  return null;
+}
+
+/**
+ * Direct-exec fast path: resolves simple commands (no pipes/redirects/vars/builtins/cmdlets) straight to the target
+ * executable so Windows avoids 364 ms cold pwsh and ~50 ms Git Bash boots, and Linux avoids `bash -c`.
+ * Opt out with `COMPUTE_DIRECT_EXEC=0` or `opts.directExec: false`. Returns null when a shell is required.
+ */
+export function tryDirectExec(cmd, { platform = process.platform, cwd = process.cwd(), env = process.env } = {}) {
+  if (env?.COMPUTE_DIRECT_EXEC === "0" || process.env.COMPUTE_DIRECT_EXEC === "0") return null;
+  const s = String(cmd ?? "").trim();
+  if (!s || hasShellSyntax(s)) return null;
+  const tokens = tokenizeSimple(s);
+  if (!tokens?.length) return null;
+  let idx = 0;
+  const envOverrides = {};
+  while (idx < tokens.length) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tokens[idx]);
+    if (!m) break;
+    envOverrides[m[1]] = m[2];
+    idx++;
+  }
+  if (idx >= tokens.length) return null;
+  const prog = tokens[idx];
+  const lower = prog.toLowerCase();
+  if (DIRECT_SHELL_BUILTINS.has(lower) || DIRECT_PWSH_CMDLET.test(prog) || /\.(?:ps1|sh)$/i.test(lower)) return null;
+  const mergedEnv = Object.keys(envOverrides).length ? { ...(env ?? process.env), ...envOverrides } : (env ?? process.env);
+  const hit = resolveDirectExe(prog, { platform, cwd, env: mergedEnv });
+  if (!hit) return null;
+  const args = tokens.slice(idx + 1);
+  if (platform === "win32") {
+    // MSVC quoting doesn't escape the batch interpreter's operators.
+    if (hit.viaCmd && [hit.exe, ...args].some((a) => /[&|<>^%!()"]/u.test(a))) return null;
+    const joined = [hit.exe, ...args].map((a) => quoteWinArg(a)).join(" ");
+    const cmdline = hit.viaCmd ? `cmd.exe /d /s /c "${joined}"` : joined;
+    return { direct: !hit.viaCmd, viaCmd: hit.viaCmd, program: hit.exe, args, envOverrides, cmdline };
+  }
+  return { direct: true, viaCmd: false, program: hit.exe, args, envOverrides, argv: [hit.exe, ...args] };
 }
 
 /** Progress across the whole tree: CPU, I/O and output each reset the stall clock; all flat for stallMs is a deadlock. */
@@ -130,6 +313,201 @@ export class Liveness {
     if (moved) this.since = now;
     return this.stallMs > 0 && now - this.since >= this.stallMs ? { flatMs: now - this.since, cpuMs, io, out: this.out } : null;
   }
+}
+
+/**
+ * Silent high-CPU spin-loop detector (absorbed from rprobe): triggers when aggregate tree CPU stays >= cpuPct%
+ * with zero stdout/stderr bytes for `spinMs`, leaving `--stall` strictly deadlock-only.
+ */
+export class SpinDetector {
+  constructor(spinMs, cpuPct = 80, now = performance.now()) {
+    this.spinMs = spinMs;
+    this.cpuPct = cpuPct;
+    this.lastCpuMs = null;
+    this.lastAt = now;
+    this.out = 0;
+    this.outSeen = 0;
+    this.streakMs = 0;
+  }
+  output(bytes) {
+    this.out += bytes;
+  }
+  sample({ cpuMs }, now = performance.now()) {
+    const outMoved = this.out !== this.outSeen;
+    this.outSeen = this.out;
+    if (this.lastCpuMs == null) {
+      this.lastCpuMs = cpuMs;
+      this.lastAt = now;
+      return null;
+    }
+    const dt = Math.max(1, now - this.lastAt);
+    const dCpu = Math.max(0, cpuMs - this.lastCpuMs);
+    const pct = (dCpu / dt) * 100;
+    this.lastCpuMs = cpuMs;
+    this.lastAt = now;
+    if (outMoved) this.streakMs = 0;
+    else if (pct >= this.cpuPct) this.streakMs += dt;
+    else this.streakMs = 0;
+    return this.spinMs > 0 && this.streakMs >= this.spinMs ? { streakMs: this.streakMs, cpuPct: pct, cpuMs, out: this.out } : null;
+  }
+}
+
+const ANSI_STRIP_RE = /\x1b(?:\[[0-9;?]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const SIEVE_SUMMARY_LIMIT = 2048;
+
+function isDiagnosticLine(line) {
+  const lower = line.toLowerCase();
+  return (
+    line.startsWith("FAIL ") ||
+    line === "FAIL" ||
+    line.startsWith("× ") ||
+    line.startsWith("✗ ") ||
+    lower.startsWith("error[") ||
+    lower.startsWith("error:") ||
+    lower.startsWith("fatal:") ||
+    lower.startsWith("failed:") ||
+    lower.startsWith("error ts") ||
+    lower.startsWith("error ") ||
+    lower.includes(": error ") ||
+    lower.includes(": error:") ||
+    lower.includes(" error ts") ||
+    lower.includes("fatal error") ||
+    lower.includes("panicked at") ||
+    lower.startsWith("traceback (most recent call last)") ||
+    lower.startsWith("exception:") ||
+    lower.startsWith("npm err!")
+  );
+}
+
+/** Output sieve + raw log capture (absorbed from exec-sift): tees raw lines to a log file and emits a <=2 KB summary. */
+export class OutputSieve {
+  constructor({ maxErrors = 15, tail = 25, logPath = null } = {}) {
+    this.maxErrors = maxErrors;
+    this.tailLimit = tail;
+    this.totalBytes = 0;
+    this.totalLines = 0;
+    this.matches = 0;
+    this.unique = new Set();
+    this.errors = [];
+    this.tail = [];
+    this.errorBytes = 0;
+    this.tailBytes = 0;
+    const dir = logPath ? path.dirname(logPath) : path.join(os.tmpdir(), "compute-supervise");
+    mkdirSync(dir, { recursive: true });
+    this.logPath = logPath ?? path.join(dir, `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 7)}.log`);
+    this.fd = openSync(this.logPath, "w");
+  }
+  pushLine(rawLine) {
+    const line = String(rawLine ?? "");
+    const payload = `${line}\n`;
+    this.totalBytes += Buffer.byteLength(payload);
+    if (this.fd != null) {
+      try {
+        writeSync(this.fd, payload);
+      } catch {}
+    }
+    const clean = line.replace(ANSI_STRIP_RE, "").replace(/\t/g, " ").replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (!clean) return;
+    this.totalLines++;
+    if (isDiagnosticLine(clean)) {
+      this.matches++;
+      if (!this.unique.has(clean)) {
+        this.unique.add(clean);
+        if (this.errors.length < this.maxErrors && this.errorBytes < SIEVE_SUMMARY_LIMIT) {
+          this.errorBytes += Buffer.byteLength(clean) + 1;
+          this.errors.push(clean);
+        }
+      }
+      this.tail.length = 0;
+      this.tailBytes = 0;
+    } else if (this.matches === 0 && this.tailLimit > 0) {
+      const w = Buffer.byteLength(clean) + 1;
+      while (this.tail.length && (this.tail.length >= this.tailLimit || this.tailBytes + w > SIEVE_SUMMARY_LIMIT)) {
+        this.tailBytes -= Buffer.byteLength(this.tail.shift()) + 1;
+      }
+      this.tailBytes += w;
+      this.tail.push(clean);
+    }
+  }
+  close() {
+    if (this.fd != null) {
+      try {
+        closeSync(this.fd);
+      } catch {}
+      this.fd = null;
+    }
+  }
+  summary(exitCode, elapsedMs) {
+    this.close();
+    const footer = `log ${this.logPath.replace(/[\r\n]/g, " ")}\n`;
+    const limit = Math.max(256, SIEVE_SUMMARY_LIMIT - Buffer.byteLength(footer));
+    const lines = [`exit ${exitCode} | ${Math.round(elapsedMs)} ms | ${this.totalBytes} B (${this.totalLines} lines) | ${this.matches} error/failure matches (${this.unique.size} unique)`];
+    let used = Buffer.byteLength(lines[0]) + 1;
+    const add = (l) => {
+      const room = limit - used;
+      if (room < 2) return;
+      if (Buffer.byteLength(l) < room) {
+        lines.push(l);
+        used += Buffer.byteLength(l) + 1;
+      } else if (room >= 5) {
+        let cut = l.slice(0, room - 4);
+        while (Buffer.byteLength(`${cut}…`) >= room && cut.length > 0) cut = cut.slice(0, -1);
+        lines.push(`${cut}…`);
+        used = limit;
+      }
+    };
+    if (this.matches > 0) {
+      for (const e of this.errors) add(e);
+    } else if (exitCode !== 0 && this.tail.length) {
+      add("last output:");
+      for (const t of this.tail) add(t);
+    }
+    return `${lines.join("\n")}\n${footer}`;
+  }
+}
+
+/** Linux pre-teardown stack snapshot via compute-supervise binary (when present) or /proc/<pid>/task wchan fallback. */
+function sampleLinuxTreeStack(pids) {
+  if (!pids?.length) return null;
+  const ranked = [...pids].sort((a, b) => {
+    const comm = (p) => {
+      try {
+        return readFileSync(`/proc/${p}/comm`, "utf8").trim().toLowerCase();
+      } catch {
+        return "";
+      }
+    };
+    const ra = WRAPPER_SHELLS.has(comm(a)) ? 1 : 0;
+    const rb = WRAPPER_SHELLS.has(comm(b)) ? 1 : 0;
+    return ra - rb || b - a;
+  });
+  for (const pid of ranked.slice(0, 2)) {
+    if (existsSync(LINUX_SUPERVISE)) {
+      const r = spawnSync(LINUX_SUPERVISE, ["--sample-pid", String(pid), "--samples", "3", "--json"], { encoding: "utf8", timeout: 2500 });
+      if (r.status === 0 && r.stdout.trim()) {
+        try {
+          const report = JSON.parse(r.stdout.trim());
+          const h = spawnSync(LINUX_SUPERVISE, ["--sample-pid", String(pid), "--samples", "1"], { encoding: "utf8", timeout: 1500 });
+          return { report, human: h.stdout?.trim() || null };
+        } catch {}
+      }
+    }
+    try {
+      const tids = readdirSync(`/proc/${pid}/task`).filter((t) => /^\d+$/.test(t));
+      const comm = readFileSync(`/proc/${pid}/comm`, "utf8").trim();
+      const threads = tids.slice(0, 8).map((tid) => {
+        let wchan = null;
+        try {
+          const w = readFileSync(`/proc/${pid}/task/${tid}/wchan`, "utf8").trim();
+          if (w && w !== "0") wchan = w;
+        } catch {}
+        return { tid: Number(tid), wait_reason: wchan };
+      });
+      const lines = [`[compute-supervise] stack pid=${pid} exe=${comm} threads=${tids.length}`, ...threads.map((t, i) => `  thread #${i + 1} tid=${t.tid}${t.wait_reason ? ` wait=${t.wait_reason}` : ""}`)];
+      return { report: { pid, exe: comm, total_threads: tids.length, threads }, human: lines.join("\n") };
+    } catch {}
+  }
+  return null;
 }
 
 /** Resolves the moment host:port accepts a TCP connection; rejects on abort. */
@@ -417,6 +795,9 @@ export function supervise(opts) {
   const waitsForEvent = Boolean(untilLog || opts.untilPort || opts.untilHttp);
   const crashNames = new Set((opts.crashNames ?? CRASH_REPORTERS).map((n) => n.toLowerCase()));
   const live = new Liveness((opts.stall ?? 0) * 1000);
+  const spin = new SpinDetector((opts.spin ?? 0) * 1000, opts.spinCpuPct ?? 80);
+  const useSift = Boolean(opts.sift) && opts.sift !== false && process.env.COMPUTE_SIFT !== "0";
+  const sieve = useSift ? new OutputSieve({ maxErrors: opts.siftMaxErrors ?? 15, tail: opts.siftTail ?? 25, logPath: opts.siftLog ?? null }) : null;
   const procs = new Map();
   const info = opts.info ?? (() => {});
   const probeAc = new AbortController();
@@ -434,17 +815,22 @@ export function supervise(opts) {
     let settled = false;
     let statTimer = null;
     let detached = null;
+    let stackReport = null;
+    let stackHuman = null;
+    let directUsed = false;
 
     const outLines = lineSplitter((l) => onLine(l, opts.out));
     const errLines = lineSplitter((l) => onLine(l, opts.err));
     function onLine(line, sink) {
-      sink?.(line);
+      if (sieve) sieve.pushLine(line);
+      else sink?.(line);
       if (fired) return;
       if (failOn?.test(line)) fire({ code: EXIT.failOn, reason: "fail-on", detail: `--fail-on ${failOn} matched: ${line.slice(0, 300)}` });
       else if (untilLog?.test(line)) fire({ code: 0, reason: "until-log", detail: `--until-log ${untilLog} matched: ${line.slice(0, 300)}` });
     }
     function onBytes(buf, splitter) {
       live.output(buf.length);
+      spin.output(buf.length);
       splitter.push(buf);
     }
 
@@ -465,13 +851,31 @@ export function supervise(opts) {
           child?.stdin.write(`kill ${why}\n`);
         } catch {}
       } else if (tree) {
+        if ((why === "stall" || why === "spin-loop") && !stackReport) {
+          const snap = sampleLinuxTreeStack(tree.pids());
+          if (snap) {
+            stackReport = snap.report;
+            stackHuman = snap.human;
+            opts.onEvent?.({ t: "stack", report: stackReport, human: stackHuman });
+            if (stackHuman) for (const sl of stackHuman.split("\n")) info(sl);
+          }
+        }
         tree.kill().then((r) => (exitEv = { ...r, reason: `killed:${why}` }));
       }
     }
     function onStat(s) {
       last = s;
       const st = live.sample(s);
+      const sp = spin.sample(s);
       opts.onEvent?.({ t: "stat", ...s });
+      if (sp && !fired) {
+        fire({
+          code: EXIT.stall,
+          reason: "spin-loop",
+          detail: `sustained ${sp.cpuPct.toFixed(0)}% CPU with 0 output for ${(sp.streakMs / 1000).toFixed(1)} s (--spin ${opts.spin}) across ${s.active ?? "?"} process(es)${procs.size ? ` (${[...new Set(procs.values())].slice(0, 6).join(", ")})` : ""}; totals CPU ${sp.cpuMs.toFixed(0)} ms, output ${sp.out} B`,
+        });
+        return;
+      }
       if (st && !fired)
         fire({
           code: EXIT.stall,
@@ -493,9 +897,15 @@ export function supervise(opts) {
       let detail = fired?.detail ?? null;
       if (fired) ({ code, reason } = fired);
       else if (stopped) [code, reason] = [EXIT.stopped, "stopped"];
-      else if (exitEv?.reason === "spawn-failed") [code, reason, detail] = [EXIT.spawn, "spawn-failed", `could not start: Win32 error ${exitEv.error}`];
+      else if (exitEv?.reason === "spawn-failed") [code, reason, detail] = [EXIT.spawn, "spawn-failed", exitEv.detail ?? (isWin ? `could not start: Win32 error ${exitEv.error}` : `could not start: ${exitEv.error}`)];
       else if (waitsForEvent) [code, reason, detail] = [EXIT.beforeEvent, "exited-before-event", `the command exited (code ${rootExit}) before ${untilLog ? `--until-log ${untilLog}` : opts.untilPort ? `--until-port ${opts.untilPort}` : `--until-http ${opts.untilHttp}`}`];
       else [code, reason] = [rootExit ?? 1, "exit"];
+      const ms = performance.now() - t0;
+      let siftSummary = null;
+      if (sieve) {
+        siftSummary = sieve.summary(code, ms);
+        for (const sl of siftSummary.trimEnd().split("\n")) opts.out?.(sl);
+      }
       stamp("settled");
       resolve({
         phases,
@@ -503,7 +913,7 @@ export function supervise(opts) {
         reason,
         detail,
         rootExit,
-        ms: performance.now() - t0,
+        ms,
         firedMs: fired ? fired.at - t0 : null,
         teardownMs: exitEv?.teardownMs ?? null,
         survivors: exitEv?.survivors ?? null,
@@ -518,6 +928,11 @@ export function supervise(opts) {
         acct: acctToCost(exitEv?.acct, procs.size || null),
         out: live.out,
         detached,
+        directExec: directUsed,
+        stack: stackReport,
+        stackHuman,
+        siftLog: sieve?.logPath ?? null,
+        siftSummary,
         platform: isWin ? "win32-job" : tree?.cg ? "linux-cgroup" : "linux-pgroup",
       });
     }
@@ -535,8 +950,11 @@ export function supervise(opts) {
         exitEv = { reason: "spawn-failed", error: "no win-supervise.exe" };
         return settle();
       }
-      const bash = opts.cmdline ? null : windowsBash();
-      const cmdline = opts.cmdline ?? (bash ? `${quoteWinArg(bash)} -c ${quoteWinArg(opts.cmd)}` : `cmd.exe /d /s /c "${opts.cmd}"`);
+      const direct = !opts.cmdline && opts.directExec !== false ? tryDirectExec(opts.cmd, { platform: "win32", cwd: opts.cwd ?? process.cwd(), env: opts.env ?? process.env }) : null;
+      directUsed = Boolean(direct?.direct);
+      const bash = opts.cmdline || direct ? null : windowsBash();
+      const cmdline = opts.cmdline ?? direct?.cmdline ?? (bash ? `${quoteWinArg(bash)} -o pipefail -c ${quoteWinArg(opts.cmd)}` : `cmd.exe /d /s /c "${opts.cmd}"`);
+      const childEnv = direct && Object.keys(direct.envOverrides).length ? { ...(opts.env ?? process.env), ...direct.envOverrides } : (opts.env ?? process.env);
       // libuv puts every non-detached child of Node in its own kill-on-close job, so a --detach job must start detached to outlive compute.
       stamp("spawn");
       // A supervisor started during placement (prestartWinSupervise) is used when it was started the same way this job
@@ -545,7 +963,7 @@ export function supervise(opts) {
       const wl = opts.winLimits ?? null;
       if (pre) {
         child = pre;
-        child.stdin.write(startLines({ cmdline, cwd: opts.cwd ?? process.cwd(), env: opts.env ?? process.env, baseEnv: opts.prestart.env, winLimits: wl }));
+        child.stdin.write(startLines({ cmdline, cwd: opts.cwd ?? process.cwd(), env: childEnv, baseEnv: opts.prestart.env, winLimits: wl }));
       } else {
         const winArgs = ["--stat-ms", String(opts.statMs ?? STAT_MS), "--cwd", opts.cwd ?? process.cwd()];
         if (wl?.cpuPct > 0 && wl.cpuPct < 100) winArgs.push("--cpu-pct", String(Math.round(wl.cpuPct)));
@@ -553,7 +971,7 @@ export function supervise(opts) {
         if (wl?.belowNormal) winArgs.push("--below-normal");
         if (wl?.bgIo) winArgs.push("--bg-io");
         winArgs.push("--cmdline", cmdline);
-        child = spawn(WIN_SUPERVISE, winArgs, { cwd: opts.cwd, env: opts.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: Boolean(opts.detach) });
+        child = spawn(WIN_SUPERVISE, winArgs, { cwd: opts.cwd, env: childEnv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: Boolean(opts.detach) });
       }
       child.stdin.on("error", () => {});
       const events = lineSplitter((l) => {
@@ -571,13 +989,18 @@ export function supervise(opts) {
           rootPidSeen = ev.pid;
           opts.onSpawn?.(ev.pid);
           opts.onEvent?.(ev);
+        } else if (ev.t === "stack") {
+          stackReport = ev.report ?? null;
+          stackHuman = ev.human ?? null;
+          opts.onEvent?.(ev);
+          if (stackHuman) for (const sl of String(stackHuman).trimEnd().split("\n")) info(sl);
         } else if (ev.t === "proc") {
           procs.set(ev.pid, ev.name);
           opts.onEvent?.(ev);
           if (crashNames.has(String(ev.name).toLowerCase())) {
             // A nested compute job (its own win-supervise.exe in this tree) judges its own crashes: supervise.test.ts
             // starts a stand-in CrashReportClient.exe on purpose, and it tore down a whole `compute --here -- check`.
-            const nested = [...procs.values()].some((n) => String(n).toLowerCase() === "win-supervise.exe");
+            const nested = [...procs.values()].some((n) => ["win-supervise.exe", "compute-supervise.exe"].includes(String(n).toLowerCase()));
             if (nested) info(`supervise: ${ev.name} (pid ${ev.pid}) started under a nested compute job; that job handles it`);
             else fire({ code: EXIT.crash, reason: "crash-reporter", detail: `crash reporter ${ev.name} (pid ${ev.pid}) started inside the job` });
           }
@@ -618,10 +1041,13 @@ export function supervise(opts) {
         settle();
         return;
       }
-      const argv = opts.argv ?? ["bash", "-c", opts.cmd];
+      const direct = !opts.argv && opts.directExec !== false ? tryDirectExec(opts.cmd, { platform: "linux", cwd: opts.cwd ?? process.cwd(), env: opts.env ?? process.env }) : null;
+      directUsed = Boolean(direct?.direct);
+      const argv = opts.argv ?? direct?.argv ?? ["bash", "-o", "pipefail", "-c", opts.cmd];
       const io = Boolean(opts.limits) && ioDelegated();
       const scope = unit ? linuxScopeCommand(unit, argv, opts.limits, io) : null;
-      const env = unit ? { ...(opts.env ?? process.env), XDG_RUNTIME_DIR: runtimeDir(opts.env ?? process.env) } : opts.env;
+      const baseEnv = direct && Object.keys(direct.envOverrides).length ? { ...(opts.env ?? process.env), ...direct.envOverrides } : (opts.env ?? process.env);
+      const env = unit ? { ...baseEnv, XDG_RUNTIME_DIR: runtimeDir(baseEnv) } : baseEnv;
       // The pool slice's caps and weights are set only when its live cgroup does not already hold them (vps-guard.mjs).
       const setup = scope?.setup.length && !poolSliceIsSet(opts.limits, io) ? scope.setup : [];
       for (const args of setup) {
@@ -631,6 +1057,12 @@ export function supervise(opts) {
           settle();
           return;
         }
+      }
+      if (opts.cwd && !existsSync(opts.cwd)) {
+        info(`supervise: working directory does not exist: ${opts.cwd}`);
+        exitEv = { reason: "spawn-failed", error: "ENOENT", detail: `working directory does not exist: ${opts.cwd}` };
+        settle();
+        return;
       }
       const full = scope?.argv ?? argv;
       stamp("spawn");
@@ -674,6 +1106,11 @@ export function supervise(opts) {
       });
       child.on("close", async () => {
         if (!exitEv) exitEv = { ...(await tree.kill()), reason: "root-exit" };
+        if (unit && rootExit && live.out === 0 && !fired && !opts.signal?.aborted) {
+          const j = spawnSync("journalctl", ["--user", "-p", "warning", "-u", `${unit}.scope`, "-n", "8", "--no-pager", "--output=cat"], { encoding: "utf8", timeout: 1500, env });
+          const text = j.stdout?.trim().replace(/\s+/g, " ");
+          if (text) info(`supervise: scope ${unit}.scope exited ${rootExit} with no output: ${text.slice(0, 400)}`);
+        }
         settle();
       });
     }

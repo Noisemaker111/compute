@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diskHealthLevel, formatAgo, formatDetroitClock, thermalLevel } from "./format";
+import { diskHealthLevel, formatAgo, formatLocalClock, thermalLevel } from "./format";
 
 describe("diskHealthLevel", () => {
   it("does not flag 160 GB free on a 1.8 TB drive", () => {
@@ -30,11 +30,11 @@ describe("thermalLevel", () => {
   });
 });
 
-describe("Detroit clock", () => {
-  it("formats 12-hour Detroit time", () => {
-    const ms = Date.parse("2026-12-10T05:39:07Z");
-    expect(formatDetroitClock(ms)).toBe("12:39 AM");
-    expect(formatDetroitClock(ms, { seconds: true, zone: true })).toBe("12:39:07 AM EST");
+describe("local clock", () => {
+  it("formats 12-hour local time", () => {
+    const ms = new Date(2026, 11, 10, 0, 39, 7).getTime();
+    expect(formatLocalClock(ms)).toBe("12:39 AM");
+    expect(formatLocalClock(ms, { seconds: true, zone: true })).toMatch(/^12:39:07 AM \S+/);
   });
   it("says how long ago", () => {
     const now = Date.parse("2026-12-10T06:00:00Z");

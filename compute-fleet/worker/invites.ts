@@ -7,7 +7,7 @@ import type {
   ViewStateResponse,
 } from "../shared/types";
 
-/** A code is good for this long after Jon makes it. */
+/** A code is good for this long after the owner makes it. */
 export const CODE_TTL_MS = 10 * 60 * 1000;
 /** A Give download ticket is good for this long, once. */
 export const TICKET_TTL_MS = 5 * 60 * 1000;
@@ -112,7 +112,7 @@ export function readCookie(header: string | null, name: string): string | null {
   return null;
 }
 
-/** A Give label is shown on Jon's dashboard and baked into a script: letters, digits, space, dot, dash, underscore; 40 chars. */
+/** A Give label is shown on the owner's dashboard and baked into a script: letters, digits, space, dot, dash, underscore; 40 chars. */
 export function cleanLabel(raw: unknown, fallback: string): string {
   const s = typeof raw === "string" ? raw.replace(/[^A-Za-z0-9 ._-]/g, "").replace(/\s+/g, " ").trim().slice(0, 40) : "";
   return s || fallback;

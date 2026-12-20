@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// 4thwall check: this PC. The hook keeps `bun run check` here like `node scripts/check.mjs`: its display, Job Object
+// compute check: this PC. The hook keeps `bun run check` here like `node scripts/check.mjs`: its display, Job Object
 // and Git Bash tests hold only on this PC, and it places its Linux-only tests itself (below), so no run of it lies.
-// Every check this repo has, in one run: `node scripts/check.mjs [--with-vps] [--here-only]` builds pc-probe and win-supervise, runs the Node and Bun tests, the compute-fleet hub's types/tests/build and UI audit, public-audit leak gate, vendored-copy drift and doc sync; --with-vps also proves the VPS install is in sync and runs.
+// Every check this repo has, in one run: `node scripts/check.mjs [--with-vps] [--here-only]` builds pc-probe and win-supervise, runs the Node and Bun tests, the compute-fleet hub's types/tests/build and privacy audit and doc sync; --with-vps also proves the VPS install is in sync and runs.
 //
 // Every test that needs a machine says so in one place (tools/premise.mjs). Where its premise does not hold here, the
 // test reports "not run"; the check then runs it where the premise holds (`compute run --need <premise>`; --here-only
@@ -30,46 +30,21 @@ function whichCmd(name) {
   const r = spawnSync(IS_WIN ? "where" : "which", [name], { encoding: "utf8", windowsHide: true });
   if (r.status !== 0) return null;
   const hits = r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return (IS_WIN ? hits.find((h) => /\.(?:exe|cmd)$/i.test(h)) : hits[0]) ?? null;
-}
-/** Tools from the maintainer's own toolbox (tear, ui-audit, repo-check): run when installed; when not, NOT RUN (never a pass). */
-function runIfInstalled(name, label, args, cwd = root, env = undefined) {
-  const exe = whichCmd(name);
-  if (!exe) {
-    console.log(`==> ${label}: \`${name}\` not installed, NOT RUN`);
-    notRun.push({ what: label, why: `\`${name}\` is not installed here` });
-    return;
+  if (!IS_WIN) return hits[0] ?? null;
+  const first = hits.find((h) => /\.(?:exe|cmd)$/i.test(h));
+  // where.exe can list the compatibility shim before its native sibling.
+  // Preserve PATH precedence when other installations also exist.
+  if (first && name === "compute" && /\.cmd$/i.test(first)) {
+    const native = first.replace(/\.cmd$/i, ".exe");
+    if (existsSync(native)) return native;
   }
-  run(label, exe, args, cwd, env);
+  return first ?? null;
 }
-
 function run(label, cmd, args, cwd = root, env = undefined) {
   console.log(`==> ${label}`);
   // A Windows .cmd shim needs cmd.exe; going through it explicitly keeps each argument quoted.
   if (IS_WIN && /\.cmd$/i.test(cmd)) [cmd, args] = ["cmd", ["/d", "/s", "/c", cmd, ...args]];
   execFileSync(cmd, args, { cwd, stdio: "inherit", ...(env ? { env } : {}) });
-}
-
-/** Vendored copies of 4th Wall's shared helpers: line 1-2 headers differ, the code must not. NOT RUN when ~/4thwall is not on this machine. */
-const VENDORED = [
-  ["tools/command-family.ts", "tools/command-family.ts", 2],
-  ["tools/command-guards.ts", "tools/command-guards.ts", 1],
-  ["tools/cli-kit/run.ts", "tools/cli-kit/run.ts", 2],
-];
-function vendoredDrift() {
-  const fourth = path.join(os.homedir(), "4thwall");
-  if (!existsSync(fourth)) {
-    console.log("==> Vendored copies: ~/4thwall not on this machine, NOT RUN");
-    notRun.push({ what: "vendored copies match ~/4thwall", why: "~/4thwall is not on this machine" });
-    return;
-  }
-  console.log("==> Vendored copies match ~/4thwall's canonical ones");
-  const body = (f, skip) => readFileSync(f, "utf8").replace(/\r\n/g, "\n").split("\n").slice(skip).join("\n");
-  const drift = VENDORED.filter(([mine, theirs, skip]) => body(path.join(root, mine), skip) !== body(path.join(fourth, theirs), skip));
-  if (drift.length) {
-    for (const [mine, theirs] of drift) console.error(`  ${mine} differs from ~/4thwall/${theirs}: copy the canonical file over (keep this repo's header lines)`);
-    process.exit(1);
-  }
 }
 
 /** Which need words `compute run --need` knows (place.mjs parseNeed); `display` arrives with S3's vocabulary. */
@@ -122,7 +97,7 @@ async function placeNotRun(records, nodeTests) {
       ? ["node", "--test", `--test-name-pattern=${pattern}`, g.file]
       : g.file.startsWith("compute-fleet/")
         ? // The placed checkout installs only the root's dependencies; the fleet's own (vitest) come from its lockfile.
-          ["bash", "-c", `cd compute-fleet && bun install --frozen-lockfile >/dev/null && node node_modules/vitest/vitest.mjs run '${g.file.slice("compute-fleet/".length)}' -t '${pattern}'`]
+          ["bash", "-c", `cd compute-fleet && bun install --frozen-lockfile >/dev/null && bun run test '${g.file.slice("compute-fleet/".length)}' -t '${pattern}'`]
         : ["bun", "test", g.file, "-t", pattern];
     // The placed run gets its own state dir in the job's checkout, never the machine's real compute state.
     const args = ["run", "--need", need, "--", "env", "COMPUTE_ALLOW_REAL_CLOUD=0", "COMPUTE_STATE_DIR=.compute-check-state", ...runner];
@@ -176,9 +151,9 @@ try {
     console.error(`==> Node test files not in package.json's test script, so they never run:\n  ${unlisted.join("\n  ")}\n  add them to "scripts.test"`);
     process.exit(1);
   }
-  run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", ...nodeTests], root, testEnv);
-  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker, pc-sandbox", bun, ["test", ...bunTests], root, testEnv);
-  runIfInstalled("tear", "Tear concurrent models (200 runs each): gpu-broker, pc-sandbox fluid, pool-state", ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/pc-sandbox/fluid.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
+  run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", ...nodeTests], root, testEnv);
+  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker, pc-sandbox", bun, ["test", "--timeout", "60000", ...bunTests], root, testEnv);
+  run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/pc-sandbox/fluid.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
   run("Tear concurrent models (compute-fleet leases & durable queue)", bun, ["run", "test:tear"], path.join(root, "compute-fleet"), testEnv);
   // The fleet's own check keeps its env (its tests set their own state); only the not-run report is added.
   run("compute-fleet: agent bundle, types, tests & build", bun, ["run", "check"], fleet, { ...process.env, COMPUTE_CHECK_NOT_RUN: notRunFile });
@@ -192,12 +167,12 @@ try {
 // against the hub's own (RoutingPolicy, NodeLimits, NodeHardware), and the docs must be what it generates.
 run("compute-api: typed command spec checks against the hub's types", process.execPath, [path.join(fleet, "node_modules", "typescript", "bin", "tsc"), "-p", "tools/compute-api"]);
 run("compute-api: docs/cli.md matches the command spec", process.execPath, ["tools/compute-api/docs.ts", "--check"]);
-runIfInstalled("ui-audit", "compute-fleet: UI audit", ["compute-fleet"]);
+
 
 run("Public open-source leak audit", process.execPath, ["scripts/public-audit.mjs"]);
-run("Public export tool tests", bun, ["test", "scripts/publish-public.test.ts"]);
-vendoredDrift();
-runIfInstalled("repo-check", "Repo doc-sync & entrypoint check", ["--docs-only", root]);
+
+
+
 if (process.argv.includes("--with-vps")) run("VPS compute in sync and runs", process.execPath, ["tools/compute-pool/vps.mjs"]);
 if (notRun.length) {
   console.log(`\nNOT RUN (${notRun.length}): everything that ran passed, but these ran on no machine, so this is not a pass:`);

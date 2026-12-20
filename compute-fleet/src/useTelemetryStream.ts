@@ -83,7 +83,7 @@ function isVpsNodeId(id: string, label: string): boolean {
 
 function isPcNodeId(id: string, label: string): boolean {
   const hay = `${id} ${label}`.toLowerCase();
-  return hay.includes("my-pc") || hay === "pc";
+  return hay.includes("owner-pc") || hay === "pc";
 }
 
 function pickLatestIso(a?: string | null, b?: string | null): string | null {
@@ -285,7 +285,7 @@ export function mergeStreamIntoPool(
           let status = place.status;
           let statusDetail = place.statusDetail;
           if (gaming) {
-            status = "held-for-jon";
+            status = "held-for-owner";
             statusDetail = `Held · ${s.activeGame} open`;
           } else if (place.status !== "paused") {
             status = s.cpuPct >= 65 ? "busy" : "ready";
@@ -294,7 +294,7 @@ export function mergeStreamIntoPool(
           const cpuCoresInUse = gaming
             ? 0
             : Math.min(
-                Math.max(0, totalCores - place.cpuCoresHeldForJon),
+                Math.max(0, totalCores - place.cpuCoresHeldForOwner),
                 Number(((s.cpuPct / 100) * totalCores).toFixed(1)),
               );
 
@@ -349,7 +349,7 @@ export function mergeStreamIntoPool(
       id: `wire-${ev.nodeId}-${ev.jobNum}`,
       source: ev.kind.startsWith("lease") ? "lease" : "node",
       nodeId: ev.kind.startsWith("lease") ? undefined : ev.nodeId,
-      repo: ev.repo || "4thwall",
+      repo: ev.repo || "pool",
       cmd,
       place: placeId,
       placeLabel: placeMatch?.label ?? ev.nodeLabel,
@@ -740,7 +740,7 @@ export function useTelemetryStream(args: {
   enabled: boolean;
   token: string;
   onJobLifecycleChange?: () => void;
-  /** Jon saved a new routing priority (this tab or another): the hub sends it as a JSON text message. */
+  /** the owner saved a new routing priority (this tab or another): the hub sends it as a JSON text message. */
   onRouting?: (routing: RoutingPolicy) => void;
   /** Hand-dialed guard policy changed (this tab, another tab, or CLI): pushed over WS. */
   onGuardPolicy?: (policy: GuardPolicy) => void;

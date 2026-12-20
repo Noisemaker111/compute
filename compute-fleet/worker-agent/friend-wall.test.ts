@@ -44,7 +44,7 @@ describe("friend mode", () => {
     expect(W.jobSandboxPlan({ requireWall: true, isWin: false, winExecExe: null })).toMatchObject({ ok: false, reason: expect.stringContaining("Windows") });
     // --no-wall only ever reaches the non-friend path: a friend job's plan has no wantWall input to turn off.
     expect(W.jobSandboxPlan({ requireWall: true, wantWall: false, isWin: true, winExecExe: exe, wallOk: true }).wall).toBe(true);
-    // Jon's own machines keep the old rule.
+    // the owner's own machines keep the old rule.
     expect(W.jobSandboxPlan({ wantWall: false, isWin: true, winExecExe: exe })).toEqual({ ok: true, wall: false });
     expect(W.jobSandboxPlan({ wantWall: true, isWin: false, winExecExe: null })).toEqual({ ok: true, wall: false });
   });
@@ -110,5 +110,54 @@ premise("os=windows", import.meta.url).gate(describe)("a real friend job on Wind
     expect(walled.out).not.toContain("owner-secret");
     expect(walled.out.toLowerCase()).toContain("access is denied");
     expect(walled.exit).not.toBe(0);
+  }, 60_000);
+
+  it("timed host access: allows hostAccess job only while timer is active and refuses fail-closed when expired", async () => {
+    const exe_ = exe;
+    // Active host access plan
+    expect(W.jobSandboxPlan({ requireWall: true, requestHostAccess: true, hostAccessAllowed: true, isWin: true, winExecExe: exe_, wallOk: true })).toEqual({ ok: true, wall: false });
+    // Expired / disabled host access fails closed
+    expect(W.jobSandboxPlan({ requireWall: true, requestHostAccess: true, hostAccessAllowed: false, isWin: true, winExecExe: exe_, wallOk: true })).toMatchObject({ ok: false });
+
+    // Real execution: with hostAccessAllowed=true and msg.hostAccess=true, can read host file; once false, refused with exit 126.
+    W.setLimits(LIMITS);
+    const activeHub = fakeHub();
+    const entry = await W.runWorkerJob(
+      { jobId: "host-ok", cmd: `type "${canary}"`, hostAccess: true },
+      activeHub.ws,
+      exe_,
+      null,
+      { requireWall: true, wall: true, hostAccessAllowed: () => true },
+    );
+    await entry?.done;
+    expect(activeHub.sent.filter((m) => m.type === "job_chunk").map((m) => m.data).join("")).toContain("owner-secret");
+
+    const expiredHub = fakeHub();
+    await W.runWorkerJob(
+      { jobId: "host-exp", cmd: `type "${canary}"`, hostAccess: true },
+      expiredHub.ws,
+      exe_,
+      null,
+      { requireWall: true, wall: true, hostAccessAllowed: () => false },
+    );
+    expect(expiredHub.sent).toEqual([
+      { type: "job_error", jobId: "host-exp", message: expect.stringMatching(/^Refused: .*nothing ran/) },
+      { type: "job_exit", jobId: "host-exp", code: 126 },
+    ]);
+
+    // Env parser strictly clamps absurdly long durations to HOST_ACCESS_MAX_SEC (8 hours).
+    const now = 1_700_000_000_000;
+    const clamped = W.parseHostAccessEnv(
+      { COMPUTE_HOST_ACCESS_UNTIL_MS: String(now + 999_999_999_000), COMPUTE_HOST_ACCESS_DURATION_MS: String(999_999_999_000), COMPUTE_HOST_ACCESS_AUTO_REVOKE: "1" },
+      now,
+      1000,
+    );
+    expect(clamped.enabled).toBe(true);
+    expect(clamped.expiresAtMs - now).toBeLessThanOrEqual(W.HOST_ACCESS_MAX_SEC * 1000);
+    expect(W.parseHostAccessEnv({ COMPUTE_HOST_ACCESS_UNTIL_MS: String(now - 1000), COMPUTE_HOST_ACCESS_AUTO_REVOKE: "1" }, now, 1000)).toMatchObject({
+      enabled: false,
+      expiredOnBoot: true,
+      autoRevoke: true,
+    });
   }, 60_000);
 });

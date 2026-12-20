@@ -31,7 +31,10 @@ function compute(root, ...args) {
     COMPUTE_LEDGER_FILE: path.join(root, "ledger.jsonl"), COMPUTE_DECISIONS_FILE: path.join(root, "decisions.jsonl"),
     COMPUTE_USAGE_FILE: path.join(root, "usage.jsonl"), ISSUES_OFF: "1",
   };
-  const result = spawnSync(process.execPath, [cli, ...args], { cwd: root, env, encoding: "utf8", windowsHide: true });
+  // Use a fixture for the workstation probe. A live game must not change
+  // these tiny task-discovery and argument forwarding checks.
+  const idle = new URL("./fixtures/idle-workstation.mjs", import.meta.url).href;
+  const result = spawnSync(process.execPath, ["--import", idle, cli, ...args], { cwd: root, env, encoding: "utf8", windowsHide: true });
   if (result.error) throw result.error;
   return result;
 }

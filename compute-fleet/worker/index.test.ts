@@ -149,7 +149,7 @@ describe("FleetHub Unified Pool API and minimal DO storage reads", () => {
             {
               id: "j-live-1",
               ts: new Date().toISOString(),
-              repo: "4thwall",
+              repo: "pool",
               cmd: "bun run check",
               place: "boat:bx_1 (large)",
               wallMs: 12400,
@@ -346,7 +346,7 @@ describe("FleetHub Unified Pool API and minimal DO storage reads", () => {
           jobNum: 9,
           tsDeltaMs: 100,
           cores: 6,
-          repo: "4thwall",
+          repo: "pool",
           cmd: "bun run check",
         }),
       );
@@ -395,7 +395,7 @@ describe("FleetHub Unified Pool API and minimal DO storage reads", () => {
       const events = streamed.filter((f) => f?.tag === FRAME_PROCESS_EVENT);
       expect(deltas.length).toBeGreaterThanOrEqual(2);
       expect(events.map((e) => e.phase)).toEqual(["start", "exit"]);
-      expect(events[0].repo).toBe("4thwall");
+      expect(events[0].repo).toBe("pool");
       expect(events[0].cmd).toBe("bun run check");
       expect(events[1].exitCode).toBe(0);
 
@@ -861,7 +861,7 @@ describe("FleetHub routing priority (/api/routing)", () => {
     expect((await hub.fetch(new Request(url, { headers: { Authorization: "Bearer join-secret" } }))).status).toBe(401);
     expect((await hub.fetch(new Request(url, { headers: { Cookie: `cf_view_session=${"a".repeat(64)}` } }))).status).toBe(401);
     expect((await put(hub, { cpuOrder: ["pc"] }, { "Content-Type": "application/json" })).status).toBe(401);
-    expect((await hub.fetch(new Request(url, { headers: { "X-CF-Verified-User": "jon@example.com" } }))).status).toBe(200);
+    expect((await hub.fetch(new Request(url, { headers: { "X-CF-Verified-User": "owner@example.com" } }))).status).toBe(200);
     expect((await worker.fetch(new Request(url, { headers: { Authorization: "Bearer admin-secret" } }), makeEnv())).status).toBe(401);
   });
 
@@ -1039,7 +1039,7 @@ describe("FleetHub host guard policy & metrics (/api/guard-policy, /api/guard-me
           spilledCount: 28,
           normalizedCount: 0,
           envFailCount: 27,
-          hostLoads: { pc: { host: "my-pc", platform: "win32", cores: 24, cpuPct: 18, ramUsedPct: 40, at: 1 } },
+          hostLoads: { pc: { host: "owner-pc", platform: "win32", cores: 24, cpuPct: 18, ramUsedPct: 40, at: 1 } },
           byPlace: [{ place: "boat", jobs: 669, failed: 142, envFailed: 12, syncP50Ms: 2611, wallP50Ms: 5184, wallP95Ms: 43836 }],
           recentAudit: [],
         }),

@@ -2,7 +2,7 @@
 // triple" (x86_64-pc-windows-msvc); the same words on Linux mean linux-gnu. When a Linux place runs a Windows caller's
 // compile-only cargo command (check, build, clippy, doc, rustc), cargoForPlace() rewrites it to build that same target
 // with the Linux cross toolchain (`cargo xwin <sub> --target <triple>`) and says what the place must have for it.
-// Commands that execute what they build (test, run, bench, nextest) with no --target stay native, as Jon asked
+// Commands that execute what they build (test, run, bench, nextest) with no --target stay native, as the owner asked
 // (2026-12-12: "being on linux is fine as long as it does what i want"). A Windows place, a non-Windows caller, an
 // explicit non-msvc --target or any command line it cannot read for certain is left untouched (null).
 // Test: tools/compute-pool/cargo-target.test.mjs.

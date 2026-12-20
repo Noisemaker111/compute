@@ -1,10 +1,10 @@
-// Game host share: build-box is also the game host, so live ARK maps and OpenARK measurement testmaps
-// come first for CPU at all times, and nothing else may take CPU from them (Jon, Dec 14: "it shouldnt be possible").
+// Game host share: build-box is also the game host, so live ARK maps and game measurement testmaps
+// come first for CPU at all times, and nothing else may take CPU from them (the owner, Dec 14: "it shouldnt be possible").
 //
 // Two halves:
 //   1. Weights (renderHostShareUnits, installed by `compute vps-guard --apply`): every login slice (user-<uid>.slice) is
 //      CPUWeight=idle by a `user-.slice.d` default, except the game logins (GAME_LOGINS: `ark`, whose user manager runs the
-//      testmaps and parity runs), which keep normal weight. So T3, its agent shells and everything they start, MC Hyper's
+//      testmaps and parity runs), which keep normal weight. So T3, its agent shells and everything they start, Java's
 //      Java servers, ssh shells and compute jobs only get CPU the maps and testmaps leave unused, and every wakeup of a
 //      game task preempts them. Live maps (system.slice/system-ark\x2dmap.slice) and ASA (system.slice/asa-*server*) are
 //      not touched: they sit in system.slice at normal weight, 10x user.slice already.
@@ -19,7 +19,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 const CGROUP = "/sys/fs/cgroup";
-/** Logins whose whole slice is game work: `ark` runs OpenARK's testmaps (ark-test-*.service) and parity units. */
+/** Logins whose whole slice is game work: `ark` runs game's testmaps (ark-test-*.service) and parity units. */
 export const GAME_LOGINS = ["ark"];
 /** Live game services in system.slice: the ARK map template slice and ASA server units. */
 export const LIVE_GAME_RE = /^(?:system-ark\\x2dmap\.slice|asa-\S*server\S*\.service)$/;

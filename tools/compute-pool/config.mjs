@@ -10,6 +10,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   vps: Object.freeze({
     alias: "vps",
     login: "",
+    jobAlias: "",
+    hostname: "",
     label: "Remote Linux host",
     monthlyUsd: null,
     cores: null,
@@ -84,6 +86,8 @@ function mergeConfigShape(base, patch = {}) {
     hubDomain: cleanStr(p.hubDomain !== undefined ? p.hubDomain : b.hubDomain).replace(/^https?:\/\//i, "").replace(/\/.*$/, ""),
     vps: {
       alias: cleanStr(pv.alias !== undefined ? pv.alias : bv.alias, DEFAULT_CONFIG.vps.alias) || DEFAULT_CONFIG.vps.alias,
+      jobAlias: cleanStr(pv.jobAlias ?? bv.jobAlias),
+      hostname: cleanStr(pv.hostname ?? bv.hostname),
       login: cleanStr(pv.login !== undefined ? pv.login : bv.login, DEFAULT_CONFIG.vps.login),
       label: cleanStr(pv.label !== undefined ? pv.label : bv.label, DEFAULT_CONFIG.vps.label) || DEFAULT_CONFIG.vps.label,
       monthlyUsd: cleanNumOrNull(pv.monthlyUsd !== undefined ? pv.monthlyUsd : bv.monthlyUsd, DEFAULT_CONFIG.vps.monthlyUsd),
@@ -134,6 +138,8 @@ export function readConfig(env = process.env) {
     ...(env?.COMPUTE_HUB_DOMAIN ? { hubDomain: env.COMPUTE_HUB_DOMAIN } : {}),
     vps: {
       ...(env?.COMPUTE_VPS_ALIAS ? { alias: env.COMPUTE_VPS_ALIAS } : {}),
+      ...(env?.COMPUTE_VPS_JOB_ALIAS ? { jobAlias: env.COMPUTE_VPS_JOB_ALIAS } : {}),
+      ...(env?.COMPUTE_VPS_HOSTNAME ? { hostname: env.COMPUTE_VPS_HOSTNAME } : {}),
       ...(env?.COMPUTE_VPS_LOGIN ? { login: env.COMPUTE_VPS_LOGIN } : {}),
       ...(env?.COMPUTE_VPS_LABEL ? { label: env.COMPUTE_VPS_LABEL } : {}),
       ...(env?.COMPUTE_VPS_T3_ENV_ID ? { t3EnvironmentId: env.COMPUTE_VPS_T3_ENV_ID } : {}),
@@ -214,4 +220,13 @@ export function configuredVpsAlias(env = process.env) {
 /** Configured Boat.dev base snapshot name (default ""). */
 export function configuredBoatSnapshot(env = process.env) {
   return readConfig(env).boat.snapshot || "";
+}
+
+/** The job account can use a separate SSH alias from the administrative account. */
+export function configuredVpsLogin(env = process.env) {
+  const { login, alias, jobAlias } = readConfig(env).vps;
+  if (login && !/^[a-z_][a-z0-9_.-]*[$]?$/i.test(login)) throw new Error("Invalid VPS login");
+  const host = jobAlias || (login && !alias.includes("@") ? login + "@" + alias : alias);
+  if (!host || /^-|\s/.test(host)) throw new Error("Invalid VPS SSH target");
+  return host;
 }

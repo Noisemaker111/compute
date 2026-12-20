@@ -11,7 +11,7 @@ const JOB_IDS = ["job-a", "job-b", "job-c"] as const;
 const JOB_PIDS: Record<(typeof JOB_IDS)[number], number> = { "job-a": 5001, "job-b": 5002, "job-c": 5003 };
 const GAME_NAMES = ["cs2.exe", "eldenring.exe"] as const;
 const GAME_PIDS: Record<(typeof GAME_NAMES)[number], number> = { "cs2.exe": 7001, "eldenring.exe": 7002 };
-const TENANT_NAMES = ["qwen4", "whisper"] as const;
+const TENANT_NAMES = ["model-server", "whisper"] as const;
 
 type JobId = (typeof JOB_IDS)[number];
 type GameName = (typeof GAME_NAMES)[number];
@@ -20,8 +20,8 @@ type TenantName = (typeof TENANT_NAMES)[number];
 type Act =
   | { op: "acquire"; jobId: JobId }
   | { op: "release"; jobId: JobId | "unknown-job" }
-  | { op: "jonGameStart"; name: GameName }
-  | { op: "jonGameStop"; name: GameName }
+  | { op: "ownerGameStart"; name: GameName }
+  | { op: "ownerGameStop"; name: GameName }
   | { op: "registerTenant"; name: TenantName; resident: boolean }
   | { op: "unregisterTenant"; name: TenantName }
   | { op: "checkStatus" };
@@ -29,15 +29,15 @@ type Act =
 type Reply =
   | { op: "acquire"; jobId: JobId; status: number; ok: boolean; reason: string | null; repointed: boolean }
   | { op: "release"; jobId: string; status: number; ok: boolean; revoked: string | null }
-  | { op: "jonGameStart"; name: GameName; started: boolean }
-  | { op: "jonGameStop"; name: GameName; stopped: boolean }
+  | { op: "ownerGameStart"; name: GameName; started: boolean }
+  | { op: "ownerGameStop"; name: GameName; stopped: boolean }
   | { op: "registerTenant"; name: TenantName; resident: boolean; status: number; ok: boolean }
   | { op: "unregisterTenant"; name: TenantName; status: number; ok: boolean }
-  | { op: "checkStatus"; holderTier: number | null; holderId: string | null; jonGameCount: number; tenantCount: number };
+  | { op: "checkStatus"; holderTier: number | null; holderId: string | null; ownerGameCount: number; tenantCount: number };
 
 interface Snap {
   holder: { tier: number; id: string; pid: number; granted?: boolean } | null;
-  jonGames: string[];
+  ownerGames: string[];
   tenants: Array<{ id: string; parked: boolean; parkedReason: string | null; mockParked: boolean }>;
   killedPids: number[];
   resumedAfterUnregister: string[];
@@ -78,7 +78,7 @@ class FakeWatcher implements Watcher {
     this.watched.clear();
   }
 
-  addJonGame(name: GameName): boolean {
+  addOwnerGame(name: GameName): boolean {
     const pid = GAME_PIDS[name];
     if (this.procs.some((p) => p.pid === pid)) return false;
     this.procs.push({
@@ -94,7 +94,7 @@ class FakeWatcher implements Watcher {
     return true;
   }
 
-  removeJonGame(name: GameName): boolean {
+  removeOwnerGame(name: GameName): boolean {
     const pid = GAME_PIDS[name];
     const idx = this.procs.findIndex((p) => p.pid === pid);
     if (idx < 0) return false;
@@ -215,13 +215,13 @@ class BrokerHarness {
           revoked: body.revoked ?? null,
         };
       }
-      case "jonGameStart": {
-        const started = this.watcher.addJonGame(a.name);
-        return { op: "jonGameStart", name: a.name, started };
+      case "ownerGameStart": {
+        const started = this.watcher.addOwnerGame(a.name);
+        return { op: "ownerGameStart", name: a.name, started };
       }
-      case "jonGameStop": {
-        const stopped = this.watcher.removeJonGame(a.name);
-        return { op: "jonGameStop", name: a.name, stopped };
+      case "ownerGameStop": {
+        const stopped = this.watcher.removeOwnerGame(a.name);
+        return { op: "ownerGameStop", name: a.name, stopped };
       }
       case "registerTenant": {
         const wasRegistered = this.registeredNow.has(a.name);
@@ -251,7 +251,7 @@ class BrokerHarness {
           op: "checkStatus",
           holderTier: st.holder?.tier ?? null,
           holderId: st.holder?.id ?? null,
-          jonGameCount: st.jonGame?.length ?? 0,
+          ownerGameCount: st.ownerGame?.length ?? 0,
           tenantCount: st.tenants.length,
         };
       }
@@ -270,7 +270,7 @@ class BrokerHarness {
             ...("granted" in st.holder ? { granted: st.holder.granted } : {}),
           }
         : null,
-      jonGames: (st.jonGame ?? []).map((g) => g.name).sort(),
+      ownerGames: (st.ownerGame ?? []).map((g) => g.name).sort(),
       tenants: st.tenants
         .map((t) => ({
           id: t.id,
@@ -294,9 +294,9 @@ class BrokerHarness {
 interface ModelState {
   curStep: number;
   roundAcquireGrants: string[];
-  roundHadJonGameBefore: boolean;
-  roundHadJonGameStart: boolean;
-  roundHadJonGameStop: boolean;
+  roundHadOwnerGameBefore: boolean;
+  roundHadOwnerGameStart: boolean;
+  roundHadOwnerGameStop: boolean;
   roundTier1HolderBefore: string | null;
   roundReleasedPrevHolder: boolean;
   roundHadUnknownReleaseOnly: boolean;
@@ -318,9 +318,9 @@ export default test<Act, ModelState, { broker: typeof broker }>({
   state: () => ({
     curStep: -1,
     roundAcquireGrants: [],
-    roundHadJonGameBefore: false,
-    roundHadJonGameStart: false,
-    roundHadJonGameStop: false,
+    roundHadOwnerGameBefore: false,
+    roundHadOwnerGameStart: false,
+    roundHadOwnerGameStop: false,
     roundTier1HolderBefore: null,
     roundReleasedPrevHolder: false,
     roundHadUnknownReleaseOnly: false,
@@ -328,7 +328,7 @@ export default test<Act, ModelState, { broker: typeof broker }>({
   }),
   choices(w): Choice<Act>[] {
     const snap = w.snapshots.broker;
-    const activeGames = new Set(snap.jonGames);
+    const activeGames = new Set(snap.ownerGames);
     const activeTenants = new Set(snap.tenants.map((t) => t.id));
     const items: Choice<Act>[] = [
       choice<Act>({ op: "acquire", jobId: "job-a" }, 3),
@@ -342,9 +342,9 @@ export default test<Act, ModelState, { broker: typeof broker }>({
 
     for (const g of GAME_NAMES) {
       if (activeGames.has(g)) {
-        items.push(choice<Act>({ op: "jonGameStop", name: g }, 3));
+        items.push(choice<Act>({ op: "ownerGameStop", name: g }, 3));
       } else {
-        items.push(choice<Act>({ op: "jonGameStart", name: g }, 2));
+        items.push(choice<Act>({ op: "ownerGameStart", name: g }, 2));
       }
     }
 
@@ -364,17 +364,17 @@ export default test<Act, ModelState, { broker: typeof broker }>({
       const prev = w.snapshots.broker;
       w.state.curStep = w.step;
       w.state.roundAcquireGrants = [];
-      w.state.roundHadJonGameBefore = prev.jonGames.length > 0;
-      w.state.roundHadJonGameStart = false;
-      w.state.roundHadJonGameStop = false;
+      w.state.roundHadOwnerGameBefore = prev.ownerGames.length > 0;
+      w.state.roundHadOwnerGameStart = false;
+      w.state.roundHadOwnerGameStop = false;
       w.state.roundTier1HolderBefore = prev.holder?.tier === 1 ? prev.holder.id : null;
       w.state.roundReleasedPrevHolder = false;
       w.state.roundHadUnknownReleaseOnly = true;
       w.state.roundOps = [];
     }
     w.state.roundOps.push(a.op);
-    if (a.op === "jonGameStart") w.state.roundHadJonGameStart = true;
-    if (a.op === "jonGameStop") w.state.roundHadJonGameStop = true;
+    if (a.op === "ownerGameStart") w.state.roundHadOwnerGameStart = true;
+    if (a.op === "ownerGameStop") w.state.roundHadOwnerGameStop = true;
     if (a.op === "release" && a.jobId === w.state.roundTier1HolderBefore) {
       w.state.roundReleasedPrevHolder = true;
     }
@@ -395,7 +395,7 @@ export default test<Act, ModelState, { broker: typeof broker }>({
         w.state.roundTier1HolderBefore !== null &&
         r.jobId !== w.state.roundTier1HolderBefore &&
         !w.state.roundReleasedPrevHolder &&
-        !w.state.roundHadJonGameStart
+        !w.state.roundHadOwnerGameStart
       ) {
         assert(
           !r.ok && r.status === 409,
@@ -403,13 +403,13 @@ export default test<Act, ModelState, { broker: typeof broker }>({
           `Tier-1 acquire(${r.jobId}) succeeded (${r.status}) while ${w.state.roundTier1HolderBefore} still held the card`,
         );
       }
-      // If a Jon game was already running before this round and no jonGameStop happened in this round,
+      // If a the owner game was already running before this round and no ownerGameStop happened in this round,
       // Tier-1 acquire MUST be refused with 409.
-      if (w.state.roundHadJonGameBefore && !w.state.roundHadJonGameStop) {
+      if (w.state.roundHadOwnerGameBefore && !w.state.roundHadOwnerGameStop) {
         assert(
           !r.ok && r.status === 409,
-          "jon-game-preempts-all",
-          `Tier-1 acquire(${r.jobId}) returned ${r.status} (ok=${r.ok}) while Jon's game was active`,
+          "owner-game-preempts-all",
+          `Tier-1 acquire(${r.jobId}) returned ${r.status} (ok=${r.ok}) while the owner's game was active`,
         );
       }
     }
@@ -439,18 +439,18 @@ export default test<Act, ModelState, { broker: typeof broker }>({
       `multiple Tier-1 jobs granted in one round: ${distinctGrants.join(", ")}`,
     );
 
-    // 2. When Tier-0 (Jon's game) is active: no Tier-1 holder, holder is Tier 0, and all registered tenants are parked.
-    if (snap.jonGames.length > 0) {
+    // 2. When Tier-0 (the owner's game) is active: no Tier-1 holder, holder is Tier 0, and all registered tenants are parked.
+    if (snap.ownerGames.length > 0) {
       assert(
         snap.holder !== null && snap.holder.tier === 0,
-        "jon-game-preempts-all",
-        `Jon games active (${snap.jonGames.join(", ")}) but holder is ${JSON.stringify(snap.holder)}`,
+        "owner-game-preempts-all",
+        `the owner games active (${snap.ownerGames.join(", ")}) but holder is ${JSON.stringify(snap.holder)}`,
       );
       for (const t of snap.tenants) {
         assert(
           t.parked && t.mockParked,
-          "jon-game-preempts-all",
-          `Jon games active (${snap.jonGames.join(", ")}) but tenant ${t.id} is not parked (broker.parked=${t.parked}, mockParked=${t.mockParked})`,
+          "owner-game-preempts-all",
+          `the owner games active (${snap.ownerGames.join(", ")}) but tenant ${t.id} is not parked (broker.parked=${t.parked}, mockParked=${t.mockParked})`,
         );
       }
     }
@@ -467,7 +467,7 @@ export default test<Act, ModelState, { broker: typeof broker }>({
     }
 
     // 4. When completely idle (no Tier-0, no Tier-1), registered Tier-2 tenants are resumed cleanly.
-    if (snap.jonGames.length === 0 && snap.holder === null) {
+    if (snap.ownerGames.length === 0 && snap.holder === null) {
       for (const t of snap.tenants) {
         assert(
           !t.parked && !t.mockParked,

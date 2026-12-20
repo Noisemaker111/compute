@@ -2,7 +2,7 @@
 // Run: bun test tools/compute-pool/toolchains.test.ts
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
-import { afterAll, describe, expect, test } from "bun:test";
+import { beforeEach, afterEach, afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -17,14 +17,23 @@ import { factsFor, PROBE_SH, readSeeds } from "./facts.mjs";
 import { missingTool, placeTools } from "./history.mjs";
 import {
   bakeBoat, bakeGcp, bakeList, bakeVps, boatTarget, buildBakeScript, buildMatrix, cellStatus, cli, CORE_TOOLS, fleetUnion, gcpTarget, javaVersion,
-  loadFourthwallEnv, normVersion, parseCargo, parseGoMod, parseGradle, parseMise, parseMiseVars, parsePackageJson, parsePom, parseProperties, parsePyproject, parseRemoteProbe,
-  parseRustToolchain, remoteProbeScript, scanRepoToolchains, status, unionWithFourthwallEnv, verifyBakeOutput,
+  loadPinnedEnv, normVersion, OCI_IMAGE_DEFAULT, ociProbeScript, parseCargo, parseEnvVerifyJson, parseGoMod, parseGradle, parseMise, parseMiseVars, parseOciProbe, parsePackageJson, parsePom, parseProperties, parsePyproject, parseRemoteProbe,
+  parseRustToolchain, probeOci, remoteProbeScript, scanRepoToolchains, status, unionWithPinnedEnv, verifyBakeOutput,
   type EnvManifest, type Exec, type FleetUnion, type GcpRunner, type GcpSshRunner, type MissingEntry, type Target,
 } from "./toolchains.ts";
 import { premise } from "../premise.mjs";
 const onBash = premise("bash", import.meta.url);
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "toolchains-test-"));
+const originalEnv = { ...process.env };
+const sshConfig = { COMPUTE_VPS_ALIAS: "vps", COMPUTE_VPS_LOGIN: "builder", COMPUTE_VPS_JOB_ALIAS: "build-host" };
+beforeEach(() => Object.assign(process.env, sshConfig));
+afterEach(() => {
+  for (const key of Object.keys(sshConfig)) {
+    if (originalEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = originalEnv[key];
+  }
+});
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 function repo(name: string, files: Record<string, string>) {
   const dir = path.join(tmp, name);
@@ -149,7 +158,7 @@ describe("repo scan and fleet union", () => {
 });
 
 const union: FleetUnion = fleetUnion([
-  { repo: "vigil", dir: "/v", tools: { go: { minVersion: "1.24.7", sources: ["go.mod"] }, java: { minVersion: "21", sources: ["pom.xml"] }, bun: { minVersion: "1.4.3", sources: ["bun.lock"] } } },
+  { repo: "monitor", dir: "/v", tools: { go: { minVersion: "1.24.7", sources: ["go.mod"] }, java: { minVersion: "21", sources: ["pom.xml"] }, bun: { minVersion: "1.4.3", sources: ["bun.lock"] } } },
   { repo: "mmt", dir: "/m", tools: { python: { sources: ["bench/*.py"] }, python3: { sources: ["bench/*.py"] }, "rust@1.99.1": { minVersion: "1.99.1", sources: ["app/rust-toolchain.toml"] }, cargo: { sources: ["Cargo.toml"] } } },
 ]);
 const NAMES = Object.keys(union.tools);
@@ -186,7 +195,7 @@ describe("targets and matrix", () => {
     const vps: Target = { id: "vps", label: "OVH KS-5", source: "", notes: {}, tools: { ...Object.fromEntries(NAMES.map((n) => [n, "9.9.9"])), go: null, java: "17" } };
     const { rows, missing } = buildMatrix(union, [vps]);
     expect(missing.map((m) => `${m.tool}:${m.status}`)).toEqual(["go:missing", "java:old"]);
-    expect(rows.find((r) => r.tool === "go")).toMatchObject({ status: "missing", neededBy: ["vigil"], minVersion: "1.24.7" });
+    expect(rows.find((r) => r.tool === "go")).toMatchObject({ status: "missing", neededBy: ["monitor"], minVersion: "1.24.7" });
     expect(rows.find((r) => r.tool === "rg")).toMatchObject({ status: "ok", neededBy: ["core"] });
   });
   test("status --json schema from a real repo scan and a fake ssh", async () => {
@@ -195,7 +204,7 @@ describe("targets and matrix", () => {
     const exec: Exec = async (host) => (hosts.push(host), { code: 0, out: probeOut({ ...ALL_PRESENT, go: "" }).replace("go\t/usr/bin/go\t\n", "go\t\t\n"), err: "" });
     const r = await status({ roots: [dir], exec, local: false });
     expect(Object.keys(r)).toEqual(expect.arrayContaining(["scannedAt", "union", "targets", "missing"]));
-    expect(hosts).toEqual(["t3"]);
+    expect(hosts).toEqual(["build-host"]);
     expect(r.targets.map((t) => t.id)).toEqual(["vps", "boat", "gcp"]);
     expect(r.missing.filter((m) => m.target === "vps")).toEqual([{ target: "vps", tool: "go", status: "missing", have: null, need: "1.24", neededBy: ["status-repo"] }]);
     expect(JSON.parse(JSON.stringify(r)).union.tools.go.minVersion).toBe("1.24");
@@ -204,7 +213,7 @@ describe("targets and matrix", () => {
 
 describe("bake script", () => {
   const missing: MissingEntry[] = [
-    { target: "vps", tool: "go", status: "missing", have: null, need: "1.24.7", neededBy: ["vigil"] },
+    { target: "vps", tool: "go", status: "missing", have: null, need: "1.24.7", neededBy: ["monitor"] },
     { target: "gcp", tool: "rg", status: "missing", have: null, neededBy: ["core"] },
   ];
   test("only this target's missing tools; deterministic; python -> python3 link; verifies every union tool", () => {
@@ -271,7 +280,7 @@ describe("bake script", () => {
     expect(r.stdout).toContain("TOOLCHAINS_VERIFY bad=0");
     expect(r.status).toBe(0);
     expect(existsSync(log) ? readFileSync(log, "utf8") : "").toBe("");
-  });
+  }, 60_000); // Hang backstop for the many Git Bash subprocesses. Assertions use the verifier result.
   onBash.gate(test)("missing go: fetches the go.dev tarball (and the failed fetch stops the script non-zero)", () => {
     const { dir, log } = stubs(["go"]);
     const r = run(buildBakeScript(["go"], "vps", { union }), dir);
@@ -294,7 +303,7 @@ describe("bake runners", () => {
       console.log = orig;
     }
     expect(scripts.length).toBe(1);
-    expect(scripts[0].startsWith("t3\n")).toBe(true);
+    expect(scripts[0].startsWith("build-host\n")).toBe(true);
     expect(scripts[0]).not.toMatch(/sudo|apt-get|curl/);
     const out = logs.join("\n");
     expect(out).toContain("go MISSING (need >=1.24)");
@@ -305,11 +314,11 @@ describe("bake runners", () => {
     const calls: { host: string; script: string }[] = [];
     let after = probeOut(ALL_PRESENT);
     const exec: Exec = async (host, script) => (calls.push({ host, script }), host === "vps" ? { code: 0, out: "== go\nTOOLCHAINS_VERIFY bad=0\n", err: "" } : { code: 0, out: after, err: "" });
-    const missing: MissingEntry[] = [{ target: "vps", tool: "go", status: "missing", have: null, need: "1.24.7", neededBy: ["vigil"] }];
+    const missing: MissingEntry[] = [{ target: "vps", tool: "go", status: "missing", have: null, need: "1.24.7", neededBy: ["monitor"] }];
     const ok = await bakeVps({ union, missing, exec, log: () => {} });
-    expect(calls.map((c) => c.host)).toEqual(["vps", "t3"]);
+    expect(calls.map((c) => c.host)).toEqual(["vps", "build-host"]);
     expect(calls[0].script).toContain("go1.27.5");
-    expect(calls[0].script).toContain("sudo -n -H -u t3 bash -l");
+    expect(calls[0].script).toContain("sudo -n -H -u builder bash -l");
     expect(ok).toMatchObject({ ok: true, ran: true, remaining: [] });
     after = probeOut({ ...ALL_PRESENT, go: "" }).replace(/^go\t.*$/m, "go\t\t");
     const bad = await bakeVps({ union, missing, exec, log: () => {} });
@@ -370,7 +379,7 @@ describe("bake runners", () => {
   });
 
   const sampleEnv: EnvManifest = {
-    file: "/home/u/4thwall/env/mise.toml",
+    file: "/home/u/compute/env/mise.toml",
     raw: `[tools]\nbun = "1.4.5"\nnode = "24.24.0"\npython = "3.12.16"\njava = "temurin-25.0.5.1+2.0.LTS"\ngo = "1.27.5"\njq = "1.8.2"\nripgrep = "16.0.0"\n[vars]\nrust_toolchain = "1.99.1"\nkache_version = "2.5.1"\nmise_version = "2026.12.5"\n`,
     tools: { bun: "1.4.5", node: "24.24.0", python: "3.12.16", java: "temurin-25.0.5.1+2.0.LTS", go: "1.27.5", jq: "1.8.2", ripgrep: "16.0.0" },
     vars: { rust_toolchain: "1.99.1", kache_version: "2.5.1", mise_version: "2026.12.5" },
@@ -379,34 +388,34 @@ describe("bake runners", () => {
     jsonShape: "console.log('json-shape');\n",
   };
 
-  test("4thwall/env/mise.toml pins load when present and fall back cleanly when absent", () => {
+  test("compute/env/mise.toml pins load when present and fall back cleanly when absent", () => {
     const fakeHome = mkdtempSync(path.join(tmp, "home-"));
-    expect(loadFourthwallEnv(fakeHome)).toBeNull();
-    mkdirSync(path.join(fakeHome, "4thwall", "env"), { recursive: true });
-    mkdirSync(path.join(fakeHome, "4thwall", "tools", "watch-run"), { recursive: true });
-    writeFileSync(path.join(fakeHome, "4thwall", "env", "mise.toml"), sampleEnv.raw);
-    writeFileSync(path.join(fakeHome, "4thwall", "env", "verify.ts"), sampleEnv.verifyTs!);
-    writeFileSync(path.join(fakeHome, "4thwall", "tools", "watch-run", "watch-run-linux.mjs"), sampleEnv.watchRun!);
-    writeFileSync(path.join(fakeHome, "4thwall", "tools", "json-shape.ts"), sampleEnv.jsonShape!);
-    const loaded = loadFourthwallEnv(fakeHome)!;
+    expect(loadPinnedEnv(fakeHome)).toBeNull();
+    mkdirSync(path.join(fakeHome, ".compute-fleet", "env"), { recursive: true });
+    mkdirSync(path.join(fakeHome, ".compute-fleet", "tools", "watch-run"), { recursive: true });
+    writeFileSync(path.join(fakeHome, ".compute-fleet", "env", "mise.toml"), sampleEnv.raw);
+    writeFileSync(path.join(fakeHome, ".compute-fleet", "env", "verify.ts"), sampleEnv.verifyTs!);
+    writeFileSync(path.join(fakeHome, ".compute-fleet", "tools", "watch-run", "watch-run-linux.mjs"), sampleEnv.watchRun!);
+    writeFileSync(path.join(fakeHome, ".compute-fleet", "tools", "json-shape.ts"), sampleEnv.jsonShape!);
+    const loaded = loadPinnedEnv(fakeHome)!;
     expect(loaded).not.toBeNull();
     expect(parseMiseVars(sampleEnv.raw)).toEqual({ rust_toolchain: "1.99.1", kache_version: "2.5.1", mise_version: "2026.12.5" });
     expect(loaded.tools.bun).toBe("1.4.5");
     expect(loaded.vars.rust_toolchain).toBe("1.99.1");
     expect(loaded.verifyTs).toContain("17/17 ok");
-    const merged = unionWithFourthwallEnv(union, loaded);
+    const merged = unionWithPinnedEnv(union, loaded);
     expect(merged.tools.node.minVersion).toBe("24.24.0");
     expect(merged.tools.java.minVersion).toBe("25");
     expect(merged.tools.kache.minVersion).toBe("2.5.1");
     expect(merged.tools.mise.minVersion).toBe("2026.12.5");
-    expect(unionWithFourthwallEnv(union, null)).toBe(union);
+    expect(unionWithPinnedEnv(union, null)).toBe(union);
 
     const script = buildBakeScript(merged, "gcp", { env: loaded, display: true });
     expect(script).toContain("mise-v2026.12.5-linux-x64-musl");
-    expect(script).toContain("/opt/4thwall-env/mise.toml");
+    expect(script).toContain("/opt/compute-env/mise.toml");
     expect(script).toContain("kache-x86_64-unknown-linux-musl.tar.gz");
     expect(script).toContain("/usr/local/bin/watch-run");
-    expect(script).toContain("bun /opt/4thwall-env/verify.ts --manifest /opt/4thwall-env/mise.toml");
+    expect(script).toContain("bun /opt/compute-env/verify.ts --manifest /opt/compute-env/mise.toml");
     expect(script).toContain('ENV_VERIFY ok=1');
     expect(script).toContain('TOOLCHAINS_VERIFY bad=$BAD');
     expect(verifyBakeOutput(0, "ENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0", true)).toBe(true);
@@ -484,7 +493,7 @@ describe("bake runners", () => {
     const orig = console.log;
     console.log = (...a: unknown[]) => logs.push(a.join(" "));
     try {
-      expect(await cli(["bake", "gcp", "--root", dir], { gcpRun: g.run, fourthwallEnv: sampleEnv })).toBe(0);
+      expect(await cli(["bake", "gcp", "--root", dir], { gcpRun: g.run, pinnedEnv: sampleEnv })).toBe(0);
     } finally {
       console.log = orig;
     }
@@ -492,7 +501,7 @@ describe("bake runners", () => {
     const out = logs.join("\n");
     expect(out).toContain("dry run: nothing changed");
     expect(out).toContain(`--apply --image ${GCP_GOLDEN_IMAGE_DEFAULT}`);
-    expect(out).toContain("/opt/4thwall-env/verify.ts");
+    expect(out).toContain("/opt/compute-env/verify.ts");
   });
 
   test("bake gcp --apply: spend guard, e2-standard-4 Spot VM, verify, stop, image create, save cpuImage, delete VM + leftover disk", async () => {
@@ -622,8 +631,8 @@ describe("GCP golden image placement & createVm", () => {
       expect(gcpTarget(["bun", "cargo", "go", "python"]).tools.bun).toBe("1.4.5");
 
       // COMPUTE_GCP_IMAGE overrides gcp.json (including "none" to revert to stock)
-      process.env.COMPUTE_GCP_IMAGE = "4thwall-dev-v2";
-      expect(activeGcpCpuImage()).toBe("4thwall-dev-v2");
+      process.env.COMPUTE_GCP_IMAGE = "compute-dev-v2";
+      expect(activeGcpCpuImage()).toBe("compute-dev-v2");
       process.env.COMPUTE_GCP_IMAGE = "none";
       expect(activeGcpCpuImage()).toBeNull();
       expect(placeTools("gcp", null).bun).toBe(false);
@@ -651,5 +660,51 @@ describe("GCP golden image placement & createVm", () => {
 
     await createVm({ name: "pool-gpu", spec: { tier: "T4", machine: "n1-standard-4", family: "n1", vcpu: 4, ramGb: 15, accel: "nvidia-tesla-t4" }, cfg, hours: 1, labels: { "compute-pool": "1" }, pubKey: "ssh-ed25519 AAA", run });
     expect(calls[1]).toEqual(expect.arrayContaining(["--image-family=pytorch-2-9-cu129-ubuntu-2404-nvidia-580", "--image-project=deeplearning-platform-release"]));
+  });
+
+  test("OCI image (compute-dev:latest) & env/verify.ts --json gate: parses verdicts, rejects failing pins, and gates CLI oci", async () => {
+    const passJson = JSON.stringify({
+      ok: true,
+      passed: 2,
+      total: 2,
+      platform: "linux-x64",
+      results: [
+        { name: "bun", ok: true, got: "1.4.5", want: "1.4.5" },
+        { name: "rustc", ok: true, got: "1.99.1", want: "1.99.1" },
+      ],
+    });
+    const failJson = JSON.stringify({
+      ok: false,
+      passed: 1,
+      total: 2,
+      platform: "linux-x64",
+      results: [
+        { name: "bun", ok: true, got: "1.4.5", want: "1.4.5" },
+        { name: "kache", ok: false, got: null, want: "2.5.1", problem: "not found on PATH" },
+      ],
+    });
+    expect(parseEnvVerifyJson(`== step\n${passJson}\nENV_VERIFY ok=1`)).toEqual({ ok: true, passed: 2, total: 2, failed: [], platform: "linux-x64" });
+    expect(parseEnvVerifyJson(failJson)).toEqual({ ok: false, passed: 1, total: 2, failed: ["kache (not found on PATH)"], platform: "linux-x64" });
+    // Even if ENV_VERIFY ok=1 appeared, a failing JSON verdict fails verifyBakeOutput.
+    expect(verifyBakeOutput(0, `${failJson}\nENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0`, true)).toBe(false);
+    expect(verifyBakeOutput(0, `${passJson}\nENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0`, true)).toBe(true);
+
+    expect(ociProbeScript()).toContain(OCI_IMAGE_DEFAULT);
+    expect(ociProbeScript()).toContain("verify.ts --manifest /opt/compute-env/mise.toml --json");
+
+    const okProbe = parseOciProbe(`OCI_DOCKER=1\nOCI_PRESENT=1\nOCI_META=sha256:4046269d21e1 3280000000 2026-12-15T10:00:00Z\nOCI_VERIFY_BEGIN\n${passJson}\nOCI_VERIFY_END\n`, { host: "t3" });
+    expect(okProbe).toMatchObject({ ok: true, image: OCI_IMAGE_DEFAULT, host: "t3", docker: true, present: true, sizeBytes: 3280000000 });
+    const badProbe = parseOciProbe(`OCI_DOCKER=1\nOCI_PRESENT=1\nOCI_META=sha256:4046269d21e1 3280000000 2026-12-15T10:00:00Z\nOCI_VERIFY_BEGIN\n${failJson}\nOCI_VERIFY_END\n`, { host: "t3" });
+    expect(badProbe.ok).toBe(false);
+    expect(badProbe.error).toContain("kache");
+    expect(parseOciProbe("OCI_DOCKER=0\n").error).toContain("docker unavailable");
+    expect(parseOciProbe("OCI_DOCKER=1\nOCI_PRESENT=0\n").error).toContain("not present");
+
+    const okExec: Exec = async () => ({ code: 0, out: `OCI_DOCKER=1\nOCI_PRESENT=1\nOCI_META=sha256:4046269d21e1 3280000000 2026-12-15T10:00:00Z\nOCI_VERIFY_BEGIN\n${passJson}\nOCI_VERIFY_END\n`, err: "" });
+    const res = await probeOci({ host: "t3", exec: okExec });
+    expect(res.ok).toBe(true);
+    expect(await cli(["oci", "--host", "t3", "--json"], { exec: okExec })).toBe(0);
+    const failExec: Exec = async () => ({ code: 0, out: `OCI_DOCKER=1\nOCI_PRESENT=0\n`, err: "" });
+    expect(await cli(["oci", "--host", "t3"], { exec: failExec })).toBe(1);
   });
 });

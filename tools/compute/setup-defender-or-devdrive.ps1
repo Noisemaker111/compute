@@ -1,12 +1,5 @@
-# setup-defender-or-devdrive.ps1: one-time, Jon-run setup that stops Defender scanning every file agent builds touch.
-# Defaults to a dry run that changes nothing. -Apply needs a PowerShell Jon opened as administrator himself;
-# the script never elevates itself or works around UAC. -Undo removes exactly what -Apply added.
-#   powershell -File tools\compute\setup-defender-or-devdrive.ps1                 # dry run: what would change
-#   powershell -File tools\compute\setup-defender-or-devdrive.ps1 -Apply          # (admin) add the exclusions
-#   powershell -File tools\compute\setup-defender-or-devdrive.ps1 -Apply -Undo    # (admin) remove them again
-#   powershell -File tools\compute\setup-defender-or-devdrive.ps1 -Mode devdrive  # Dev Drive plan; -Apply opens Settings
-# Exit codes: 0 done (or dry run), 2 needs an admin PowerShell, 69 Defender or Dev Drive not available here.
-# Test: tools/compute-pool/v2-foundation.test.mjs (dry run and refusal without admin).
+# Defender coverage stays on. Default: preview legacy cleanup. -Apply -Undo removes matching exclusions.
+# -Mode devdrive previews the asynchronous scanning option. -Apply there only opens Settings.
 [CmdletBinding()]
 param(
     [ValidateSet('exclusions', 'devdrive')] [string] $Mode = 'exclusions',
@@ -18,16 +11,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $home_ = $env:USERPROFILE
 
-# Folders agents build in, and the caches their tools fill. Only folders that exist are used.
+# Include legacy entries even if a directory no longer exists.
 $paths = @(
-    "$home_\.t3\worktrees", "$home_\.t3\scratch", "$home_\Projects",
-    "$home_\4thwall", "$home_\appforgutters", "$home_\jgengine", "$home_\btgwebsite",
+    "$home_\.t3", "$home_\AppData\Local\pnpm", "$home_\AppData\Local\uv", "$home_\.t3\worktrees", "$home_\.t3\scratch", "$home_\Projects",
     "$home_\.cargo", "$home_\.rustup", "$home_\AppData\Local\Mozilla\sccache", "$home_\.cache",
     "$home_\.bun\install\cache", "$home_\AppData\Local\npm-cache", "$home_\.gradle", "$home_\.m2"
-) + $ExtraPath | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique
+) + $ExtraPath
 
-# Compilers only. Interpreters and shells (node, bun, python, bash, powershell) run whatever they are handed,
-# including downloaded code, so excluding them would blind Defender to everything; they stay scanned.
+# Legacy compiler exclusions to remove. Never exempt a compiler or an interpreter.
 $procs = @('cargo.exe', 'rustc.exe', 'sccache.exe', 'kache.exe', 'link.exe', 'cl.exe', 'javac.exe', 'go.exe')
 
 function Test-Admin {
@@ -50,32 +41,35 @@ if ($Mode -eq 'exclusions') {
         Write-Error 'Microsoft Defender is not the active antivirus here; nothing to exclude.'
         exit 69
     }
-    $verb = if ($Undo) { 'remove' } else { 'add' }
-    $steps = @($paths | ForEach-Object { @{ action = "$verb path"; target = $_ } }) +
-             @($procs | ForEach-Object { @{ action = "$verb process"; target = $_ } })
+    $steps = @($paths | ForEach-Object { @{ action = 'check path'; target = $_ } }) +
+             @($procs | ForEach-Object { @{ action = 'check process'; target = $_ } })
     $plan = @{ mode = 'exclusions'; apply = [bool]$Apply; admin = $admin; steps = $steps; note = $null }
     if (-not $Apply) {
-        $plan.note = 'Dry run: nothing changed. To apply, open PowerShell as administrator yourself and rerun with -Apply.'
+        $plan.note = 'Dry run: nothing changed. These are candidates only. Use -Apply -Undo as administrator to remove matches, or -Mode devdrive to plan asynchronous scanning.'
         Out-Plan $plan
         exit 0
     }
-    if (-not $admin) {
-        $plan.note = "Needs an administrator PowerShell: right-click PowerShell, 'Run as administrator', then rerun this command with -Apply. This script never asks for elevation itself."
+    if (-not $Undo) {
+        $plan.note = 'Creating exclusions is disabled. Use -Mode devdrive for build performance.'
         Out-Plan $plan
         exit 2
     }
-    if ($Undo) {
-        Remove-MpPreference -ExclusionPath $paths -ExclusionProcess $procs
-    } else {
-        Add-MpPreference -ExclusionPath $paths -ExclusionProcess $procs
+    if (-not $admin) {
+        $plan.note = 'Cleanup needs an administrator PowerShell. This script never asks for elevation itself.'
+        Out-Plan $plan
+        exit 2
     }
+    $before = Get-MpPreference
+    $dirs = @($before.ExclusionPath | Where-Object { $_ -and $paths -contains $_.TrimEnd('\') })
+    $apps = @($before.ExclusionProcess | Where-Object { $_ -and $procs -contains $_ })
+    if ($dirs.Count) { Remove-MpPreference -ExclusionPath $dirs }
+    if ($apps.Count) { Remove-MpPreference -ExclusionProcess $apps }
     $now = Get-MpPreference
-    $missing = if ($Undo) { @($paths + $procs | Where-Object { $now.ExclusionPath -contains $_ -or $now.ExclusionProcess -contains $_ }) }
-               else { @($paths | Where-Object { $now.ExclusionPath -notcontains $_ }) + @($procs | Where-Object { $now.ExclusionProcess -notcontains $_ }) }
-    $plan.note = if ($missing.Count -eq 0) { "Done: $verb $($paths.Count) folders and $($procs.Count) compilers, read back from Defender." }
-                 else { "Defender did not take: $($missing -join ', ')" }
+    $remaining = @($dirs | Where-Object { $now.ExclusionPath -contains $_ }) +
+                 @($apps | Where-Object { $now.ExclusionProcess -contains $_ })
+    $plan.note = "Matched $($dirs.Count) paths and $($apps.Count) processes. Remaining: $($remaining.Count)."
     Out-Plan $plan
-    exit ([int]($missing.Count -ne 0))
+    exit ([int]($remaining.Count -ne 0))
 }
 
 # Dev Drive: a ReFS volume Defender scans in performance mode (asynchronously), for repos and package caches.

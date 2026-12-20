@@ -2,7 +2,7 @@
 // Signal Orange active filters & CTA, inline status dots (no rounded pills), and inline enqueue form.
 
 import { useId, useState } from "react";
-import { formatDetroitTime, formatNumber } from "../format";
+import { formatLocalTime, formatNumber } from "../format";
 import {
   computeQueueSummary,
   projectColor,
@@ -410,7 +410,7 @@ function JobRow({
             </>
           )}
           <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums">{formatDetroitTime(tsIso)}</span>
+          <span className="font-mono tabular-nums">{formatLocalTime(tsIso)}</span>
           {isAbbreviated && (
             <button
               type="button"

@@ -1,15 +1,14 @@
 #!/usr/bin/env node
 // Keeps the VPS's `compute` (CLI, pool modules, telemetry daemon, disk hygiene) the same as this repo's and proves it runs there: `node tools/compute-pool/vps.mjs [--install]`.
 //
-// Without --install it fails if any installed file under /srv/t3/.local/lib/compute differs from the repo, then runs
+// Without --install it fails if any installed file under ~/.local/lib/compute differs from the repo, then runs
 // `compute pick cpu`, `compute ps` and `compute disk --dry-run` on the VPS. --install first copies the files over (login
-// `t3`, which owns the install and the compute-agent user service), restarts the daemon, and copies
+// the configured job account, which owns the install and the compute-agent user service), restarts the daemon, and optionally copies
 // ~/.compute-fleet/hub.json so jobs started on the VPS take hub leases like the PC's. /usr/local/bin/compute already
 // links to the installed compute.mjs. Files keep their tools/-relative layout, so relative imports resolve there too.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -17,7 +16,8 @@ import { assertCloudAllowed, statePath } from "./state-dir.mjs";
 import { tarEntries } from "./workspace.mjs";
 
 const TOOLS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const LOGIN = "t3";
+import { configuredVpsLogin } from "./config.mjs";
+const LOGIN = configuredVpsLogin();
 const DEST = ".local/lib/compute";
 
 /** Every file the VPS install carries, relative to tools/. Tests prove each one's local imports are in this list. */
@@ -85,11 +85,12 @@ function sync(install, force = false) {
     const dirty = git(["status", "--porcelain", "--", "."]) ? " dirty" : "";
     const tgz = gzipSync(tarEntries([...files, { path: "INSTALLED_COMMIT", data: Buffer.from(`${head}${dirty}\n`), exec: false }]));
     ssh(`mkdir -p ~/${DEST} && tar -xzf - -C ~/${DEST} && XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart compute-agent.service`, tgz);
-    const hub = statePath("hub.json");
-    if (existsSync(hub)) ssh("mkdir -p ~/.compute-fleet && umask 077 && cat > ~/.compute-fleet/hub.json", readFileSync(hub));
-    const svc = path.join(os.homedir(), ".config", "cloudflare", "service-token.json");
-    if (existsSync(svc)) ssh("mkdir -p ~/.config/cloudflare && umask 077 && cat > ~/.config/cloudflare/service-token.json", readFileSync(svc));
-    console.log(`installed ${files.length} files to ${LOGIN}:~/${DEST}, restarted compute-agent, copied hub.json & service-token.json`);
+    if (process.argv.includes("--sync-hub")) {
+      const hub = statePath("hub.json");
+      if (!existsSync(hub)) throw new Error("Missing hub.json");
+      ssh("umask 077 && mkdir -p ~/.compute-fleet && cat > ~/.compute-fleet/hub.json && chmod 600 ~/.compute-fleet/hub.json", readFileSync(hub));
+    }
+    console.log(`installed ${files.length} files to ${LOGIN}:~/${DEST}, restarted compute-agent`);
   }
 
   const sha = (b) => createHash("sha256").update(b).digest("hex");

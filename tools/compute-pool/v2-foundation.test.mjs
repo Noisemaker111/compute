@@ -107,8 +107,8 @@ test("readLedger merges v2 rows, shim history and upgraded v1 usage", () => {
   const usage = path.join(tmp, "usage.jsonl");
   appendLedger({ ts: "2026-12-08T10:00:00Z", place: "vps", repo: "/srv/ark", cmd: "cargo build --release", wallMs: 2800, cpuUserS: 20, cpuKernelS: 2, exit: 0, split: { openMs: 50, syncMs: 300, depsMs: 0, runMs: 2400 } }, ledger);
   // A real row the shim wrote on 2026-12-08, as it lands on disk.
-  writeFileSync(history, `${JSON.stringify({ v: 2, ts: "2026-12-08T22:15:08.719Z", src: "git-bash-shim", repo: "C:\\Users\\alice\\Projects\\vigil", cwd: "C:\\x", cmd: "sed -n 175,225p pkg/vigil/bans/store.go; sed -n 335,370p pkg/vigil/bans/store.go", wallMs: 123.1, userS: 0.031, kernelS: 0.047, procs: 8, peakRamMb: 25.9, ioReadB: 28612, ioWriteB: 4306, exit: 0, prio: "below_normal", ovUs: 748 })}\nnot json\n`);
-  writeFileSync(usage, `${JSON.stringify({ t: "2026-12-08T03:43:37.068Z", id: "cj-7a98e6", place: "vps", tier: null, need: "cpu:4g", code: 0, ms: 17995, billedMs: 17995, usd: 0, cu: 0, host: "my-pc", cmd: "bun run check" })}\n`);
+  writeFileSync(history, `${JSON.stringify({ v: 2, ts: "2026-12-08T22:15:08.719Z", src: "git-bash-shim", repo: "C:\\Users\\alice\\Projects\\monitor", cwd: "C:\\x", cmd: "sed -n 175,225p pkg/monitor/bans/store.go; sed -n 335,370p pkg/monitor/bans/store.go", wallMs: 123.1, userS: 0.031, kernelS: 0.047, procs: 8, peakRamMb: 25.9, ioReadB: 28612, ioWriteB: 4306, exit: 0, prio: "below_normal", ovUs: 748 })}\nnot json\n`);
+  writeFileSync(usage, `${JSON.stringify({ t: "2026-12-08T03:43:37.068Z", id: "cj-7a98e6", place: "vps", tier: null, need: "cpu:4g", code: 0, ms: 17995, billedMs: 17995, usd: 0, cu: 0, host: "owner-pc", cmd: "bun run check" })}\n`);
   const rows = readLedger({ ledger, history, usage });
   assert.equal(rows.length, 3);
   assert.deepEqual(rows.map((r) => r.src), ["usage-v1", "pool", "git-bash-shim"]);
@@ -182,15 +182,18 @@ const ps1 = path.join(here, "..", "compute", "setup-defender-or-devdrive.ps1");
 const runPs1 = (...args) => spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, ...args], { encoding: "utf8" });
 const exclusions = () => execFileSync("powershell", ["-NoProfile", "-Command", "$p = Get-MpPreference; ($p.ExclusionPath + $p.ExclusionProcess) -join '|'"], { encoding: "utf8" });
 
-on_os_windows.gate(test)("Defender setup: dry run changes nothing and lists only folders that exist", () => {
+on_os_windows.gate(test)("Defender setup: dry run changes nothing and lists legacy cleanup candidates", () => {
   const r = runPs1("-Json");
   if (r.status === 69) return; // Defender isn't the active antivirus on this machine.
   assert.equal(r.status, 0, r.stderr);
   const plan = JSON.parse(r.stdout);
   assert.equal(plan.apply, false);
   assert.match(plan.note, /Dry run: nothing changed/);
-  assert.ok(plan.steps.some((s) => s.action === "add process" && s.target === "cargo.exe"));
+  assert.ok(plan.steps.some((s) => s.action === "check process" && s.target === "cargo.exe"));
   assert.ok(!plan.steps.some((s) => /\\(node|bun|python|powershell)\.exe$/i.test(s.target) || /^(node|bun|python)\.exe$/i.test(s.target)), "interpreters stay scanned");
+  assert.ok(plan.steps.some(s => s.target.endsWith("\\.t3")));
+  assert.ok(plan.steps.every(s => s.action.startsWith("check ")));
+  assert.doesNotMatch(readFileSync(ps1, "utf8"), /(?:Add|Set)-MpPreference/i);
   const dd = runPs1("-Mode", "devdrive", "-Json");
   assert.ok([0, 69].includes(dd.status), dd.stderr);
 });
@@ -198,7 +201,11 @@ on_os_windows.gate(test)("Defender setup: dry run changes nothing and lists only
 on_os_windows_unelevated.gate(test)("Defender setup: -Apply refuses without admin and never elevates", () => {
   let before = null;
   try { before = exclusions(); } catch {} // reading exclusions needs admin on some builds; then compare nothing
-  const r = runPs1("-Apply", "-Json");
+  const blocked = runPs1("-Apply", "-Json");
+  if (blocked.status === 69) return;
+  assert.equal(blocked.status, 2);
+  assert.match(JSON.parse(blocked.stdout).note, /Creating exclusions is disabled/);
+  const r = runPs1("-Apply", "-Undo", "-Json");
   if (r.status === 69) return;
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(JSON.parse(r.stdout).note, /never asks for elevation/);

@@ -24,7 +24,7 @@ import {
 const nowMs = Date.parse("2026-12-08T22:00:00Z");
 
 const devBoxNode: FleetNode = {
-  id: "worker-box",
+  id: "worker-west",
   label: "build-box",
   online: true,
   connectedAt: "2026-12-08T10:00:00Z",
@@ -53,7 +53,7 @@ const devBoxNode: FleetNode = {
   },
   limits: { ...defaultLimits({ hostname: "build-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 386, gpuName: null, vramTotalGb: 0 }), maxCores: 8, maxRamGb: 20 },
   loadHistory: [18, 22, 25],
-  ownerUrl: "https://compute.example.com/node/worker-box?token=abc",
+  ownerUrl: "https://compute.example.com/node/worker-west?token=abc",
 };
 
 it("retains the fleet capability contract and the snapshot's benchmark metrics on a place", () => {
@@ -95,7 +95,7 @@ describe("live GCP inventory on the GCP row", () => {
       ],
       addresses: [{ name: "idle-ip", region: "regions/us-central1", address: "203.0.113.9", addressType: "EXTERNAL", status: "RESERVED", creationTimestamp: ago(0.5) }],
     };
-    const inv = g.buildInventory(raw, { cfg: { ...g.DEFAULT_GCP, creditUsd: 153.05, creditAsOf: ago(1) }, now: t0 });
+    const inv = g.buildInventory(raw, { cfg: { ...g.DEFAULT_GCP, creditUsd: 150.00, creditAsOf: ago(1) }, now: t0 });
     const payload = g.gcpHubPayload(inv);
     const place = payload.places[0];
     // What the hub's POST /api/pool/snapshot stores
@@ -120,7 +120,7 @@ describe("live GCP inventory on the GCP row", () => {
     expect(gcp.status).toBe("busy");
     expect(gcp.statusDetail).toMatch(/^1 VM running · \$0\.\d{3}\/h$/);
     const exp = s.expiring.find((e) => e.id === "gcp")!;
-    expect(exp.remaining).toBeCloseTo(153.05 - live.spentUsd, 2);
+    expect(exp.remaining).toBeCloseTo(150.00 - live.spentUsd, 2);
     expect(gcp.billingSummary).toBe(`$${exp.remaining.toFixed(2)} credit`);
 
     // 2 h later the VM's 2 h cap (from 1.5 h before the push) has passed: it stops accruing and leaves the burn
@@ -191,10 +191,10 @@ describe("unified pool summary & trends", () => {
           cores: 8,
           need: "cpu",
           thread: "t1",
-          host: "my-pc",
+          host: "owner-pc",
           pid: 1,
           cmd: "bun run prove",
-          repo: "appforgutters",
+          repo: "storefront",
           why: "Boat large: 550 h expiring, PC held",
           startedAt: "2026-12-08T21:55:00Z",
         },
@@ -204,22 +204,22 @@ describe("unified pool summary & trends", () => {
       nowMs,
     });
 
-    // Only one VPS row, backed by worker-box
+    // Only one VPS row, backed by worker-west
     const vpsRows = summary.places.filter((p) => p.kind === "vps");
     expect(vpsRows).toHaveLength(1);
-    expect(vpsRows[0].fleetNodeId).toBe("worker-box");
-    expect(vpsRows[0].cpuCoresHeldForJon).toBe(4); // 12 total - 8 allowed
+    expect(vpsRows[0].fleetNodeId).toBe("worker-west");
+    expect(vpsRows[0].cpuCoresHeldForOwner).toBe(4); // 12 total - 8 allowed
     expect(vpsRows[0].loadHistory).toEqual([18, 22, 25]);
 
     // Running job picks up lease metadata and reason
     expect(summary.runningJobs).toHaveLength(1);
-    expect(summary.runningJobs[0].repo).toBe("appforgutters");
+    expect(summary.runningJobs[0].repo).toBe("storefront");
     expect(summary.runningJobs[0].reason).toContain("550 h expiring");
 
-    // Resource totals always sum cleanly (inUse + free + heldForJon == total)
+    // Resource totals always sum cleanly (inUse + free + heldForOwner == total)
     for (const r of [summary.resources.cpu, summary.resources.ram, summary.resources.vram]) {
       expect(r.total).toBeGreaterThan(0);
-      expect(Math.abs(r.inUse + r.free + r.heldForJon - r.total)).toBeLessThan(0.5);
+      expect(Math.abs(r.inUse + r.free + r.heldForOwner - r.total)).toBeLessThan(0.5);
     }
 
     // Expiring balances include Boat, Colab, GCP
@@ -241,7 +241,7 @@ describe("unified pool summary & trends", () => {
     const incoming = Array.from({ length: MAX_STORED_JOBS + 20 }, (_, i) => ({
       id: `job-${i}`,
       ts: new Date(nowMs - (i % 10) * 864e5 - i * 1000).toISOString(),
-      repo: i % 2 === 0 ? "4thwall" : "ark-render",
+      repo: i % 2 === 0 ? "pool" : "renderer",
       cmd: i % 2 === 0 ? "bun run check" : "cargo build --release",
       place: i % 3 === 0 ? "boat:bx_1 (large)" : "vps",
       wallMs: 2000 + (i % 10) * 1000,
@@ -276,7 +276,7 @@ describe("unified pool summary & trends", () => {
 const inline = (src: string) => `bun -e "await import('data:text/javascript;base64,${Buffer.from(src).toString("base64")}')"`;
 
 describe("repo attribution and command summaries", () => {
-  it("never defaults an unknown command to 4thwall", () => {
+  it("never defaults an unknown command to pool", () => {
     expect(cleanRepoName(null, "conhost.exe (1 MB)")).toBe("pool");
     expect(cleanRepoName(undefined, "")).toBe("pool");
     expect(cleanRepoName("-", "some-unknown-tool --flag")).toBe("pool");
@@ -286,20 +286,14 @@ describe("repo attribution and command summaries", () => {
   });
 
   it("keeps explicit repos and maps known commands to their project", () => {
-    expect(cleanRepoName("C:\\Users\\alice\\appforgutters\\", "x")).toBe("appforgutters");
+    expect(cleanRepoName("C:\\Users\\alice\\storefront\\", "x")).toBe("storefront");
     const cases: Array<[string, string]> = [
       ["bun run .stress/cpu.ts", "stress"],
-      ["bun run afg:prove", "appforgutters"],
-      ["cargo build -p shootergame-render", "ark-render"],
-      ["bun test vigil/core", "vigil"],
-      ["cargo run -p jgengine", "jgengine"],
-      ["./gradlew build", "modding-accelerator"],
-      ["bun bench/cloud-run.test.ts", "modding-accelerator"],
-      ["llama-server -m q.gguf", "qwen4"],
-      ["python strata-poly/bench.py", "qwen4"],
-      ["bun tools/rob-run/sim.ts", "robrun"],
+      ["bun run /repos/store/build.ts", "store"],
+      ["cargo test --manifest-path C:\\Projects\\engine\\Cargo.toml", "engine"],
+      ["./gradlew build", "gradle"],
+      ["llama-server -m q.gguf", "inference"],
       ["bun test tools/pc-sandbox/pc-sandbox.test.ts", "compute"],
-      ["sync-harness --check", "4thwall"],
       ["T3 Code (Nightly).exe", "t3-sandbox"],
       ["claude.exe", "claude"],
       ["codex.exe", "codex"],
@@ -311,14 +305,14 @@ describe("repo attribution and command summaries", () => {
   });
 
   it("reads the project out of a base64 inline script", () => {
-    const cmd = inline('import { run } from "./bench/run-tests.ts";\nawait run({ quick: true });');
-    expect(cleanRepoName(null, cmd)).toBe("modding-accelerator");
-    expect(summarizeJobCmd(cmd)).toBe("bun inline script (bench/run-tests.ts)");
+    const cmd = inline('import { run } from "/repos/sample/bench/run-tests.ts";\nawait run({ quick: true });');
+    expect(cleanRepoName(null, cmd)).toBe("sample");
+    expect(summarizeJobCmd(cmd)).toBe("bun inline script (sample/bench/run-tests.ts)");
     expect(summarizeJobCmd(inline("console.log(1+1)"))).toBe("bun inline script");
   });
 
   it("condenses shell one-liners and long commands to one line of <= 90 chars", () => {
-    expect(summarizeJobCmd(`sh -c 'mkdir -p /tmp/x; echo start; cd /srv/ark-render && cargo test --release'`)).toBe("cargo test --release");
+    expect(summarizeJobCmd(`sh -c 'mkdir -p /tmp/x; echo start; cd /srv/renderer && cargo test --release'`)).toBe("cargo test --release");
     expect(summarizeJobCmd(`bash -lc "set -e; export A=1; bun run check"`)).toBe("bun run check");
     const long = summarizeJobCmd(`node ${"very/long/path/".repeat(12)}script.mjs --flag`);
     expect(long.length).toBeLessThanOrEqual(90);
@@ -378,11 +372,11 @@ describe("pc-sandbox running jobs", () => {
   const summarize = (node: FleetNode) =>
     buildPoolSummary({ hubUrl: "h", joinToken: "j", fleetNodes: [node], leases: [], snapshot: null, history: emptyHistory(), nowMs }).runningJobs;
 
-  it("idle sandbox: 6 conhost helpers and the server hold 0 cores and are never labelled 4thwall", () => {
+  it("idle sandbox: 6 conhost helpers and the server hold 0 cores and are never labelled pool", () => {
     const jobs = summarize(sandboxNode(0, [...Array.from({ length: 6 }, () => "conhost.exe (1 MB)"), "bash.exe (6 MB)", "T3 Code (Nightly).exe (409 MB)"]));
     expect(jobs).toHaveLength(8);
     expect(jobs.reduce((s, j) => s + j.cores, 0)).toBe(0);
-    expect(jobs.some((j) => j.repo === "4thwall")).toBe(false);
+    expect(jobs.some((j) => j.repo === "pool")).toBe(false);
     const conhost = jobs.find((j) => j.cmd.startsWith("conhost"))!;
     expect(conhost).toMatchObject({ category: "shell", isBackground: true, cores: 0, procMemoryMb: 1, repo: "pc-sandbox", displayCmd: "Console host (1 MB)" });
     const server = jobs.find((j) => j.cmd.startsWith("T3 Code"))!;
@@ -410,13 +404,13 @@ describe("pc-sandbox running jobs", () => {
       telemetry: {
         ...devBoxNode.telemetry!,
         activeJobs: [
-          { jobId: "w-1", name: "ark-render", kind: "cpu", cmd: "cargo build --release", startedAt: "2026-12-08T21:58:00Z", cores: 16 },
+          { jobId: "w-1", name: "renderer", kind: "cpu", cmd: "cargo build --release", startedAt: "2026-12-08T21:58:00Z", cores: 16 },
           { jobId: "w-2", name: "w-2", kind: "cpu", cmd: "make", startedAt: "2026-12-08T21:59:00Z" },
         ],
       },
     };
     const jobs = summarize(node);
-    expect(jobs.find((j) => j.id === "w-1")).toMatchObject({ repo: "ark-render", cores: 8, category: "build", isBackground: false });
+    expect(jobs.find((j) => j.id === "w-1")).toMatchObject({ repo: "renderer", cores: 8, category: "build", isBackground: false });
     expect(jobs.find((j) => j.id === "w-2")).toMatchObject({ repo: "pool", cores: 4 });
   });
 

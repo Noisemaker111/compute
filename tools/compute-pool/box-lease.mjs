@@ -79,6 +79,68 @@ esac
 
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "-");
 
+/**
+ * Bash snippet embedded at the START of remote.mjs for SSH vps jobs, folding box-lease admission into the job's own
+ * channel so no separate 45 ms `take` RTT is spent before shipping the script/workspace. Uses the exact same lease dir,
+ * flock, /proc/<pid>/stat start-time liveness check, and awk capacity math as BOX_LEASE_SCRIPT.
+ * Sets BLF (lease file path), BLC (cores), BLR (ramGb); emits __CW_${N}_LEASED or __CW_${N}_FULL and exits 69 on full.
+ */
+export function boxLeaseAcquireSnippet({ id, cores, ramGb, capacityCores, capacityGb, extraCores = 0, extraGb = 0 }) {
+  if (!/^[\w.-]{1,64}$/.test(String(id ?? ""))) throw new Error(`box lease: bad job id ${JSON.stringify(id)}`);
+  const c = Math.max(1, Math.ceil(Number(cores) || 1));
+  const r = Number(ramGb) || 0;
+  const cc = num(capacityCores);
+  const cg = num(capacityGb);
+  const xc = Number(extraCores) || 0;
+  const xg = Number(extraGb) || 0;
+  return `BLC=${c}; BLR=${r}
+if [ $FLOCK = 1 ] && [ -r "/proc/$$/stat" ]; then
+  _bld="\${LEASE_DIR:-/dev/shm/compute-box-leases-$UID}"
+  if mkdir -p "$_bld" 2>/dev/null && { exec 8>"$_bld/.lock"; } 2>/dev/null && flock -w 5 8; then
+    _bl_rows=""
+    for _bl_g in "$_bld"/*.lease; do
+      [ -e "$_bl_g" ] || continue
+      if read -r _bl_p _bl_s _bl_c _bl_r _ < "$_bl_g" && read -r -a _bl_st 2>/dev/null < "/proc/$_bl_p/stat" && [ "\${_bl_st[21]}" = "$_bl_s" ]; then
+        _bl_rows+="$_bl_c $_bl_r"$'\\n'
+      else
+        rm -f "$_bl_g"
+      fi
+    done
+    _bl_cc=${cc === "-" ? "''" : cc}; _bl_cg=${cg === "-" ? "''" : cg}
+    _bl_v=$(awk -v wc="$BLC" -v wg="$BLR" -v cc="$_bl_cc" -v cg="$_bl_cg" -v xc="${xc}" -v xg="${xg}" '
+      NF >= 2 { uc += ($1 > 0 ? $1 : 1); ug += $2; n++ }
+      END {
+        uc += xc; ug += xg; wc = (wc > 0 ? wc : 1)
+        if (cg != "" && ug + wg > cg + 0) { printf "full: %g GB leased + %g GB > %g GB", ug, wg, cg; exit }
+        if (cc != "" && uc + wc > cc + 0) { printf "full: %g cores leased + %g cores > %g cores", uc, wc, cc; exit }
+        printf "placed %d %g %g", n, uc, ug
+      }' <<< "$_bl_rows")
+    case "$_bl_v" in
+      placed*)
+        read -r -a _bl_me < "/proc/$$/stat"
+        BLF="$_bld/$J.lease"
+        echo "$$ \${_bl_me[21]} $BLC $BLR $J" > "$BLF"
+        exec 8>&-
+        printf '%s %s\\n' "__CW_\${N}_LEASED" "\${_bl_v#placed }"
+        ;;
+      full:*)
+        exec 8>&-
+        printf '%s %s\\n' "__CW_\${N}_FULL" "\${_bl_v#full: }"
+        exit 69
+        ;;
+      *)
+        exec 8>&-
+        printf '%s %s\\n' "__CW_\${N}_FULL" "box lease admission failed: $_bl_v"
+        exit 69
+        ;;
+    esac
+  else
+    printf '%s %s\\n' "__CW_\${N}_FULL" "box lease lock unavailable"
+    exit 69
+  fi
+fi`;
+}
+
 /** The `take` line the holder reads; an absent capacity means that sum is not capped (the hub's choosePlace does the same). */
 export function takeLine({ id, cores, ramGb, capacityCores, capacityGb, extraCores = 0, extraGb = 0 }) {
   if (!/^[\w.-]{1,64}$/.test(String(id ?? ""))) throw new Error(`box lease: bad job id ${JSON.stringify(id)}`);

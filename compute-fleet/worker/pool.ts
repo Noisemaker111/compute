@@ -63,15 +63,9 @@ export function placeClassOf(place: string): string {
 /** Ordered command -> project rules; the first match wins. Matched against the command plus any decoded inline script. */
 const REPO_RULES: Array<[RegExp, string]> = [
   [/\.stress\//, "stress"],
-  [/appforgutters|(?<![a-z0-9])afg(?![a-z0-9])/i, "appforgutters"],
-  [/ark-render|arkascended|shootergame|\bark\b/i, "ark-render"],
-  [/vigil/i, "vigil"],
-  [/jgengine/i, "jgengine"],
-  [/modding-accelerator|gradle|\bmmt\b|bench\/(?:run-tests|cloud-run|exposure|smallest)/i, "modding-accelerator"],
-  [/qwen|llama|strata-poly/i, "qwen4"],
-  [/robrun|rob-run/i, "robrun"],
   [/compute-fleet|compute-pool|compute-give|pc-sandbox/i, "compute"],
-  [/4thwall|sync-harness|repo-check|harness-hook/i, "4thwall"],
+  [/\bgradlew?\b/i, "gradle"],
+  [/llama-server/i, "inference"],
 ];
 
 /** What a process is when no project shows in its command (pc-sandbox processes, bare agent CLIs, the build cache). */
@@ -104,7 +98,7 @@ export function decodeInlineScriptHead(cmd: string, maxBytes = 400): string {
 /**
  * The project a job belongs to: the explicit repo when given, else the first project the command (or its decoded inline
  * script) names, else what the process is (t3-sandbox / claude / codex / kache...), else `fallback` (default "pool").
- * Never guesses "4thwall" for an unknown command.
+ * Never guesses "pool" for an unknown command.
  */
 export function cleanRepoName(repo: string | null | undefined, cmd?: string | null, fallback?: string): string {
   const r = typeof repo === "string" ? repo.trim() : "";
@@ -115,6 +109,8 @@ export function cleanRepoName(repo: string | null | undefined, cmd?: string | nu
   }
   if (cmd) {
     const hay = `${cmd}\n${decodeInlineScriptHead(cmd, 300)}`;
+    const project = /[\\/](?:Projects|repos|workspace)[\\/]([\w.-]{1,48})(?:[\\/]|$)/i.exec(hay);
+    if (project && project[1] !== "." && project[1] !== "..") return project[1];
     for (const [re, name] of REPO_RULES) if (re.test(hay)) return name;
     for (const [re, name] of PROCESS_OWNER_RULES) if (re.test(hay)) return name;
   }
@@ -453,9 +449,8 @@ function isVpsNode(node: FleetNode): boolean {
   return hay.includes("build-box") || hay === "vps";
 }
 
-function isJonsPcNode(node: FleetNode): boolean {
-  const hay = `${node.id} ${node.label} ${node.hardware.hostname}`.toLowerCase();
-  return hay.includes("my-pc") || hay === "pc";
+function isOwnerPcNode(node: FleetNode): boolean {
+  return [node.id, node.label, node.hardware.hostname].some(v => /^(?:owner-)?pc$/i.test(v));
 }
 
 function baselinePlaces(): PoolPlaceSummary[] {
@@ -470,14 +465,14 @@ function baselinePlaces(): PoolPlaceSummary[] {
       platform: "Windows · x64",
       cpuCoresTotal: 24,
       cpuCoresInUse: 2,
-      cpuCoresHeldForJon: 4,
+      cpuCoresHeldForOwner: 4,
       ramTotalGb: 64,
       ramInUseGb: 16,
-      ramHeldForJonGb: 8,
+      ramHeldForOwnerGb: 8,
       ramFreeGb: 40,
       vramTotalGb: 8,
       vramInUseGb: 0.6,
-      vramHeldForJonGb: 0,
+      vramHeldForOwnerGb: 0,
       gpuName: "Local GPU",
       diskFreeGb: null,
       diskTotalGb: null,
@@ -499,14 +494,14 @@ function baselinePlaces(): PoolPlaceSummary[] {
       platform: "Linux · x64",
       cpuCoresTotal: 8,
       cpuCoresInUse: 1,
-      cpuCoresHeldForJon: 0,
+      cpuCoresHeldForOwner: 0,
       ramTotalGb: 64,
       ramInUseGb: 12,
-      ramHeldForJonGb: 2,
+      ramHeldForOwnerGb: 2,
       ramFreeGb: 50,
       vramTotalGb: 0,
       vramInUseGb: 0,
-      vramHeldForJonGb: 0,
+      vramHeldForOwnerGb: 0,
       gpuName: null,
       // Disk comes from the live remote host telemetry; no stale baseline numbers.
       diskFreeGb: null,
@@ -529,14 +524,14 @@ function baselinePlaces(): PoolPlaceSummary[] {
       platform: "Linux · x64",
       cpuCoresTotal: 64,
       cpuCoresInUse: 0,
-      cpuCoresHeldForJon: 0,
+      cpuCoresHeldForOwner: 0,
       ramTotalGb: 128,
       ramInUseGb: 0,
-      ramHeldForJonGb: 0,
+      ramHeldForOwnerGb: 0,
       ramFreeGb: 128,
       vramTotalGb: 0,
       vramInUseGb: 0,
-      vramHeldForJonGb: 0,
+      vramHeldForOwnerGb: 0,
       gpuName: null,
       diskFreeGb: 119,
       diskTotalGb: 119,
@@ -545,7 +540,7 @@ function baselinePlaces(): PoolPlaceSummary[] {
       loadHistory: [],
       warmRepos: [],
       missingToolchains: ["java21", "kache", "mingw"],
-      billingSummary: "550.5 plan h left",
+      billingSummary: "Balance unavailable",
       updatedAt: null,
     },
     {
@@ -558,14 +553,14 @@ function baselinePlaces(): PoolPlaceSummary[] {
       platform: "Linux · CUDA",
       cpuCoresTotal: 16,
       cpuCoresInUse: 0,
-      cpuCoresHeldForJon: 0,
+      cpuCoresHeldForOwner: 0,
       ramTotalGb: 106,
       ramInUseGb: 0,
-      ramHeldForJonGb: 0,
+      ramHeldForOwnerGb: 0,
       ramFreeGb: 106,
       vramTotalGb: 44,
       vramInUseGb: 0,
-      vramHeldForJonGb: 0,
+      vramHeldForOwnerGb: 0,
       gpuName: "2× L4 (22 GB) / A100",
       diskFreeGb: null,
       diskTotalGb: null,
@@ -574,7 +569,7 @@ function baselinePlaces(): PoolPlaceSummary[] {
       loadHistory: [],
       warmRepos: [],
       missingToolchains: ["kache"],
-      billingSummary: "2,464.7 CU",
+      billingSummary: "Balance unavailable",
       updatedAt: null,
     },
     {
@@ -587,14 +582,14 @@ function baselinePlaces(): PoolPlaceSummary[] {
       platform: "Linux · x64",
       cpuCoresTotal: 32,
       cpuCoresInUse: 0,
-      cpuCoresHeldForJon: 0,
+      cpuCoresHeldForOwner: 0,
       ramTotalGb: 128,
       ramInUseGb: 0,
-      ramHeldForJonGb: 0,
+      ramHeldForOwnerGb: 0,
       ramFreeGb: 128,
       vramTotalGb: 22,
       vramInUseGb: 0,
-      vramHeldForJonGb: 0,
+      vramHeldForOwnerGb: 0,
       gpuName: "1× L4 / A100-80GB quota",
       diskFreeGb: null,
       diskTotalGb: null,
@@ -603,7 +598,7 @@ function baselinePlaces(): PoolPlaceSummary[] {
       loadHistory: [],
       warmRepos: [],
       missingToolchains: ["kache"],
-      billingSummary: "$153.05 credit",
+      billingSummary: "Balance unavailable",
       updatedAt: null,
     },
   ];
@@ -653,7 +648,7 @@ function fleetNodeToPlace(
   let statusDetail = "Offline";
   if (node.online) {
     if (gaming) {
-      status = "held-for-jon";
+      status = "held-for-owner";
       statusDetail = `Held · ${t!.activeGame} open`;
     } else if (paused) {
       status = "paused";
@@ -705,14 +700,14 @@ function fleetNodeToPlace(
     ...(diskModel != null ? { diskModel } : {}),
     cpuCoresTotal: totalCores,
     cpuCoresInUse: cpuInUse,
-    cpuCoresHeldForJon: cpuHeld,
+    cpuCoresHeldForOwner: cpuHeld,
     ramTotalGb: ramTotal,
     ramInUseGb: ramInUse,
-    ramHeldForJonGb: ramHeld,
+    ramHeldForOwnerGb: ramHeld,
     ramFreeGb: Math.max(0, round1(ramTotal - ramInUse - ramHeld)),
     vramTotalGb: vramTotal,
     vramInUseGb: vramUsed,
-    vramHeldForJonGb: vramHeld,
+    vramHeldForOwnerGb: vramHeld,
     gpuName: hw.gpuName,
     diskFreeGb: t ? t.diskFreeGb : base?.diskFreeGb ?? null,
     diskTotalGb: hw.diskTotalGb || base?.diskTotalGb || null,
@@ -756,7 +751,7 @@ function buildResourceTotals(
   let total = 0;
   let inUse = 0;
   let free = 0;
-  let heldForJon = 0;
+  let heldForOwner = 0;
 
   for (const p of places) {
     if (!p.online) continue;
@@ -766,24 +761,24 @@ function buildResourceTotals(
     const leased = leasedByClass.get(p.id) ?? leasedByClass.get(p.kind) ?? { cores: 0, ramGb: 0, vramGb: 0 };
     const baseInUse = kind === "cpu" ? p.cpuCoresInUse : kind === "ram" ? p.ramInUseGb : p.vramInUseGb;
     const leasedAmt = kind === "cpu" ? leased.cores : kind === "ram" ? leased.ramGb : leased.vramGb;
-    const rawHeld = kind === "cpu" ? p.cpuCoresHeldForJon : kind === "ram" ? p.ramHeldForJonGb : p.vramHeldForJonGb;
+    const rawHeld = kind === "cpu" ? p.cpuCoresHeldForOwner : kind === "ram" ? p.ramHeldForOwnerGb : p.vramHeldForOwnerGb;
 
     const segHeld = Math.min(rawTotal, Math.max(0, round1(rawHeld)));
     const segInUse = Math.min(round1(rawTotal - segHeld), Math.max(0, round1(Math.max(baseInUse, leasedAmt))));
     const segFree = Math.max(0, round1(rawTotal - segHeld - segInUse));
 
-    segments.push({ placeId: p.id, label: p.label, inUse: segInUse, free: segFree, heldForJon: segHeld });
+    segments.push({ placeId: p.id, label: p.label, inUse: segInUse, free: segFree, heldForOwner: segHeld });
     total += rawTotal;
     inUse += segInUse;
     free += segFree;
-    heldForJon += segHeld;
+    heldForOwner += segHeld;
   }
 
   return {
     total: round1(total),
     inUse: round1(inUse),
     free: round1(free),
-    heldForJon: round1(heldForJon),
+    heldForOwner: round1(heldForOwner),
     segments,
   };
 }
@@ -1239,7 +1234,7 @@ export function buildPoolSummary(args: {
   const places: PoolPlaceSummary[] = [];
 
   const vpsFleet = args.fleetNodes.find(isVpsNode) ?? null;
-  const pcFleet = args.fleetNodes.find(isJonsPcNode) ?? null;
+  const pcFleet = args.fleetNodes.find(isOwnerPcNode) ?? null;
   const extraFleet = args.fleetNodes.filter((n) => n !== vpsFleet && n !== pcFleet);
 
   const mergeStaticPlace = (id: string): PoolPlaceSummary => {

@@ -121,7 +121,7 @@ describe("FleetHub /api/catalog", () => {
       expect((await call(hub, path, "POST", offer(), { Authorization: "Bearer join-secret" })).status).toBe(401);
       expect((await call(hub, path, "GET", undefined, { Cookie: `cf_view_session=${"a".repeat(64)}` })).status).toBe(401);
     }
-    expect((await call(hub, "", "GET", undefined, { "X-CF-Verified-User": "jon@example.com" })).status).toBe(200);
+    expect((await call(hub, "", "GET", undefined, { "X-CF-Verified-User": "owner@example.com" })).status).toBe(200);
     expect((await worker.fetch(new Request(BASE, { headers: { Authorization: "Bearer admin-secret" } }), makeEnv())).status).toBe(401);
   });
 

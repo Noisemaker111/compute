@@ -8,9 +8,10 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, wri
 import os from "node:os";
 import path from "node:path";
 import { issueFor, issueLogWarm, issuesLedgerPath, mayResolve, programOf, recordRun, recordRunAsync, whereCommand } from "./issue-log.mjs";
-import { MarkerStream } from "./remote.mjs";
-import { acctToCost, cgroupAcct, EXIT, Liveness, linuxScopeCommand, prestartWinSupervise, quoteWinArg, startLines, supervise } from "./supervise.mjs";
+import { commandLine, MarkerStream } from "./remote.mjs";
+import { ensureWinSupervise, acctToCost, cgroupAcct, EXIT, Liveness, linuxScopeCommand, OutputSieve, prestartWinSupervise, quoteWinArg, SpinDetector, startLines, supervise, tryDirectExec } from "./supervise.mjs";
 import { premise } from "../premise.mjs";
+import { nativeExe } from "../native.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
 const onWindows = premise("os=windows", import.meta.url);
 const onSystemd = premise("os=linux,systemd-user", import.meta.url);
@@ -71,6 +72,14 @@ async function run(opts: Record<string, unknown>) {
   const r: any = await supervise({ cwd: tmp, out: grab, err: grab, onEvent: (e: any) => events.push(e), ...opts });
   return { ...r, stamps, events, lines, doneAt: Date.now() };
 }
+
+premise("bash", import.meta.url).gate(test)("supervised pipelines retain the producer's exit and the filter's output", async () => {
+  for (const code of [17, 0]) {
+    const r = await run({ cmd: `{ echo first; echo second; exit ${code}; } | tail -n 1` });
+    expect(r.lines).toEqual(["second"]);
+    expect(r.code).toBe(code);
+  }
+});
 
 describe("tree exit is an OS event", () => {
   onWindows.gate(test)("a detached `start /b ping` grandchild never holds the pipe: return before it ends, 0 survivors, Normal priority", async () => {
@@ -436,7 +445,7 @@ describe("remote stall feed and the issue ledger", () => {
     // COMPUTE_STATE_DIR (tests, dogfood, probes) keeps the issue ledger inside it; ISSUES_LEDGER still wins.
     expect(issuesLedgerPath({ COMPUTE_STATE_DIR: tmp })).toBe(path.join(path.resolve(tmp), "issues.jsonl"));
     expect(issuesLedgerPath({ COMPUTE_STATE_DIR: tmp, ISSUES_LEDGER: ledger })).toBe(ledger);
-    expect(issuesLedgerPath({ COMPUTE_STATE_DIR: " " })).toBe(path.join(os.homedir(), ".4thwall-issues.jsonl"));
+    expect(issuesLedgerPath({ COMPUTE_STATE_DIR: " " })).toBe(path.join(os.homedir(), ".compute-issues.jsonl"));
   });
 
   test("end to end: `compute --here --fail-on` exits 1, tears down and logs the issue", () => {
@@ -445,7 +454,7 @@ describe("remote stall feed and the issue ledger", () => {
     const cli = path.join(import.meta.dir, "..", "compute.mjs");
     // COMPUTE_VERBOSE: a non-terminal caller is quiet by default and this test reads the pool's own fail-on line.
     const env = { ...process.env, USERPROFILE: home, HOME: home, ISSUES_LEDGER: ledger, ISSUES_OFF: "", COMPUTE_VERBOSE: "1" };
-    const r = spawnSync("node", [cli, "--here", "--fail-on", "BOOM", "--", `echo starting; echo BOOM; ${js("setTimeout(()=>{},30000)")}`], { env, encoding: "utf8", cwd: tmp });
+    const r = spawnSync("node", ["--import", new URL("./fixtures/idle-workstation.mjs", import.meta.url).href, cli, "--here", "--fail-on", "BOOM", "--", `echo starting; echo BOOM; ${js("setTimeout(()=>{},30000)")}`], { env, encoding: "utf8", cwd: tmp });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("fail-on: --fail-on /BOOM/ matched: BOOM");
     expect(r.stderr).toMatch(/issue iss-[0-9a-f]{8} logged/);
@@ -454,3 +463,127 @@ describe("remote stall feed and the issue ledger", () => {
     expect(row.repro).toContain("--fail-on BOOM");
   });
 });
+
+describe("native Rust supervisor: direct-exec, spin-loop + deadlock stack traces, and output sieving", () => {
+  test("tryDirectExec resolves simple executables without a shell and declines shell syntax/builtins/opt-out", () => {
+    expect(tryDirectExec("echo hi")).toBeNull();
+    expect(tryDirectExec("node -v | head -n 1")).toBeNull();
+    expect(tryDirectExec("node -v && node -v")).toBeNull();
+    expect(tryDirectExec("Get-ChildItem")).toBeNull();
+    expect(tryDirectExec(`${NODE} -v`, { env: { ...process.env, COMPUTE_DIRECT_EXEC: "0" } })).toBeNull();
+    const hit = tryDirectExec(`FOO=bar "${NODE}" -e "process.exit(0)"`);
+    expect(hit).toBeTruthy();
+    expect(hit!.direct).toBe(true);
+    expect(hit!.envOverrides).toEqual({ FOO: "bar" });
+  });
+
+  test("direct execution reverses the CLI's quoting even with paired apostrophes", async () => {
+    const args = ["it's Sam's", "a'b'c", "A&B", "$HOME", "", "C:\\two words\\", "*.mjs", "--help"];
+    const cmd = commandLine([NODE, "-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...args]);
+    expect(tryDirectExec(cmd)?.args.slice(3)).toEqual(args);
+    const r = await run({ cmd });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.lines[0])).toEqual(args);
+  });
+
+  test("direct-exec fast path preserves exact child exit codes without a shell", async () => {
+    const r = await run({ cmd: `EXIT_VAL=42 "${NODE}" -e "console.log('DIRECT ' + process.env.EXIT_VAL); process.exit(42)"` });
+    expect(r.directExec).toBe(true);
+    expect(r.code).toBe(42);
+    expect(r.lines).toContain("DIRECT 42");
+    const optedOut = await run({ cmd: `"${NODE}" -e "process.exit(7)"`, directExec: false });
+    expect(optedOut.directExec).toBe(false);
+    expect(optedOut.code).toBe(7);
+  });
+
+  test("SpinDetector catches silent high-CPU loops and resets on output", () => {
+    const s = new SpinDetector(1000, 80, 0);
+    expect(s.sample({ cpuMs: 0 }, 0)).toBeNull();
+    expect(s.sample({ cpuMs: 500 }, 500)).toBeNull();
+    s.output(4); // output resets spin streak
+    expect(s.sample({ cpuMs: 1000 }, 1000)).toBeNull();
+    expect(s.sample({ cpuMs: 1500 }, 1500)).toBeNull();
+    const hit = s.sample({ cpuMs: 2000 }, 2000);
+    expect(hit).toBeTruthy();
+    expect(hit!.streakMs).toBe(1000);
+  });
+
+  test("silent 100%-CPU spin-loop with --spin triggers exit 124, captures live stack trace before teardown, and leaves 0 survivors", async () => {
+    const r = await run({ cmd: js("for(;;){}"), spin: 0.9, spinCpuPct: 40, statMs: 100 });
+    expect(r.code).toBe(EXIT.stall);
+    expect(r.reason).toBe("spin-loop");
+    expect(r.survivors).toBe(0);
+    expect(r.stack).toBeTruthy();
+    expect(r.stackHuman).toContain("[compute-supervise] stack pid=");
+    console.log(`spin-loop caught in ${r.firedMs?.toFixed(0)} ms with live stack (${r.stack?.threads?.length ?? 0} threads)`);
+  });
+
+  test("deadlock with --stall attaches live stack trace before teardown", async () => {
+    const r = await run({ cmd: js("setTimeout(()=>{},30000)"), stall: 1.0, statMs: 100 });
+    expect(r.code).toBe(EXIT.stall);
+    expect(r.reason).toBe("stall");
+    expect(r.survivors).toBe(0);
+    expect(r.stack).toBeTruthy();
+    expect(r.stackHuman).toContain("[compute-supervise] stack pid=");
+  });
+
+  test("OutputSieve & supervise({ sift: true }) collapse huge noisy output to <=2 KB with raw log and exact exit code", async () => {
+    const r = await run({
+      cmd: js("for(let i=0;i<3000;i++){if(i===1500){console.error('\\x1b[31merror[E0308]: boom\\x1b[0m');console.error('error[E0308]: boom');console.log('FAIL suite > test')}else console.log('noise '+i)}process.exitCode=3"),
+      sift: true,
+    });
+    expect(r.code).toBe(3);
+    expect(r.siftSummary).toBeTruthy();
+    expect(Buffer.byteLength(r.siftSummary)).toBeLessThanOrEqual(2048);
+    expect(r.siftSummary).toContain("exit 3 |");
+    expect(r.siftSummary).toContain("error[E0308]: boom");
+    expect(r.siftSummary).toContain("FAIL suite > test");
+    expect(r.siftSummary).toContain("2 unique");
+    expect(r.siftLog && existsSync(r.siftLog)).toBe(true);
+    expect(readFileSync(r.siftLog, "utf8").length).toBeGreaterThan(25_000);
+    rmSync(r.siftLog, { force: true });
+    // Unit check on OutputSieve directly
+    const sv = new OutputSieve({ maxErrors: 2, tail: 2 });
+    sv.pushLine("line1");
+    sv.pushLine("line2");
+    sv.pushLine("line3");
+    const sum = sv.summary(9, 12);
+    expect(sum).toContain("exit 9 | 12 ms");
+    expect(sum).toContain("line2\nline3");
+    rmSync(sv.logPath, { force: true });
+  });
+});
+
+premise("os=windows,cmd:python", import.meta.url).gate(test)("session guard hides new background consoles across runtimes and preserves interactive ones", () => {
+  const built = ensureWinSupervise();
+  if (!built.ok) throw new Error(built.error);
+  const result = spawnSync(built.exe, [
+    "run", "--", Bun.which("python")!, path.join(import.meta.dir, "fixtures", "console-guard.py"), nativeExe("pc-probe"),
+  ], { windowsHide: true, encoding: "utf8", timeout: 20000 });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("existing and newly requested consoles preserved");
+}, 25000);
+
+premise("os=windows,windowless-console", import.meta.url).gate(test)("detached Bun shares a windowless console with cmd, PowerShell and Git", () => {
+  const built = ensureWinSupervise();
+  if (!built.ok) throw new Error(built.error);
+  const preload = path.resolve(import.meta.dir, "../compute/bun-console.mjs").replaceAll("\\", "/");
+  const result = spawnSync(built.exe, [
+    "run", "--", process.execPath, path.join(import.meta.dir, "fixtures", "bun-console.mjs"),
+  ], {
+    windowsHide: true, encoding: "utf8", timeout: 20000,
+    env: { ...process.env, BUN_OPTIONS: "--preload=" + preload, COMPUTE_BUN_CONSOLE: "verify" },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("windowless");
+}, 25000);
+
+onWindows.gate(test)("guard preserves the desktop bootstrap and control pipes", () => {
+  const built = ensureWinSupervise();
+  if (!built.ok) throw new Error(built.error);
+  const result = spawnSync(NODE, [
+    path.join(import.meta.dir, "fixtures", "desktop-pipes.mjs"),
+    built.exe,
+  ], { windowsHide: true, encoding: "utf8", timeout: 20000 });
+  expect(result.status, result.stderr).toBe(0);
+}, 25000);

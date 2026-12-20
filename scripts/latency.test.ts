@@ -43,6 +43,7 @@ describe("native helper guard", () => {
     return root;
   };
   const build = (root: string, exe: string, t: number) => {
+    fs.mkdirSync(path.dirname(path.join(root, exe)), { recursive: true });
     fs.writeFileSync(path.join(root, exe), "MZ");
     fs.utimesSync(path.join(root, exe), t, t);
   };

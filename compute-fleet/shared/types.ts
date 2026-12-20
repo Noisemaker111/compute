@@ -333,8 +333,10 @@ export interface FleetNode {
   /** Multi-metric history (~10 s fine tier + ~5 min coarse tier, time-sorted, <= 180 points) held in DO memory only. */
   telemetryHistory?: TelemetryPoint[];
   ownerUrl?: string;
-  /** Joined with a paired friend's device token ("Allow resource usage"): jobs run only inside its Windows wall. */
+  /** Joined with a paired friend's device token ("Allow resource usage"): jobs run only inside its Windows wall unless timed host access is active. */
   pairedFriend?: boolean;
+  /** Time-boxed unsandboxed host access explicitly granted on the PC by its owner (strictly bounded, never indefinite). */
+  hostAccess?: HostAccessGrant | null;
 }
 
 export type NodeRecord = FleetNode;
@@ -467,7 +469,7 @@ export function evaluateEnvGate(
 }
 
 export type PlaceKind = "pc" | "vps" | "fleet" | "boat" | "colab" | "gcp";
-export type PlaceStatus = "ready" | "busy" | "held-for-jon" | "paused" | "offline";
+export type PlaceStatus = "ready" | "busy" | "held-for-owner" | "paused" | "offline";
 
 export interface PoolPlaceSummary {
   id: string;
@@ -483,14 +485,14 @@ export interface PoolPlaceSummary {
   diskModel?: string | null;
   cpuCoresTotal: number;
   cpuCoresInUse: number;
-  cpuCoresHeldForJon: number;
+  cpuCoresHeldForOwner: number;
   ramTotalGb: number;
   ramInUseGb: number;
-  ramHeldForJonGb: number;
+  ramHeldForOwnerGb: number;
   ramFreeGb: number;
   vramTotalGb: number;
   vramInUseGb: number;
-  vramHeldForJonGb: number;
+  vramHeldForOwnerGb: number;
   gpuName: string | null;
   diskFreeGb: number | null;
   diskTotalGb: number | null;
@@ -690,14 +692,14 @@ export interface ResourceSegment {
   label: string;
   inUse: number;
   free: number;
-  heldForJon: number;
+  heldForOwner: number;
 }
 
 export interface ResourceTotals {
   total: number;
   inUse: number;
   free: number;
-  heldForJon: number;
+  heldForOwner: number;
   segments: ResourceSegment[];
 }
 
@@ -1168,7 +1170,7 @@ export function normalizeViewScope(raw: unknown): ViewScope {
   };
 }
 
-/** A code Jon made that nobody has redeemed yet. */
+/** A code the owner made that nobody has redeemed yet. */
 export interface InviteCodeInfo {
   id: string;
   kind: InviteKind;
@@ -1211,6 +1213,17 @@ export interface PairHardware {
   vramTotalGb?: number;
 }
 
+/** Minimum and maximum duration (seconds) for an unsandboxed host-access grant (1 min .. 8 hours; never indefinite). */
+export const HOST_ACCESS_MIN_SEC = 60;
+export const HOST_ACCESS_MAX_SEC = 8 * 3600;
+
+/** Active or cleared time-boxed unsandboxed host-access grant on a paired PC. */
+export interface HostAccessGrant {
+  enabled: boolean;
+  expiresAt: string | null;
+  autoRevoke: boolean;
+}
+
 /** POST /api/pair/mint (admin): a 2-minute, single-use code that 3 wrong tries burn. */
 export interface PairMintResponse {
   code: string;
@@ -1225,6 +1238,8 @@ export interface PairRedeemResponse {
   deviceToken: string;
   hubUrl: string;
   label: string;
+  hostAccessExpiresAt?: string | null;
+  hostAccessAutoRevoke?: boolean;
 }
 
 /** GET /api/pair/devices (admin): one paired friend PC, never its token or hash. */
@@ -1234,6 +1249,8 @@ export interface PairedDeviceInfo {
   createdAt: string;
   online: boolean;
   hardware?: PairHardware;
+  hostAccessExpiresAt?: string | null;
+  hostAccessAutoRevoke?: boolean;
 }
 
 export type MeResponse =
@@ -1290,7 +1307,7 @@ export interface ViewStateResponse {
   balances?: Array<{ label: string; unit: ExpiringBalance["unit"]; remaining: number; deadlineIso: string; daysLeft: number }>;
 }
 
-// ── Server catalog (hosting offers we researched, compared against Jon's current VPS) ──────────────────────
+// ── Server catalog (hosting offers we researched, compared against the owner's current VPS) ──────────────────────
 
 export type ServerOfferKind = "bare-metal" | "dedicated-vcpu" | "shared-vps" | "gpu";
 export type ServerOfferRegion = "us-east" | "us-central" | "canada-east" | "us-west" | "europe";

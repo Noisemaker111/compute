@@ -529,3 +529,155 @@ on_os_linux_cmd_flock_systemd_user.gate(test)("a process that left the job's pro
     rm(repo.dir, cache, mark);
   }
 });
+
+on_bash.gate(test)("default-ceiling scope guards cpu/memory/io controllers, sets CG for reap, passes --working-directory, and fails loudly on bad rel cwd or silent scope death", async () => {
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
+  try {
+    // 1. Only cpu + memory delegated (like Cloud-box: no io) -> emits CPUQuota & MemoryHigh, omits IOWeight, sets CG & --working-directory.
+    const body = remoteScript({
+      id: "cj-scope1",
+      nonce: "sc1",
+      tarBytes: 0,
+      cmd: "echo ok",
+      base: sh(`${cache}/jobs`),
+      cache: sh(cache),
+    });
+    assert.match(body, /if grep -qw cpu "\$_cw_sc"/);
+    assert.match(body, /if grep -qw memory "\$_cw_sc"/);
+    assert.match(body, /if grep -qw io "\$_cw_sc"/);
+    assert.match(body, /CG="\/sys\/fs\/cgroup\/user\.slice\/user-\$UID\.slice\/user@\$UID\.service\/app\.slice\/\$UNIT\.scope"/);
+    assert.match(body, /--slice=app\.slice --working-directory="\$PWD"/);
+
+    // 2. Mock systemd-run with only cpu+memory delegated: IOWeight must not be passed; silent scope death surfaces journalctl.
+    const prefix = `
+setsid() { "$@"; }
+systemctl() { [ "$1" = "--user" ] && [ "$2" = "show-environment" ] && return 0; return 0; }
+grep() {
+  if [ "$1" = "-qw" ]; then
+    [ "$2" = "cpu" ] || [ "$2" = "memory" ]
+    return $?
+  fi
+  command grep "$@"
+}
+systemd-run() {
+  local args=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do args+=("$1"); shift; done
+  shift
+  printf 'SCOPE_ARGS:%s\\n' "\${args[*]}"
+  "$@"
+}
+`;
+    const ok = await run(remoteScript, null, "echo alive", { cache, prefix });
+    assert.equal(ok.code, 0, ok.err.join("\n"));
+    const scopeLine = ok.out.find((l) => l.startsWith("SCOPE_ARGS:")) || "";
+    assert.match(scopeLine, /--slice=app\.slice/);
+    assert.match(scopeLine, /--working-directory=/);
+    assert.match(scopeLine, /CPUQuota=/);
+    assert.match(scopeLine, /MemoryHigh=/);
+    assert.doesNotMatch(scopeLine, /IOWeight=/);
+
+    // 3. Silent scope crash (exit 1 with 0 bytes stdout/stderr) pulls journalctl diagnostic instead of dying silently.
+    const crashPrefix = `
+setsid() { "$@"; }
+systemctl() { return 0; }
+grep() { [ "$1" = "-qw" ] && return 1; command grep "$@"; }
+systemd-run() { return 1; }
+journalctl() { echo "Failed to execute /srv/bin: No such file or directory"; }
+`;
+    const died = await run(remoteScript, null, "echo never-reached", { cache, prefix: crashPrefix });
+    assert.equal(died.code, 1);
+    assert.ok(died.err.some((l) => l.includes("exited 1 with no output: Failed to execute /srv/bin")), died.err.join("\n"));
+
+    // 4. Failed cd into rel (path is an existing regular file) fails loudly with exit 70 instead of running in parent dir.
+    const badSubScript = remoteScript({
+      id: "cj-badcd",
+      nonce: "bc1",
+      tarBytes: 0,
+      cmd: "echo should-not-run",
+      rel: "blocked-subdir",
+      base: sh(`${cache}/jobs`),
+      cache: sh(cache),
+    });
+    const out = [];
+    const err = [];
+    const badSub = await runOverSsh({
+      id: "cj-badcd",
+      sshArgs: [],
+      script: `command -v setsid >/dev/null || setsid() { "$@"; }\n${badSubScript.replace("cd 'blocked-subdir'", "touch 'blocked-subdir' && cd 'blocked-subdir'")}`,
+      env: process.env,
+      out: (l) => out.push(l),
+      err: (l) => err.push(l),
+      transport: [gitBash, "-c"],
+    });
+    assert.equal(badSub.code, 70, err.join("\n"));
+    assert.deepEqual(out, []);
+    assert.ok(err.some((l) => l.includes("failed to enter working directory blocked-subdir")), err.join("\n"));
+  } finally {
+    rm(cache);
+  }
+});
+
+on_os_linux_cmd_flock_cmd_setsid.gate(test)("folded boxLease in remoteScript START acquires lease in the same channel, rejects full with exit 69 + boxFull, and cleans up after exit", async () => {
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
+  const leaseDir = mkdtempSync(path.join(os.tmpdir(), "compute-box-lease-"));
+  const fifo = path.join(leaseDir, "go");
+  execFileSync("mkfifo", [fifo]);
+  try {
+    const env = { ...process.env, LEASE_DIR: leaseDir };
+    const leasedEvents = [];
+    const runOne = (id, cmd, boxLease) => {
+      const script = remoteScript({
+        id,
+        nonce: `bl-${id}`,
+        tarBytes: 0,
+        cmd,
+        base: sh(`${cache}/jobs`),
+        cache: sh(cache),
+        boxLease,
+      });
+      const out = [];
+      const err = [];
+      return runOverSsh({
+        id,
+        sshArgs: [],
+        script,
+        env,
+        out: (l) => out.push(l),
+        err: (l) => err.push(l),
+        onLeased: (info) => leasedEvents.push({ id, ...info }),
+        transport: ["bash", "-c"],
+      }).then((r) => ({ ...r, out, err }));
+    };
+
+    // First job takes 2 of 2 cores and blocks on the fifo while holding its lease file.
+    const firstP = runOne("cj-bl1", `read -r _ < ${fifo}; echo first-ok`, { cores: 2, ramGb: 2, capacityCores: 2, capacityGb: 16 });
+    const deadline = Date.now() + 5000;
+    while (!readdirIf(leaseDir).includes("cj-bl1.lease") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    assert.ok(readdirIf(leaseDir).includes("cj-bl1.lease"), "lease file written at remote START");
+
+    // Second job asks for 1 core -> rejected at remote START with exit 69 and boxFull, never executes command.
+    const second = await runOne("cj-bl2", "echo should-not-run", { cores: 1, ramGb: 1, capacityCores: 2, capacityGb: 16 });
+    assert.equal(second.code, 69);
+    assert.match(second.boxFull || "", /2 cores leased \+ 1 cores > 2 cores/);
+    assert.deepEqual(second.out, []);
+
+    // Release first job; its cleanup removes cj-bl1.lease, so a third job immediately succeeds.
+    execFileSync("bash", ["-c", `echo go > ${fifo}`]);
+    const first = await firstP;
+    assert.equal(first.code, 0, first.err.join("\n"));
+    assert.deepEqual(first.out, ["first-ok"]);
+    assert.equal(leasedEvents.length, 1);
+    assert.equal(leasedEvents[0].id, "cj-bl1");
+    settle(cache);
+    const waitGone = Date.now() + 5000;
+    while (readdirIf(leaseDir).includes("cj-bl1.lease") && Date.now() < waitGone) await new Promise((r) => setTimeout(r, 15));
+    assert.equal(readdirIf(leaseDir).includes("cj-bl1.lease"), false, "lease file removed on cleanup");
+
+    const third = await runOne("cj-bl3", "echo third-ok", { cores: 2, ramGb: 2, capacityCores: 2, capacityGb: 16 });
+    assert.equal(third.code, 0, third.err.join("\n"));
+    assert.deepEqual(third.out, ["third-ok"]);
+    assert.equal(leasedEvents.length, 2);
+  } finally {
+    rm(cache, leaseDir);
+  }
+});

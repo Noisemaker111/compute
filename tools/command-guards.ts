@@ -1,4 +1,4 @@
-// Vendored from ~/4thwall/tools/command-guards.ts (edit there, then re-copy; scripts/check.mjs fails on drift).
+// Vendored from ~/.compute-fleet/tools/command-guards.ts (edit there, then re-copy; scripts/check.mjs fails on drift).
 //
 // Each guard takes one shell line and returns a safer line that does the same job, or null to leave it alone. They run
 // before the compute hook's own opt-outs (COMPUTE_JOB_ID, COMPUTE_HOOK_OFF), so pool jobs and sandboxes get them too;
@@ -38,6 +38,9 @@
 //               steam) because on 2026-12-13 the open pid was the accept rig's own stuck ARK while the owner was in T3 Code, and agents
 //               reported "the owner is playing" for hours. Use `presence <app>`; killing needs a `presence ... may-close` result first. Generic
 //               process tools (taskkill of a build pid, watching your own run) are not games and pass.
+//   systemd-run  transient `.service` units (`systemd-run` without `--scope`) without explicit WorkingDirectory (they always start in $HOME),
+//               with `--collect`/`-G` (erases failed unit status on instant death), without log capture or with truncating `file:`/`truncate:`/`>`,
+//               with relative ExecStart paths (`./...`), or preceded by `rm`/`>` wiping a `.log` file (duplicate exec deletes active log mid-run).
 //
 // Add a guard: write `{ name, apply(command, ctx) }`, append it to GUARDS, and add its cases to command-guards.test.ts.
 import { readFileSync } from "node:fs";
@@ -296,7 +299,7 @@ export const showGuard: Guard = {
     const segs = rest.slice(firstPipe + 1).split("|").map(parseTailSeg);
     // Build/test line ending in one last-N filter: show the first error plus the last N, log the rest. Leading
     // `VAR=x`, `env`, `timeout N`, `nice`, `time` stay in front of watch-run, where the shell runs them: after `--`,
-    // the native watch-run.exe started `OPENARK_VERSION=1015` as a program (C-21) and found `timeout` as System32's
+    // the native watch-run.exe started `GAME_VERSION=1015` as a program (C-21) and found `timeout` as System32's
     // TIMEOUT.EXE through Windows' search order (8 `timeout 600 cargo.exe ... | tail` calls exited 1 in workers, 2026-12-14).
     if (segs.length === 1 && segs[0].kind === "last" && segs[0].n >= 1 && isBuildTest(line.words) && (ctx.watchRunShow ?? watchRunHasShow())) {
       const at = line.words[effectiveCmd(line.words)].start;
@@ -553,7 +556,7 @@ export const PWSH_NESTED_BASH_REASON =
 // to `python -` or `handoff report`, a commit message, a report body (2026-12-14 trace: ~150 calls of hook friction; the
 // Lead's own `python - <<'EOF'` was denied because the brief text in it quoted a sleep command). executedText keeps
 // what runs and drops what is data. A command is data only when it is known to be (DATA_HEADS); a command this does not
-// know keeps its quotes and heredocs, as before, so `openark vps sh "while ...; do sleep 1; done"` is still a loop.
+// know keeps its quotes and heredocs, as before, so `game-test vps sh "while ...; do sleep 1; done"` is still a loop.
 
 /** Commands whose quoted arguments and heredoc stdin are text, never run. */
 const DATA_HEADS = new Set(
@@ -747,7 +750,7 @@ export const POLL_LOOP_REASON =
 const PRESENCE_EXE_RE = /\b(?:ShooterGame(?:Server)?|ArkAscended(?:Server)?|BlackOps3|javaw|steam)\b/i;
 export const PRESENCE_PROBE_REASON =
   "[presence-probe] A process existing is not the owner using it (2026-12-13: the open ShooterGame pid was the accept rig's own stuck ARK, foreground was T3 Code). " +
-  "Run `presence <app>` instead (active / idle-open / closed, may-close only after the not-foreground threshold); `presence ark --exclude-path openark-accept` tells the owner's ARK from an agent rig's. " +
+  "Run `presence <app>` instead (active / idle-open / closed, may-close only after the not-foreground threshold); `presence ark --exclude-path game-test-accept` tells the owner's ARK from an agent rig's. " +
   "To close one, require its may-close=true result first.";
 
 function isPresenceProbe(shell: string): boolean {
@@ -855,6 +858,206 @@ export function warnCommand(command: string, ex: { shell: string; scripts: strin
   return null;
 }
 
+// ---- transient systemd-run .service linter (catches missing WorkingDirectory, --collect silent death, log clobbering) ----
+
+const SYSTEMD_RUN_VALUE_FLAGS = new Set([
+  "-p", "--property", "-u", "--unit", "--description", "--slice", "--working-directory",
+  "-E", "--setenv", "--uid", "--gid", "--nice", "-M", "--machine", "-H", "--host",
+  "--on-active", "--on-boot", "--on-startup", "--on-unit-active", "--on-unit-inactive",
+  "--on-calendar", "--timer-property", "--path-property", "--socket-property",
+  "--service-type", "--expand-environment", "--background", "--ipc", "--runtime",
+]);
+
+/** Tokenize one shell segment (up to ; && || newline or unmatched outer quote) for systemd-run linting. */
+function tokenizeSystemdRun(src: string, start: number): { tokens: string[]; raw: string; end: number } {
+  const tokens: string[] = [];
+  let cur = "";
+  let hasCur = false;
+  let q: string | null = null;
+  let i = start;
+  const push = () => {
+    if (hasCur) tokens.push(cur);
+    cur = "";
+    hasCur = false;
+  };
+  for (; i < src.length; i++) {
+    const c = src[i];
+    if (q) {
+      if (c === q) {
+        q = null;
+      } else if (c === "\\" && q === '"' && i + 1 < src.length) {
+        cur += src[++i];
+      } else {
+        cur += c;
+      }
+      continue;
+    }
+    if (c === "\n" || c === "\r" || c === ";") break;
+    if ((c === "&" && src[i + 1] === "&") || (c === "|" && src[i + 1] === "|")) break;
+    if (c === "'" || c === '"') {
+      // If this quote has no matching closer before end/newline, it's the outer wrapper quote (e.g. ssh host "...").
+      let close = -1;
+      for (let j = i + 1; j < src.length; j++) {
+        if (src[j] === "\\" && c === '"') { j++; continue; }
+        if (src[j] === c) { close = j; break; }
+        if (src[j] === "\n") break;
+      }
+      if (close < 0) break;
+      q = c;
+      hasCur = true;
+      continue;
+    }
+    if (c === "\\" && i + 1 < src.length) {
+      cur += src[++i];
+      hasCur = true;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      push();
+      continue;
+    }
+    cur += c;
+    hasCur = true;
+  }
+  push();
+  return { tokens, raw: src.slice(start, i), end: i };
+}
+
+/**
+ * Lint transient `systemd-run` `.service` invocations in executed shell text (<0.1 ms, zero subprocesses).
+ * Synchronous `--scope` runs inherit cwd and stdio so they pass; transient `.service` units must specify an explicit
+ * WorkingDirectory, keep failed unit state readable (no `--collect`), capture logs in append mode (no missing logs or
+ * `file:`/`truncate:`/`>` clobbering), use a non-relative ExecStart, and never wipe `.log` files right before launch.
+ */
+export function checkSystemdRun(shell: string): string | null {
+  if (!/\bsystemd-run\b/.test(shell)) return null;
+  if (PASSIVE_CMD.test(shell) && !/[;&|\n]\s*(?:[^\n]*\b)?systemd-run\b/.test(shell)) return null;
+  const norm = shell.replace(/\\\r?\n/g, " ");
+  const logWipeBefore = /(?:^|[\s;&|("'`])(?:rm\s+(?:-[a-zA-Z]+\s+)*[^\n;&|]*\.log\b|truncate\s+[^\n;&|]*\.log\b)|(?:^|[;&|\n]\s*|\b&&\s*|\b\|\|\s*)(?::\s*)?>(?!>)\s*[^\s;&|"']*\.log\b/;
+  const re = /(?:^|[\s;&|("'`])systemd-run(?=\s)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(norm)) !== null) {
+    const segStart = m.index + m[0].length;
+    const { tokens } = tokenizeSystemdRun(norm, segStart);
+    if (!tokens.length) continue;
+
+    let isScope = false;
+    let isInfo = false;
+    let hasWorkdir = false;
+    let hasCollect = false;
+    let hasStdLog = false;
+    let hasTruncateLog = false;
+    const props: string[] = [];
+    let payloadStart = tokens.length;
+
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === "--") {
+        payloadStart = i + 1;
+        break;
+      }
+      if (!t.startsWith("-")) {
+        payloadStart = i;
+        break;
+      }
+      if (t === "--scope") { isScope = true; continue; }
+      if (t === "--help" || t === "-h" || t === "--version") { isInfo = true; continue; }
+      if (t === "--collect" || t === "-G") { hasCollect = true; continue; }
+      if (t === "--same-dir" || t === "-d" || /^--working-directory=/.test(t)) { hasWorkdir = true; continue; }
+      if (t === "--working-directory") { hasWorkdir = true; i++; continue; }
+      if (/^-(?:p|-property)=/.test(t) || /^--property=/.test(t)) {
+        props.push(t.slice(t.indexOf("=") + 1));
+        continue;
+      }
+      if (/^-p.+/.test(t)) {
+        props.push(t.slice(2));
+        continue;
+      }
+      if (t === "-p" || t === "--property") {
+        if (i + 1 < tokens.length) props.push(tokens[++i]);
+        continue;
+      }
+      // Combined short flags like -qG or -qd
+      if (/^-[a-zA-Z]{2,}$/.test(t) && !t.startsWith("--")) {
+        if (t.includes("G")) hasCollect = true;
+        if (t.includes("d")) hasWorkdir = true;
+        if (t.includes("h")) isInfo = true;
+        continue;
+      }
+      if (SYSTEMD_RUN_VALUE_FLAGS.has(t)) {
+        i++;
+        continue;
+      }
+    }
+
+    if (isScope || isInfo) continue;
+
+    for (const p of props) {
+      if (/^WorkingDirectory=\S/.test(p)) hasWorkdir = true;
+      if (/^Standard(?:Output|Error)=(?:file|truncate):/.test(p)) hasTruncateLog = true;
+      if (/^Standard(?:Output|Error)=(?:append|file|truncate|journal):?/.test(p)) hasStdLog = true;
+    }
+
+    const payload = tokens.slice(payloadStart);
+    const payloadStr = payload.join(" ");
+
+    if (!hasWorkdir) {
+      return (
+        "[systemd-run] Transient .service units always start in $HOME (ignoring shell cd/cwd), so relative paths fail before the server execs. " +
+        "Pass -p WorkingDirectory=/abs/path (or --working-directory=/abs/path, or --scope to inherit cwd)."
+      );
+    }
+    if (payload[0] && /^\.\.?\//.test(payload[0])) {
+      return (
+        `[systemd-run] systemd-run rejects relative ExecStart path (${payload[0]}). ` +
+        "Use an absolute binary path (/abs/path/to/bin) or wrap in /usr/bin/env bash -c '...'."
+      );
+    }
+    if (hasCollect) {
+      return (
+        "[systemd-run] --collect (-G) unloads failed transient .service units immediately, erasing systemctl status on instant deaths. " +
+        "Drop --collect so failed unit diagnostics survive, and log with -p StandardOutput=append:<unique-log> -p StandardError=append:<unique-log>."
+      );
+    }
+    if (hasTruncateLog) {
+      return (
+        "[systemd-run] StandardOutput=file:/truncate: wipes the log if a duplicate exec or restart runs. " +
+        "Use -p StandardOutput=append:<unique-per-run-log> -p StandardError=append:<unique-per-run-log>."
+      );
+    }
+    const payloadTruncatesLog = /(?:^|[^>&2])>(?!>)\s*[^\s;&|]*\.log\b/.test(payloadStr);
+    if (payloadTruncatesLog) {
+      return (
+        "[systemd-run] Truncating redirect (> *.log) inside a transient unit wipes an active run's log on duplicate exec. " +
+        "Use -p StandardOutput=append:<unique-per-run-log> -p StandardError=append:<unique-per-run-log> instead."
+      );
+    }
+    const payloadAppendsLog = />>\s*\S+|\btee\s+-a\b/.test(payloadStr);
+    if (!hasStdLog && !payloadAppendsLog) {
+      return (
+        "[systemd-run] Transient .service has no log capture — instant deaths leave no log and guessed log paths miss output. " +
+        "Pass -p StandardOutput=append:<unique-per-run-log> -p StandardError=append:<unique-per-run-log>."
+      );
+    }
+    // Check whether the same command deletes or truncates a .log file right before launching this unit.
+    const before = norm.slice(0, m.index);
+    if (logWipeBefore.test(before)) {
+      return (
+        "[systemd-run] Deleting or truncating a .log file before launching a transient unit destroys an active run's log on duplicate exec. " +
+        "Use a unique per-run log filename (e.g. run-<id>.log) with -p StandardOutput=append:<path> instead."
+      );
+    }
+  }
+  return null;
+}
+
+/** Fast entry point for hooks (infra-hook.ts): runs executedText + checkSystemdRun without other guards. */
+export function checkSystemdRunCommand(command: string, quote: Quote): string | null {
+  if (typeof command !== "string" || !command.includes("systemd-run")) return null;
+  const ex = executedText(command, quote);
+  return checkSystemdRun(ex.shell);
+}
+
 /** Every guard and check on one line: the rewrite (if any) and a deny reason (if any). */
 export function checkCommand(command: string, ctx: GuardCtx): CheckResult {
   const res: CheckResult = { command: null, guard: null, deny: null, warn: null };
@@ -866,6 +1069,11 @@ export function checkCommand(command: string, ctx: GuardCtx): CheckResult {
   }
   // The checks below read only what the line runs: not heredocs, report bodies or commit messages it carries.
   const ex = executedText(command, ctx.quote);
+  const sdDeny = checkSystemdRun(ex.shell);
+  if (sdDeny) {
+    res.deny = sdDeny;
+    return res;
+  }
   if (OWN_OUTPUT.test(command) && WAITS_ON_FILE.test(ex.shell)) {
     res.deny = OWN_OUTPUT_REASON;
     return res;

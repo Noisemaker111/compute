@@ -1,4 +1,4 @@
-// Detroit 12-hour time, duration, place classification, and cost formatters for the Compute Pool Dashboard.
+// local 12-hour time, duration, place classification, and cost formatters for the Compute Pool Dashboard.
 
 export function placeClassOf(place: string | null | undefined): string {
   const head = String(place || "unknown").split(":")[0].toLowerCase().trim();
@@ -25,11 +25,10 @@ export function estimatedStartMs(place: string): number {
   return 2000;
 }
 
-export function formatDetroitTime(iso: string | null | undefined): string {
+export function formatLocalTime(iso: string | null | undefined): string {
   if (!iso) return "never";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Detroit",
       hour: "numeric",
       minute: "2-digit",
       hour12: true,
@@ -40,11 +39,10 @@ export function formatDetroitTime(iso: string | null | undefined): string {
   }
 }
 
-export function formatDetroitTimeSeconds(iso: string | null | undefined): string {
+export function formatLocalTimeSeconds(iso: string | null | undefined): string {
   if (!iso) return "—";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Detroit",
       hour: "numeric",
       minute: "2-digit",
       second: "2-digit",
@@ -80,12 +78,11 @@ export function thermalLevel(tempC: number | null | undefined, ceilingC: number)
 
 export const CPU_TEMP_CEILING_C = 85;
 
-/** Detroit 12-hour clock for an epoch ms (chart axes, tooltips): `12:39 AM`, or with seconds and zone. */
-export function formatDetroitClock(ms: number, opts: { seconds?: boolean; zone?: boolean } = {}): string {
+/** local 12-hour clock for an epoch ms (chart axes, tooltips): `12:39 AM`, or with seconds and zone. */
+export function formatLocalClock(ms: number, opts: { seconds?: boolean; zone?: boolean } = {}): string {
   if (!Number.isFinite(ms)) return "—";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Detroit",
       hour: "numeric",
       minute: "2-digit",
       ...(opts.seconds ? { second: "2-digit" } : {}),
@@ -108,11 +105,10 @@ export function formatAgo(iso: string | null | undefined, nowMs: number): string
   return `${Math.round(ms / 86_400_000)} d ago`;
 }
 
-export function formatDetroitDateTime(iso: string | null | undefined): string {
+export function formatLocalDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Detroit",
       month: "short",
       day: "numeric",
       hour: "numeric",
@@ -125,11 +121,10 @@ export function formatDetroitDateTime(iso: string | null | undefined): string {
   }
 }
 
-export function formatDetroitDate(iso: string | null | undefined): string {
+export function formatLocalDate(iso: string | null | undefined): string {
   if (!iso) return "—";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Detroit",
       month: "short",
       day: "numeric",
       year: "numeric",
@@ -139,11 +134,10 @@ export function formatDetroitDate(iso: string | null | undefined): string {
   }
 }
 
-export function formatDetroitShortDay(isoDay: string): string {
+export function formatLocalShortDay(isoDay: string): string {
   try {
     const dt = new Date(isoDay.length === 10 ? `${isoDay}T12:00:00Z` : isoDay);
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Detroit",
       month: "short",
       day: "numeric",
     }).format(dt);

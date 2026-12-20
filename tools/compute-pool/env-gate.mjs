@@ -7,13 +7,12 @@ import path from "node:path";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-/** Candidate directories holding 4thwall's immutable env/mise.toml + env/verify.ts. */
+/** Candidate directories holding compute's immutable env/mise.toml + env/verify.ts. */
 export function defaultEnvDirs(env = process.env) {
   return [
-    env?.FOURTHWALL_ENV_DIR,
-    path.join(os.homedir(), "4thwall", "env"),
-    "/opt/4thwall-env",
-    "/srv/t3/Projects/4thwall/env",
+    env?.COMPUTE_ENV_DIR,
+    path.join(os.homedir(), ".compute-fleet", "env"),
+    "/opt/compute-env",
   ].filter((p) => typeof p === "string" && p.trim().length > 0);
 }
 

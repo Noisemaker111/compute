@@ -1,7 +1,7 @@
 // compute door: every build on build-box runs in the idle build pool, whoever starts it (ssh, agents, services, scripts).
 //
-// Why a door and not a wrapper: builds reach the box through ssh sessions (openark vps, the load test), agents running
-// cargo inside T3, mc-hyper tools and systemd units. A cargo/rustc shim misses absolute paths, rustup proxies, make/cc
+// Why a door and not a wrapper: builds reach the box through ssh sessions (game-test vps, the load test), agents running
+// cargo inside T3, example-java tools and systemd units. A cargo/rustc shim misses absolute paths, rustup proxies, make/cc
 // trees and javac; a miss costs the whole box (Dec 13: load 157, ssh > 60 s). The kernel sees every exec, so the door
 // listens there: the proc connector (NETLINK_CONNECTOR, CN_IDX_PROC, the same source cgrulesengd and ananicy-cpp use),
 // one message per exec/exit, no polling.

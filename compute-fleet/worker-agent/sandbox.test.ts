@@ -33,14 +33,31 @@ describe("Linux job sandbox command builders", () => {
     expect(args.slice(0, 5)).toEqual(["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`]);
     const props = args.filter((_: string, i: number) => args[i - 1] === "-p");
     expect(props).toEqual(["KillMode=control-group", "TimeoutStopSec=5s", "BindsTo=compute-worker.service", "After=compute-worker.service", "CPUQuota=1200%", "MemoryHigh=75%", "MemoryMax=4096M", "IOWeight=50"]);
-    expect(args.slice(-4)).toEqual(["--", "bash", "-lc", "make -j && echo ok"]);
+    expect(args.slice(-6)).toEqual(["--", "bash", "-o", "pipefail", "-lc", "make -j && echo ok"]);
   });
 
   it("without a worker service or systemd it does not invent a binding, and never wraps the job in nice", () => {
     const [, scoped] = W.linuxJobArgv({ unit: "u.scope", cmd: "true", cpuQuotaPct: 50, memMaxMb: 10, systemd: true });
     expect(scoped.join(" ")).not.toMatch(/BindsTo|nice/);
     expect(scoped).toContain("MemoryMax=64M");
-    expect(W.linuxJobArgv({ unit: "u.scope", cmd: "true", cpuQuotaPct: 50, memMaxMb: 512, systemd: false })).toEqual(["bash", ["-lc", "true"]]);
+    expect(W.linuxJobArgv({ unit: "u.scope", cmd: "true", cpuQuotaPct: 50, memMaxMb: 512, systemd: false })).toEqual(["bash", ["-o", "pipefail", "-lc", "true"]]);
+  });
+
+  it("omits undelegated cgroup controllers (e.g. Cloud-box without io) and passes explicit --working-directory when cwd is set", () => {
+    const [, args] = W.linuxJobArgv({
+      unit: "u.scope",
+      cmd: "cargo test",
+      cpuQuotaPct: 600,
+      memMaxMb: 8192,
+      systemd: true,
+      cwd: "/srv/work/job1",
+      controllers: new Set(["cpu", "memory", "pids"]),
+    });
+    expect(args).toContain("--working-directory=/srv/work/job1");
+    const props = args.filter((_: string, i: number) => args[i - 1] === "-p");
+    expect(props).toContain("CPUQuota=600%");
+    expect(props).toContain("MemoryMax=8192M");
+    expect(props.some((p: string) => p.startsWith("IOWeight="))).toBe(false);
   });
 
   it("mounts the shared store read-only under a per-job upper dir and unmounts it (lazily if busy)", () => {
@@ -73,6 +90,16 @@ function pingsAlive(count: number): number[] {
 
 // Job Objects, AppContainers and csc.exe are Windows (premise.mjs reports this not run elsewhere).
 premise("os=windows", import.meta.url).gate(describe)("worker-exec.exe Job Object (Windows)", () => {
+  it("the cmd.exe fallback forwards quoted code and arguments exactly once", async () => {
+    const { windowsCommandLine } = await import("../../tools/compute-pool/supervise.mjs" as string);
+    const words = ["A&B", "two words", "", "a|b", "C:\\a b\\", "it's"];
+    const cmd = windowsCommandLine([process.execPath, "-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...words]);
+    const { args, windowsVerbatimArguments } = W.windowsShell(cmd);
+    const r = spawnSync("cmd.exe", args, { windowsVerbatimArguments, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual(words);
+  });
+
   it("ends a detached `start /b` child with the job (0 survivors), runs at Normal priority, passes the exit code through", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "worker-exec-test-"));
     const ghostCount = 31000 + (process.pid % 900); // a ping that would run ~8.6 h if it survived

@@ -70,8 +70,11 @@ static class Procs
         IntPtr buf = Marshal.AllocHGlobal(bufLen);
         try
         {
-            while (stdin.ReadLine() != null)
+            string request;
+            while ((request = stdin.ReadLine()) != null)
             {
+                if (ComputeRunJob.Control(request)) continue;
+                ComputeRunJob.ReleaseEmpty();
                 int needed, st;
                 while ((st = NtQuerySystemInformation(SystemProcessInformation, buf, bufLen, out needed)) == STATUS_INFO_LENGTH_MISMATCH)
                 {

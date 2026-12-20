@@ -2,13 +2,13 @@
 # Run it through `bun tools/pc-sandbox/pc-sandbox.ts setup-user [--apply|--remove]`, which computes the plan (agentUserPlan in
 # pc-sandbox.ts: who gets what) and hands it over as -PlanFile; this script only executes it, so the allowlist has one source.
 #   -Action plan            dry run, no admin: what apply would do, plus the current state (user, credential, seclogon)
-#   -Action apply           (admin) user in Users only, random 32-char password kept ONLY in Jon's DPAPI file, hidden from the
+#   -Action apply           (admin) user in Users only, random 32-char password kept ONLY in the owner's DPAPI file, hidden from the
 #                           sign-in screen, SeBatchLogonRight, profile, ACLs on the plan's dirs, config links in its profile
 #   -Action remove          (admin) undoes apply from the record it wrote: ACEs, links, rights, profile, account, credential
 #   -Action cred-selftest   no admin: writes a fresh credential to -CredFile for -User and prints its length + hash prefix only
 # Without admin, apply/remove exit 2 with the one-line elevated command, or with -Elevate ask UAC once (one prompt) and rerun.
 # The password is never printed, logged, passed on a command line or written anywhere but the DPAPI (CurrentUser) file,
-# which only Jon (and SYSTEM) can open and only Jon's DPAPI key decrypts. Test: pc-sandbox.test.ts ("agent user setup").
+# which only the owner (and SYSTEM) can open and only the owner's DPAPI key decrypts. Test: pc-sandbox.test.ts ("agent user setup").
 [CmdletBinding()]
 param(
     [ValidateSet('plan', 'apply', 'remove', 'cred-selftest')] [string] $Action = 'plan',
@@ -55,7 +55,7 @@ function Protect-Cred([string] $path, [string] $name, [string] $pw) {
     $dir = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     [IO.File]::WriteAllBytes($path, $blob)
-    # Jon and SYSTEM only (no inherited Administrators/agent ACEs); the blob is useless without Jon's DPAPI key anyway.
+    # the owner and SYSTEM only (no inherited Administrators/agent ACEs); the blob is useless without the owner's DPAPI key anyway.
     & icacls.exe $path /inheritance:r /grant:r "*${Me}:(F)" "*S-1-5-18:(F)" /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls on $path failed ($LASTEXITCODE)" }
 }
@@ -136,7 +136,7 @@ function Get-Steps($state) {
     }
     & $add $(if ($state.exists) { 'reset password + enable' } else { 'create standard user' }) "$name (password never expires, cannot change it)"
     & $add 'group' 'member of Users; never Administrators'
-    & $add 'write DPAPI credential (Jon only)' $plan.credFile
+    & $add 'write DPAPI credential (the owner only)' $plan.credFile
     & $add 'hide from sign-in screen' "$HideKey\$name = 0"
     foreach ($r in $plan.rights) { & $add 'grant right' $r }
     & $add 'create profile + test logon (Secondary Logon)' $(if ($state.profile) { $state.profile } else { $plan.profileDir })
@@ -352,10 +352,10 @@ try {
         $linkPaths = if ($rec) { @($rec.links | ForEach-Object { $_.path }) } elseif ($profileDir) { @($plan.links | ForEach-Object { Join-Path $profileDir $_.link }) } else { @() }
         foreach ($lp in $linkPaths) { Remove-Link $lp }
         if ($profileDir -and (Test-Path -LiteralPath $profileDir)) {
-            # Belt and braces before the profile goes: no link inside it may still lead into Jon's profile.
+            # Belt and braces before the profile goes: no link inside it may still lead into the owner's profile.
             $left = Get-ChildItem -LiteralPath $profileDir -Recurse -Depth 3 -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue |
                 Where-Object { $_.Target -and (@($_.Target) | Where-Object { Test-Under $_ $plan.home }) }
-            if ($left) { throw "links into Jon's profile remain in ${profileDir}: $($left.FullName -join ', '); not deleting the profile" }
+            if ($left) { throw "links into the owner's profile remain in ${profileDir}: $($left.FullName -join ', '); not deleting the profile" }
         }
         [void]$done.Add("unlinked $($linkPaths.Count) configs")
         if (Get-ItemProperty -Path $HideKey -Name $name -ErrorAction SilentlyContinue) { Remove-ItemProperty -Path $HideKey -Name $name }

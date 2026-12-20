@@ -23,7 +23,7 @@ const leaseGen = gen
       ...(r.cores !== undefined ? { cores: r.cores } : {}),
       need: EXCLUSIVE_PLACES.has(r.place) ? "gpu" : "cpu",
       thread: "t1",
-      host: "my-pc",
+      host: "owner-pc",
       pid: 100,
       cmd: "job",
       startedAt: "2026-12-10T00:00:00Z",

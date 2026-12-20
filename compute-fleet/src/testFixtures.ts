@@ -22,14 +22,14 @@ export function place(over: Partial<FixturePlace> = {}): FixturePlace {
     platform: "Windows · x64",
     cpuCoresTotal: 24,
     cpuCoresInUse: 3,
-    cpuCoresHeldForJon: 0,
+    cpuCoresHeldForOwner: 0,
     ramTotalGb: 64,
     ramInUseGb: 11,
-    ramHeldForJonGb: 0,
+    ramHeldForOwnerGb: 0,
     ramFreeGb: 53,
     vramTotalGb: 8,
     vramInUseGb: 1.6,
-    vramHeldForJonGb: 0,
+    vramHeldForOwnerGb: 0,
     gpuName: "NVIDIA GeForce RTX 3070",
     diskFreeGb: 160,
     diskTotalGb: 1863,
@@ -58,7 +58,7 @@ export function job(over: Partial<PoolRunningJob> = {}): PoolRunningJob {
     id: "job-1",
     source: "node",
     nodeId: "pc-sandbox",
-    repo: "ark-render",
+    repo: "renderer",
     cmd: "cargo build --release",
     place: "pc",
     placeLabel: "Owner's PC (Sandbox)",
@@ -76,7 +76,7 @@ export function job(over: Partial<PoolRunningJob> = {}): PoolRunningJob {
 
 /** A pc-sandbox process row the way the hub turns it into a running job. */
 export function proc(pid: number, name: string, mb: number, over: Partial<PoolRunningJob> = {}): PoolRunningJob {
-  return job({ id: `w-${pid}`, repo: "4thwall", cmd: `${name} (${mb} MB)`, ...over });
+  return job({ id: `w-${pid}`, repo: "pool", cmd: `${name} (${mb} MB)`, ...over });
 }
 
 export function node(over: Partial<FleetNode> = {}): FleetNode {

@@ -137,6 +137,17 @@ pub fn hub_url() -> String {
 
 // ---- What the hub gives ----------------------------------------------------------------------------
 
+/// Strict bounds for timed unsandboxed host access (1 min .. 8 hours; never indefinite).
+pub const HOST_ACCESS_MIN_SEC: u32 = 60;
+pub const HOST_ACCESS_MAX_SEC: u32 = 8 * 3600;
+
+/// What the PC owner asks for when flipping on timed unsandboxed host access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostAccessRequest {
+    pub duration_sec: u32,
+    pub auto_revoke: bool,
+}
+
 /// This PC's standing with the hub. The token is zeroed in memory when dropped and never shows
 /// in `Debug`.
 #[derive(Clone, PartialEq)]
@@ -146,11 +157,22 @@ pub struct Pairing {
     pub device_token: String,
     pub label: String,
     pub paired_at_ms: f64,
+    /// Epoch ms when owner-granted unsandboxed host access expires; None = Sandboxed only.
+    pub host_access_expires_at_ms: Option<f64>,
+    /// When true, expiry automatically revokes the whole pairing instead of dropping back to sandbox.
+    pub host_access_auto_revoke: bool,
 }
 
 impl std::fmt::Debug for Pairing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pairing").field("hub_url", &self.hub_url).field("device_id", &self.device_id).field("device_token", &"<redacted>").field("label", &self.label).finish()
+        f.debug_struct("Pairing")
+            .field("hub_url", &self.hub_url)
+            .field("device_id", &self.device_id)
+            .field("device_token", &"<redacted>")
+            .field("label", &self.label)
+            .field("host_access_expires_at_ms", &self.host_access_expires_at_ms)
+            .field("host_access_auto_revoke", &self.host_access_auto_revoke)
+            .finish()
     }
 }
 
@@ -194,7 +216,36 @@ fn clean_label(s: &str) -> String {
 
 impl Pairing {
     pub fn to_json(&self) -> String {
-        json!({ "v": 1, "hubUrl": self.hub_url, "deviceId": self.device_id, "deviceToken": self.device_token, "label": self.label, "pairedAt": self.paired_at_ms }).to_string()
+        let mut v = json!({
+            "v": 1,
+            "hubUrl": self.hub_url,
+            "deviceId": self.device_id,
+            "deviceToken": self.device_token,
+            "label": self.label,
+            "pairedAt": self.paired_at_ms,
+        });
+        if let Some(exp) = self.host_access_expires_at_ms {
+            v["hostAccessExpiresAtMs"] = json!(exp);
+            v["hostAccessAutoRevoke"] = json!(self.host_access_auto_revoke);
+        }
+        v.to_string()
+    }
+
+    /// Remaining milliseconds of timed host access at `now_ms`, clamped to `HOST_ACCESS_MAX_SEC`.
+    /// Returns None if host access was not granted or has already expired.
+    pub fn host_access_remaining_ms(&self, now_ms: f64) -> Option<u64> {
+        let exp = self.host_access_expires_at_ms?;
+        if !exp.is_finite() || exp <= now_ms {
+            return None;
+        }
+        let max_ms = (HOST_ACCESS_MAX_SEC as f64) * 1000.0;
+        let rem = (exp - now_ms).min(max_ms);
+        if rem > 0.0 { Some(rem.ceil() as u64) } else { None }
+    }
+
+    /// True when a host-access deadline was recorded and has already elapsed at `now_ms`.
+    pub fn host_access_expired(&self, now_ms: f64) -> bool {
+        self.host_access_expires_at_ms.is_some_and(|exp| !exp.is_finite() || exp <= now_ms)
     }
 
     /// Reads the hub's answer or the saved file, refusing anything malformed.
@@ -213,7 +264,21 @@ impl Pairing {
                 return Err("The hub answered for a different address; nothing was saved.".into());
             }
         }
-        Ok(Pairing { hub_url: hub.origin(), device_id, device_token, label: clean_label(&s("label")), paired_at_ms: v["pairedAt"].as_f64().unwrap_or_else(now_ms) })
+        let host_access_expires_at_ms = v["hostAccessExpiresAtMs"]
+            .as_f64()
+            .or_else(|| v["hostAccessExpiresAt"].as_f64())
+            .or_else(|| v["hostAccessExpiresAt"].as_str().and_then(crate::model::parse_iso_ms))
+            .filter(|t| t.is_finite() && *t > 0.0);
+        let host_access_auto_revoke = host_access_expires_at_ms.is_some() && v["hostAccessAutoRevoke"].as_bool().unwrap_or(true);
+        Ok(Pairing {
+            hub_url: hub.origin(),
+            device_id,
+            device_token,
+            label: clean_label(&s("label")),
+            paired_at_ms: v["pairedAt"].as_f64().unwrap_or_else(now_ms),
+            host_access_expires_at_ms,
+            host_access_auto_revoke,
+        })
     }
 }
 
@@ -611,18 +676,45 @@ pub fn device_name() -> String {
     if name.is_empty() { "Windows PC".into() } else { name }
 }
 
-/// Trades the code for this PC's own device token. Blocking: call it off the UI thread.
+/// Trades the code for this PC's own device token (sandboxed). Blocking: call it off the UI thread.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn redeem(hub_url: &str, code: &str, device: &Value) -> Result<Pairing, RedeemError> {
+    redeem_with_host_access(hub_url, code, device, None)
+}
+
+/// Trades the code for this PC's own device token, optionally requesting timed unsandboxed host access.
+/// Even if the hub sends a later expiry, we strictly clamp to the duration the PC owner picked.
+pub fn redeem_with_host_access(hub_url: &str, code: &str, device: &Value, host_access: Option<HostAccessRequest>) -> Result<Pairing, RedeemError> {
     let hub = Hub::parse(hub_url).map_err(RedeemError::Refused)?;
     let code = normalize_code(code).map_err(RedeemError::Refused)?;
     let mut body = device.clone();
     body["code"] = json!(code);
+    if let Some(req) = host_access {
+        let dur = req.duration_sec.clamp(HOST_ACCESS_MIN_SEC, HOST_ACCESS_MAX_SEC);
+        body["hostAccess"] = json!({
+            "enabled": true,
+            "durationSec": dur,
+            "autoRevoke": req.auto_revoke,
+        });
+    }
+    let started_ms = now_ms();
     let answer = post_json(&hub, "/api/pair/redeem", None, &body.to_string()).map_err(RedeemError::Unreachable)?;
     match answer.code {
         200 | 201 => {
             let v: Value = serde_json::from_str(&answer.body).map_err(|_| RedeemError::Refused("The hub's answer wasn't JSON; nothing was saved.".into()))?;
             let mut p = Pairing::from_json(&v, &hub).map_err(RedeemError::Refused)?;
             p.paired_at_ms = now_ms();
+            // Fail closed: the remote hub can NEVER enable host access if the owner didn't ask for it,
+            // and can NEVER extend the timer past the owner's chosen duration.
+            if let Some(req) = host_access {
+                let dur_ms = (req.duration_sec.clamp(HOST_ACCESS_MIN_SEC, HOST_ACCESS_MAX_SEC) as f64) * 1000.0;
+                let local_cap = started_ms + dur_ms;
+                p.host_access_expires_at_ms = Some(p.host_access_expires_at_ms.map_or(local_cap, |hub_exp| hub_exp.min(local_cap)));
+                p.host_access_auto_revoke = req.auto_revoke;
+            } else {
+                p.host_access_expires_at_ms = None;
+                p.host_access_auto_revoke = false;
+            }
             Ok(p)
         }
         400 => Err(RedeemError::Malformed),

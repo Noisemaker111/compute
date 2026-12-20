@@ -17,7 +17,7 @@
 // kills the command's process group, so nothing is left running. Markers carry a random nonce per job.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { poolSystemdArgs, USER_CGROUP } from "../vps-guard.mjs";
@@ -659,7 +659,6 @@ const AUTO_DIR = ".cw-auto";
 const AUTO_MANIFEST = ".cw-auto.manifest";
 const ART_DIR = ".cw-art";
 const ART_MANIFEST = ".cw-art.manifest";
-const WRITER_LOCK = "4thwall-writer.lock";
 const WRITER_LOCK_TTL_MS = 5 * 60_000;
 const lf = (buf) => Buffer.from(buf.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
 const crlf = (buf) => (buf.includes(0) ? buf : Buffer.from(buf.toString("latin1").replace(/\r?\n/g, "\r\n"), "latin1"));
@@ -691,7 +690,7 @@ function isPidAlive(pid) {
 
 /**
  * Returns a human-readable reason why `.cw-auto/` must not mutate `rootAbs` right now (active git merge/rebase/
- * cherry-pick/revert, `index.lock`, or a live `<gitdir>/4thwall-writer.lock` held by a different conversation),
+ * cherry-pick/revert, `index.lock`, or a live `<gitdir>/compute-writer.lock` held by a different conversation),
  * or null when the checkout is safe to update.
  */
 export function gitBusyReason(rootAbs, { callerConvId = null, nowMs = Date.now(), lockTtlMs = WRITER_LOCK_TTL_MS, pidAlive = isPidAlive } = {}) {
@@ -709,11 +708,11 @@ export function gitBusyReason(rootAbs, { callerConvId = null, nowMs = Date.now()
   for (const [file, reason] of markers) {
     if (existsSync(path.join(gitDir, file))) return reason;
   }
-  const lockPath = path.join(gitDir, WRITER_LOCK);
-  if (existsSync(lockPath)) {
+  for (const file of readdirSync(gitDir).filter(name => name.endsWith("-writer.lock"))) {
+    const lockPath = path.join(gitDir, file);
     try {
       const lock = JSON.parse(readFileSync(lockPath, "utf8"));
-      if (callerConvId && lock?.convId && lock.convId === callerConvId) return null;
+      if (callerConvId && lock?.convId && lock.convId === callerConvId) continue;
       const updatedMs = Date.parse(lock?.updatedAt ?? lock?.startedAt ?? "") || statSync(lockPath).mtimeMs;
       const fresh = nowMs - updatedMs <= lockTtlMs;
       const pidLive = Number.isInteger(lock?.pid) ? pidAlive(lock.pid) : fresh;
@@ -735,7 +734,7 @@ export function gitBusyReason(rootAbs, { callerConvId = null, nowMs = Date.now()
  * have put them and overwrite, as that build would: `builds[i].localTargetDir` (or <root>/<workspace>/target) / `local`.
  * Returns { outs, auto, built: [{ path, bytes }], kept: [{ path, saved, reason? }] }.
  */
-export async function applyOutputs(tgz, { dest, root = dest, conflictDir, builds = [], callerConvId = process.env.FOURTHWALL_CONV_ID || null }) {
+export async function applyOutputs(tgz, { dest, root = dest, conflictDir, builds = [], callerConvId = process.env.COMPUTE_CONV_ID || null }) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "compute-back-"));
   try {
     const listed = await extractOutputs(tgz, tmp);

@@ -30,6 +30,19 @@ export type Handlers = { [N in OpName]: Handler<N> };
 const cli = (): Promise<any> => import("../compute.mjs" as string);
 const pool = (m: string): Promise<any> => import(`../compute-pool/${m}` as string);
 
+/** A single word can be a complete shell line. Multiple words are arguments,
+ * including spaces and operators. Windows fleet workers run through cmd.exe. */
+export async function nodeCommand(cmd: string[], windows: boolean): Promise<string> {
+  if (cmd.length === 1) return cmd[0];
+  if (!windows) return (await pool("remote.mjs")).commandLine(cmd);
+  const { windowsCommandLine } = await pool("supervise.mjs");
+  try {
+    return windowsCommandLine(cmd);
+  } catch (e) {
+    throw new ApiError((e as Error).message, 2);
+  }
+}
+
 async function hub() {
   const h = await pool("hub.mjs");
   const cfg = h.loadHubConfig();
@@ -69,7 +82,7 @@ function routingLines(v: OutputOf<"routing.get">): string[] {
     lines.push(`${kind.toUpperCase()} priority${ranked.length ? "" : " (built-in order)"}:`);
     v[kind].forEach((p, i) => lines.push(`  #${i + 1}  ${p.key.padEnd(28)} ${p.label}${p.off ? "  OFF" : p.note ? `  (${p.note})` : ""}`));
   }
-  if (Date.parse(v.policy.updatedAt) > 0) lines.push(`Saved ${new Date(v.policy.updatedAt).toLocaleString("en-US", { timeZone: "America/Detroit", dateStyle: "medium", timeStyle: "short" })} (Detroit)`);
+  if (Date.parse(v.policy.updatedAt) > 0) lines.push(`Saved ${new Date(v.policy.updatedAt).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })} (local time)`);
   return lines;
 }
 
@@ -88,7 +101,15 @@ async function routingEdit(args: string[]) {
 
 // ---------- nodes ----------
 
-const nodeOut = (n: any): OutputOf<"node.limits.get"> => ({ id: n.id, label: n.label, online: Boolean(n.online), hardware: n.hardware, limits: n.limits });
+const nodeOut = (n: any): OutputOf<"node.limits.get"> => ({
+  id: n.id,
+  label: n.label,
+  online: Boolean(n.online),
+  hardware: n.hardware,
+  limits: n.limits,
+  ...(n.pairedFriend ? { pairedFriend: true } : {}),
+  ...(n.hostAccess ? { hostAccess: n.hostAccess } : {}),
+});
 
 async function fleetNodes() {
   const { h, cfg } = await hub();
@@ -109,8 +130,17 @@ export function findNode(nodes: any[], ref: string) {
 function nodeLines(n: OutputOf<"node.limits.get">): string[] {
   const hw = n.hardware;
   const l = n.limits;
+  const hostTag =
+    n.hostAccess?.enabled && n.hostAccess.expiresAt
+      ? (() => {
+          const leftMin = Math.max(0, Math.ceil((Date.parse(n.hostAccess.expiresAt) - Date.now()) / 60_000));
+          return `  [FULL PC ACCESS: ${leftMin}m left${n.hostAccess.autoRevoke ? ", auto-revoke" : ""}]`;
+        })()
+      : n.pairedFriend
+        ? "  [sandboxed]"
+        : "";
   return [
-    `${n.label}  ${n.id}  ${n.online ? "online" : "offline"}  ${hw.cores} cores, ${hw.ramTotalGb} GB RAM, ${hw.diskTotalGb} GB disk${hw.gpuName ? `, ${hw.gpuName}` : ""}`,
+    `${n.label}  ${n.id}  ${n.online ? "online" : "offline"}${hostTag}  ${hw.cores} cores, ${hw.ramTotalGb} GB RAM, ${hw.diskTotalGb} GB disk${hw.gpuName ? `, ${hw.gpuName}` : ""}`,
     `  allowance: ${l.enabled ? "on" : "PAUSED"}, ${l.maxCores} cores, ${l.maxRamGb} GB RAM, ${l.maxCpuPct}% CPU, ${l.maxDiskGb} GB disk (keeps ${l.minFreeDiskGb} GB free), GPU ${l.gpuMode}`,
   ];
 }
@@ -180,6 +210,112 @@ export const handlers: Handlers = {
       return { removed: n.id };
     },
     print: (o) => [`Removed ${o.removed} from the fleet (a worker still running there joins again as a new machine).`],
+  },
+  "node.run": {
+    async run(i, ctx) {
+      const { cfg, nodes } = await fleetNodes();
+      const n = findNode(nodes, i.node);
+      if (!n.online) throw new ApiError(`machine "${n.label}" (${n.id}) is offline`, 69);
+      const activeHost = Boolean(n.hostAccess?.enabled && n.hostAccess.expiresAt && Date.parse(n.hostAccess.expiresAt) > Date.now());
+      const useHostAccess = i.sandbox ? false : i.hostAccess === true ? true : activeHost;
+      if (i.hostAccess === true && n.pairedFriend && !activeHost) {
+        throw new ApiError(`full PC host access is not active (or timer expired) on "${n.label}" (${n.id})`, 2);
+      }
+      const { runOnFleetNode } = await pool("job.mjs");
+      const { nodeOs } = await pool("place.mjs");
+      const cmdStr = await nodeCommand(i.cmd, nodeOs(n) === "windows");
+      const outLines: string[] = [];
+      const errLines: string[] = [];
+      const timeoutMs = Math.max(1, Number(i.timeoutSec ?? 120)) * 1000;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const res = await runOnFleetNode(
+          cfg,
+          n.id,
+          `node-run:${n.id}`,
+          cmdStr,
+          {
+            out: (line: string) => {
+              outLines.push(line);
+              if (!i.json) console.log(line);
+            },
+            err: (line: string) => {
+              errLines.push(line);
+              if (!i.json) console.error(line);
+            },
+            info: (line: string) => {
+              errLines.push(line);
+              ctx.say(line);
+            },
+          },
+          ac.signal,
+          { hostAccess: useHostAccess },
+        );
+        return {
+          nodeId: n.id,
+          label: n.label,
+          hostAccess: useHostAccess,
+          exitCode: Number.isInteger(res.code) ? res.code : 1,
+          runMs: res.runMs != null ? Math.round(res.runMs) : null,
+          stdout: outLines.join("\n"),
+          stderr: errLines.join("\n"),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    print: () => undefined,
+    exit: (o) => o.exitCode,
+  },
+  "pair.mint": {
+    async run() {
+      const { h, cfg } = await hub();
+      return await h.hubFetch(cfg, "/api/pair/mint", { method: "POST", body: "{}" });
+    },
+    print: (o) => [
+      `Pairing code: ${o.code.slice(0, 3)} ${o.code.slice(3)}  (expires in ${o.ttlSeconds}s, single-use, ${o.maxAttempts} tries max)`,
+    ],
+  },
+  "pair.list": {
+    async run() {
+      const { h, cfg } = await hub();
+      const res = await h.hubFetch(cfg, "/api/pair/devices");
+      const devices = Array.isArray(res?.devices) ? res.devices : [];
+      return {
+        devices: devices.map((d: any) => ({
+          deviceId: String(d.deviceId),
+          label: String(d.label),
+          createdAt: String(d.createdAt),
+          online: Boolean(d.online),
+          ...(d.hostAccessExpiresAt ? { hostAccessExpiresAt: String(d.hostAccessExpiresAt), hostAccessAutoRevoke: Boolean(d.hostAccessAutoRevoke) } : {}),
+        })),
+      };
+    },
+    print: (o) =>
+      o.devices.length
+        ? o.devices.map((d) => {
+            const host =
+              d.hostAccessExpiresAt && Date.parse(d.hostAccessExpiresAt) > Date.now()
+                ? `  FULL PC ACCESS (${Math.max(0, Math.ceil((Date.parse(d.hostAccessExpiresAt) - Date.now()) / 60_000))}m left${d.hostAccessAutoRevoke ? ", auto-revoke" : ""})`
+                : "  sandboxed";
+            return `${d.label}  ${d.deviceId}  ${d.online ? "online" : "offline"}${host}`;
+          })
+        : ["No paired PCs."],
+  },
+  "pair.revoke": {
+    async run(i) {
+      const { h, cfg } = await hub();
+      const res = await h.hubFetch(cfg, "/api/pair/devices");
+      const devices = Array.isArray(res?.devices) ? res.devices : [];
+      const match =
+        devices.find((d: any) => d.deviceId === i.device) ??
+        devices.find((d: any) => String(d.label).toLowerCase() === i.device.toLowerCase());
+      const deviceId = match ? String(match.deviceId) : i.device;
+      await h.hubFetch(cfg, "/api/pair/revoke", { method: "POST", body: JSON.stringify({ deviceId }) });
+      return { revoked: deviceId };
+    },
+    print: (o) => [`Revoked paired device ${o.revoked}.`],
   },
 
   "credits.list": {
@@ -349,14 +485,17 @@ export const handlers: Handlers = {
       };
     },
     async print(o) {
-      const { psLines, readLiveJobs } = await pool("live.mjs");
+      const { psLines } = await pool("live.mjs");
       if (o.hubError) console.error(`compute ps: ${o.hubError}; showing jobs started on this machine only`);
-      const lines = psLines(o.leases, readLiveJobs());
+      const lines = psLines(o.leases, [...o.leases.map((l) => l.live).filter(Boolean), ...o.local]);
       console.log(lines.length ? lines.join("\n") : "No pool jobs running.");
     },
   },
   stop: {
     async run(i) {
+      const { stopLocalJob } = await pool("live.mjs");
+      const local = await stopLocalJob(i.job).catch((e: Error) => { throw new ApiError(e.message); });
+      if (local) return local;
       const { h, cfg } = await hub();
       try {
         const r = await h.stopLease(cfg, i.job);
@@ -365,7 +504,9 @@ export const handlers: Handlers = {
         throw new ApiError((e as Error).message);
       }
     },
-    print: (o) => [`Asked ${o.job} on ${o.place} to stop; its runner kills the command, stops any Colab session it opened and releases the lease.`],
+    print: (o) => [o.code != null
+      ? `${o.job} exited on ${o.place} with code ${o.code}.`
+      : `Asked ${o.job} on ${o.place} to stop. Exit is not yet confirmed.`],
   },
   collect: {
     async run(i) {

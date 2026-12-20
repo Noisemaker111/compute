@@ -146,6 +146,8 @@ pub enum Cmd {
     Limits(Value),
     /// `POST` one of the owner's buttons now.
     Action(&'static str),
+    /// `POST /host-access` immediately (enable/disable timed unsandboxed host access).
+    HostAccess(Value),
     /// Write `profiles.json`.
     SaveProfiles(PathBuf, String),
 }
@@ -228,6 +230,21 @@ impl Link {
                                     Ok((code, _)) if code < 300 => None,
                                     Ok((code, body)) => Some(format!("The worker refused {path} ({code}): {}", body.chars().take(120).collect::<String>())),
                                     Err(e) => Some(format!("The worker didn't answer {path}: {e}")),
+                                };
+                                tell(&|h| {
+                                    let changed = h.error != err;
+                                    h.error = err.clone();
+                                    changed
+                                });
+                                next_poll = Instant::now();
+                            }
+                        }
+                        Ok(Cmd::HostAccess(body)) => {
+                            if let Some(c) = &cfg {
+                                let err = match request(c.control_port, &c.control_token, "POST", "/host-access", Some(&body.to_string())) {
+                                    Ok((code, _)) if code < 300 => None,
+                                    Ok((code, resp)) => Some(format!("The worker refused /host-access ({code}): {}", resp.chars().take(120).collect::<String>())),
+                                    Err(e) => Some(format!("The worker didn't answer /host-access: {e}")),
                                 };
                                 tell(&|h| {
                                     let changed = h.error != err;

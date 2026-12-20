@@ -17,14 +17,14 @@ export function buildCpuGroups(args: {
   if (!place.online) return [];
   const totalCores = Math.max(1, Math.round(place.cpuCoresTotal));
   const groups: GridGroupInput[] = [];
-  const heldCores = Math.min(totalCores, Math.max(0, Math.round(place.cpuCoresHeldForJon)));
+  const heldCores = Math.min(totalCores, Math.max(0, Math.round(place.cpuCoresHeldForOwner)));
   let remaining = totalCores - heldCores;
 
   if (heldCores > 0) {
     const reason =
       place.status === "paused"
         ? "Paused"
-        : place.status === "held-for-jon"
+        : place.status === "held-for-owner"
           ? place.statusDetail || "Reserved for owner"
           : "Reserved for owner";
     groups.push({ id: "held", kind: "held", units: heldCores, label: reason, color: HELD_COLOR, project: reason });

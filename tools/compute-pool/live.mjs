@@ -14,6 +14,7 @@
 // a percent of one core (400% = four cores busy); RSS is its resident memory now. Local jobs get both from the
 // supervisor (win-supervise.exe Job Object, Linux cgroup), remote ones from the job script's STAT sampler (remote.mjs).
 import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { statePath } from "./state-dir.mjs";
@@ -26,6 +27,44 @@ export const STALE_LOST_MS = 5 * 60_000;
 export const jobsDir = () => statePath("jobs");
 export const jobLogFile = (id, dir = jobsDir()) => path.join(dir, `${id}.log`);
 export const jobStateFile = (id, dir = jobsDir()) => path.join(dir, `${id}.json`);
+const stopFile = (dir, id, key) => path.join(dir, `${id}.${key}.stop`);
+
+// Only the runner can tear down its supervised tree. Never signal a PID from a
+// state file (it may have been reused), or deliver an old request to a new job.
+export async function stopLocalJob(id, dir = jobsDir()) {
+  if (!/^cj-[a-f0-9]{6}$/.test(id)) return null;
+  const file = jobStateFile(id, dir);
+  const read = () => JSON.parse(readFileSync(file, "utf8"));
+  let job;
+  try { job = read(); } catch { return null; }
+  if (job.id !== id || job.done || job.remote || job.host !== os.hostname() ||
+      !/^[a-f0-9]{32}$/.test(job.stopKey) || !pidAlive(job.pid)) return null;
+  const request = stopFile(dir, id, job.stopKey);
+  try {
+    writeFileSync(request, "", { flag: "wx" });
+  } catch (e) {
+    if (e.code !== "EEXIST") throw e;
+  }
+  return new Promise((resolve, reject) => {
+    const finish = (state) => {
+      clearTimeout(backstop);
+      unwatchFile(file, check);
+      if (state) {
+        try { rmSync(request, { force: true }); } catch {}
+        resolve({ job: id, place: state.place, code: state.code });
+      } else reject(new Error(`Stop requested for ${id}, but the runner did not confirm exit. Check compute tail ${id}.`));
+    };
+    const check = () => {
+      let current;
+      try { current = read(); } catch { return; }
+      if (current.stopKey !== job.stopKey) return finish(null);
+      if (current.done) finish(current);
+    };
+    const backstop = setTimeout(() => finish(null), 30_000);
+    watchFile(file, { interval: 100 }, check);
+    check(); // The runner may already have finished.
+  });
+}
 
 /** "45s", "2m", "1h05m": an age as a person reads it (whole minutes from one minute on). */
 export function ago(ms) {
@@ -123,6 +162,17 @@ export class JobLive {
     this.writeState();
   }
 
+  listenForStop(abort) {
+    this.stopKey = randomBytes(16).toString("hex");
+    this.request = stopFile(this.dir, this.id, this.stopKey);
+    this.onRequest = (stat) => {
+      if (!stat.nlink) return;
+      unwatchFile(this.request, this.onRequest);
+      abort();
+    };
+    watchFile(this.request, { interval: 200, persistent: false }, this.onRequest);
+  }
+
   /** A CPU/RSS sample of the job's process tree: cpuMs is cumulative CPU, rss bytes resident now. */
   stat({ cpuMs, rss }) {
     const at = this.now();
@@ -161,7 +211,9 @@ export class JobLive {
     const u = this.usage();
     return {
       id: this.id,
+      thread: process.env.T3CODE_THREAD_ID,
       pid: process.pid,
+      stopKey: this.stopKey,
       host: os.hostname(),
       label: this.label,
       cmd: String(this.cmd ?? "").slice(0, 300),
@@ -194,6 +246,10 @@ export class JobLive {
   close(code, place) {
     if (this.done) return Promise.resolve();
     clearInterval(this.timer);
+    if (this.request) {
+      unwatchFile(this.request, this.onRequest);
+      try { rmSync(this.request, { force: true }); } catch {}
+    }
     if (place) this.place = place;
     this.writeState({ done: true, code, endedAt: new Date(this.now()).toISOString() });
     this.done = true;
@@ -204,6 +260,10 @@ export class JobLive {
 }
 
 function pruneOld(dir, now) {
+  // Thousands of historical logs may exist. Do not stat all of them on every command.
+  const marker = path.join(dir, ".pruned");
+  if (existsSync(marker) && now - statSync(marker).mtimeMs < 3600_000) return;
+  writeFileSync(marker, "");
   const cut = now - KEEP_DAYS * 86400e3;
   for (const f of readdirSync(dir)) {
     const p = path.join(dir, f);
@@ -217,14 +277,15 @@ function pruneOld(dir, now) {
  * Every job state in the jobs dir, newest first. A job whose runner process is gone without a final state is marked
  * `lost` (its compute was killed); the rest are `running` or `done`.
  */
-export function readLiveJobs({ dir = jobsDir(), alive = pidAlive, host = os.hostname(), now = Date.now() } = {}) {
+export function readLiveJobs({ dir = jobsDir(), alive = pidAlive, host = os.hostname(), now = Date.now(), exact } = {}) {
   if (!existsSync(dir)) return [];
   const jobs = [];
   const hostLc = String(host ?? "").toLowerCase();
-  for (const f of readdirSync(dir)) {
+  for (const f of exact && /^cj-[a-f0-9]{6}$/.test(exact) ? [`${exact}.json`] : readdirSync(dir)) {
     if (!f.endsWith(".json")) continue;
     try {
       const j = JSON.parse(readFileSync(path.join(dir, f), "utf8"));
+      if (f !== `${j.id}.json`) continue;
       const sameHost = String(j.host ?? "").toLowerCase() === hostLc;
       const updated = j.updatedAt ? Date.parse(j.updatedAt) : NaN;
       const stale = Number.isFinite(updated) && now - updated > STALE_LOST_MS;
@@ -268,9 +329,15 @@ export function psLines(leases, live, now = Date.now()) {
 }
 
 /** The job a `compute tail` argument names: an id, a unique id prefix, or nothing/"last" for the newest job. */
-export function resolveJob(arg, { dir = jobsDir(), jobs = readLiveJobs({ dir }) } = {}) {
+export function resolveJob(arg, { dir = jobsDir(), jobs, alive, thread = process.env.T3CODE_THREAD_ID } = {}) {
+  if (!jobs && /^(?:cj-)?[a-f0-9]{6}$/.test(arg)) {
+    const exact = arg.startsWith("cj-") ? arg : `cj-${arg}`;
+    const [job] = readLiveJobs({ dir, alive, exact });
+    if (job) return { job };
+  }
+  jobs ??= readLiveJobs({ dir, alive });
   if (!jobs.length) return { error: `no job logs in ${dir}` };
-  if (!arg || arg === "last") return { job: jobs[0] };
+  if (!arg || arg === "last") return { job: (thread && jobs.find((j) => j.thread === thread)) || jobs[0] };
   const exact = jobs.find((j) => j.id === arg || j.id === `cj-${arg}`);
   if (exact) return { job: exact };
   const pre = jobs.filter((j) => j.id.startsWith(arg) || j.id.startsWith(`cj-${arg}`));
@@ -283,7 +350,7 @@ export function resolveJob(arg, { dir = jobsDir(), jobs = readLiveJobs({ dir }) 
  * until the job ends (its state says done, or its runner is gone). Resolves to { code, job }.
  */
 export async function tailJob(arg, { follow = false, lines = null, dir = jobsDir(), write = (s) => process.stdout.write(s), signal, pollMs = 250, alive = pidAlive } = {}) {
-  const r = resolveJob(arg, { dir, jobs: readLiveJobs({ dir, alive }) });
+  const r = resolveJob(arg, { dir, alive });
   if (r.error) return { code: 1, error: r.error };
   const { id } = r.job;
   const file = jobLogFile(id, dir);

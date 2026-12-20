@@ -65,7 +65,7 @@ function placeStatus(p: PoolPlaceSummary | undefined): { status: string; tone: T
   if (!p || !p.updatedAt) return { status: "No report yet", tone: "muted" };
   if (!p.online || p.status === "offline") return { status: "Offline", tone: "off" };
   if (p.status === "paused") return { status: "Paused", tone: "warn" };
-  if (p.status === "held-for-jon") return { status: "Reserved for owner", tone: "warn" };
+  if (p.status === "held-for-owner") return { status: "Reserved for owner", tone: "warn" };
   if (p.status === "busy") return { status: "Busy", tone: "ok" };
   return { status: "Ready", tone: "ok" };
 }
@@ -97,7 +97,7 @@ export function routingRows(kind: RoutingKind, policy: RoutingPolicy | undefined
       label = FIXED[key]?.label ?? key;
       const p = placeById.get(key);
       detail = key === "pc" && kind === "gpu" ? "Local GPU only for jobs that ask for it" : FIXED[key]?.detail ?? "";
-      st = key === "pc" ? (p?.status === "held-for-jon" ? { status: "Reserved for owner", tone: "warn" } : { status: kind === "gpu" ? "Only when asked" : "When idle", tone: "muted" }) : placeStatus(p);
+      st = key === "pc" ? (p?.status === "held-for-owner" ? { status: "Reserved for owner", tone: "warn" } : { status: kind === "gpu" ? "Only when asked" : "When idle", tone: "muted" }) : placeStatus(p);
     }
     if (off.has(key)) st = { status: "Switched off", tone: "off" };
     return { key, label, detail, enabled: !off.has(key), ...st };

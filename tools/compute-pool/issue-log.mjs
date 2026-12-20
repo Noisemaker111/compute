@@ -1,4 +1,4 @@
-// A failed `compute run` lands in 4th Wall's shared issue ledger (~/.4thwall-issues.jsonl; ISSUES_LEDGER moves it,
+// A failed `compute run` lands in Compute's shared issue ledger (~/.compute-issues.jsonl; ISSUES_LEDGER moves it,
 // ISSUES_OFF=1 turns it off) through the one implementation, the vendored tools/cli-kit/run.ts (logIssues / resolveIssues).
 // Node cannot load run.ts (strip-only TypeScript), so the write runs in Bun, only when there is something to write.
 // A later run of the same command that exits 0 marks its open issue fixed. "Same command" is run.ts normalizeCmdWhere
@@ -13,12 +13,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const RUN_TS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli-kit", "run.ts");
 /**
  * The issue ledger compute writes to: ISSUES_LEDGER, else issues.jsonl inside COMPUTE_STATE_DIR when that is set (a
- * test, dogfood or probe run writes nothing outside its state folder), else 4th Wall's ~/.4thwall-issues.jsonl.
+ * test, dogfood or probe run writes nothing outside its state folder), else Compute's ~/.compute-issues.jsonl.
  */
 export function issuesLedgerPath(env = process.env) {
   if (env.ISSUES_LEDGER) return env.ISSUES_LEDGER;
   const state = env.COMPUTE_STATE_DIR?.trim();
-  return state ? path.join(path.resolve(state), "issues.jsonl") : path.join(os.homedir(), ".4thwall-issues.jsonl");
+  return state ? path.join(path.resolve(state), "issues.jsonl") : path.join(os.homedir(), ".compute-issues.jsonl");
 }
 const ledgerPath = () => issuesLedgerPath();
 /** run.ts reads ISSUES_LEDGER only, so the Bun child is told the resolved path. */

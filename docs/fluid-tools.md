@@ -14,7 +14,7 @@ Today five separate pieces try to solve "does this machine have the tools this j
      - Fleet workers (`compute-fleet/worker-agent/compute-worker.mjs`) never run the facts probe or report facts in `hello`, so every fleet node (e.g., `cloud-box`) fails placement with `"no probed facts for this machine"`.
 
 2. **Fleet toolchain union and image bakes** (`tools/compute-pool/toolchains.ts`):
-   - Scans repo manifests across `~/Projects/*`, `~/4thwall`, `~/appforgutters`, unions them into one list (`CORE_TOOLS`, `TOOL_ORDER`, `ALIASES`, `RUST_TOOLS`), and bakes `vps`, `boat`, and `gcp` images ahead of time.
+   - Scans repo manifests across `~/Projects/*` or explicitly selected roots, unions them into one list (`CORE_TOOLS`, `TOOL_ORDER`, `ALIASES`, `RUST_TOOLS`), and bakes `vps`, `boat`, and `gcp` images ahead of time.
    - Because placement refuses any machine missing a tool, adding a new JDK major or runtime version forces a full image re-bake across every cloud target before jobs can run there.
 
 3. **Hand-typed tool constants and duplicate probes**:
@@ -22,12 +22,12 @@ Today five separate pieces try to solve "does this machine have the tools this j
    - `tools/compute-pool/history.mjs` (`TOOL_FAMILY`, `placeTools`, `missingTool`) blends `facts.tools` with `caps.json` and rejects places for missing tools even when they could be provisioned in seconds.
    - `tools/compute-pool/remote.mjs` carries a one-off `PYTHON_SHIM_SH` (`python -> python3`).
 
-4. **4th Wall's pinned manifest** (`~/4thwall/env/mise.toml`, `~/4thwall/env/verify.ts`):
+4. **Compute's pinned manifest** (`~/.compute-fleet/env/mise.toml`, `~/.compute-fleet/env/verify.ts`):
    - Holds exact pins (`bun`, `node`, `python`, `java`, `go`, `jq`, `ripgrep`, plus `[vars]` `rust_toolchain`, `kache_version`, `mise_version`). Currently consumed only by image bakes and worker `envVerify`, not by placement or on-demand provisioning.
 
 5. **Repo-local tool downloaders and scanners**:
-   - `mc-hyper` downloads Temurin JDKs into `~/.mmt/jdks` on its own.
-   - `modding-accelerator` carries dozens of hand-rolled JDK lookups because compute neither discovers nor activates the requested JDK major.
+   - `example-java` downloads Temurin JDKs into `~/.mmt/jdks` on its own.
+   - `build-tools` carries dozens of hand-rolled JDK lookups because compute neither discovers nor activates the requested JDK major.
 
 ## What we take from real systems (rejected-fixes #8)
 
@@ -36,13 +36,13 @@ Rather than inventing a custom package manager, this design combines four proven
 - **Bazel toolchain resolution** (platform constraints vs. toolchains): separate immutable **machine constraints** (`os`, `systemd=user`, `gpu`/`vramGb`, `ramGb`, `diskGb`, `quiet`, `crossTarget`) from **installable toolchains** (`java`, `rust`/`cargo`/`rustc`, `bun`, `node`, `python`, `go`, `jq`, `rg`). Only machine constraints reject a host during placement; toolchains are resolved and bound onto the chosen host before execution so the job invokes the exact declared version.
 - **asdf version discovery (`where` + `system`)**: separate *discovering an existing installation* from *installing*. Before downloading anything, scan existing machine locations (`PATH`, `JAVA_HOME`, mise installs/shims, `~/.mmt/jdks`, `/usr/lib/jvm`, `/opt/java`, sdkman, `rustup toolchain list`, and the shared compute store). If a matching version is already on the machine, use it **in place** — never copy binaries into a job directory or workspace dependencies.
 - **Nix / Devbox shared store + atomic install**: when a listed tool is genuinely missing on a machine, install it **once** into that machine's single shared store under a file lock (`flock`) via temp-dir + atomic rename (`mv`), so concurrent jobs never race and every subsequent job on that host reuses the exact same store path at zero download cost. (Unlike Nix, we require no root daemon or `/nix` mount so unprivileged Linux hosts, Boat VMs, and Colab work identically.)
-- **mise declarative manifest + per-process `PATH` activation**: use `~/4thwall/env/mise.toml` defaults as the baseline pins, delegate `bun`/`node`/`python`/`go`/`jq`/`rg` installation to `mise` when missing, and activate every resolved tool by prepending its `bin/` directory to the job's `PATH` (plus setting `JAVA_HOME`, `COMPUTE_JDK_<major>`, and `RUSTUP_TOOLCHAIN`) for that job only.
+- **mise declarative manifest + per-process `PATH` activation**: use `~/.compute-fleet/env/mise.toml` defaults as the baseline pins, delegate `bun`/`node`/`python`/`go`/`jq`/`rg` installation to `mise` when missing, and activate every resolved tool by prepending its `bin/` directory to the job's `PATH` (plus setting `JAVA_HOME`, `COMPUTE_JDK_<major>`, and `RUSTUP_TOOLCHAIN`) for that job only.
 
 ## The unified model
 
 ```
   ONE typed allowed-tool catalog (tools/compute-pool/provision.mjs: ALLOWED_TOOLS)
-  ├── default pins aligned with ~/4thwall/env/mise.toml
+  ├── default pins aligned with ~/.compute-fleet/env/mise.toml
   ├── allowed versions/majors (java: 8,11,17,21,25; rust/cargo/rustc: rustup semver; bun/node/python/go/jq/rg: mise)
   └── per-tool: in-place discovery, shared-store installer, env activation, cold provision time estimate
 
@@ -80,7 +80,7 @@ Rather than inventing a custom package manager, this design combines four proven
 - The "no probed facts" blind spot for fleet workers.
 
 ### Follow-up deletions (once callers migrate)
-- Per-repo JDK downloaders and scanners (`mc-hyper`'s JDK fetch path, `modding-accelerator`'s 95 JDK lookups) -> declare `needs.java` in `compute.json` and read `JAVA_HOME` / `COMPUTE_JDK_<major>`.
+- Per-repo JDK downloaders and scanners (`example-java`'s JDK fetch path, `build-tools`'s 95 JDK lookups) -> declare `needs.java` in `compute.json` and read `JAVA_HOME` / `COMPUTE_JDK_<major>`.
 - Mandatory full-union image re-bakes in `toolchains.ts` -> bakes become optional warm pre-seeding of the same shared store rather than a hard gate.
 - `capabilities.mjs` `TOOLCHAINS` duplicate tool list -> fold into `facts.mjs` / `provision.mjs` once speed benchmarks stop carrying their own tool map.
 - `facts-seed.json` tool entries as hard placement gates -> retained only for immutable VM properties (`os`, `systemdUser`, `diskPersists`) and warm-vs-cold provision cost estimates.

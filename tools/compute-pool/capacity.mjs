@@ -8,7 +8,7 @@
 // VMs idling between jobs count too. forecastLapse is what is left at the deadline at that pace, in the row's unit.
 //
 // Rows come from the live readers (Boat's billing API, `colab usage`, the GCP inventory plus console reads, hosts.json,
-// Cloudflare's GraphQL, 4th Wall's `usage now --json`) and from manual rows (`compute credits set|import`) for what no
+// Cloudflare's GraphQL, Compute's `usage now --json`) and from manual rows (`compute credits set|import`) for what no
 // API answers: a plan's cancel date, a credit grant's expiry. A refresh happens on reads (`compute credits`, `cost`,
 // `status`) and each job's end debits its units; nothing runs on a clock.
 //
@@ -335,7 +335,7 @@ export function cloudflareRows(cf, { now = Date.now(), includedRows = 25e9, usdP
 }
 
 /**
- * AI plans from 4th Wall's `usage now --json` (it owns reading them; this only files its answer): each pool's binding
+ * AI plans from Compute's `usage now --json` (it owns reading them; this only files its answer): each pool's binding
  * window as % left, lapsing at its reset by the share the pool's own pace leaves unused (its sparePct).
  */
 export function aiRows(usage, { now = Date.now() } = {}) {
@@ -364,15 +364,15 @@ export function aiRows(usage, { now = Date.now() } = {}) {
   return rows;
 }
 
-/** Run 4th Wall's `usage now --json` (COMPUTE_USAGE_CMD overrides). null when it is not on this machine. */
+/** Run Compute's `usage now --json` (COMPUTE_USAGE_CMD overrides). null when it is not on this machine. */
 export function readAiUsage({ env = process.env, home = os.homedir() } = {}) {
   let cmd = null;
   if (env.COMPUTE_USAGE_CMD) cmd = env.COMPUTE_USAGE_CMD.split(" ");
   else {
-    const ts = path.join(home, "4thwall", "tools", "usage.ts");
+    const ts = path.join(home, ".compute-fleet", "tools", "usage.ts");
     if (existsSync(ts)) cmd = ["bun", ts];
   }
-  if (!cmd) return { error: "4th Wall's usage tool is not on this machine" };
+  if (!cmd) return { error: "Compute's usage tool is not on this machine" };
   const r = spawnSync(cmd[0], [...cmd.slice(1), "now", "--json"], { encoding: "utf8", timeout: 30000, windowsHide: true, shell: process.platform === "win32" });
   try {
     return JSON.parse(String(r.stdout).slice(String(r.stdout).indexOf("{")));

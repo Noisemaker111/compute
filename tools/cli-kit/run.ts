@@ -1,6 +1,6 @@
 // run.ts — durable-command kit: live timed steps, loud exec errors, pre/postconditions, no exit 0 without verify(), crash cleanup, event waits.
-// Canonical copy: ~/4thwall/tools/cli-kit/run.ts. `new-tool` vendors it into a repo as lib/run.ts. Zero dependencies; Bun only.
-// Every failed step / need / verify / crash is also auto-logged to the shared issue ledger (~/.4thwall-issues.jsonl, `issues list`),
+// Canonical copy: tools/cli-kit/run.ts. `new-tool` vendors it into a repo as lib/run.ts. Zero dependencies; Bun only.
+// Every failed step / need / verify / crash is also auto-logged to the shared issue ledger (~/.compute-issues.jsonl, `issues list`),
 // and a later passing run marks it fixed. ISSUES_LEDGER=<path> moves the ledger, ISSUES_OFF=1 turns logging off (tests).
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -31,7 +31,7 @@ export type IssueInput = { kind: IssueKind; where: string; how: string; why: str
 const SCRIPT_RUNNERS = new Set(["bun", "node", "deno", "python", "pwsh", "powershell", "bash", "sh", "zsh", "ruby", "perl", "php", "tsx", "ts-node", "uv", "npx", "bunx"]);
 const SUBCMD_CLIS = new Set([
   "cargo", "git", "gh", "npm", "pnpm", "yarn", "go", "dotnet", "docker", "kubectl", "wrangler",
-  "compute", "make", "just", "cmake", "gradle", "gradlew", "mvn", "voltage", "watch-run",
+  "compute", "make", "just", "cmake", "gradle", "gradlew", "mvn", "watch-run",
   "ssh", "scp", "rsync", "curl", "wine", "wine64", "adb", "steamcmd", "pytest", "tsc", "oxlint", "eslint",
 ]);
 const RUNNER_VAL_FLAGS = new Set(["--cwd", "-c", "--config", "--env-file", "--preload", "-r", "--require", "--tsconfig-override", "-executionpolicy", "-ep"]);
@@ -228,7 +228,7 @@ export function normalizeCmdWhere(where: string): string {
     } else if (prog === "cargo") {
       // `cargo test` in two crates, profiles or filters is two different problems: key by crate (-p,
       // --manifest-path, else the repo subfolder it ran in) and keep the args that change what runs.
-      // OpenARK 2026-12-12: 124 unrelated cargo failures had collapsed into one issue.
+      // game 2026-12-12: 124 unrelated cargo failures had collapsed into one issue.
       let sub: string | undefined;
       let crate: string | undefined;
       let manifest: string | undefined;
@@ -306,8 +306,8 @@ function repoSubdir(cwd: string | undefined): string | undefined {
   return sub && !sub.startsWith(".") ? sub : undefined;
 }
 
-/** The ledger file: explicit path, else $ISSUES_LEDGER, else ~/.4thwall-issues.jsonl. */
-export const issueLedgerPath = (p?: string) => p || process.env.ISSUES_LEDGER || path.join(os.homedir(), ".4thwall-issues.jsonl");
+/** The ledger file: explicit path, else $ISSUES_LEDGER, else ~/.compute-issues.jsonl. */
+export const issueLedgerPath = (p?: string) => p || process.env.ISSUES_LEDGER || path.join(os.homedir(), ".compute-issues.jsonl");
 /** Default fingerprint: kind | repo | where | why with digits in `why` folded, and `where` normalized for `cmd`/`crash` so varying flags or worktree paths don't fracture one broken workflow into many issues. */
 export const issueFp = (kind: string, repo: string, where: string, why: string) => {
   const normWhere = kind === "cmd" || kind === "crash" ? normalizeCmdWhere(where) : where;
@@ -617,8 +617,7 @@ export function fresh(artifact: string, ...sources: string[]): true | string {
 
 /** The watch-run binary itself, never a .cmd shim: Bun and Node refuse regex arguments holding | when they go through cmd.exe. */
 export function watchRun(): string {
-  const local = path.join(process.env.USERPROFILE ?? process.env.HOME ?? "", "4thwall", "tools", "watch-run", "watch-run.exe");
-  return process.env.WATCH_RUN ?? Bun.which("watch-run.exe") ?? (existsSync(local) ? local : null) ?? Bun.which("watch-run") ?? "watch-run";
+  return process.env.WATCH_RUN ?? Bun.which("watch-run.exe") ?? Bun.which("watch-run") ?? "watch-run";
 }
 
 const WHY: Record<number, string> = {

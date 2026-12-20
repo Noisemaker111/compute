@@ -47,7 +47,7 @@ test("a job heavier than the box's free cores does not fit, and moves behind the
 
 test("measured cores are CPU-s over the command's own run time, not over the remote job's open and sync", async () => {
   const { summarize } = await import("./ledger.mjs");
-  // The real 21:10Z Dec 14 row: OpenARK ark-server-abi release build on a warm Boat VM.
+  // The real 21:10Z Dec 14 row: game ark-server-abi release build on a warm Boat VM.
   const row = { ts: "2026-12-14T21:10:27.867Z", place: "boat:bx_fxn2tp5b", repo: "/r", sig: "cargo build Cargo.toml --release", wallMs: 19477,
     split: { openMs: 169, syncMs: 15188, runMs: 3469 }, cpuUserS: 4, cpuKernelS: 0.661, procs: null, peakRamMb: null, peakVramMb: null, exitClass: "ok" };
   assert.equal(summarize([row])[0].parallelism, 1.34);
@@ -159,4 +159,63 @@ test("buildCandidates: build-box under tonight's load sends a release build to B
   const quiet = buildCandidates(parseNeed("cpu"), { ...snap, vps: devBox({ gameCores: 1, idleCores: 0, measureCores: 0 }, { cpuPct: 25, load1: 2 }) });
   assert.equal(quiet.candidates[0].place, "vps");
   assert.match(quiet.candidates[0].why, /fits: needs 5\.2 cores/);
+});
+
+test("first-seen compiler fits on a dedicated fleet node (Cloud-box) with normal background CPU instead of bouncing to Boat", () => {
+  const cloud-box = { id: "worker-east", label: "cloud-box", online: true, hardware: { cores: 12 }, telemetry: { cpuPct: 6, ramFreeGb: 42 }, limits: { maxCores: 12, maxRamGb: 42 } };
+  const c = { place: "fleet:worker-east", kind: "fleet", nodeId: "worker-east", capacityGb: 42 };
+  // 12 cores * 6% busy = 0.72 busy -> 11.3 free; first-seen compiler estimates half the machine (6 cores), so it fits cleanly.
+  const f = fitFor(c, need(), { fleetNodes: [cloud-box], cmd: "cargo test --workspace", leases: [] }, R);
+  assert.equal(f.fits, true, f.why);
+  assert.equal(f.weight.cores, 6);
+  // Two concurrent first-seen builds fill Cloud-box (6 leased leaves 5.3 < 6), overflowing the next one cleanly.
+  const f2 = fitFor(c, need(), { fleetNodes: [cloud-box], cmd: "cargo test --workspace", leases: [{ place: "fleet:worker-east", cores: 6 }] }, R);
+  assert.equal(f2.fits, false, f2.why);
+});
+
+test("contiguous fitting flat hosts (Cloud-box + build-box) load-balance coolest-first past a 20% gap and overflow to Boat when full", () => {
+  const cloud-boxNode = (cpuPct = 0) => ({
+    id: "worker-east", label: "cloud-box", online: true,
+    hardware: { cores: 12, ramTotalGb: 48, platform: "linux" },
+    telemetry: { cpuPct, ramFreeGb: 42, diskFreeGb: 193 },
+    limits: { enabled: true, maxCores: 12, maxRamGb: 42, maxCpuPct: 100 },
+    caps: ["workspace"],
+  });
+  const cloud-boxC = { place: "fleet:worker-east", kind: "fleet", nodeId: "worker-east", capacityGb: 42, why: "cloud-box" };
+  const vpsQuiet = devBox({ gameCores: 1.5, measureCores: 0, systemCores: 0, idleCores: 0 }, { cpuPct: 20, load1: 1.5 });
+  // vpsQuiet usable pool cores = 8 - 1.5 - 1 kept = 5.5.
+  const h = hist({ fleet: { parallelism: 3, n: 4 }, vps: { parallelism: 3, n: 4 } });
+
+  // Both idle (0% vs 0%): routing order preserved -> Cloud-box #1, build-box #2.
+  const r1 = orderByFit([cloud-boxC, vpsC, boatC], need(), { fleetNodes: [cloud-boxNode(0)], vps: vpsQuiet, hist: h, cmd: "cargo test", leases: [] }, R);
+  assert.deepEqual(r1.candidates.map((c) => c.place), ["fleet:worker-east", "vps", "boat:new"]);
+
+  // Cloud-box busy at 40% (or 4 leased cores of 12 = 33%) while build-box is 0% pool load -> build-box leaps ahead!
+  const r2 = orderByFit([cloud-boxC, vpsC, boatC], need(), {
+    fleetNodes: [cloud-boxNode(5)], vps: vpsQuiet, hist: h, cmd: "cargo test",
+    leases: [{ place: "fleet:worker-east", cores: 4 }],
+  }, R);
+  assert.deepEqual(r2.candidates.map((c) => c.place), ["vps", "fleet:worker-east", "boat:new"]);
+  assert.match(r2.candidates[0].why, /balanced ahead of busier fleet:worker-east/);
+
+  // Now build-box takes a 3-core lease (~55% pool load) while Cloud-box is at ~38% -> Cloud-box takes the next job!
+  const r3 = orderByFit([cloud-boxC, vpsC, boatC], need(), {
+    fleetNodes: [cloud-boxNode(5)], vps: vpsQuiet, hist: h, cmd: "cargo test",
+    leases: [{ place: "fleet:worker-east", cores: 4 }, { place: "vps", cores: 3 }],
+  }, R);
+  assert.equal(r3.candidates[0].place, "fleet:worker-east");
+
+  // Both full -> Boat takes overflow first.
+  const r4 = orderByFit([cloud-boxC, vpsC, boatC], need(), {
+    fleetNodes: [cloud-boxNode(5)], vps: vpsQuiet, hist: h, cmd: "cargo test",
+    leases: [{ place: "fleet:worker-east", cores: 9 }, { place: "vps", cores: 3 }],
+  }, R);
+  assert.equal(r4.candidates[0].place, "boat:new");
+
+  // Non-adjacent flat hosts (explicit intermediate boat) never cross Boat's rank.
+  const r5 = orderByFit([cloud-boxC, boatC, vpsC], need(), {
+    fleetNodes: [cloud-boxNode(5)], vps: vpsQuiet, hist: h, cmd: "cargo test",
+    leases: [{ place: "fleet:worker-east", cores: 4 }],
+  }, R);
+  assert.deepEqual(r5.candidates.map((c) => c.place), ["fleet:worker-east", "boat:new", "vps"]);
 });

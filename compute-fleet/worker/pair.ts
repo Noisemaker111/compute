@@ -1,8 +1,8 @@
 // "Allow resource usage" pairing: 2-minute single-use 6-digit codes with a 3-strike burn, per-device scoped tokens (only their SHA-256 is stored) and the redeem input rules. Pure, so FleetHub and its tests share it.
-import type { PairHardware } from "../shared/types";
+import { HOST_ACCESS_MAX_SEC, HOST_ACCESS_MIN_SEC, type PairHardware } from "../shared/types";
 import { cleanLabel, constantTimeEqual, generateCode, randomHex } from "./invites";
 
-/** A pairing code lives this long after Jon mints it. */
+/** A pairing code lives this long after the owner mints it. */
 export const PAIR_CODE_TTL_MS = 120_000;
 /** Wrong guesses (from anyone, while the code is live) before the code is burned for good. */
 export const PAIR_MAX_ATTEMPTS = 3;
@@ -32,6 +32,39 @@ export interface PairedDevice {
   label: string;
   createdAt: string;
   hardware?: PairHardware;
+  /** ISO deadline for owner-granted unsandboxed host access; null/undefined = sandboxed only. */
+  hostAccessExpiresAt?: string | null;
+  /** When true, expiry revokes the whole device token and closes the worker; when false, expiry drops back to sandboxed wall. */
+  hostAccessAutoRevoke?: boolean;
+}
+
+export type HostAccessParseResult =
+  | { ok: true; grant: { durationSec: number; autoRevoke: boolean } | null }
+  | { ok: false; error: string };
+
+/** Validates an owner-side host-access request. Never permits an indefinite or out-of-bounds timer. */
+export function parseHostAccessRequest(raw: unknown): HostAccessParseResult {
+  if (raw == null) return { ok: true, grant: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "hostAccess must be an object" };
+  }
+  const r = raw as Record<string, unknown>;
+  if (r.enabled !== true) return { ok: true, grant: null };
+  const dur = Number(r.durationSec);
+  if (!Number.isFinite(dur) || !Number.isInteger(dur) || dur < HOST_ACCESS_MIN_SEC || dur > HOST_ACCESS_MAX_SEC) {
+    return {
+      ok: false,
+      error: `hostAccess.durationSec must be an integer between ${HOST_ACCESS_MIN_SEC} and ${HOST_ACCESS_MAX_SEC} seconds (1 min to 8 hours)`,
+    };
+  }
+  return { ok: true, grant: { durationSec: dur, autoRevoke: r.autoRevoke !== false } };
+}
+
+/** True only while a finite ISO host-access deadline is strictly in the future. */
+export function isHostAccessActive(expiresAt: string | null | undefined, nowMs = Date.now()): boolean {
+  if (!expiresAt) return false;
+  const ts = Date.parse(expiresAt);
+  return Number.isFinite(ts) && ts > nowMs;
 }
 
 function base64url(bytes: Uint8Array): string {

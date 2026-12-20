@@ -164,7 +164,7 @@ test("placement: allowed tools provision instead of refusing; systemd=user still
   const javaOnly = parseNeed("java=17");
   const javaAndSystemd = parseNeed("java=17,systemd=user");
   const cloud-boxNode = {
-    id: "worker-box", label: "cloud-box", online: true,
+    id: "worker-east", label: "cloud-box", online: true,
     hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 200 },
     telemetry: { ramFreeGb: 40, diskFreeGb: 180 },
     limits: { enabled: true, maxCores: 12, maxRamGb: 42, maxCpuPct: 100 },
@@ -179,7 +179,7 @@ test("placement: allowed tools provision instead of refusing; systemd=user still
     fleetNodes: [cloud-boxNode],
     facts: { boat: seeds["boat-snapshot:*"], gcp: seeds["gcp-image:compute-dev-v1"], colab: seeds.colab },
   });
-  assert.deepEqual(fluid.candidates.map((c) => c.place), ["boat:new", "fleet:worker-box", "colab:new", "gcp:new"]);
+  assert.deepEqual(fluid.candidates.map((c) => c.place), ["boat:new", "fleet:worker-east", "colab:new", "gcp:new"]);
   for (const c of fluid.candidates) {
     assert.equal(c.provision?.[0]?.key, "java=17", c.place);
     assert.ok(c.provisionS > 0, c.place);
@@ -193,7 +193,7 @@ test("placement: allowed tools provision instead of refusing; systemd=user still
     fleetNodes: [cloud-boxNode],
     facts: { vps: DEV_BOX, boat: seeds["boat-snapshot:*"], gcp: seeds["gcp-image:compute-dev-v1"], colab: seeds.colab },
   });
-  assert.deepEqual(narrowed.candidates.map((c) => c.place), ["vps", "fleet:worker-box"]);
+  assert.deepEqual(narrowed.candidates.map((c) => c.place), ["vps", "fleet:worker-east"]);
   assert.equal(narrowed.candidates[0].provision, undefined, "build-box already has java 17");
   assert.equal(narrowed.candidates[1].provision?.[0]?.key, "java=17", "cloud-box has systemd=user and will provision java 17");
   assert.ok(narrowed.notes.some((n) => /^boat:new: lacks systemd user$/.test(n)), narrowed.notes.join("\n"));
@@ -472,6 +472,6 @@ test("compute --file loads a CRLF script file cleanly and rejects trailing comma
   const file = path.join(dir, "check.sh");
   writeFileSync(file, "set -euo pipefail\r\ncargo check\r\ncargo clippy -- -D warnings\r\n");
   const parsed = parseRunArgs(["--need", "quiet,os=linux,tool=cargo", "--file", file]);
-  assert.deepEqual(parsed.cmdParts, ["set -euo pipefail\ncargo check\ncargo clippy -- -D warnings"]);
+  assert.deepEqual(parsed.cmdParts, ["set -euo pipefail\ncargo check\ncargo clippy -- -D warnings\n"]);
   assert.throws(() => parseRunArgs(["--file", file, "--", "echo", "hi"]), /--file cannot be combined/);
 });

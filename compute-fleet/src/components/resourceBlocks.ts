@@ -391,7 +391,7 @@ export function buildRamMatrix(place: PoolPlaceSummary, jobs: readonly PoolRunni
     };
   }
 
-  const heldGb = Math.min(totalGb, Math.max(0, place.ramHeldForJonGb));
+  const heldGb = Math.min(totalGb, Math.max(0, place.ramHeldForOwnerGb));
   const maxActiveGb = Math.max(0, totalGb - heldGb);
   const usedGb = Math.min(maxActiveGb, Math.max(0, place.ramInUseGb));
 
@@ -476,7 +476,7 @@ export function buildVramMatrix(
     };
   }
 
-  const heldGb = Math.min(totalGb, Math.max(0, place.vramHeldForJonGb));
+  const heldGb = Math.min(totalGb, Math.max(0, place.vramHeldForOwnerGb));
   const maxActiveGb = Math.max(0, totalGb - heldGb);
   const usedGb = Math.min(maxActiveGb, Math.max(0, place.vramInUseGb));
   const activeShares: CapacityShare[] = [];
@@ -673,12 +673,12 @@ export function buildCpuCoreModel(args: {
     physicalCores = logicalThreads;
   }
 
-  const heldCount = place.online ? Math.min(logicalThreads, Math.max(0, Math.round(place.cpuCoresHeldForJon))) : 0;
+  const heldCount = place.online ? Math.min(logicalThreads, Math.max(0, Math.round(place.cpuCoresHeldForOwner))) : 0;
   const availThreads = Math.max(0, logicalThreads - heldCount);
   const heldReason =
     place.status === "paused"
       ? "Paused"
-      : place.status === "held-for-jon"
+      : place.status === "held-for-owner"
         ? place.statusDetail || HELD_PROJECT
         : HELD_PROJECT;
 
@@ -1088,7 +1088,7 @@ export function buildEntangledSummary(args: {
 export function buildVramGroups(place: PoolPlaceSummary, scale: CapacityScale): GridGroupInput[] {
   if (!place.online || place.vramTotalGb <= 0) return [];
   const groups: GridGroupInput[] = [];
-  const heldUnits = Math.min(scale.squares, Math.max(0, Math.round(place.vramHeldForJonGb / scale.unitGb)));
+  const heldUnits = Math.min(scale.squares, Math.max(0, Math.round(place.vramHeldForOwnerGb / scale.unitGb)));
   const rawUsed = place.vramInUseGb > 0 ? Math.max(1, Math.round(place.vramInUseGb / scale.unitGb)) : 0;
   const usedUnits = Math.min(scale.squares - heldUnits, rawUsed);
   if (heldUnits > 0) {
@@ -1096,7 +1096,7 @@ export function buildVramGroups(place: PoolPlaceSummary, scale: CapacityScale): 
       id: "vram-held",
       kind: "held",
       units: heldUnits,
-      label: `VRAM reserved for owner · ${formatNumber(place.vramHeldForJonGb)} GB`,
+      label: `VRAM reserved for owner · ${formatNumber(place.vramHeldForOwnerGb)} GB`,
       color: HELD_COLOR,
       project: HELD_PROJECT,
     });
@@ -1117,7 +1117,7 @@ export function buildVramGroups(place: PoolPlaceSummary, scale: CapacityScale): 
 export function buildRamGroups(place: PoolPlaceSummary, scale: CapacityScale): GridGroupInput[] {
   if (!place.online || place.ramTotalGb <= 0) return [];
   const groups: GridGroupInput[] = [];
-  const heldGb = Math.max(0, place.ramHeldForJonGb);
+  const heldGb = Math.max(0, place.ramHeldForOwnerGb);
   const usedGb = Math.min(place.ramTotalGb, Math.max(0, place.ramInUseGb));
   const heldUnits = Math.min(scale.squares, Math.max(0, Math.round(heldGb / scale.unitGb)));
   const rawUsed = usedGb > 0 ? Math.max(1, Math.round(usedGb / scale.unitGb)) : 0;

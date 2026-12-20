@@ -1,8 +1,8 @@
 // Live process activity feed showing real-time START / RUNNING / STOP / EXIT transitions
-// with Detroit 12-hour timestamps and machine thermal/health readouts.
+// with local 12-hour timestamps and machine thermal/health readouts.
 
 import type { PoolPlaceSummary, PoolRunningJob, ProcessEventRecord } from "../../shared/types";
-import { formatDetroitTimeSeconds, formatDurationMs, isLiveMachineKind, placeClassOf } from "../format";
+import { formatLocalTimeSeconds, formatDurationMs, isLiveMachineKind, placeClassOf } from "../format";
 import { jobProject, projectColor, summarizeCommand } from "../liveTypes";
 
 interface ProcessActivityFeedProps {
@@ -23,7 +23,7 @@ function findPlaceHealth(
       p.fleetNodeId === nodeId ||
       p.id === nodeId ||
       (p.kind === "vps" && (hay.includes("build-box") || hay === "vps")) ||
-      (p.kind === "pc" && (hay.includes("my-pc") || hay === "pc")),
+      (p.kind === "pc" && (hay.includes("owner-pc") || hay === "pc")),
   );
   if (!match || !isLiveMachineKind(match.kind)) return null;
   const parts: string[] = [];
@@ -130,7 +130,7 @@ export function ProcessActivityFeed({ events, runningJobs, places, nowMs }: Proc
                 <div className="flex items-center justify-between gap-2 md:contents">
                   <div className="flex items-center gap-2 md:contents">
                     <span className="font-mono text-[11px] text-[#585e6c] tabular-nums whitespace-nowrap">
-                      {formatDetroitTimeSeconds(row.ts)}
+                      {formatLocalTimeSeconds(row.ts)}
                     </span>
                     <div>
                       <span

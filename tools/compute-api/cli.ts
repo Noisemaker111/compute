@@ -206,7 +206,8 @@ export function checkInput(op: OpSpec, input: Record<string, unknown>): Record<s
 
 /** Runs a typed operation from argv (the words after its path). Returns the exit code. */
 export async function runCli(op: OpSpec, argv: string[], words: string): Promise<number> {
-  if (argv.includes("--help") || argv.includes("-h")) {
+  const options = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
+  if (options.includes("--help") || options.includes("-h")) {
     console.log(opHelp(op));
     return 0;
   }
@@ -216,6 +217,7 @@ export async function runCli(op: OpSpec, argv: string[], words: string): Promise
   } catch (e) {
     if (!(e instanceof UsageError)) throw e;
     console.error(`compute ${words}: ${e.message}\nUsage: ${synopsis(op)}`);
+    if (op.name === "node.list") console.error("To run Node.js, use compute -- node <args...>.");
     return 2;
   }
   return invoke(op, input, { json: Boolean(input.json), words });

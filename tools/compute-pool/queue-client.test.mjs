@@ -624,7 +624,7 @@ function createMockBrokerServer(modeRef) {
     }
     if (req.method === "POST" && u.pathname === "/acquire") {
       if (modeRef.mode === "game-409") {
-        return send(409, { ok: false, reason: "jon-game", game: { pid: 999, name: "Factorio" } });
+        return send(409, { ok: false, reason: "owner-game", game: { pid: 999, name: "Factorio" } });
       }
       if (modeRef.mode === "locked-423") {
         return send(423, { ok: false, reason: "owner-game", error: "GPU locked for owner game" });

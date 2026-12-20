@@ -6,14 +6,13 @@
 //        - leading `$env:NAME="val";` / `$env:NAME=val &&` -> `NAME='val'` (safe literals only)
 //        - portable `.exe`/`.cmd` command names (`bun.exe`, `node.exe`, `cargo.exe`, `git.exe`, ...) -> bare POSIX names
 //        - repo-relative backslashes (`tools\foo\bar.test.ts`, `--manifest-path=crates\a\Cargo.toml`) -> `/`
-//        - trailing harmful outer truncation/tee wrappers (`| Select-Object -Last N`, `| Tee-Object`, `| tail`, `| head`)
-//          stripped so full logs and real exit codes survive (no exit-127 on PowerShell cmdlets or SIGPIPE 141).
+// Filters and redirects belong to the caller. Never discard pipeline stages.
 // Pure string/token transforms, idempotent, zero I/O.
 
 /** Portable cross-platform tools that route cleanly to Linux cloud (boat > cloud-box > colab > gcp). */
 export const OS_AGNOSTIC_TOOLS = new Set([
   "bun", "bunx", "node", "npm", "npx", "pnpm", "yarn",
-  "tsc", "vitest", "jest", "vite", "eslint", "biome",
+  "tsc", "vitest", "jest", "vite", "vp", "eslint", "biome",
   "pytest", "python", "python3", "pip", "pip3", "uv",
   "cargo", "rustc", "rustup", "rustfmt",
   "go", "java", "javac", "mvn", "gradle", "gradlew", "mvnw",
@@ -23,7 +22,7 @@ export const OS_AGNOSTIC_TOOLS = new Set([
 /** Portable tools whose Windows `.exe`/`.cmd` suffix is purely a shell leak and strips safely on Linux. */
 export const PORTABLE_EXE_BASES = new Set([
   "bun", "bunx", "node", "npm", "npx", "pnpm", "yarn",
-  "tsc", "vitest", "jest", "pytest", "python", "python3", "pip", "pip3", "uv",
+  "tsc", "vitest", "jest", "vite", "vp", "pytest", "python", "python3", "pip", "pip3", "uv",
   "cargo", "rustc", "rustup", "rustfmt",
   "go", "java", "javac", "mvn", "gradle",
   "git", "rg", "bash", "sh", "tar", "curl", "jq", "make", "cmake", "ninja",
@@ -59,18 +58,21 @@ export const WINDOWS_ONLY_PATTERNS = [
   [/\b(?:d3d12|dxgi)\b/i, "DirectX/D3D12 API"],
   [/(?:^|\s)%[A-Za-z_][A-Za-z0-9_]*%(?=$|[\s\\/])/, "Windows batch %VAR% expansion"],
   [/(?:^|[\s"'=])[^\s"'=]+\.(?:ps1|bat)(?=$|[\s"'])/i, "Windows script (.ps1/.bat)"],
+  [/(?:^|\s)--target(?:=|\s+)\S+-windows-(?:msvc|gnu)\b/i, "explicit Windows target"],
 ];
 
 const PORTABLE_EXE_RE = new RegExp(`^(${[...PORTABLE_EXE_BASES].join("|")})\\.(?:exe|cmd)$`, "i");
+const PORTABLE_HOST_BIN_RE = new RegExp(`^(?:[A-Za-z]:[\\\\/]|/[a-z]/).*[\\\\/](${[...PORTABLE_EXE_BASES].join("|")})(?:\\.(?:exe|cmd))?$`, "i");
 
 /** True when `token` is a portable tool with a `.exe` or `.cmd` suffix (e.g. `bun.exe`, `cargo.exe`, `npm.cmd`). */
 export function isPortableExe(token) {
   return PORTABLE_EXE_RE.test(String(token ?? ""));
 }
 
-/** Strip `.exe`/`.cmd` ONLY from portable tools; real Windows binaries (`ShooterGame.exe`, `build.cmd`) stay untouched. */
+/** Strip `.exe`/`.cmd` (or a host Windows install path like `C:\Users\...\.cargo\bin\cargo.exe`) ONLY from portable tools; real Windows binaries (`ShooterGame.exe`, `build.cmd`) stay untouched. */
 export function stripPortableExe(token) {
-  const m = PORTABLE_EXE_RE.exec(String(token ?? ""));
+  const s = String(token ?? "");
+  const m = PORTABLE_EXE_RE.exec(s) ?? PORTABLE_HOST_BIN_RE.exec(s);
   return m ? m[1].toLowerCase() : token;
 }
 
@@ -92,6 +94,7 @@ function scanTokens(s) {
         continue;
       }
       if (c === "'" || c === '"') { q = c; i++; continue; }
+      if (c === "\\" && /['"\\]/.test(s[i + 1] ?? "")) { i += 2; continue; }
       if (/\s/.test(c)) break;
       // Split standalone operators (&&, ||, |, ;) when unquoted
       if (c === ";" || c === "|" || (c === "&" && s[i + 1] === "&")) {
@@ -200,61 +203,6 @@ export function translatePsEnvPrefix(cmd) {
   return { cmd: `${assigns.join(" ")} ${rest}`, changed: true };
 }
 
-/** Top-level unquoted pipe indices in `s` (skips `||`). */
-function topLevelPipes(s) {
-  const pipes = [];
-  let q = null;
-  let depth = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (q) {
-      if (c === "\\" && q === '"' && i + 1 < s.length) { i++; continue; }
-      if (c === q) q = null;
-      continue;
-    }
-    if (c === "'" || c === '"') { q = c; continue; }
-    if (c === "(" || c === "{") depth++;
-    else if ((c === ")" || c === "}") && depth > 0) depth--;
-    else if (c === "|" && depth === 0) {
-      if (s[i + 1] === "|") { i++; continue; }
-      pipes.push(i);
-    }
-  }
-  return pipes;
-}
-
-/** Trailing pipe stages that only truncate or tee output (hiding errors, breaking on Linux, or causing SIGPIPE 141). */
-const HARMFUL_TRAILING_PIPE = new RegExp(
-  "^(?:" +
-    "(?:Select-Object|select)\\s+(?:-(?:Last|First)\\s+\\d+|\\d+)(?:\\s+-(?:Last|First)\\s+\\d+)*" +
-    "|(?:Tee-Object|tee)(?:\\s+\\S+)*" +
-    "|(?:tail|head)(?:\\s+(?:-[ncqvz]+\\s+\\+?\\d+|-[ncqvz]*\\d+|-[qvz]|--(?:lines|bytes)(?:=\\+?\\d+|\\s+\\+?\\d+)))*" +
-  ")$",
-  "i",
-);
-
-/** Strip trailing harmful truncation/tee pipes (keeps real filters like grep/rg/jq and preserves full logs + exit codes). */
-export function stripTrailingWrappers(cmd, { stripPosixTailHead = true } = {}) {
-  let cur = cmd.trimEnd();
-  const stripped = [];
-  while (true) {
-    const pipes = topLevelPipes(cur);
-    if (!pipes.length) break;
-    const lastPipe = pipes[pipes.length - 1];
-    const stage = cur.slice(lastPipe + 1).trim();
-    const isPs = /^(?:Select-Object|select|Tee-Object)(?:\s|$)/i.test(stage);
-    const isPosix = /^(?:tail|head|tee)(?:\s|$)/i.test(stage);
-    if (!HARMFUL_TRAILING_PIPE.test(stage)) break;
-    if (isPosix && !stripPosixTailHead) break;
-    if (!isPs && !isPosix) break;
-    stripped.push(stage);
-    cur = cur.slice(0, lastPipe).trimEnd();
-    // Drop a trailing `2>&1` that only existed to feed the stripped pipe.
-    if (/\s+2>&1$/.test(cur)) cur = cur.replace(/\s+2>&1$/, "").trimEnd();
-  }
-  return { cmd: cur, stripped };
-}
-
 /** Flags whose next argument is code or a regex pattern (never rewrite backslashes inside it). */
 const REGEX_OR_CODE_FLAGS = new Set(["-e", "-c", "--eval", "-p", "--print", "-t", "--test-name-pattern", "-E", "-P", "-G", "-F", "--regexp", "--filter"]);
 const REGEX_COMMANDS = new Set(["grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "perl"]);
@@ -336,10 +284,9 @@ function remapPathToken(raw, { cwd, repoRoot, homeDir }) {
 /**
  * Deterministic Windows/macOS -> POSIX normalizer for Linux remote execution (<1 ms, idempotent, zero LLM).
  * Remaps host paths (in-repo absolute paths, home paths, venv Scripts->bin, backslashes), portable `.exe`/`.cmd`,
- * PowerShell `$env:` prefixes, Windows `NUL`/`$null` redirects, and harmful trailing truncation wrappers.
- * Set `stripPosixTailHead: false` when preprocessing in `hook.ts` so outer `| tail`/`| head` stays outside `compute --`.
+ * PowerShell environment prefixes and Windows null redirects.
  */
-export function normalizeForLinux(cmd, { stripPosixTailHead = true, cwd = null, repoRoot = null, homeDir = null } = {}) {
+export function normalizeForLinux(cmd, { cwd = null, repoRoot = null, homeDir = null } = {}) {
   let cur = String(cmd ?? "").trim();
   if (!cur) return { cmd: cur, changes: [] };
   const changes = [];
@@ -351,21 +298,8 @@ export function normalizeForLinux(cmd, { stripPosixTailHead = true, cwd = null, 
     changes.push("ps-env");
   }
 
-  // 2. Windows null redirects (`2>NUL`, `> NUL`, `2>$null`, `> $null`) -> `/dev/null`
-  const nulFixed = cur.replace(/(^|\s)(2?>)\s*(?:NUL|\$null)(?=$|[\s;|&])/gi, "$1$2/dev/null");
-  if (nulFixed !== cur) {
-    cur = nulFixed;
-    changes.push("null-dev");
-  }
-
-  // 3. Strip trailing harmful truncation/tee wrappers (`| Select-Object -Last N`, `| Tee-Object`, `| tail`, `| head`).
-  const wrap = stripTrailingWrappers(cur, { stripPosixTailHead });
-  if (wrap.stripped.length) {
-    cur = wrap.cmd;
-    changes.push(`strip-pipe:${wrap.stripped.join("|")}`);
-  }
-
-  // 4. Single token pass: remap portable `.exe`/`.cmd` and venv paths in command positions, plus in-repo/home/relative paths.
+  // Only transform complete shell tokens. A regex over the entire command
+  // also rewrites strings in e.g. node -e 'console.log("a > NUL b")'.
   const tokens = scanTokens(cur);
   const edits = [];
   let expectingCmd = true;
@@ -380,9 +314,29 @@ export function normalizeForLinux(cmd, { stripPosixTailHead = true, cwd = null, 
       skipNextPath = false;
       continue;
     }
+    const nul = /^(2?>)(NUL|\$null)?$/i.exec(t.raw);
+    if (nul && (nul[2] || /^(?:NUL|\$null)$/i.test(tokens[i + 1]?.raw ?? ""))) {
+      const end = nul[2] ? t.end : tokens[++i].end;
+      edits.push({ start: t.start, end, text: nul[1] + "/dev/null", tag: "null-dev" });
+      continue;
+    }
     if (expectingCmd) {
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t.unquoted)) continue;
       if (t.unquoted === "env") continue;
+      // PowerShell call operator `& "C:\...\.cargo\bin\cargo.exe" ...` -> strip `& ` when followed by a portable tool.
+      if (t.raw === "&" && i + 1 < tokens.length && stripPortableExe(tokens[i + 1].unquoted) !== tokens[i + 1].unquoted) {
+        const nextTok = tokens[i + 1];
+        edits.push({ start: t.start, end: nextTok.start, text: "", tag: "ps-call-op" });
+        continue;
+      }
+      const strippedHost = PORTABLE_HOST_BIN_RE.exec(t.unquoted);
+      if (strippedHost) {
+        const bare = strippedHost[1].toLowerCase();
+        edits.push({ start: t.start, end: t.end, text: bare, tag: `exe-path:${bare}` });
+        currentCmd = bare;
+        expectingCmd = false;
+        continue;
+      }
       const remappedCmd = remapPathToken(t.unquoted, { cwd, repoRoot, homeDir });
       if (remappedCmd) {
         const nextVal = stripPortableExe(remappedCmd.value);

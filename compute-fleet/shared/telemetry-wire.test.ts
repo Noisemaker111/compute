@@ -172,7 +172,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
       jobNum: 17,
       tsDeltaMs: 12_450,
       cores: 4,
-      repo: "4thwall",
+      repo: "compute",
       cmd: "bun run check",
     });
     expect(startBuf.length).toBeGreaterThanOrEqual(20);
@@ -188,7 +188,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
       jobNum: 17,
       tsDeltaMs: 12_450,
       cores: 4,
-      repo: "4thwall",
+      repo: "compute",
       cmd: "bun run check",
       exitCode: null,
       durationMs: null,
@@ -203,7 +203,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
       exitCode: 0,
       durationMs: 12_350,
       // Labels deliberately omitted on EXIT even if passed
-      repo: "4thwall",
+      repo: "compute",
       cmd: "bun run check",
     });
     expect(exitBuf.length).toBeLessThanOrEqual(20);
@@ -236,7 +236,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
   it("round-trips NODE_INDEX frames cleanly", () => {
     const buf = encodeNodeIndex(1765238400, [
       { nodeSlot: 1, nodeId: "owner-pc-a1b2c3", label: "Owner's PC" },
-      { nodeSlot: 2, nodeId: "worker-box", label: "build-box" },
+      { nodeSlot: 2, nodeId: "worker-west", label: "build-box" },
     ]);
     const dec = decodeWireFrame(buf);
     expect(dec?.tag).toBe(FRAME_NODE_INDEX);
@@ -245,7 +245,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
       baseEpochSec: 1765238400,
       entries: [
         { nodeSlot: 1, nodeId: "owner-pc-a1b2c3", label: "Owner's PC" },
-        { nodeSlot: 2, nodeId: "worker-box", label: "build-box" },
+        { nodeSlot: 2, nodeId: "worker-west", label: "build-box" },
       ],
     });
   });
@@ -303,17 +303,17 @@ describe("ultra-compact binary telemetry wire codec", () => {
     let busyStopExitMaxBytes = 0;
 
     const busyTrace: Array<{ sample: TelemetrySample; start?: { jobNum: number; kind: "cpu" | "gpu"; cores: number; repo: string; cmd: string }; finish?: { jobNum: number; kind: "cpu" | "gpu"; phase: "exit" | "stop"; exitCode: number; durationMs: number } }> = [
-      { sample: { cpuPct: 12, cpuTempC: 46, gpuUtilPct: 4, gpuTempC: 40, vramUsedMb: 720, ramFreeMb: 41200, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 8, activeGame: null }, start: { jobNum: 1, kind: "cpu", cores: 8, repo: "4thwall", cmd: "bun run check" } },
+      { sample: { cpuPct: 12, cpuTempC: 46, gpuUtilPct: 4, gpuTempC: 40, vramUsedMb: 720, ramFreeMb: 41200, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 8, activeGame: null }, start: { jobNum: 1, kind: "cpu", cores: 8, repo: "compute", cmd: "bun run check" } },
       { sample: { cpuPct: 58, cpuTempC: 61, gpuUtilPct: 4, gpuTempC: 40, vramUsedMb: 720, ramFreeMb: 39400, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 16, activeGame: null } },
       { sample: { cpuPct: 74, cpuTempC: 68, gpuUtilPct: 5, gpuTempC: 41, vramUsedMb: 720, ramFreeMb: 38200, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 24, activeGame: null } },
       { sample: { cpuPct: 76, cpuTempC: 70, gpuUtilPct: 5, gpuTempC: 41, vramUsedMb: 720, ramFreeMb: 38150, diskFreeGb: 45, frameDrops: 1, wakeP99TenthsMs: 42, activeGame: null } },
       { sample: { cpuPct: 42, cpuTempC: 63, gpuUtilPct: 4, gpuTempC: 40, vramUsedMb: 720, ramFreeMb: 40600, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 14, activeGame: null }, finish: { jobNum: 1, kind: "cpu", phase: "exit", exitCode: 0, durationMs: 12_100 } },
-      { sample: { cpuPct: 14, cpuTempC: 50, gpuUtilPct: 3, gpuTempC: 40, vramUsedMb: 720, ramFreeMb: 41100, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 9, activeGame: null }, start: { jobNum: 2, kind: "gpu", cores: 4, repo: "ark-render", cmd: "cargo test --release" } },
+      { sample: { cpuPct: 14, cpuTempC: 50, gpuUtilPct: 3, gpuTempC: 40, vramUsedMb: 720, ramFreeMb: 41100, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 9, activeGame: null }, start: { jobNum: 2, kind: "gpu", cores: 4, repo: "renderer", cmd: "cargo test --release" } },
       { sample: { cpuPct: 36, cpuTempC: 58, gpuUtilPct: 68, gpuTempC: 62, vramUsedMb: 4320, ramFreeMb: 37800, diskFreeGb: 45, frameDrops: 0, wakeP99TenthsMs: 18, activeGame: null } },
       { sample: { cpuPct: 41, cpuTempC: 62, gpuUtilPct: 89, gpuTempC: 71, vramUsedMb: 5840, ramFreeMb: 36900, diskFreeGb: 44, frameDrops: 2, wakeP99TenthsMs: 56, activeGame: null } },
       { sample: { cpuPct: 43, cpuTempC: 64, gpuUtilPct: 92, gpuTempC: 76, vramUsedMb: 6120, ramFreeMb: 36800, diskFreeGb: 44, frameDrops: 1, wakeP99TenthsMs: 48, activeGame: null }, finish: { jobNum: 2, kind: "gpu", phase: "stop", exitCode: 75, durationMs: 9_400 } },
       { sample: { cpuPct: 18, cpuTempC: 55, gpuUtilPct: 12, gpuTempC: 66, vramUsedMb: 1120, ramFreeMb: 40400, diskFreeGb: 44, frameDrops: 0, wakeP99TenthsMs: 12, activeGame: null } },
-      { sample: { cpuPct: 15, cpuTempC: 51, gpuUtilPct: 4, gpuTempC: 56, vramUsedMb: 740, ramFreeMb: 41000, diskFreeGb: 44, frameDrops: 0, wakeP99TenthsMs: 9, activeGame: null }, start: { jobNum: 3, kind: "cpu", cores: 6, repo: "appforgutters", cmd: "bun run test" } },
+      { sample: { cpuPct: 15, cpuTempC: 51, gpuUtilPct: 4, gpuTempC: 56, vramUsedMb: 740, ramFreeMb: 41000, diskFreeGb: 44, frameDrops: 0, wakeP99TenthsMs: 9, activeGame: null }, start: { jobNum: 3, kind: "cpu", cores: 6, repo: "storefront", cmd: "bun run test" } },
       { sample: { cpuPct: 64, cpuTempC: 65, gpuUtilPct: 4, gpuTempC: 51, vramUsedMb: 740, ramFreeMb: 39100, diskFreeGb: 44, frameDrops: 0, wakeP99TenthsMs: 22, activeGame: null } },
       { sample: { cpuPct: 78, cpuTempC: 71, gpuUtilPct: 4, gpuTempC: 48, vramUsedMb: 740, ramFreeMb: 38400, diskFreeGb: 44, frameDrops: 0, wakeP99TenthsMs: 26, activeGame: null } },
       { sample: { cpuPct: 79, cpuTempC: 72, gpuUtilPct: 4, gpuTempC: 46, vramUsedMb: 740, ramFreeMb: 38360, diskFreeGb: 44, frameDrops: 0, wakeP99TenthsMs: 25, activeGame: null } },

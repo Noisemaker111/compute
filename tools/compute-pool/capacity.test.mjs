@@ -104,7 +104,7 @@ test("Cloudflare: Durable Object rows read named per Worker; the overage is a wa
   assert.match(warnings({ rows: [row] }, NOW)[0], /Cloudflare: ~\$168\.87 .*afg-test read 191\.34 B/);
 });
 
-test("AI plans: 4th Wall's usage answer is filed, credit balances are not filed twice, spare share lapses at reset", () => {
+test("AI plans: Compute's usage answer is filed, credit balances are not filed twice, spare share lapses at reset", () => {
   const usage = { generatedAt: "2026-12-14T05:34:24Z", pools: [
     { id: "claude-duet", name: "Duet", state: "ok", binding: "week", usedPct: 0.8, resetsAt: Date.parse("2026-12-19T22:00:00Z"), sparePct: 95.6, source: "recorded", ageSec: 4584 },
     { id: "gcp-credits", state: "ok", binding: "credits", usedPct: 33, sparePct: null, source: "recorded" },
@@ -224,10 +224,10 @@ const pcWithGpu = (broker) => ({
 test("GPU: the RTX 3070 sits between Colab and GCP only while the broker answers and shows no game", () => {
   const order = costOrder(LAPSING, { now: NOW });
   const base = { colab: { available: true, sessions: [] }, gcp: { available: true }, fleetNodes: [], leases: [], costOrder: order };
-  const ok = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu({ holder: null, jonGame: null }) });
+  const ok = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu({ holder: null, ownerGame: null }) });
   assert.deepEqual(ok.candidates.map((c) => c.place), ["colab:new", "pc:gpu", "gcp:new"]);
   assert.match(ok.candidates[1].why, /broker shows no game/);
-  const game = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu({ holder: null, jonGame: { name: "ARK" } }) });
+  const game = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu({ holder: null, ownerGame: { name: "ARK" } }) });
   assert.equal(game.candidates.some((c) => c.place === "pc:gpu"), false);
   assert.ok(game.notes.some((n) => /pc: a game is active \(ARK\)/.test(n)));
   const noBroker = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu(null) });

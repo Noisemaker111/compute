@@ -7,7 +7,7 @@ import {
   type GpuMode,
   type NodeLimits,
 } from "../shared/types";
-import { formatDetroitTime } from "./format";
+import { formatLocalTime } from "./format";
 
 interface NodePanelProps {
   node: FleetNode;
@@ -128,8 +128,8 @@ export function NodePanel({ node, isAdmin, onUpdateLimits, onCancelJob, onRemove
           </div>
           <div className="mt-0.5 font-mono text-xs text-[#585e6c] tabular-nums">
             {node.online
-              ? `Updated ${formatDetroitTime(t?.updatedAt || node.lastSeenAt)}`
-              : `Last seen ${formatDetroitTime(node.lastSeenAt)}`}
+              ? `Updated ${formatLocalTime(t?.updatedAt || node.lastSeenAt)}`
+              : `Last seen ${formatLocalTime(node.lastSeenAt)}`}
           </div>
         </div>
 

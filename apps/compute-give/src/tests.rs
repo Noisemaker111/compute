@@ -36,7 +36,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn presets_are_the_three_jon_named() {
+fn presets_are_the_three_owner_named() {
     let b = builtins();
     let get = |id: &str| b.iter().find(|p| p.id == id).unwrap();
     assert_eq!(get("away").name, "Away / Max");
@@ -385,7 +385,7 @@ fn tap(rt: &mut Runtime<App>, key: &str) {
     rt.frame(0.016);
 }
 
-const UNPAIRED_SCENES: [&str; 3] = ["offline-unpaired", "enter-code", "enter-code-error"];
+const UNPAIRED_SCENES: [&str; 5] = ["offline-unpaired", "unpaired-host-access", "enter-code", "enter-code-error", "enter-code-host-access"];
 
 #[test]
 fn every_scene_lays_out_with_its_controls() {
@@ -393,9 +393,12 @@ fn every_scene_lays_out_with_its_controls() {
         assert_eq!(scene(name).machine_name(), "Office PC", "{name}: snaps never show this PC's real name");
         let rt = runtime(scene(name));
         let keys: &[&str] = match *name {
-            "offline-unpaired" => &["machine", "state", "allow-card", "wall", "allow", "profile-work", "track-cpu", "track-ram", "track-gpu", "auto-pause"],
-            "enter-code" | "enter-code-error" => &["machine", "state", "code-card", "code-input", "code-cancel", "code-submit", "code-host", "grant", "grant-limits", "wall"],
-            _ => &["machine", "state", "stat-cpu", "profile-away", "profile-work", "profile-gaming", "track-cpu", "track-ram", "track-gpu", "auto-pause", "pause", "revoke"],
+            "offline-unpaired" => &["machine", "state", "preset-toggle", "wall", "host-access-switch", "allow", "track-cpu", "track-ram", "track-gpu", "auto-pause"],
+            "unpaired-host-access" => &["machine", "state", "host-config-box", "host-auto-revoke", "host-access-switch", "allow", "track-cpu"],
+            "enter-code" | "enter-code-error" => &["machine", "state", "code-card", "code-input", "code-cancel", "code-submit", "code-host", "grant", "grant-limits"],
+            "enter-code-host-access" => &["machine", "state", "code-card", "code-input", "code-cancel", "code-submit", "code-host", "grant", "grant-limits"],
+            "paired-host-access" => &["machine", "state", "preset-toggle", "host-access-banner", "host-countdown", "lock-sandbox", "track-cpu", "pause", "revoke"],
+            _ => &["machine", "state", "preset-toggle", "track-cpu", "track-ram", "track-gpu", "auto-pause", "pause", "revoke"],
         };
         for key in keys {
             if *key == "pause" && *name == "paused" {
@@ -404,7 +407,7 @@ fn every_scene_lays_out_with_its_controls() {
             assert!(rt.find(key).is_some(), "{name}: no {key}");
         }
         if UNPAIRED_SCENES.contains(name) {
-            for key in ["stat-cpu", "pause", "revoke", "stop-job"] {
+            for key in ["pause", "revoke", "stop-job"] {
                 assert!(rt.find(key).is_none(), "{name}: {key} shows before anything is allowed");
             }
         } else {
@@ -470,14 +473,24 @@ fn gaming_turns_giving_off_and_any_cpu_turns_it_on() {
 #[test]
 fn clicks_reach_the_app() {
     let mut rt = runtime(scene("work"));
+    // Click profile pill to reveal inline preset strip, pick Away / Max.
+    tap(&mut rt, "preset-toggle");
     tap(&mut rt, "profile-away");
     assert_eq!(rt.state.profiles.selected, "away");
     assert_eq!(rt.state.limits.gpu, 100);
-    tap(&mut rt, "more-cpu");
-    assert_eq!(rt.state.limits.cpu, 95);
+    // Click Sandbox Wall badge directly to open the inline Full PC Access timer strip, then close it.
+    tap(&mut rt, "state");
+    assert!(rt.state.host_access_panel_open);
+    tap(&mut rt, "dur-60");
+    assert_eq!(rt.state.host_access_minutes, 60);
+    tap(&mut rt, "state");
+    assert!(!rt.state.host_access_panel_open);
+    // Click GPU temp cap directly to cycle it, landing on Custom, then save a custom profile.
+    tap(&mut rt, "temp-cap");
     assert_eq!(rt.state.profiles.selected, CUSTOM);
     tap(&mut rt, "auto-pause");
     assert!(!rt.state.limits.auto_pause_on_game);
+    tap(&mut rt, "preset-toggle");
     tap(&mut rt, "save-profile");
     assert!(rt.state.naming.is_some());
     tap(&mut rt, "name-confirm");
@@ -534,7 +547,15 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn sample_pairing(hub_url: &str) -> Pairing {
-    Pairing { hub_url: hub_url.into(), device_id: "dev-42".into(), device_token: TOKEN.into(), label: "Office PC".into(), paired_at_ms: 1.0 }
+    Pairing {
+        hub_url: hub_url.into(),
+        device_id: "dev-42".into(),
+        device_token: TOKEN.into(),
+        label: "Office PC".into(),
+        paired_at_ms: 1.0,
+        host_access_expires_at_ms: None,
+        host_access_auto_revoke: false,
+    }
 }
 
 #[derive(Debug)]
@@ -731,7 +752,15 @@ fn revoke_sends_the_token_only_as_a_bearer() {
     let (broken, _seen) = hub(|_| (500, "{}".into()));
     assert!(pairing::revoke(&sample_pairing(&broken)).is_err());
     let (url, seen) = hub(|_| (200, "{}".into()));
-    let bad = Pairing { hub_url: url, device_id: "dev-42".into(), device_token: "short".into(), label: String::new(), paired_at_ms: 0.0 };
+    let bad = Pairing {
+        hub_url: url,
+        device_id: "dev-42".into(),
+        device_token: "short".into(),
+        label: String::new(),
+        paired_at_ms: 0.0,
+        host_access_expires_at_ms: None,
+        host_access_auto_revoke: false,
+    };
     assert!(pairing::revoke(&bad).is_err());
     assert!(seen.try_recv().is_err(), "a malformed token is never sent");
 }
@@ -1188,7 +1217,15 @@ fn real_compute_worker_runs_behind_the_app() {
     let mut a = worker_app(&dir, &url);
     let (w, woke) = waker();
     crate::setup(&mut a, w);
-    a.pairing = Some(Pairing { hub_url: url.clone(), device_id: "friend-1234abcd".into(), device_token: token.into(), label: "Office PC".into(), paired_at_ms: 1.0 });
+    a.pairing = Some(Pairing {
+        hub_url: url.clone(),
+        device_id: "friend-1234abcd".into(),
+        device_token: token.into(),
+        label: "Office PC".into(),
+        paired_at_ms: 1.0,
+        host_access_expires_at_ms: None,
+        host_access_auto_revoke: false,
+    });
     a.sync_worker();
     pump_until(&mut a, &woke, "the real worker's /status", |a| a.status.is_some());
     let st = a.status.clone().unwrap();
@@ -1205,5 +1242,78 @@ fn real_compute_worker_runs_behind_the_app() {
     while let Ok(s) = seen.try_recv() {
         eprintln!("hub saw {} {}", s.method, s.path);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_access_duration_bounds_and_countdown_format() {
+    assert_eq!(crate::model::clamp_host_minutes(0), 5);
+    assert_eq!(crate::model::clamp_host_minutes(-10), 5);
+    assert_eq!(crate::model::clamp_host_minutes(30), 30);
+    assert_eq!(crate::model::clamp_host_minutes(9999), 480);
+    assert_eq!(crate::model::format_duration_min(15), "15m");
+    assert_eq!(crate::model::format_duration_min(60), "1h");
+    assert_eq!(crate::model::format_duration_min(90), "1h 30m");
+    assert_eq!(crate::model::format_countdown_sec(59), "0:59");
+    assert_eq!(crate::model::format_countdown_sec(1800), "30:00");
+    assert_eq!(crate::model::format_countdown_sec(3665), "1:01:05");
+}
+
+#[test]
+fn host_access_redeem_clamps_rogue_hub_expiry_and_enforces_expiry_modes() {
+    let (url, seen) = hub(|_| {
+        (
+            200,
+            json!({
+                "deviceId": "friend-deadbeef",
+                "deviceToken": TOKEN,
+                "label": "Test PC",
+                "hostAccessExpiresAt": "2036-01-01T00:00:00Z",
+                "hostAccessAutoRevoke": false,
+            })
+            .to_string(),
+        )
+    });
+    let req = pairing::HostAccessRequest { duration_sec: 900, auto_revoke: true };
+    let before = pairing::now_ms();
+    let p = pairing::redeem_with_host_access(&url, "123 456", &pairing::device(&hw()), Some(req)).unwrap();
+    let sent = seen.recv_timeout(HANG).unwrap();
+    let body: Value = serde_json::from_str(&sent.body).unwrap();
+    assert_eq!(body["hostAccess"], json!({ "enabled": true, "durationSec": 900, "autoRevoke": true }));
+    let exp = p.host_access_expires_at_ms.expect("host access expiry set");
+    assert!(exp <= before + 905_000.0, "client must never accept hub expiry beyond chosen duration");
+    assert!(p.host_access_auto_revoke, "owner's auto_revoke choice must win");
+
+    let p_sand = pairing::redeem(&url, "123 456", &pairing::device(&hw())).unwrap();
+    assert!(p_sand.host_access_expires_at_ms.is_none());
+    assert!(!p_sand.host_access_auto_revoke);
+
+    let dir = temp_dir("host-expiry");
+    let pairing_path = dir.join("pairing.dpapi");
+    let mut a = App::new(Err("no worker".into()), Profiles::in_memory(), false);
+    a.pairing_path = Some(pairing_path.clone());
+    a.now_ms = Some(10_000.0);
+    a.pairing = Some(Pairing {
+        hub_url: url.clone(),
+        device_id: "friend-deadbeef".into(),
+        device_token: TOKEN.into(),
+        label: "Office PC".into(),
+        paired_at_ms: 1.0,
+        host_access_expires_at_ms: Some(9_000.0),
+        host_access_auto_revoke: false,
+    });
+    assert!(a.check_host_access_expiry());
+    assert!(a.pairing.is_some());
+    assert!(a.pairing.as_ref().unwrap().host_access_expires_at_ms.is_none());
+    assert!(a.notice.as_deref().unwrap_or("").contains("Sandbox Wall is back ON"));
+
+    a.pairing.as_mut().unwrap().host_access_expires_at_ms = Some(9_000.0);
+    a.pairing.as_mut().unwrap().host_access_auto_revoke = true;
+    pairing::save(&pairing_path, a.pairing.as_ref().unwrap()).unwrap();
+    assert!(pairing_path.exists());
+    assert!(a.check_host_access_expiry());
+    assert!(a.pairing.is_none());
+    assert!(!pairing_path.exists());
+    assert!(a.notice.as_deref().unwrap_or("").contains("revoked"));
     let _ = std::fs::remove_dir_all(&dir);
 }

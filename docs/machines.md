@@ -31,7 +31,9 @@ compute init --non-interactive --vps my-server --vps-login deploy
 
 ### 2. Install Compute on the Linux Host
 
-Install the CLI, pool modules, telemetry daemon, and disk hygiene script onto your remote server and sync `~/.compute-fleet/hub.json`:
+The job account uses the configured SSH user and host. Set `vps.jobAlias` in your local configuration or `COMPUTE_VPS_JOB_ALIAS` for a separate SSH profile. Set `vps.hostname` or `COMPUTE_VPS_HOSTNAME` when the machine reports a different hostname.
+
+Install the CLI, pool modules, telemetry daemon, and disk hygiene script on an already provisioned server. The installer leaves credentials on this machine by default. Only pass `--sync-hub` if you intend to share your local hub credentials with the trusted server. Configure any Cloudflare credentials on that server separately.
 
 ```bash
 node tools/compute-pool/vps.mjs --install

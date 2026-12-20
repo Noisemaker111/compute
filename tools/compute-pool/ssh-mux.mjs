@@ -482,8 +482,10 @@ export function runRelay({ stdin = process.stdin, stdout = process.stdout, idleM
 
 // ---- Daemon info file (~/.compute-fleet/ssh-mux.json) ----
 
-export function defaultInfoFile() {
-  return process.env.COMPUTE_SSH_MUX_INFO || statePath("ssh-mux.json");
+export function defaultInfoFile(env = process.env) {
+  // A daemon born in a Windows run job ends with that run. Never lend it to a sibling.
+  const scope = /^[a-f0-9]{32}$/.test(env.COMPUTE_RUN_JOB) ? "-" + env.COMPUTE_RUN_JOB : "";
+  return env.COMPUTE_SSH_MUX_INFO || statePath(`ssh-mux${scope}.json`);
 }
 
 export function readDaemonInfo(infoFile = defaultInfoFile()) {

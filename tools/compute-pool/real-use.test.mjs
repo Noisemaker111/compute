@@ -26,8 +26,8 @@ test("classify: tail causes first, then pool exits, then the command's shape", (
 });
 
 test("a failure tail belongs only to the run that was the issue's latest occurrence", () => {
-  const issues = [{ repo: "OpenARK", where: "compute run › cargo test --lib (cwd C:\\x\\OpenARK)", lastSeen: "2026-12-12T10:00:30Z", how: "exit 101\nerror: profile `fast` is not defined" }];
-  const row = (ts, cmd = "cargo test --lib") => ({ ts, cmd, repo: "C:\\Users\\dev\\Projects\\OpenARK" });
+  const issues = [{ repo: "game", where: "compute run › cargo test --lib (cwd C:\\x\\game)", lastSeen: "2026-12-12T10:00:30Z", how: "exit 101\nerror: profile `fast` is not defined" }];
+  const row = (ts, cmd = "cargo test --lib") => ({ ts, cmd, repo: "C:\\Users\\dev\\Projects\\game" });
   assert.match(tailFor(row("2026-12-12T10:00:00Z"), issues), /profile/);
   assert.equal(tailFor(row("2026-12-12T09:00:00Z"), issues), null, "an earlier occurrence of the same fingerprint has no tail of its own");
   assert.equal(tailFor(row("2026-12-12T10:00:00Z", "cargo test --release"), issues), null, "same program, other command");

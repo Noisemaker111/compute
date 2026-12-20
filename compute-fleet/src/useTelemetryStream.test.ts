@@ -44,7 +44,7 @@ function pool(): PoolSummaryResponse {
     generatedAt: "2026-12-10T06:00:00.000Z",
     snapshotUpdatedAt: null,
     hasLiveSnapshot: false,
-    resources: { cpu: { total: 0, inUse: 0, free: 0, heldForJon: 0, segments: [] }, ram: { total: 0, inUse: 0, free: 0, heldForJon: 0, segments: [] }, vram: { total: 0, inUse: 0, free: 0, heldForJon: 0, segments: [] } },
+    resources: { cpu: { total: 0, inUse: 0, free: 0, heldForOwner: 0, segments: [] }, ram: { total: 0, inUse: 0, free: 0, heldForOwner: 0, segments: [] }, vram: { total: 0, inUse: 0, free: 0, heldForOwner: 0, segments: [] } },
     expiring: [],
     runningJobs: [],
     recentJobs: [],

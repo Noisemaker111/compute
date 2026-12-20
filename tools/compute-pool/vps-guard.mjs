@@ -1,6 +1,6 @@
 // compute vps-guard: inspect system.slice PSI and pool cgroup usage, or install fluid systemd weights for build-box.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sampleInterval } from "node:timers/promises";
@@ -262,6 +262,81 @@ export function renderLinuxHostGuardUnits({ cores = os.cpus().length, io = true 
     "/etc/systemd/user/compute.slice": sliceBody("Compute user worker ceiling (30% host CPU headroom)", io),
     ["/etc/systemd/user/" + POOL_SLICE]: sliceBody("Compute user pool jobs (30% host CPU headroom)", io),
   };
+}
+
+/** Confirmed headless test-client / orphan patterns that should never survive inside an abandoned SSH session scope. */
+export const ABANDONED_ZOMBIE_RE = /\b(?:Xvfb|mchyper-real-client|RealClientTest)\b/;
+/** Daemons and live game servers that must NEVER be touched by abandoned-session cleanup. */
+export const ABANDONED_KEEP_RE = /\b(?:kache-engine|deadbolt|compute-daemon|compute-worker|ShooterGameServer|ArkAscendedServer|ark-server|mchyper-server|t3\.service)\b/i;
+export const ABANDONED_ZOMBIE_MIN_AGE_MS = 5 * 60_000;
+
+/**
+ * Pure filter: given a list of `{ scope, subState, ageMs, procs: [{ pid, cmd }] }` under the pool user's slice,
+ * returns the zombie PIDs that live in `abandoned` session scopes older than `minAgeMs` and match ABANDONED_ZOMBIE_RE
+ * without matching ABANDONED_KEEP_RE. Never touches active sessions, user services, or daemons/game servers.
+ */
+export function findAbandonedZombies(scopes = [], { minAgeMs = ABANDONED_ZOMBIE_MIN_AGE_MS } = {}) {
+  const targets = [];
+  for (const s of scopes) {
+    if (!s?.scope || !/^session-\d+\.scope$/.test(s.scope)) continue;
+    if (s.subState !== "abandoned") continue;
+    if (s.ageMs != null && s.ageMs < minAgeMs) continue;
+    for (const p of s.procs ?? []) {
+      const cmd = String(p?.cmd ?? "");
+      if (!p?.pid || !cmd) continue;
+      if (ABANDONED_KEEP_RE.test(cmd)) continue;
+      if (!ABANDONED_ZOMBIE_RE.test(cmd)) continue;
+      targets.push({ scope: s.scope, pid: p.pid, cmd: cmd.slice(0, 140) });
+    }
+  }
+  return targets;
+}
+
+/**
+ * Inspect this user's own `session-*.scope` units on Linux and terminate confirmed abandoned test-client zombies
+ * (e.g. orphaned `Xvfb` + `RealClientTest` JVMs from dead SSH sessions that otherwise pin build-box CPU for days).
+ */
+export function reapAbandonedZombies({ uid = process.getuid?.(), root = CGROUP, minAgeMs = ABANDONED_ZOMBIE_MIN_AGE_MS, nowMs = Date.now(), killFn = (pid) => process.kill(pid, "SIGTERM") } = {}) {
+  if (process.platform !== "linux" || uid == null || uid === 0) return [];
+  const userDir = path.join(root, "user.slice", `user-${uid}.slice`);
+  let entries;
+  try {
+    entries = readdirSync(userDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const scopes = [];
+  for (const d of entries) {
+    if (!d.isDirectory() || !/^session-\d+\.scope$/.test(d.name)) continue;
+    const scopeDir = path.join(userDir, d.name);
+    let subState = "";
+    try {
+      subState = execFileSync("systemctl", ["show", "-p", "SubState", "--value", d.name], { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+      continue;
+    }
+    if (subState !== "abandoned") continue;
+    let ageMs = null;
+    try {
+      ageMs = Math.max(0, nowMs - statSync(scopeDir).ctimeMs);
+    } catch {}
+    const pids = read(path.join(scopeDir, "cgroup.procs")).split(/\s+/).map(Number).filter((n) => Number.isInteger(n) && n > 1);
+    const procs = pids.map((pid) => {
+      let cmd = "";
+      try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+/g, " ").trim(); } catch {}
+      return { pid, cmd };
+    });
+    scopes.push({ scope: d.name, subState, ageMs, procs });
+  }
+  const targets = findAbandonedZombies(scopes, { minAgeMs });
+  const reaped = [];
+  for (const t of targets) {
+    try {
+      killFn(t.pid);
+      reaped.push(t);
+    } catch {}
+  }
+  return reaped;
 }
 
 /** What `vps-guard --status` says about the door: is it running, and which pools hold builds now. */

@@ -27,7 +27,7 @@ export const PC_DAEMON_PORT = () => Number(process.env.COMPUTE_PC_DAEMON_PORT ||
 export const MINUTE_TICKS = 60;
 export const HOUR_BUCKETS = 60;
 /** Executables whose whole tree is agent work: coding agent CLIs and compute's job supervisor (every `compute run` here). */
-export const AGENT_ROOTS = new Set(["claude.exe", "codex.exe", "opencode.exe", "gemini.exe", "win-supervise.exe", "worker-exec.exe"]);
+export const AGENT_ROOTS = new Set(["claude.exe", "codex.exe", "opencode.exe", "gemini.exe", "agy.exe", "win-supervise.exe", "compute-supervise.exe", "worker-exec.exe"]);
 const UNSEEN = "(unseen short-lived)";
 
 /** Family name of an executable: lower case, no .exe, so rustc.exe and RUSTC.EXE are one row. */
@@ -320,6 +320,17 @@ export function startProbe(meter, { exe = PC_PROBE, spawnImpl = spawn } = {}) {
   let buf = "";
   let waiting = false;
   const state = { child, answers: 0, lastMs: null, maxMs: 0, error: null, asked: 0 };
+  const pending = new Map();
+  state.hold = (id) => new Promise((resolve) => {
+    if (child.exitCode != null || child.stdin.destroyed) return resolve(false);
+    pending.set(id, resolve);
+    child.stdin.write(`hold ${id}\n`);
+  });
+  state.drop = (id) => child.stdin.write(`drop ${id}\n`);
+  child.once("close", () => {
+    for (const resolve of pending.values()) resolve(false);
+    pending.clear();
+  });
   let askedAt = 0;
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
@@ -328,13 +339,20 @@ export function startProbe(meter, { exe = PC_PROBE, spawnImpl = spawn } = {}) {
     while ((i = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
-      waiting = false;
       try {
-        meter.apply(JSON.parse(line));
+        const answer = JSON.parse(line);
+        if (answer.held) {
+          pending.get(answer.held)?.(answer.ok);
+          pending.delete(answer.held);
+          continue;
+        }
+        waiting = false;
+        meter.apply(answer);
         state.answers++;
         state.lastMs = performance.now() - askedAt;
         state.maxMs = Math.max(state.maxMs, state.lastMs);
       } catch (e) {
+        waiting = false;
         state.error = e.message;
       }
     }

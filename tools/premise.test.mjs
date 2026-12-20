@@ -21,7 +21,7 @@ test("needFor: os words pass through, tools mean any Linux place, display means 
   assert.equal(needFor(["gpu"]), "gpu");
   assert.equal(needFor(["os=linux", "systemd-user"]), "os=linux");
   // This PC's own state, or a contradiction: nowhere to place it.
-  assert.equal(needFor(["4thwall"]), null);
+  assert.equal(needFor(["compute"]), null);
   assert.equal(needFor(["os=windows", "unelevated"]), null);
   assert.equal(needFor(["os=windows", "cmd:flock"]), null);
   assert.equal(needFor(["display", "os=linux"]), null);

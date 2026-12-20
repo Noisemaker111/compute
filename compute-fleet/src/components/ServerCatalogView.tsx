@@ -1,4 +1,4 @@
-// Servers tab (admin only): every hosting offer we researched, compared against Jon's current VPS. One-click shortlists
+// Servers tab (admin only): every hosting offer we researched, compared against the owner's current VPS. One-click shortlists
 // (≤$45 month-to-month, ≤$75 bare metal), filter chips (incl. month-to-month, ECC), a max-price select, search, sortable
 // columns; rows grouped into current / ready to order / not ready (folded). Table at >=768px, stacked cards on phones.
 // Data: GET/POST/PATCH/DELETE /api/catalog on the hub (FleetHub, compute-fleet/worker/index.ts); `compute catalog` is the CLI.
@@ -51,7 +51,7 @@ export type FilterKey = "bare-metal" | "dedicated-vcpu" | "near" | "nvme" | "in-
 export const FILTERS: { key: FilterKey; label: string }[] = [
   { key: "bare-metal", label: "Bare metal" },
   { key: "dedicated-vcpu", label: "Dedicated vCPU" },
-  { key: "near", label: "Near Detroit (≤30 ms)" },
+  { key: "near", label: "Low latency (≤30 ms)" },
   { key: "nvme", label: "NVMe only" },
   { key: "in-stock", label: "In stock now" },
   { key: "month-to-month", label: "Month-to-month" },
@@ -239,7 +239,7 @@ export interface CatalogSummary {
   bestBoost: ServerOffer | null;
 }
 
-/** The strip at the top: Jon's current server and the best of the filtered set (not counting the current one). */
+/** The strip at the top: the owner's current server and the best of the filtered set (not counting the current one). */
 export function catalogSummary(all: ServerOffer[], shown: ServerOffer[]): CatalogSummary {
   const others = shown.filter((o) => !o.isCurrent);
   const best = (list: ServerOffer[], v: (o: ServerOffer) => number | null, desc = false) =>
@@ -426,7 +426,7 @@ function PingBadge({ offer }: { offer: ServerOffer }) {
   const tone = pingTone(offer.pingMs);
   return (
     <span
-      title={offer.pingMs == null ? "Not measured yet" : offer.pingMeasured === false ? "Estimated from distance, not measured" : "Measured from Detroit"}
+      title={offer.pingMs == null ? "Not measured yet" : offer.pingMeasured === false ? "Estimated from distance, not measured" : "Measured round trip"}
       className={`inline-flex items-center px-1.5 py-0.5 font-mono text-xs font-semibold rounded-none border tabular-nums whitespace-nowrap ${PING_CLASS[tone]}`}
     >
       {pingText(offer)}
@@ -1148,7 +1148,7 @@ function OfferDialog({
             </select>
           </Field>
           <Field label="City">{text("city", { required: true, placeholder: "Chicago, IL" })}</Field>
-          <Field label="Ping from Detroit (ms)">{num("pingMs")}</Field>
+          <Field label="Measured ping (ms)">{num("pingMs")}</Field>
           <label className="flex items-end gap-2 pb-2 text-sm text-slate-700">
             <input type="checkbox" checked={f.pingMeasured} onChange={(e) => set("pingMeasured")(e.target.checked)} />
             Ping measured
@@ -1173,7 +1173,7 @@ function OfferDialog({
           <Field label="Billing term">{text("billingTerm", { placeholder: "Monthly" })}</Field>
           <Field label="Checked on">{text("checkedAt", { type: "date" })}</Field>
           <Field label="Link (https://)" wide>{text("url", { required: true, type: "url" })}</Field>
-          <Field label="Tags (comma separated)" wide>{text("tags", { placeholder: "ark, detroit" })}</Field>
+          <Field label="Tags (comma separated)" wide>{text("tags", { placeholder: "build, low-latency" })}</Field>
           <div className="col-span-2 sm:col-span-4">
             <Field label="Notes">
               <textarea value={f.notes} onChange={(e) => set("notes")(e.target.value)} rows={3} className={INPUT} />

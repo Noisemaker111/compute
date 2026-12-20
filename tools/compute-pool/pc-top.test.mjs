@@ -13,9 +13,25 @@ const S = 1e7; // one CPU-second in the probe's 100 ns units
 // sys = [idle, kernel (includes idle), user] summed over all CPUs.
 const frame = (t, busyS, idleS, up = [], gone = []) => ({ t, sys: [idleS * S, (idleS + busyS / 2) * S, (busyS / 2) * S], up, gone });
 
+test("Antigravity's compiler is agent work while the T3 desktop stays separate", () => {
+  const m = new PcMeter({ cores: 4, minuteTicks: 1 });
+  m.apply(frame(0, 0, 0, [
+    [1, 0, "T3 Code (Nightly).exe", 1, 0, 0],
+    [2, 1, "agy.exe", 2, 0, 0],
+    [3, 2, "pwsh.exe", 3, 0, 0],
+    [4, 3, "cargo.exe", 4, 0, 0],
+  ]));
+  m.apply(frame(1000, 3, 1, [
+    [1, 0, "T3 Code (Nightly).exe", 1, S, 0],
+    [5, 4, "rustc.exe", 5, 2 * S, 0],
+  ]));
+  assert.equal(m.ring[0].agentS, 2);
+  assert.equal(m.ring[0].otherS, 1);
+});
+
 test("the first answer is the baseline; later ones split CPU by family and agent tree, and a minute closes into the ring", () => {
   const m = new PcMeter({ cores: 4, minuteTicks: 2, buckets: 3 });
-  // claude.exe (agent root) -> bash.exe -> cargo.exe; explorer.exe -> chrome.exe is Jon's.
+  // claude.exe (agent root) -> bash.exe -> cargo.exe; explorer.exe -> chrome.exe is the owner's.
   assert.equal(m.apply(frame(0, 100, 1000, [
     [10, 4, "claude.exe", 1000, 5 * S, 300e6], [11, 10, "bash.exe", 2000, 0, 5e6], [12, 11, "cargo.exe", 3000, 1 * S, 50e6],
     [20, 4, "explorer.exe", 500, 9 * S, 100e6], [21, 20, "chrome.exe", 600, 30 * S, 900e6],

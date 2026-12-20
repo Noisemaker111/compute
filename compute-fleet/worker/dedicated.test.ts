@@ -1,5 +1,5 @@
 // A dedicated server (compute node add --dedicated) gets the whole machine: dedicatedLimits for Cloud-box's hardware is what
-// Jon set by hand on Dec 14 (12 of 12 cores, 42 of 47 GB, 100% CPU), and PATCH /api/nodes/<id>/limits { dedicated: true }
+// the owner set by hand on Dec 14 (12 of 12 cores, 42 of 47 GB, 100% CPU), and PATCH /api/nodes/<id>/limits { dedicated: true }
 // applies it for the admin only; a machine's own owner token cannot use it.
 import { describe, expect, it } from "vitest";
 import { dedicatedLimits, defaultLimits, type NodeHardware } from "../shared/types";

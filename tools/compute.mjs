@@ -9,7 +9,7 @@
  * through a lease on the fleet hub so two threads never land on one GPU, copies your exact working tree there
  * (uncommitted edits included), streams output live, brings `--out` files back and stops what it started.
  * The pieces live in tools/compute-pool/ (place, workspace, remote, colab, gcp, boat, cost, hub, job). Same file on the PC
- * (~/.local/bin/compute.cmd) and the VPS (/usr/local/bin/compute, installed by `node tools/compute-pool/vps.mjs --install`).
+ * (~/.local/bin/compute.exe) and the VPS (/usr/local/bin/compute, installed by `node tools/compute-pool/vps.mjs --install`).
  *
  * Commands, flags and help are generated from one typed list, tools/compute-api/spec.ts: `compute help all`, the MCP
  * server (`compute mcp`) and docs/cli.md all come from it. The run flags stay in parseRunArgs below.
@@ -60,7 +60,7 @@ const [
   { catalogCommand },
   { enqueueAndWait, queueHubAllowed, runGpuLeaseCli, runQueueCli },
   { TASK_COMMANDS, taskCommand },
-  { recordMissingTools, recordPlaceLacks, saveCaps },
+  { historyFor, neverStarts, recordMissingTools, recordPlaceLacks, saveCaps },
   { readLedger, repoOf, usageFile },
   { PROVEN_MATCHES, recordProof, UNSAFE },
   { commandLine, shQuote },
@@ -119,7 +119,7 @@ export const parseColabSessionsFile = parseColabSessionsFileImpl;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
 const IS_WIN = process.platform === "win32";
-export const VPS_HOSTNAME = "build-box";
+export const VPS_HOSTNAME = readConfig().vps.hostname || configuredVpsAlias();
 const IS_VPS = !IS_WIN && (os.hostname() === VPS_HOSTNAME || existsSync("/srv/README.md"));
 
 const PC_PROBE_EXE = path.join(__dirname, "compute", "pc-probe.exe");
@@ -875,7 +875,9 @@ function readHostSshByNode() {
     const hosts = Array.isArray(raw) ? raw : raw?.hosts;
     const out = {};
     for (const h of hosts ?? []) {
-      if (h?.fleetNodeId && h?.sshHost && h.status !== "retired") out[h.fleetNodeId] = h.sshHost;
+      if (h?.fleetNodeId && h?.sshHost && h.status !== "retired" &&
+          !(h.status === "cancelled" && (!h.cancelDate || h.cancelDate <= new Date().toISOString().slice(0, 10))))
+        out[h.fleetNodeId] = h.sshHost;
     }
     return out;
   } catch {
@@ -926,7 +928,9 @@ export async function placementSnapshot(need, opts = {}) {
   // File-only prep (Colab exe/sessions, gcloud presence, prices): no network here — the credit guard, quota and
   // orphan sweep run only when a job actually opens a VM. Computed after the branch's probes are started below,
   // so these few ms overlap the network wait instead of delaying placement.
+  const noInputTransport = { available: false, error: "input bundles require configured SSH" };
   const cold = () => {
+    if (opts.inputFile) return { colab: noInputTransport, gcp: noInputTransport };
     const exe = findColabExe();
     const colab = blocked && !probes ? disabled : { available: Boolean(exe), sessions: localSessions(), error: exe ? null : "colab CLI not installed on this machine" };
     const gcp = blocked ? disabled : findGcloud() ? { available: true, prices: loadPrices(), warmVms: liveWarmGcpVms() } : { available: false, error: "gcloud not installed on this machine" };
@@ -957,7 +961,7 @@ export async function placementSnapshot(need, opts = {}) {
     const { colab, gcp } = cold();
     return { vps: view, vpsNode: fleetFacts.vpsNode, fleetNodes: [], leases: [], colab, gcp, onVps: IS_VPS, routing: fleetFacts.routing, costOrder: early, ...deferred("vps is first and answered for itself"), boxHop: hop };
   }
-  const vpsP = view ?? P.vps();
+  const vpsP = view ?? (opts.skipDeadVps ? { reachable: false, error: opts.skipDeadVps } : P.vps());
   const fleetP = P.fleet();
   const { colab, gcp } = cold();
   const [vps, fleet] = await Promise.all([vpsP, fleetP]);
@@ -965,6 +969,7 @@ export async function placementSnapshot(need, opts = {}) {
   const vpsNode = findVpsNode(fleetNodes);
   const hostSshByNode = readHostSshByNode();
   const base = { vps, fleetNodes, vpsNode, hostSshByNode, leases: fleet?.leases ?? [], colab, gcp, onVps: IS_VPS, routing: fleet?.routing ?? null, boxHop: hop, costOrder: orderFor(fleetNodes) };
+  if (opts.inputFile) return { ...base, boat: noInputTransport, pc: null };
   const first = cpuRoutingOrder({ routing: base.routing, fleetNodes, vpsNode, costOrder: base.costOrder })[0];
   if (tier !== "full" && !shareFull(vps) && first === "vps" && vps?.reachable && !excluded.has("vps")) {
     return {
@@ -1028,7 +1033,7 @@ export const REMOVED_RUN_FLAGS = {
  * nor while a game runs (cloud-replay.test.mjs replays every recorded --cloud decision to prove it).
  */
 export function parseRunArgs(argv) {
-  const o = { need: null, outs: [], sync: true, cwd: process.cwd(), keep: false, noWarm: false, dryRun: false, node: null, each: null, noPaid: false, cmdParts: [], scriptFile: null, here: false, cloud: false, noWait: false, flags: [], ramGiven: false, untilLog: null, untilPort: null, untilHttp: null, failOn: null, stall: null, detach: null };
+  const o = { need: null, outs: [], sync: true, cwd: process.cwd(), keep: false, noWarm: false, dryRun: false, node: null, each: null, noPaid: false, cmdParts: [], scriptFile: null, here: false, cloud: false, noWait: false, flags: [], ramGiven: false, untilLog: null, untilPort: null, untilHttp: null, failOn: null, stall: null, spin: null, sift: process.env.COMPUTE_SIFT === "1", directExec: process.env.COMPUTE_DIRECT_EXEC !== "0", detach: null };
   const parts = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -1040,6 +1045,7 @@ export function parseRunArgs(argv) {
       o.cmdParts = argv.slice(i);
       break;
     }
+    if (a === "--help" || a === "-h") return { ...o, help: true };
     const eq = a.indexOf("=");
     const f = a.startsWith("--") && eq > 0 ? a.slice(0, eq) : a;
     const inline = a.startsWith("--") && eq > 0 ? a.slice(eq + 1) : null;
@@ -1052,6 +1058,7 @@ export function parseRunArgs(argv) {
     if (f === "--artifact") throw new Error("--artifact is not a flag; use --out <glob> to bring files back");
     if (f === "--need") parts.push(val());
     else if (f === "--out") o.outs.push(val());
+    else if (f === "--inputs") o.inputFile = path.resolve(val());
     else if (f === "--cwd") o.cwd = path.resolve(val());
     else if (f === "--each") o.each = val();
     else if (f === "--node") o.node = val();
@@ -1075,26 +1082,69 @@ export function parseRunArgs(argv) {
     } else if (f === "--stall") {
       o.stall = Number(val());
       if (!(o.stall > 0)) throw new Error("--stall takes seconds of no CPU, I/O and output (> 0)");
-    } else if (f === "--detach") o.detach = path.resolve(val());
+    } else if (f === "--spin") {
+      o.spin = Number(val());
+      if (!(o.spin > 0)) throw new Error("--spin takes seconds of silent high CPU (> 0)");
+    } else if (f === "--sift") o.sift = true;
+    else if (f === "--no-sift") o.sift = false;
+    else if (f === "--no-direct-exec") o.directExec = false;
+    else if (f === "--detach") o.detach = path.resolve(val());
     else if (f === "--gpu") parts.push(gpuNeed(inline));
     else throw new Error(`unknown flag ${f} (compute help lists the flags)`);
-    if (["--here", "--no-wait", "--gpu", "--no-paid", "--until-log", "--until-port", "--until-http", "--fail-on", "--stall", "--detach"].includes(f)) o.flags.push(f);
+    if (["--here", "--no-wait", "--gpu", "--no-paid", "--until-log", "--until-port", "--until-http", "--fail-on", "--stall", "--spin", "--sift", "--no-sift", "--no-direct-exec", "--detach"].includes(f)) o.flags.push(f);
   }
   if (o.scriptFile != null) {
     if (o.cmdParts.length) throw new Error("--file cannot be combined with a trailing command");
     const raw = o.scriptFile === "-"
       ? readFileSync(0, "utf8")
       : readFileSync(existsSync(path.resolve(o.scriptFile)) ? path.resolve(o.scriptFile) : path.resolve(o.cwd, o.scriptFile), "utf8");
-    const body = raw.replace(/\r\n/g, "\n").trim();
-    if (!body) throw new Error("--file input is empty");
+    const body = raw.replace(/\r\n/g, "\n");
+    if (!body.trim()) throw new Error("--file input is empty");
     o.cmdParts = [body];
   }
   const text = parts.join(",") || "cpu";
   o.need = parseNeed(text);
   o.ramGiven = /(?:^|,)\s*(?:cpu:|ram=)\d/i.test(text);
   if (o.untilPort || o.untilHttp) o.here = true;
+  if (o.inputFile) {
+    if (o.here || o.node || o.need.local || o.need.gpu || o.each || (o.need.os && o.need.os !== "linux"))
+      throw Error("--inputs requires one remote Linux CPU job on a configured SSH host");
+    o.noPaid = true;
+    o.cloud = true;
+    o.need = parseNeed(parts.concat("os=linux").join(","));
+    o.flags.push("--inputs");
+  }
   if (o.detach && !(o.untilLog || o.untilPort || o.untilHttp)) throw new Error("--detach leaves a job running once its --until-log/--until-port/--until-http event fires; give one");
   return o;
+}
+
+// Hooks pass a single shell line, while direct CLI callers usually pass argv.
+// Resolve workspace shims before probing hosts or starting a speculative sync.
+export function localEntry(opts) {
+  if (opts.scriptFile) return opts;
+  const cmd = commandLine(opts.cmdParts);
+  let local = /(?:^|[\s"'\\/])node_modules[\\/]/i.test(cmd);
+  const head = /^(\s*(?:[A-Za-z_]\w*=\S+\s+)*)([\w.-]+)(?=\s|$)/.exec(cmd);
+  let cmdParts = opts.cmdParts;
+  if (head && ![".", ".."].includes(head[2])) {
+    const name = head[2];
+    local ||= /^(vp|vitest)(?:\.cmd)?$/i.test(name);
+    for (let dir = path.resolve(opts.cwd); ; dir = path.dirname(dir)) {
+      const bin = path.join(dir, "node_modules", ".bin", name);
+      if (existsSync(bin)) {
+        local = true;
+        // Never let an unrelated package shadow a system program (e.g. git).
+        if (/^(vp|vitest)$/i.test(name))
+          cmdParts = [head[1] + shQuote(bin.replaceAll("\\", "/")) + cmd.slice(head[0].length)];
+        break;
+      }
+      if (path.dirname(dir) === dir || existsSync(path.join(dir, ".git"))) break;
+    }
+  }
+  if (!local) return opts;
+  if (opts.cloud || opts.node || opts.need.quiet || (IS_WIN && opts.need.os === "linux" && !opts.here))
+    throw new Error("node_modules entry points require local execution; use a portable package script for remote jobs");
+  return { ...opts, here: true, cmdParts, ...(cmdParts !== opts.cmdParts && { requestedCmd: cmd }) };
 }
 
 export function withRepoProfile(opts) {
@@ -1173,7 +1223,12 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
   let retryOf;
   let result;
   let lastAttempt;
-  let fullTierDone = o.tier === "full";
+  // A VPS-only probe would just be discarded when placement reads this history.
+  const hist = extra.history === false || o.here ? null : historyFor({
+    cmd: commandLine(o.cmdParts), cwd: o.cwd, sig: extra.task?.sig, rows: extra.history?.rows,
+  });
+  const skipDeadVps = !o.node && !o.need.local && !o.need.gpu && neverStarts(hist, "vps");
+  let fullTierDone = o.tier === "full" || Boolean(skipDeadVps);
   // The caller's tree only gets read, so for a job that will most likely leave this machine the git snapshot starts at
   // once, beside the box hop, instead of after placement (60-80 ms of git on Windows). First try only: a later try
   // takes its own, as before.
@@ -1185,7 +1240,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
     // The snapshot goes first and its box hop leaves before anything else here spawns: on Windows each spawn blocks
     // this thread for ~5 ms (git x3, Bun ~11 ms), which held the hop's start back ~30 ms. They fill its network wait instead.
     let hop = null;
-    const snapP = snapshot(o.need, { ...o, exclude: [...exclude], tier: fullTierDone ? "full" : o.tier, probes: extra.probes ?? o.probes, hop: true, onHop: (h) => (hop = h) });
+    const snapP = snapshot(o.need, { ...o, exclude: [...exclude], tier: fullTierDone ? "full" : o.tier, probes: extra.probes ?? o.probes, skipDeadVps, hop: !skipDeadVps, onHop: (h) => (hop = h) });
     if (hop) await hop.sent;
     if (gitSnap === undefined) {
       gitSnap = o.sync && !o.here && !o.dryRun && !o.need.local && !o.need.gpu ? timedGitSnapshot(o.cwd) : null;
@@ -1196,7 +1251,8 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
     const snap = await snapP;
     mark("snapshot");
     const deferred = Array.isArray(snap?.deferredPlaces) && snap.deferredPlaces.length > 0;
-    result = await runJob({ ...o, ...extra, exclude: [...exclude], queueExclude: [...queueExclude], retryOf, absorb: true, gcpAvoidZones: [...avoidZones], ...(gitSnap && { gitSnap }) }, snap);
+    const localFallback = !o.cloud && !o.node && !o.here && !deferred && (attempt === 3 ? "lastTry" : "reserve");
+    result = await runJob({ ...o, ...extra, hist, localFallback, exclude: [...exclude], queueExclude: [...queueExclude], retryOf, absorb: true, gcpAvoidZones: [...avoidZones], ...(gitSnap && { gitSnap }) }, snap);
     // A job that stayed on this machine never used it: its git calls still end before this does (nothing outlives the run).
     await gitSnap?.catch(() => {});
     gitSnap = null;
@@ -1206,7 +1262,8 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
     if (missingFile) {
       // Not a missing tool: recording one would mark `bash` missing on a place that has it.
       const local = existsSync(path.resolve(o.cwd ?? process.cwd(), missingFile));
-      say(`compute: ${missingFile} is not in the workspace ${result.tried} ran${local ? " (it exists here but was not synced: gitignored or untracked?)" : ""}; not trying other places\n`);
+      say(`compute: ${missingFile} is not in the workspace ${result.tried} ran${local ? " (exists locally but was not synced)" : ""}; not trying other places\n`);
+      if (local && !o.inputFile) say("compute: for ignored data, use --inputs with a pinned manifest and read the files from $COMPUTE_INPUTS by digest\n");
       break;
     }
     if (result.code === EXIT_PREFLIGHT && result.tried) {
@@ -1249,7 +1306,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
   }
   if (![EXIT_POOL, EXIT_YIELD].includes(result.code)) return result;
   const immediate = lastAttempt?.code === 127 || lastAttempt?.code === EXIT_YIELD ? lastAttempt : result;
-  if (!hubCfg || !queueHubAllowed(hubCfg) || o.noWait || o.dryRun || o.here || o.node || o.untilLog || o.failOn || o.stall) return immediate;
+  if (!hubCfg || !queueHubAllowed(hubCfg) || o.noWait || o.dryRun || o.here || o.node || o.untilLog || o.failOn || o.stall || o.spin) return immediate;
   // Queue workers start in an empty sandbox. Only same-host workers can use the original working directory.
   const command = commandLine(o.cmdParts);
   const localCommand = (n) => {
@@ -1313,7 +1370,9 @@ export function installSignalHandlers() {
 async function runCommand(argv, task) {
   let o;
   try {
-    o = withRepoProfile(parseRunArgs(argv));
+    const parsed = parseRunArgs(argv);
+    if (parsed.help) return printHelp();
+    o = localEntry(withRepoProfile(parsed));
   } catch (e) {
     console.error(`compute run: ${e.message}`);
     return 2;
@@ -1322,7 +1381,7 @@ async function runCommand(argv, task) {
     console.error("Usage: compute [--here] [--gpu[=<GB>|=<tier>|=3070!]] [--out <glob>]... <cmd...>   (compute help for more)");
     return 2;
   }
-  if (o.each) return mapCommand(argv);
+  if (o.each) return runEach(o);
   const configuredHub = loadHubConfig();
   const hubCfg = configuredHub && queueHubAllowed(configuredHub) ? configuredHub : null;
   if (o.node === "gcp") {
@@ -1384,7 +1443,7 @@ export const POOL_EXITS = new Set([EXIT_POOL, EXIT_YIELD, EXIT_PREFLIGHT, 124, 1
  * ran is not its concern, and `compute why last` still has all of it. A terminal, --dry-run and COMPUTE_VERBOSE=1 keep
  * the timed pool lines. Returns { held: [] } or null.
  */
-export function quietFor(o, { env = process.env, isTTY = process.stderr.isTTY } = {}) {
+export function quietFor(o, { env = process.env, isTTY = process.stdout.isTTY && process.stderr.isTTY } = {}) {
   if (o.dryRun || env.COMPUTE_VERBOSE) return null;
   // Some agent shells hand the command a console (pwsh under Codex or OpenCode on Windows), so a terminal alone does
   // not mean a person is watching: inside a T3 thread the caller is an agent either way.
@@ -1395,11 +1454,17 @@ export function quietFor(o, { env = process.env, isTTY = process.stderr.isTTY } 
 async function mapCommand(argv) {
   let o;
   try {
-    o = withRepoProfile(parseRunArgs(argv));
+    const parsed = parseRunArgs(argv);
+    if (parsed.help) return printHelp("map");
+    o = localEntry(withRepoProfile(parsed));
   } catch (e) {
     console.error(`compute map: ${e.message}`);
     return 2;
   }
+  return runEach(o);
+}
+
+async function runEach(o) {
   if (!o.each || !o.cmdParts.length) {
     console.error("Usage: compute --each <N|a,b,c|file> [--need <need>] [--out <glob with {}>]... <cmd with {}>");
     return 2;
@@ -1415,7 +1480,10 @@ async function mapCommand(argv) {
 async function proveRemoteCommand(argv) {
   let o;
   try {
-    o = withRepoProfile(parseRunArgs(argv));
+    const parsed = parseRunArgs(argv);
+    if (parsed.help) return printHelp("prove-remote");
+    o = withRepoProfile(parsed);
+    localEntry({ ...o, cloud: true });
   } catch (e) {
     console.error(`compute prove-remote: ${e.message}`);
     return 2;
@@ -1842,7 +1910,7 @@ export function routingKeys(kind, nodes = []) {
 
 /**
  * `compute priority` argument handling, pure: returns the new policy to PUT (full orders, so the saved list is exactly what
- * Jon sees) or { show: true }. Throws a plain message on a bad key or position.
+ * the owner sees) or { show: true }. Throws a plain message on a bad key or position.
  */
 export function priorityEdit(args, policy, nodes) {
   const [verb, ...rest] = args;
@@ -1898,7 +1966,7 @@ export function priorityLines(policy, nodes) {
       lines.push(`  #${i + 1}  ${k.padEnd(28)} ${label(k)}${note}`);
     });
   }
-  if (policy?.updatedAt && Date.parse(policy.updatedAt) > 0) lines.push(`Saved ${new Date(policy.updatedAt).toLocaleString("en-US", { timeZone: "America/Detroit", dateStyle: "medium", timeStyle: "short" })} (Detroit)`);
+  if (policy?.updatedAt && Date.parse(policy.updatedAt) > 0) lines.push(`Saved ${new Date(policy.updatedAt).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })} (local time)`);
   return lines;
 }
 
@@ -1999,17 +2067,17 @@ const STATUS_ONLY = new Set(["--fast", "--local", "--json"]);
  * No flag in it is required, and none picks a machine: compute decides that (help.test.mjs snapshots this text).
  */
 export const SHORT_HELP = `compute <cmd...>             Run it on the best machine now; output streams, changed files come back
-compute --here <cmd...>      Run it on this machine (dev servers, local ports, local files)
+compute --here <cmd...>      Keep a machine-bound task here (dev server, local port, Windows-only test)
 compute --gpu <cmd...>       On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)
 compute --out <glob> <cmd>   Also bring back files git ignores (build output)
-compute --file <path|->      Run a local bash script file (or stdin '-') on Linux with zero PowerShell quoting
+compute --inputs <json> <cmd>  Cache SHA-256 pinned inputs on a configured Linux SSH host
+compute --file <path|->      Run a Bash script from a file or stdin (-)
 compute --need quiet <cmd>   A machine to itself for a timed run (a fresh VM, never a shared box); fails if none
 compute --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s> <cmd>   End on an event, never a timeout
 compute check | test | build This repo's own check, test or build, routed the same way
 compute status | why last | ps | stop <id> | cost   Machines and load | why it went there | jobs | stop one | spend
-
-Plain \`compute <cmd>\` is enough. It picks the machine (never this PC while a game runs), tries another
-when a place cannot run it, and its exit code is the command's own. Don't add flags to choose a machine.
+Put compute flags first. Use -- before a command that shares a compute name, e.g. compute -- node --help.
+Separate arguments stay literal. For pipes, pass one Bash line, e.g. compute 'make 2>&1 | tail -20' (pipefail).
 compute help all | compute help <command>   Everything else`;
 
 /** The `compute help all` text, generated from the command spec. */
@@ -2041,8 +2109,28 @@ export function routeArgs(argv) {
   const a0 = argv[0];
   if (a0 === "--help" || a0 === "-h") return { sub: "help" };
   if (a0 && SUBCOMMANDS.includes(a0)) return { sub: a0 };
+  // These exact inspection requests have launched jobs on up to four
+  // machines each. Keep an explicit "compute -- <program>" unambiguous.
+  if (a0 === "hosts" && argv.length === 1) return { hint: "compute node for fleet machines or compute host list for rented servers" };
+  if (a0 === "runs" && (argv.length === 1 || argv[1] === "--limit")) return { hint: "compute ps for running jobs or compute why last for the last result" };
+  if (a0 === "issues" && argv[1] === "list") return { hint: "compute why last for the last result or compute tail last for its log" };
   if (!argv.length || argv.every((a) => STATUS_ONLY.has(a))) return { sub: "status" };
   return { sub: "exec" };
+}
+
+async function printHelp(topic) {
+  if (!topic || topic === "run") console.log(SHORT_HELP);
+  else if (topic === "all") console.log(await fullUsage());
+  else if (topic === "api") console.log((await import("./compute-api/cli.ts")).apiUsage());
+  else {
+    const one = helpFor(await fullUsage(), topic);
+    if (!one) {
+      console.error(`compute help: no command "${topic}" (compute help all lists every one)`);
+      return 2;
+    }
+    console.log(one);
+  }
+  return 0;
 }
 
 async function main() {
@@ -2050,26 +2138,13 @@ async function main() {
   mark("main");
   const argv = process.argv.slice(2);
   const route = routeArgs(argv);
+  if (route.hint) {
+    console.error(`compute: unknown command "${argv[0]}". Use ${route.hint}. To run the program, use compute -- ${argv[0]} ...`);
+    return 2;
+  }
   const cmd = route.sub;
 
-  // `compute help` / `--help` / `run --help` is one short screen (an agent's tool output is small and it copies what it
-  // reads); `compute help all` is every command and flag, `compute help <command>` one command's entries.
-  const helpAsked = (cmd === "run" || cmd === "map") && argv.slice(1).some((a) => a === "--help" || a === "-h");
-  if (cmd === "help" || helpAsked) {
-    const topic = cmd === "map" ? "map" : cmd === "help" && argv[0] === "help" ? argv[1] : undefined;
-    if (!topic || topic === "run") console.log(SHORT_HELP);
-    else if (topic === "all") console.log(await fullUsage());
-    else if (topic === "api") console.log((await import("./compute-api/cli.ts")).apiUsage());
-    else {
-      const one = helpFor(await fullUsage(), topic);
-      if (!one) {
-        console.error(`compute help: no command "${topic}" (compute help all lists every one)`);
-        return 2;
-      }
-      console.log(one);
-    }
-    return 0;
-  }
+  if (cmd === "help") return printHelp(argv[0] === "help" ? argv[1] : undefined);
   // Typed operations (tools/compute-api): parsed, validated and run from their spec; `mcp` serves them over stdio.
   if (cmd === "mcp") return (await import("./compute-api/mcp.ts")).serve();
   if (cmd === "call") return (await import("./compute-api/cli.ts")).callCommand(argv.slice(1));

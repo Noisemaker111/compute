@@ -1,15 +1,15 @@
 #!/usr/bin/env bun
-// Toolchains: every runtime and CLI Jon's repos need, read from the manifests they already carry, unioned across the fleet and checked against what each sandbox target really has, so a job never dies with exit 127 or fetches a toolchain on demand.
-//   bun tools/compute-pool/toolchains.ts [status] [--json] [--root <repo>]... [--host t3] [--no-vps]   matrix: Tool | Needed by | Local PC | OVH KS-5 | Boat | GCP | Status
+// Toolchains: every runtime and CLI the owner's repos need, read from the manifests they already carry, unioned across the fleet and checked against what each sandbox target really has, so a job never dies with exit 127 or fetches a toolchain on demand.
+//   bun tools/compute-pool/toolchains.ts [status] [--json] [--root <repo>]... [--host <ssh-alias>] [--no-vps]   matrix: Tool | Needed by | Local PC | OVH KS-5 | Boat | GCP | Status
 //   bun tools/compute-pool/toolchains.ts scan [--json] [--root <repo>]...                               the fleet union only
 //   bun tools/compute-pool/toolchains.ts bake <vps|boat|gcp> [--apply] [--snapshot <name>] [--image <name>]  dry run by default: what is missing there + the exact script
-// Manifests read (no custom format): ~/4thwall/env/mise.toml (when present, unified 4thwall-dev pins + verify.ts gate), mise.toml/.mise.toml/.tool-versions (a repo-root one overrides what the rest infer), rust-toolchain(.toml)/Cargo.toml,
+// Manifests read (no custom format): ~/.compute-fleet/env/mise.toml (when present, unified compute-dev pins + verify.ts gate), mise.toml/.mise.toml/.tool-versions (a repo-root one overrides what the rest infer), rust-toolchain(.toml)/Cargo.toml,
 // go.mod, package.json (engines, packageManager) + bun.lock(b), pyproject.toml/requirements.txt/.python-version/*.py under bench|tools|scripts,
-// *.mjs under tools|scripts, build.gradle(.kts)/pom.xml/.java-version, compute.json needs (repo and task: java majors as jdk@<major>, tools with minimum versions). CORE_TOOLS are always in the union. Default repos: ~/Projects/*, ~/4thwall, ~/appforgutters.
+// *.mjs under tools|scripts, build.gradle(.kts)/pom.xml/.java-version, compute.json needs (repo and task: java majors as jdk@<major>, tools with minimum versions). CORE_TOOLS are always in the union. Default repos: ~/Projects/*.
 // Targets: local = capabilities.mjs toolchains() live; vps = one `ssh -o BatchMode=yes t3 bash -s` probe, each name as itself (no aliases);
 // boat and gcp = facts.mjs facts of the snapshot / image their VMs boot from (a bake probes them; facts-seed.json until then). jdk@<major> rows: every JDK major a repo declares (compute.json needs.java), all baked side by side.
 // bake --apply: vps runs the script over `ssh my-server` (sudo) and re-probes `ssh t3-host`; boat is boatGuard-gated (never the wallet), boots a temp VM from the
-// current snapshot, bakes + verifies (0 bad + env/verify.ts when present), saves --snapshot (default 4thwall-base-v2), deletes the VM;
+// current snapshot, bakes + verifies (0 bad + env/verify.ts when present), saves --snapshot (default compute-base-v2), deletes the VM;
 // gcp is spend-guarded via openGcp, boots a temp e2-standard-4 Spot VM from stock Ubuntu, bakes + verifies, stops it, creates --image (default compute-dev-v1), records cpuImage in gcp.json, and deletes the temp VM + disk in finally.
 // Tests: tools/compute-pool/toolchains.test.ts.
 import { execFile, spawn } from "node:child_process";
@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 // @ts-ignore plain .mjs modules without declarations
 import { BOAT_SNAPSHOT, BOAT_TYPES, boatGuard, deleteSandbox, findBoat, parseJsonLines, readBilling } from "./boat.mjs";
-import { configuredBoatSnapshot } from "./config.mjs";
+import { readConfig, configuredBoatSnapshot, configuredVpsLogin, configuredVpsAlias } from "./config.mjs";
 // @ts-ignore plain .mjs modules without declarations
 import { TOOLCHAINS, toolchains } from "./capabilities.mjs";
 // @ts-ignore plain .mjs modules without declarations
@@ -123,9 +123,9 @@ export type EnvManifest = {
   jsonShape?: string;
 };
 
-/** 4th Wall's single pinned sandbox manifest (`~/4thwall/env/mise.toml` + `verify.ts` + helper scripts), or null when ~/4thwall isn't present. */
-export function loadFourthwallEnv(home = os.homedir()): EnvManifest | null {
-  const file = path.join(home, "4thwall", "env", "mise.toml");
+/** Compute's single pinned sandbox manifest (`~/.compute-fleet/env/mise.toml` + `verify.ts` + helper scripts), or null when ~/.compute-fleet isn't present. */
+export function loadPinnedEnv(home = os.homedir()): EnvManifest | null {
+  const file = path.join(home, ".compute-fleet", "env", "mise.toml");
   if (!existsSync(file)) return null;
   try {
     const raw = readFileSync(file, "utf8");
@@ -144,16 +144,16 @@ export function loadFourthwallEnv(home = os.homedir()): EnvManifest | null {
       raw,
       tools,
       vars,
-      verifyTs: readOpt(path.join(home, "4thwall", "env", "verify.ts")),
-      watchRun: readOpt(path.join(home, "4thwall", "tools", "watch-run", "watch-run-linux.mjs")),
-      jsonShape: readOpt(path.join(home, "4thwall", "tools", "json-shape.ts")),
+      verifyTs: readOpt(path.join(home, ".compute-fleet", "env", "verify.ts")),
+      watchRun: readOpt(path.join(home, ".compute-fleet", "tools", "watch-run", "watch-run-linux.mjs")),
+      jsonShape: readOpt(path.join(home, ".compute-fleet", "tools", "json-shape.ts")),
     };
   } catch {
     return null;
   }
 }
 
-/** Convert 4th Wall's `env/mise.toml` manifest into a RepoToolchain entry so its exact pins join the fleet union. */
+/** Convert Compute's `env/mise.toml` manifest into a RepoToolchain entry so its exact pins join the fleet union. */
 export function envManifestRepo(env: EnvManifest): RepoToolchain {
   const tools: Record<string, Need> = {};
   const src = "env/mise.toml";
@@ -169,13 +169,13 @@ export function envManifestRepo(env: EnvManifest): RepoToolchain {
   if (env.vars.kache_version) addNeed(tools, "kache", src, normVersion(env.vars.kache_version));
   if (env.vars.mise_version) addNeed(tools, "mise", src, normVersion(env.vars.mise_version));
   if (env.jsonShape !== undefined) addNeed(tools, "json-shape", src);
-  return { repo: "4thwall-env", dir: path.dirname(env.file), tools: sortTools(tools) };
+  return { repo: "compute-env", dir: path.dirname(env.file), tools: sortTools(tools) };
 }
 
-/** Merge 4th Wall's pinned env manifest into a fleet union when present; returns `union` untouched when `env` is null. */
-export function unionWithFourthwallEnv(union: FleetUnion, env: EnvManifest | null | undefined): FleetUnion {
+/** Merge Compute's pinned env manifest into a fleet union when present; returns `union` untouched when `env` is null. */
+export function unionWithPinnedEnv(union: FleetUnion, env: EnvManifest | null | undefined): FleetUnion {
   if (!env) return union;
-  const rest = union.repos.filter((r) => r.repo !== "4thwall-env");
+  const rest = union.repos.filter((r) => r.repo !== "compute-env");
   return fleetUnion([...rest, envManifestRepo(env)]);
 }
 
@@ -434,7 +434,7 @@ export function fleetUnion(repos: RepoToolchain[], core: string[] = CORE_TOOLS):
   return { tools: sortTools(tools), repos: sorted };
 }
 
-/** Repos scanned when none are named: every ~/Projects/* with .git or a manifest, ~/4thwall, ~/appforgutters. */
+/** Repos scanned when none are named: every ~/Projects/* with .git or a manifest. */
 export function defaultRepos(home = os.homedir()): string[] {
   const out: string[] = [];
   const projects = path.join(home, "Projects");
@@ -449,7 +449,6 @@ export function defaultRepos(home = os.homedir()): string[] {
       if (existsSync(path.join(d, ".git")) || readdirSync(d).some((f) => MANIFEST.test(f))) out.push(d);
     } catch {}
   }
-  for (const d of [path.join(home, "4thwall"), path.join(home, "appforgutters")]) if (existsSync(d)) out.push(d);
   return out;
 }
 
@@ -554,7 +553,7 @@ export const sshExec: Exec = async (host, script) => {
 };
 
 /** OVH KS-5 (`build-box`) as the pool's login sees it, in one SSH round trip. */
-export async function probeVps(names: string[], { host = "t3", exec = sshExec }: { host?: string; exec?: Exec } = {}): Promise<Target> {
+export async function probeVps(names: string[], { host = configuredVpsLogin(), exec = sshExec }: { host?: string; exec?: Exec } = {}): Promise<Target> {
   const t0 = performance.now();
   const base = { id: "vps" as const, label: "Remote Linux host", source: `live \`ssh -o BatchMode=yes ${host}\` probe (command -v + version, no aliases)`, notes: {} as Record<string, string> };
   const r = await exec(host, remoteProbeScript(names));
@@ -639,13 +638,13 @@ export function fitTarget(t: Target, names: string[]): Target {
   return { ...t, tools };
 }
 
-export async function status({ roots, host = "t3", exec = sshExec, vps = true, local = true, fourthwallEnv }: { roots?: string[]; host?: string; exec?: Exec; vps?: boolean; local?: boolean; fourthwallEnv?: EnvManifest | null } = {}): Promise<Report> {
+export async function status({ roots, host = configuredVpsLogin(), exec = sshExec, vps = true, local = true, pinnedEnv }: { roots?: string[]; host?: string; exec?: Exec; vps?: boolean; local?: boolean; pinnedEnv?: EnvManifest | null } = {}): Promise<Report> {
   const t0 = performance.now();
   // The SSH round trip is the floor, so it overlaps the repo scan instead of waiting for the union.
   const live = (names: string[]) => [...(local ? [probeLocal(names)] : []), ...(vps ? [probeVps(names, { host, exec })] : [])];
-  const fwEnv = fourthwallEnv !== undefined ? fourthwallEnv : roots ? null : loadFourthwallEnv();
+  const fwEnv = pinnedEnv !== undefined ? pinnedEnv : roots ? null : loadPinnedEnv();
   const [scanned, first] = await Promise.all([scanFleetRepos(roots ?? defaultRepos()), Promise.all(live(PROBE_NAMES))]);
-  const union = unionWithFourthwallEnv(scanned, fwEnv);
+  const union = unionWithPinnedEnv(scanned, fwEnv);
   const names = Object.keys(union.tools);
   const extra = names.filter((n) => !isPin(n) && !PROBE_NAMES.includes(n));
   const more = extra.length ? await Promise.all(live(extra)) : [];
@@ -689,13 +688,58 @@ export function formatMatrix(r: Pick<Report, "matrix" | "targets" | "union" | "m
 export type BakeTarget = "vps" | "boat" | "gcp";
 /** What a bake installs when the union names no newer minimum: one fleet-wide version, the Boat snapshot's where it has one. */
 export const BAKE_DEFAULTS = { go: "1.27.5", bun: "1.4.5", node: "24", java: "21", kache: "2.5.1" };
+export const OCI_IMAGE_DEFAULT = "compute-dev:latest";
 export type BakeOpts = { union?: FleetUnion; payloads?: { "watch-run"?: string }; env?: EnvManifest | null; display?: boolean; verifyUser?: string };
+export type EnvVerifyVerdict = { ok: boolean; passed: number; total: number; failed: string[]; platform?: string };
 
-/** True only when the bake script exited 0, union verify reported bad=0, and (when env/verify.ts was run) ENV_VERIFY ok=1. */
+/** Parse `bun env/verify.ts --json` output (even when embedded inside multi-line bake or docker logs). */
+export function parseEnvVerifyJson(text: string): EnvVerifyVerdict | null {
+  const s = String(text ?? "");
+  // Find the last JSON object containing `"results":` and `"ok":`
+  const idx = s.lastIndexOf('{"ok"');
+  const start = idx >= 0 ? idx : s.search(/\{\s*"ok"\s*:/);
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let end = -1;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) {
+      end = i + 1;
+      break;
+    }
+  }
+  if (end < 0) return null;
+  try {
+    const j = JSON.parse(s.slice(start, end));
+    if (typeof j?.ok !== "boolean" || !Array.isArray(j?.results)) return null;
+    const failed = j.results.filter((r: any) => !r?.ok).map((r: any) => `${r?.name ?? "?"}${r?.problem ? ` (${r.problem})` : ""}`);
+    const total = Number.isFinite(j.total) ? Number(j.total) : j.results.length;
+    const passed = Number.isFinite(j.passed) ? Number(j.passed) : j.results.length - failed.length;
+    return { ok: j.ok && failed.length === 0, passed, total, failed, ...(typeof j.platform === "string" ? { platform: j.platform } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/** True only when the bake script exited 0, union verify reported bad=0, and (when env/verify.ts was run) ENV_VERIFY ok=1 (plus JSON ok when present). */
 export function verifyBakeOutput(code: number, out: string, requireEnvVerify = false): boolean {
   if (code !== 0) return false;
   if (!/TOOLCHAINS_VERIFY bad=0/.test(out)) return false;
-  if (requireEnvVerify && !/ENV_VERIFY ok=1/.test(out)) return false;
+  if (requireEnvVerify) {
+    if (!/ENV_VERIFY ok=1/.test(out)) return false;
+    const parsed = parseEnvVerifyJson(out);
+    if (parsed && !parsed.ok) return false;
+  }
   return true;
 }
 
@@ -712,9 +756,10 @@ const APT: Record<string, string> = { git: "git", jq: "jq", zstd: "zstd", rsync:
  * `input`: tool names, missing entries (only `target`'s), or a whole FleetUnion (bake everything).
  */
 export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, target: BakeTarget, opts: BakeOpts = {}): string {
+  if (opts.verifyUser && !/^[a-z_][a-z0-9_.-]*[$]?$/i.test(opts.verifyUser)) throw new Error("Invalid verification user");
   const fwEnv = opts.env ?? null;
   const baseUnion = !Array.isArray(input) ? input : opts.union;
-  const union = baseUnion ? unionWithFourthwallEnv(baseUnion, fwEnv) : undefined;
+  const union = baseUnion ? unionWithPinnedEnv(baseUnion, fwEnv) : undefined;
   const list = !Array.isArray(input)
     ? Object.keys((union ?? input).tools)
     : (input as (string | MissingEntry)[]).flatMap((x) => (typeof x === "string" ? [x] : x.target === target ? [x.tool] : []));
@@ -740,7 +785,7 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
     'step() { echo "== $*"; }',
   );
   if (fwEnv) {
-    // Unified 4thwall-dev path: install exact pins from ~/4thwall/env/mise.toml (same layout as ~/4thwall/env/Dockerfile).
+    // Unified compute-dev path: install exact pins from ~/.compute-fleet/env/mise.toml (same layout as ~/.compute-fleet/env/Dockerfile).
     const miseVer = fwEnv.vars.mise_version || "2026.12.5";
     const rustVer = fwEnv.vars.rust_toolchain || "1.99.1";
     const kacheVer = fwEnv.vars.kache_version || BAKE_DEFAULTS.kache;
@@ -750,7 +795,7 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
       "step 'OS base packages + pool CLIs (zstd, rsync, git)'",
       "apt_install ca-certificates curl git openssh-client build-essential pkg-config perl unzip xz-utils zstd rsync",
       "",
-      `step 'mise ${miseVer} (4thwall/env/mise.toml)'`,
+      `step 'mise ${miseVer} (compute/env/mise.toml)'`,
       `if [ "$(mise --version 2>/dev/null | grep -oE '[0-9]{4}\\.[0-9]+\\.[0-9]+' | head -n1 || true)" != "${miseVer}" ]; then`,
       `  rel="https://github.com/jdx/mise/releases/download/v${miseVer}"`,
       `  f="mise-v${miseVer}-linux-x64-musl"`,
@@ -759,24 +804,24 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
       '  $SUDO install -m 755 "/tmp/$f" /usr/local/bin/mise && rm -f "/tmp/$f"',
       "fi",
       "",
-      "step 'install pinned tools from env/mise.toml -> /opt/4thwall-env'",
-      "$SUDO mkdir -p /opt/4thwall-env/bin /opt/mise",
-      `printf '%s' '${miseB64}' | base64 -d | $SUDO tee /opt/4thwall-env/mise.toml >/dev/null`,
-      "$SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml MISE_YES=1 mise install",
-      'for d in $($SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml mise bin-paths); do',
+      "step 'install pinned tools from env/mise.toml -> /opt/compute-env'",
+      "$SUDO mkdir -p /opt/compute-env/bin /opt/mise",
+      `printf '%s' '${miseB64}' | base64 -d | $SUDO tee /opt/compute-env/mise.toml >/dev/null`,
+      "$SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml MISE_YES=1 mise install",
+      'for d in $($SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml mise bin-paths); do',
       '  for f in "$d"/*; do',
       '    if [ -f "$f" ] && [ -x "$f" ]; then',
-      '      $SUDO ln -sf "$f" "/opt/4thwall-env/bin/${f##*/}"',
+      '      $SUDO ln -sf "$f" "/opt/compute-env/bin/${f##*/}"',
       '      case "${f##*/}" in bun|node|npm|npx|python|python3|pip|pip3|java|javac|go|gofmt|rg|jq) $SUDO ln -sf "$f" "/usr/local/bin/${f##*/}" ;; esac',
       "    fi",
       "  done",
       "done",
-      'py="$($SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml mise where python)/bin"',
-      'for n in python python3; do $SUDO ln -sf "$py/python3" "/opt/4thwall-env/bin/$n"; $SUDO ln -sf "$py/python3" "/usr/local/bin/$n"; done',
-      '$SUDO ln -sfn "$($SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml mise where java)" /opt/4thwall-env/java',
-      "$SUDO chmod -R a+rX /opt/mise /opt/4thwall-env && $SUDO rm -rf /tmp/mise-cache",
-      `printf '%s\\n' 'export MISE_DATA_DIR=/opt/mise MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo JAVA_HOME=/opt/4thwall-env/java' 'case ":$PATH:" in *:/opt/4thwall-env/bin:*) ;; *) PATH="/opt/4thwall-env/bin:/opt/rust/cargo/bin:$PATH" ;; esac; export PATH' | $SUDO tee /etc/profile.d/4thwall-env.sh >/dev/null`,
-      'for kv in "MISE_DATA_DIR=/opt/mise" "MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml" "RUSTUP_HOME=/opt/rust/rustup" "CARGO_HOME=/opt/rust/cargo" "JAVA_HOME=/opt/4thwall-env/java"; do',
+      'py="$($SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml mise where python)/bin"',
+      'for n in python python3; do $SUDO ln -sf "$py/python3" "/opt/compute-env/bin/$n"; $SUDO ln -sf "$py/python3" "/usr/local/bin/$n"; done',
+      '$SUDO ln -sfn "$($SUDO env MISE_DATA_DIR=/opt/mise MISE_CACHE_DIR=/tmp/mise-cache MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml mise where java)" /opt/compute-env/java',
+      "$SUDO chmod -R a+rX /opt/mise /opt/compute-env && $SUDO rm -rf /tmp/mise-cache",
+      `printf '%s\\n' 'export MISE_DATA_DIR=/opt/mise MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo JAVA_HOME=/opt/compute-env/java' 'case ":$PATH:" in *:/opt/compute-env/bin:*) ;; *) PATH="/opt/compute-env/bin:/opt/rust/cargo/bin:$PATH" ;; esac; export PATH' | $SUDO tee /etc/profile.d/compute-env.sh >/dev/null`,
+      'for kv in "MISE_DATA_DIR=/opt/mise" "MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml" "RUSTUP_HOME=/opt/rust/rustup" "CARGO_HOME=/opt/rust/cargo" "JAVA_HOME=/opt/compute-env/java"; do',
       '  k="${kv%%=*}"; grep -q "^${k}=" /etc/environment 2>/dev/null || echo "$kv" | $SUDO tee -a /etc/environment >/dev/null',
       "done",
       "",
@@ -840,16 +885,16 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
         "",
         "step 'json-shape -> /usr/local/bin/json-shape'",
         "if ! have json-shape; then",
-        `  printf '%s' '${jsB64}' | base64 -d | $SUDO tee /opt/4thwall-env/json-shape.ts >/dev/null`,
-        `  printf '#!/bin/sh\\nexec bun /opt/4thwall-env/json-shape.ts "$@"\\n' | $SUDO tee /usr/local/bin/json-shape >/dev/null`,
+        `  printf '%s' '${jsB64}' | base64 -d | $SUDO tee /opt/compute-env/json-shape.ts >/dev/null`,
+        `  printf '#!/bin/sh\\nexec bun /opt/compute-env/json-shape.ts "$@"\\n' | $SUDO tee /usr/local/bin/json-shape >/dev/null`,
         "  $SUDO chmod 755 /usr/local/bin/json-shape",
         "fi",
       );
     }
     L.push(
       "",
-      "export MISE_DATA_DIR=/opt/mise MISE_GLOBAL_CONFIG_FILE=/opt/4thwall-env/mise.toml RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo JAVA_HOME=/opt/4thwall-env/java",
-      'export PATH="/opt/4thwall-env/bin:/opt/rust/cargo/bin:$PATH"',
+      "export MISE_DATA_DIR=/opt/mise MISE_GLOBAL_CONFIG_FILE=/opt/compute-env/mise.toml RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo JAVA_HOME=/opt/compute-env/java",
+      'export PATH="/opt/compute-env/bin:/opt/rust/cargo/bin:$PATH"',
     );
   } else {
     const downloads = ["go", "bun", "node", "cargo", "rustc", "kache"].some((t) => want.has(t));
@@ -958,8 +1003,8 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
     }
     if (want.has("watch-run")) {
       const src = opts.payloads?.["watch-run"];
-      L.push("", "step 'watch-run (4thwall tools/watch-run/watch-run-linux.mjs -> /usr/local/lib/watch-run, like its vps.mjs --install)'");
-      if (src == null) L.push('have watch-run || echo "watch-run: run node ~/4thwall/tools/watch-run/vps.mjs --install (no payload was embedded)" >&2');
+      L.push("", "step 'watch-run (compute tools/watch-run/watch-run-linux.mjs -> /usr/local/lib/watch-run, like its vps.mjs --install)'");
+      if (src == null) L.push('have watch-run || echo "watch-run: run node ~/.compute-fleet/tools/watch-run/vps.mjs --install (no payload was embedded)" >&2');
       else {
         const b64 = opts.display ? `<base64 of watch-run-linux.mjs, ${Buffer.byteLength(src)} bytes>` : Buffer.from(src).toString("base64");
         L.push(
@@ -978,16 +1023,16 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
     L.push("", `step 'JDKs ${jdkPins.join(", ")} (OpenJDK headless, side by side in /usr/lib/jvm)'`);
     for (const m of jdkPins) L.push(`ls -d /usr/lib/jvm/java-${m}-openjdk-*/bin/java >/dev/null 2>&1 || apt_install openjdk-${m}-jdk-headless`);
   }
-  // Verification: 4th Wall's env/verify.ts (17/17 exact pin gate when present) + every union tool by its own name.
+  // Verification: Compute's env/verify.ts (17/17 exact pin gate when present) + every union tool by its own name.
   if (fwEnv?.verifyTs) {
     const vB64 = opts.display ? `<base64 of env/verify.ts, ${Buffer.byteLength(fwEnv.verifyTs)} bytes>` : Buffer.from(fwEnv.verifyTs).toString("base64");
     L.push(
       "",
-      "step 'verify 4thwall/env/mise.toml pins via env/verify.ts'",
-      `printf '%s' '${vB64}' | base64 -d | $SUDO tee /opt/4thwall-env/verify.ts >/dev/null`,
-      "$SUDO chmod 644 /opt/4thwall-env/verify.ts",
+      "step 'verify compute/env/mise.toml pins via env/verify.ts'",
+      `printf '%s' '${vB64}' | base64 -d | $SUDO tee /opt/compute-env/verify.ts >/dev/null`,
+      "$SUDO chmod 644 /opt/compute-env/verify.ts",
       "env_rc=0",
-      "bun /opt/4thwall-env/verify.ts --manifest /opt/4thwall-env/mise.toml || env_rc=$?",
+      "bun /opt/compute-env/verify.ts --manifest /opt/compute-env/mise.toml --json || env_rc=$?",
       'if [ "$env_rc" -eq 0 ]; then echo "ENV_VERIFY ok=1"; else echo "ENV_VERIFY ok=0"; fi',
     );
   }
@@ -1024,9 +1069,9 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
   return `${L.join("\n")}\n`;
 }
 
-/** watch-run's Linux build from 4thwall (its canonical owner), to embed in a bake; undefined when that checkout isn't here. */
+/** watch-run's Linux build from compute (its canonical owner), to embed in a bake; undefined when that checkout isn't here. */
 export function watchRunPayload(home = os.homedir()): string | undefined {
-  const f = path.join(home, "4thwall", "tools", "watch-run", "watch-run-linux.mjs");
+  const f = path.join(home, ".compute-fleet", "tools", "watch-run", "watch-run-linux.mjs");
   try {
     return readFileSync(f, "utf8");
   } catch {
@@ -1035,11 +1080,11 @@ export function watchRunPayload(home = os.homedir()): string | undefined {
 }
 
 /** `bake vps --apply`: the script over `ssh <admin>` (sudo), then a fresh `ssh <pool>` probe; ok only when nothing is missing for the pool login. */
-export async function bakeVps({ union, missing, exec = sshExec, admin = "vps", pool = "t3", payloads = {}, log = console.error }: { union: FleetUnion; missing: MissingEntry[]; exec?: Exec; admin?: string; pool?: string; payloads?: BakeOpts["payloads"]; log?: (s: string) => void }) {
+export async function bakeVps({ union, missing, exec = sshExec, admin = configuredVpsAlias(), pool = configuredVpsLogin(), payloads = {}, log = console.error }: { union: FleetUnion; missing: MissingEntry[]; exec?: Exec; admin?: string; pool?: string; payloads?: BakeOpts["payloads"]; log?: (s: string) => void }) {
   const tools = bakeList(missing, "vps");
   if (!tools.length) return { ok: true, ran: false, remaining: [] as MissingEntry[], out: "" };
   log(`bake vps: installing ${tools.join(", ")} over ssh ${admin} (sudo), verifying as ${pool}`);
-  const r = await exec(admin, buildBakeScript(tools, "vps", { union, payloads, verifyUser: pool === admin ? undefined : pool }));
+  const r = await exec(admin, buildBakeScript(tools, "vps", { union, payloads, verifyUser: pool === admin ? undefined : readConfig().vps.login || undefined }));
   log(r.out.trim());
   if (r.err.trim()) log(r.err.trim());
   const after = await probeVps(Object.keys(union.tools), { host: pool, exec });
@@ -1233,20 +1278,102 @@ export async function bakeGcp({
   }
 }
 
+// ---------- OCI image (`compute-dev:latest`) probe & gate ----------
+
+export type OciStatus = {
+  ok: boolean;
+  image: string;
+  host: string;
+  docker: boolean;
+  present: boolean;
+  id: string | null;
+  sizeBytes: number | null;
+  created: string | null;
+  verify: EnvVerifyVerdict | null;
+  error?: string;
+};
+
+/** Remote bash probe for Docker + `compute-dev:latest` image metadata + in-container `env/verify.ts --json` gate. */
+export function ociProbeScript(image = OCI_IMAGE_DEFAULT): string {
+  const img = image.replace(/[^A-Za-z0-9._:@/-]/g, "");
+  return [
+    "set -u",
+    'DK=""',
+    'if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then DK="docker"',
+    'elif command -v docker >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then DK="sudo -n docker"',
+    "fi",
+    'if [ -z "$DK" ]; then echo "OCI_DOCKER=0"; exit 0; fi',
+    'echo "OCI_DOCKER=1"',
+    `INS=$($DK image inspect --format '{{.Id}} {{.Size}} {{.Created}}' '${img}' 2>/dev/null || true)`,
+    'if [ -z "$INS" ]; then echo "OCI_PRESENT=0"; exit 0; fi',
+    'echo "OCI_PRESENT=1"',
+    'echo "OCI_META=$INS"',
+    'echo "OCI_VERIFY_BEGIN"',
+    `$DK run --rm '${img}' bun /opt/compute-env/verify.ts --manifest /opt/compute-env/mise.toml --json 2>&1 || true`,
+    'echo "OCI_VERIFY_END"',
+  ].join("\n") + "\n";
+}
+
+/** Parse ociProbeScript output into a structured OciStatus verdict. */
+export function parseOciProbe(out: string, { host = configuredVpsLogin(), image = OCI_IMAGE_DEFAULT } = {}): OciStatus {
+  const docker = /^OCI_DOCKER=1$/m.test(out);
+  if (!docker) return { ok: false, image, host, docker: false, present: false, id: null, sizeBytes: null, created: null, verify: null, error: "docker unavailable on host" };
+  const present = /^OCI_PRESENT=1$/m.test(out);
+  if (!present) return { ok: false, image, host, docker: true, present: false, id: null, sizeBytes: null, created: null, verify: null, error: `image ${image} not present` };
+  const meta = /^OCI_META=(\S+)\s+(\d+)\s+(\S+)/m.exec(out);
+  const id = meta?.[1] ?? null;
+  const sizeBytes = meta ? Number(meta[2]) : null;
+  const created = meta?.[3] ?? null;
+  const vb = out.indexOf("OCI_VERIFY_BEGIN");
+  const ve = out.indexOf("OCI_VERIFY_END");
+  const vSlice = vb >= 0 && ve > vb ? out.slice(vb + "OCI_VERIFY_BEGIN".length, ve) : out;
+  const verify = parseEnvVerifyJson(vSlice);
+  const ok = Boolean(verify?.ok);
+  return {
+    ok,
+    image,
+    host,
+    docker: true,
+    present: true,
+    id,
+    sizeBytes,
+    created,
+    verify,
+    ...(ok ? {} : { error: verify ? `verify failed: ${verify.failed.join(", ")}` : "env/verify.ts --json produced no JSON verdict" }),
+  };
+}
+
+/** Probe a Linux host for `compute-dev:latest` and gate it on `bun /opt/compute-env/verify.ts --json`. */
+export async function probeOci({ host = configuredVpsLogin(), image = OCI_IMAGE_DEFAULT, exec = sshExec }: { host?: string; image?: string; exec?: Exec } = {}): Promise<OciStatus> {
+  const r = await exec(host, ociProbeScript(image));
+  if (r.code !== 0 && !r.out.trim()) {
+    return { ok: false, image, host, docker: false, present: false, id: null, sizeBytes: null, created: null, verify: null, error: `ssh ${host} failed (exit ${r.code}): ${r.err.trim().split(/\r?\n/).pop() ?? ""}` };
+  }
+  return parseOciProbe(r.out, { host, image });
+}
+
+/** Command argv to build `compute-dev:latest` via `~/.compute-fleet/env/build-image.ts` (never runs unless --apply). */
+export function ociBuildArgv({ host = "vps", fresh = false, home = os.homedir() } = {}): string[] | null {
+  const script = path.join(home, ".compute-fleet", "env", "build-image.ts");
+  if (!existsSync(script)) return null;
+  return ["bun", script, ...(host ? ["--host", host] : []), ...(fresh ? ["--fresh"] : [])];
+}
+
 // ---------- CLI ----------
 
 function parseArgs(argv: string[]) {
-  const o = { cmd: "status", target: "", json: false, apply: false, roots: [] as string[], host: "t3", vps: true, snapshot: "4thwall-base-v2", image: GCP_GOLDEN_IMAGE_DEFAULT };
+  const o = { cmd: "status", target: "", json: false, apply: false, fresh: false, roots: [] as string[], host: configuredVpsLogin(), vps: true, snapshot: configuredBoatSnapshot() || "compute-base-v2", image: GCP_GOLDEN_IMAGE_DEFAULT, ociImage: OCI_IMAGE_DEFAULT };
   const pos: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") o.json = true;
     else if (a === "--apply") o.apply = true;
+    else if (a === "--fresh") o.fresh = true;
     else if (a === "--no-vps") o.vps = false;
     else if (a === "--root") o.roots.push(path.resolve(argv[++i]));
     else if (a === "--host") o.host = argv[++i];
     else if (a === "--snapshot") o.snapshot = argv[++i];
-    else if (a === "--image") o.image = argv[++i];
+    else if (a === "--image") { o.image = argv[++i]; o.ociImage = o.image; }
     else if (a === "-h" || a === "--help") o.cmd = "help";
     else pos.push(a);
   }
@@ -1255,22 +1382,23 @@ function parseArgs(argv: string[]) {
   return o;
 }
 
-const HELP = `compute toolchains [status|scan] [--json] [--root <repo>]... [--host t3] [--no-vps]
-compute toolchains bake <vps|boat|gcp> [--apply] [--snapshot <name>] [--image <name>]   (dry run unless --apply)`;
+const HELP = `compute toolchains [status|scan] [--json] [--root <repo>]... [--host <ssh-alias>] [--no-vps]
+compute toolchains bake <vps|boat|gcp> [--apply] [--snapshot <name>] [--image <name>]   (dry run unless --apply)
+compute toolchains oci [--host <ssh-alias>] [--image compute-dev:latest] [--apply] [--fresh] [--json]`;
 
 /** `deps` are test seams: SSH runner for probes/`bake vps`, boat runner for `bake boat`, gcloud/ssh/config for `bake gcp`. */
 export async function cli(
   argv = process.argv.slice(2),
-  deps: { exec?: Exec; boatRun?: BoatRunner; gcpRun?: GcpRunner; gcpSsh?: GcpSshRunner; gcpCfg?: Record<string, any>; gcpConfigFile?: string; gcpPubKey?: string; fourthwallEnv?: EnvManifest | null } = {},
+  deps: { exec?: Exec; boatRun?: BoatRunner; gcpRun?: GcpRunner; gcpSsh?: GcpSshRunner; gcpCfg?: Record<string, any>; gcpConfigFile?: string; gcpPubKey?: string; pinnedEnv?: EnvManifest | null } = {},
 ): Promise<number> {
   const exec = deps.exec ?? sshExec;
   const o = parseArgs(argv);
   const roots = o.roots.length ? o.roots : undefined;
-  const fwEnv = deps.fourthwallEnv !== undefined ? deps.fourthwallEnv : roots ? null : loadFourthwallEnv();
+  const fwEnv = deps.pinnedEnv !== undefined ? deps.pinnedEnv : roots ? null : loadPinnedEnv();
   if (o.cmd === "help") return console.log(HELP), 0;
   if (o.cmd === "scan") {
     const t0 = performance.now();
-    const union = unionWithFourthwallEnv(await scanFleetRepos(roots), fwEnv);
+    const union = unionWithPinnedEnv(await scanFleetRepos(roots), fwEnv);
     if (o.json) console.log(JSON.stringify({ scannedAt: new Date().toISOString(), union, ms: Math.round(performance.now() - t0) }));
     else {
       for (const [t, u] of Object.entries(union.tools)) console.log(`${t.padEnd(14)} ${(u.minVersion ? `>=${u.minVersion}` : "").padEnd(10)} ${u.repos.join(", ") || "core"}`);
@@ -1279,14 +1407,43 @@ export async function cli(
     return 0;
   }
   if (o.cmd === "status") {
-    const r = await status({ roots, host: o.host, vps: o.vps, exec, fourthwallEnv: fwEnv });
+    const r = await status({ roots, host: o.host, vps: o.vps, exec, pinnedEnv: fwEnv });
     console.log(o.json ? JSON.stringify(r) : `${formatMatrix(r)}\n  took ${r.ms} ms`);
     return 0;
+  }
+  if (o.cmd === "oci") {
+    if (o.apply) {
+      const buildHost = o.host === configuredVpsLogin() ? configuredVpsAlias() : o.host;
+      const argvBuild = ociBuildArgv({ host: buildHost, fresh: o.fresh });
+      if (!argvBuild) {
+        console.error("oci: ~/.compute-fleet/env/build-image.ts not found on this machine");
+        return 1;
+      }
+      const b = await new Promise<{ code: number; out: string; err: string }>((res) => {
+        const c = spawn(argvBuild[0], argvBuild.slice(1), { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "", err = "";
+        c.stdout.on("data", (d) => (out += d));
+        c.stderr.on("data", (d) => (err += d));
+        c.on("error", (e) => res({ code: 127, out, err: e.message }));
+        c.on("close", (code) => res({ code: code ?? 1, out, err }));
+      });
+      if (b.out.trim()) console.log(b.out.trim());
+      if (b.err.trim()) console.error(b.err.trim());
+      if (b.code !== 0) return b.code;
+    }
+    const st = await probeOci({ host: o.host, image: o.ociImage, exec });
+    if (o.json) console.log(JSON.stringify(st, null, 2));
+    else {
+      const sz = st.sizeBytes != null ? `${(st.sizeBytes / 1e9).toFixed(2)} GB` : "-";
+      const v = st.verify ? `${st.verify.passed}/${st.verify.total} tools pass` : (st.error ?? "not verified");
+      console.log(`oci ${st.image} on ${st.host}: ${st.ok ? "OK" : "FAIL"} (id ${st.id?.slice(0, 19) ?? "-"}, ${sz}; ${v})`);
+    }
+    return st.ok ? 0 : 1;
   }
   if (o.cmd === "bake") {
     const target = o.target as BakeTarget;
     if (!["vps", "boat", "gcp"].includes(target)) return console.error(HELP), 2;
-    const r = await status({ roots, host: o.host, vps: target === "vps", local: false, exec, fourthwallEnv: fwEnv });
+    const r = await status({ roots, host: o.host, vps: target === "vps", local: false, exec, pinnedEnv: fwEnv });
     const t = r.targets.find((x) => x.id === target)!;
     if (t.error) return console.error(`bake ${target}: ${t.error}`), 1;
     const mine = r.missing.filter((m) => m.target === target);
@@ -1297,14 +1454,14 @@ export async function cli(
     const targetEnv = target === "vps" ? null : fwEnv;
     console.log(`# ${t.label}: ${mine.length ? mine.map((m) => `${m.tool} ${m.status === "old" ? `OLD ${m.have} < ${m.need}` : "MISSING"}${m.need && m.status === "missing" ? ` (need >=${m.need})` : ""} [${m.neededBy.slice(0, 4).join(", ")}]`).join("; ") : "nothing missing"}${unknown.length ? `; not recorded: ${unknown.join(", ")}` : ""}`);
     if (!o.apply) {
-      console.log(buildBakeScript(input, target, { union: r.union, payloads, env: targetEnv, display: true, verifyUser: target === "vps" && o.host === "t3" ? o.host : undefined }));
+      console.log(buildBakeScript(input, target, { union: r.union, payloads, env: targetEnv, display: true, verifyUser: target === "vps" && o.host === configuredVpsLogin() ? readConfig().vps.login || undefined : undefined }));
       const extra = target === "gcp" ? ` --image ${o.image}` : target === "boat" ? ` --snapshot ${o.snapshot}` : "";
       console.log(`# dry run: nothing changed. Apply: bun tools/compute-pool/toolchains.ts bake ${target} --apply${extra}`);
       return 0;
     }
     if (target === "vps") {
-      // build-box splits the sudo login (`vps`) from the pool login (`t3`); any other Linux host bakes as itself.
-      const admin = o.host === "t3" ? "vps" : o.host;
+      // An explicit host bakes as itself. Otherwise use the configured administrative account.
+      const admin = o.host === configuredVpsLogin() ? configuredVpsAlias() : o.host;
       const res = await bakeVps({ union: r.union, missing: r.missing, admin, pool: o.host, payloads, exec });
       console.log(res.ok ? `bake vps: done, 0 missing for ${o.host}` : `bake vps: FAILED, still missing for ${o.host}: ${res.remaining.map((m) => m.tool).join(", ") || `(script exit ${res.code})`}`);
       return res.ok ? 0 : 1;

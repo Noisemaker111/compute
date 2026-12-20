@@ -24,9 +24,9 @@ const pt = (t: number, cpuPct = 10): TelemetryPoint => ({ t, cpuPct, ramUsedGb: 
 
 describe("summarizeCommand", () => {
   it("decodes a base64 data: script into a readable summary instead of a wall", () => {
-    const cmd = `node --input-type=module data:text/javascript;base64,${b64("import x from 'y';\n// gradle build for modding-accelerator\nspawnSync('./gradlew', ['build']);")}`;
+    const cmd = `node --input-type=module data:text/javascript;base64,${b64("import x from 'y';\n// gradle build for build-tools\nspawnSync('./gradlew', ['build']);")}`;
     const s = summarizeCommand(cmd);
-    expect(s).toMatch(/^node inline script \(\d+(\.\d)? KB\): gradle build for modding-accelerator$/);
+    expect(s).toMatch(/^node inline script \(\d+(\.\d)? KB\): gradle build for build-tools$/);
     expect(s).not.toContain("base64");
   });
 
@@ -36,7 +36,7 @@ describe("summarizeCommand", () => {
   });
 
   it("drops cd prefixes, shortens absolute paths and .exe", () => {
-    expect(summarizeCommand("cd /srv/ark-render && cargo build --release")).toBe("cargo build --release");
+    expect(summarizeCommand("cd /srv/renderer && cargo build --release")).toBe("cargo build --release");
     expect(summarizeCommand("C:\\Users\\alice\\.bun\\bin\\bun.exe run test")).toBe("bun run test");
   });
 
@@ -82,21 +82,21 @@ describe("process classification", () => {
 });
 
 describe("jobProject", () => {
-  it("keeps a real repo and recovers one the hub defaulted to 4thwall", () => {
-    expect(jobProject(job({ repo: "ark-render" }))).toBe("ark-render");
-    expect(jobProject(job({ repo: "4thwall", cmd: "cd /srv/vigil && bun test" }))).toBe("vigil");
-    const script = `node data:text/javascript;base64,${b64("spawnSync('x', [], { cwd: '/srv/modding-accelerator' })")}`;
-    expect(jobProject(job({ repo: "4thwall", cmd: script }))).toBe("modding-accelerator");
-    expect(jobProject(job({ repo: "4thwall", cmd: "bun run check" }))).toBe("4thwall");
+  it("keeps a real repo and recovers one the hub defaulted to pool", () => {
+    expect(jobProject(job({ repo: "renderer" }))).toBe("renderer");
+    expect(jobProject(job({ repo: "pool", cmd: "cd /srv/monitor && bun test" }))).toBe("monitor");
+    const script = `node data:text/javascript;base64,${b64("spawnSync('x', [], { cwd: '/srv/build-tools' })")}`;
+    expect(jobProject(job({ repo: "pool", cmd: script }))).toBe("build-tools");
+    expect(jobProject(job({ repo: "pool", cmd: "bun run check" }))).toBe("pool");
   });
 });
 
 describe("projectColor", () => {
   it("is stable, distinct for known projects and never purple/violet", () => {
-    expect(projectColor("ark-render")).toBe(projectColor("ark-render"));
-    expect(projectColor("ark-render")).not.toBe(projectColor("modding-accelerator"));
+    expect(projectColor("renderer")).toBe(projectColor("renderer"));
+    expect(projectColor("renderer")).not.toBe(projectColor("build-tools"));
     expect(PROJECT_PALETTE).toContain(projectColor("some-new-project"));
-    for (const c of [...PROJECT_PALETTE, projectColor("4thwall")]) {
+    for (const c of [...PROJECT_PALETTE, projectColor("pool")]) {
       const n = parseInt(c.slice(1), 16);
       const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
       // violet/purple = blue high with red also high and green low
