@@ -810,6 +810,8 @@ export function supervise(opts) {
     let child = null;
     let tree = null;
     let rootExit = null;
+    let rootSignal = null;
+    let yieldRequested = false;
     let exitEv = null;
     let last = { cpuMs: 0, io: 0 };
     let settled = false;
@@ -836,7 +838,7 @@ export function supervise(opts) {
 
     /** First event wins: records it and ends the job (or detaches it). */
     function fire(f) {
-      if (fired || settled) return;
+      if (fired || settled || opts.signal?.aborted || yieldRequested) return;
       fired = { ...f, at: performance.now() };
       probeAc.abort();
       if (f.code === 0 && opts.detach && isWin && child) {
@@ -865,6 +867,7 @@ export function supervise(opts) {
     }
     function onStat(s) {
       last = s;
+      if (rootExit != null) return;
       const st = live.sample(s);
       const sp = spin.sample(s);
       opts.onEvent?.({ t: "stat", ...s });
@@ -889,6 +892,7 @@ export function supervise(opts) {
       clearInterval(statTimer);
       probeAc.abort();
       opts.signal?.removeEventListener("abort", onAbort);
+      opts.yieldSignal?.removeEventListener("abort", onYield);
       outLines.end();
       errLines.end();
       const stopped = opts.signal?.aborted && !fired;
@@ -913,6 +917,7 @@ export function supervise(opts) {
         reason,
         detail,
         rootExit,
+        yielded: !stopped && !fired && (isWin ? exitEv?.reason === "killed:yielded" : yieldRequested && rootSignal === "SIGKILL"),
         ms,
         firedMs: fired ? fired.at - t0 : null,
         teardownMs: exitEv?.teardownMs ?? null,
@@ -937,6 +942,11 @@ export function supervise(opts) {
       });
     }
     const onAbort = () => kill("stopped");
+    const onYield = () => {
+      if (!rootPidSeen || rootExit != null || settled || fired || yieldRequested || opts.signal?.aborted) return;
+      yieldRequested = true;
+      kill("yielded");
+    };
     let rootPidSeen = null;
 
     // Event waits that are not log lines run beside the job.
@@ -989,6 +999,7 @@ export function supervise(opts) {
           rootPidSeen = ev.pid;
           opts.onSpawn?.(ev.pid);
           opts.onEvent?.(ev);
+          if (opts.yieldSignal?.aborted) onYield();
         } else if (ev.t === "stack") {
           stackReport = ev.report ?? null;
           stackHuman = ev.human ?? null;
@@ -1092,7 +1103,9 @@ export function supervise(opts) {
       });
       // Root gone: whatever it left behind goes with it, then the pipes close.
       child.on("exit", (code, sig) => {
-        rootExit = code ?? (sig ? 128 + (sig === "SIGKILL" ? 9 : 15) : 1);
+        rootSignal = sig;
+        const signalNumber = os.constants.signals[sig];
+        rootExit = code ?? (signalNumber == null ? 1 : 128 + signalNumber);
         stamp("rootExit");
         tree.kill().then((r) => {
           stamp("empty");
@@ -1115,6 +1128,8 @@ export function supervise(opts) {
       });
     }
     opts.signal?.addEventListener("abort", onAbort, { once: true });
+    opts.yieldSignal?.addEventListener("abort", onYield, { once: true });
     if (opts.signal?.aborted) onAbort();
+    if (opts.yieldSignal?.aborted) onYield();
   });
 }

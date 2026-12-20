@@ -14,6 +14,7 @@ import { premise } from "../premise.mjs";
 import { nativeExe } from "../native.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
 const onWindows = premise("os=windows", import.meta.url);
+const onLinux = premise("os=linux", import.meta.url);
 const onSystemd = premise("os=linux,systemd-user", import.meta.url);
 // A detached grandchild is caught by a Job Object on Windows and only by a systemd user scope on Linux: where neither
 // exists, the ghost tests could not show what they claim (they used to return early and pass).
@@ -72,6 +73,32 @@ async function run(opts: Record<string, unknown>) {
   const r: any = await supervise({ cwd: tmp, out: grab, err: grab, onEvent: (e: any) => events.push(e), ...opts });
   return { ...r, stamps, events, lines, doneAt: Date.now() };
 }
+
+onLinux.gate(test)("a matching line delivered after stop cannot change the local exit", async () => {
+  for (const flag of ["untilLog", "failOn"]) {
+    const ac = new AbortController();
+    const lines: string[] = [];
+    const r = await run({
+      cmd: "printf 'stop here\\nmatching line\\n'",
+      signal: ac.signal,
+      [flag]: "matching line",
+      out: (line: string) => {
+        lines.push(line);
+        if (line === "stop here") ac.abort();
+      },
+    });
+    expect(lines).toContain("matching line");
+    expect(r.code).toBe(130);
+  }
+});
+
+onLinux.gate(test)("Linux reports the signal that killed the root", async () => {
+  for (const [signal, code] of [["SEGV", 139], ["ABRT", 134], ["INT", 130], ["KILL", 137]]) {
+    const r = await run({ cmd: `ulimit -c 0; kill -${signal} $$` });
+    expect(r.rootExit).toBe(code);
+    expect(r.code).toBe(code);
+  }
+});
 
 premise("bash", import.meta.url).gate(test)("supervised pipelines retain the producer's exit and the filter's output", async () => {
   for (const code of [17, 0]) {

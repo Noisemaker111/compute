@@ -1157,6 +1157,38 @@ test("rtx3070 ignores idle desktop util at low power (210 MHz Chrome/Discord), b
   assert.match(realLoad.notes[0], /36% util at 140 W/);
 });
 
+on_bash.gate(test)("a PC job that finished before the probe and broker reply keeps its exit", async (t) => {
+  const { runJob } = await import("./compute-pool/job.mjs");
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-late-game-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { promise, resolve } = Promise.withResolvers();
+  const seq = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === "/release") {
+      seq.push("released after command exit");
+      resolve({ activeGames: [{ name: "game" }] });
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ ok: true, ...(req.url === "/release" && { revoked: "game started" }) }));
+  });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => server.close());
+  const gpu = { name: "RTX 3070", utilPct: 2, vramUsedMb: 800, vramTotalMb: 8192, tempC: 50 };
+  const r = await runJob({
+    need: parseNeed("rtx3070"), cmdParts: ["until [ -f probe ]; do sleep 0.02; done"], cwd, outs: [], sync: false,
+    gpuBroker: true, gpuBrokerUrl: `http://127.0.0.1:${server.address().port}`,
+    supervise: false, yieldPollMs: 10, live: false, sink: { out: () => {}, err: () => {} },
+    probePc: () => {
+      seq.push("probe started");
+      writeFileSync(path.join(cwd, "probe"), "");
+      return promise;
+    },
+  }, { pc: pc({ local: true, activeGames: [], gpu }) });
+  assert.deepEqual(seq, ["probe started", "released after command exit"]);
+  assert.equal(r.code, 0);
+});
+
 // ---- Google Cloud overflow, spend guard and teardown (gcp.mjs) ----
 
 

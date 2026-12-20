@@ -1306,7 +1306,7 @@ export function windowsBash({ env = process.env, exists = existsSync } = {}) {
   return tries.filter(Boolean).find((p) => exists(p)) ?? null;
 }
 
-export function runLocal({ cmd, cwd, env, signal, out, err, onSpawn }) {
+export function runLocal({ cmd, cwd, env, signal, yieldSignal, out, err, onSpawn }) {
   return new Promise((resolve) => {
     const t0 = performance.now();
     const isWin = process.platform === "win32";
@@ -1319,22 +1319,39 @@ export function runLocal({ cmd, cwd, env, signal, out, err, onSpawn }) {
     const es = lineSplitter(err);
     child.stdout.on("data", (c) => os_.push(c));
     child.stderr.on("data", (c) => es.push(c));
-    const onAbort = () => {
-      if (isWin) spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
-      else {
-        try {
-          process.kill(-child.pid, "SIGTERM");
-        } catch {}
+    const stop = () => {
+      if (isWin) return new Promise((resolve) => {
+        const kill = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+        kill.once("error", () => resolve(false));
+        kill.once("close", (code) => resolve(code === 0));
+      });
+      try {
+        return process.kill(-child.pid, "SIGTERM");
+      } catch {
+        return false;
       }
     };
+    let yieldStop;
+    const onYield = () => {
+      if (child.pid && child.exitCode == null && child.signalCode == null && !signal?.aborted) yieldStop = stop();
+    };
+    const onAbort = () => { if (child.pid) stop(); };
     signal?.addEventListener("abort", onAbort, { once: true });
-    child.on("close", (code) => {
+    yieldSignal?.addEventListener("abort", onYield, { once: true });
+    if (signal?.aborted) onAbort();
+    const cleanup = () => {
       signal?.removeEventListener("abort", onAbort);
+      yieldSignal?.removeEventListener("abort", onYield);
+    };
+    child.on("close", async (code, sig) => {
+      cleanup();
       os_.end();
       es.end();
-      resolve({ code: signal?.aborted ? 130 : code ?? 1, syncMs: 0, runMs: performance.now() - t0, outTgz: null });
+      const yielded = (isWin ? code === 1 : sig === "SIGTERM") && await yieldStop === true;
+      resolve({ code: signal?.aborted ? 130 : code ?? 1, yielded: yielded && !signal?.aborted, signal: sig, syncMs: 0, runMs: performance.now() - t0, outTgz: null });
     });
     child.on("error", (e) => {
+      cleanup();
       err(`compute: ${e.message}`);
       resolve({ code: 127, syncMs: 0, runMs: null, outTgz: null });
     });

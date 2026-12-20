@@ -1354,6 +1354,11 @@ pub fn run_protocol(mut opts: ProtocolOptions) -> i32 {
         }
     }
 
+    // TerminateProcess fails if the root already exited while the yield was in flight.
+    // The Job Object still needs teardown for any descendants.
+    if reason == "killed:yielded" && unsafe { TerminateProcess(root_process, 1) } == 0 {
+        reason = String::from("root-exit");
+    }
     let sw = Instant::now();
     let acct: JobObjectBasicAndIoAccountingInformation =
         query_job(job, JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION);

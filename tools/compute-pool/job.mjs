@@ -679,6 +679,8 @@ async function runJobLive(opts, snap, id, live) {
       recordCommand(cmd);
       // On the local PC the job yields mid-run: a game starting (or, on the GPU, a hot card) stops it; the place check only ran at start.
       let watch = null;
+      const yieldAc = new AbortController();
+      let yieldRequest = null;
       let gpu = null;
       let repointed = null;
       if (chosen.place === "pc:gpu" && opts.gpuBroker) {
@@ -686,7 +688,7 @@ async function runJobLive(opts, snap, id, live) {
         gpu = await acquireGpu({ jobId: id, label, pid: process.pid, summary: cmd.slice(0, 200), graceMs: opts.gpuGraceMs }, { url: opts.gpuBrokerUrl });
         if (gpu.state === "granted") p.info(`gpu broker: RTX 3070 leased in ${gpu.ms ?? "?"} ms${gpu.yielded.length ? `; ${gpu.yielded.join(", ")} unloaded for it` : ""}`);
         else if (gpu.state === "absent") p.info(`gpu broker not running (${gpu.error}); running without it`);
-        else {
+        else if (!ac.signal.aborted) {
           yielded = `RTX 3070 busy: ${gpu.detail}`;
           p.info(`stopped: ${yielded} (exit ${EXIT_YIELD}; rerun and it goes to the next place)`);
         }
@@ -698,14 +700,13 @@ async function runJobLive(opts, snap, id, live) {
         const every = opts.yieldPollMs ?? 3000;
         let busy = false;
         watch = setInterval(async () => {
-          if (busy || ac.signal.aborted) return;
+          if (busy || ac.signal.aborted || yieldAc.signal.aborted) return;
           busy = true;
           try {
             const why = yieldReason(await opts.probePc(), Number(process.env.COMPUTE_GPU_MAX_TEMP_C) || PC_GPU_MAX_TEMP_C, { gpu: onGpu });
-            if (why) {
-              yielded = why;
-              p.info(`stopped: ${why}; yielding the local ${onGpu ? "GPU" : "PC"} to its owner (exit ${EXIT_YIELD})`);
-              ac.abort();
+            if (why && watch && !ac.signal.aborted) {
+              yieldRequest = why;
+              yieldAc.abort();
             }
           } catch {}
           busy = false;
@@ -727,22 +728,29 @@ async function runJobLive(opts, snap, id, live) {
             // commands launch straight via CreateProcess/execvp (0 ms pwsh/bash boot).
             const directCandidate = !hasDeclaredNeeds(need) && !opts.task?.setup && opts.directExec !== false && Boolean(tryDirectExec(cmd, { cwd: opts.cwd, env }));
             const localCmd = directCandidate ? cmd : preflighted(cmd, process.platform !== "win32" || Boolean(windowsBash()));
-            const r = await supervise({ cmd: localCmd, cwd: opts.cwd, env, limits: chosen.limits ?? null, winLimits, signal: ac.signal, out: p.out, err: p.err, onSpawn, onEvent, info: p.info, prestart: opts.prestart, ...events });
+            const r = await supervise({ cmd: localCmd, cwd: opts.cwd, env, limits: chosen.limits ?? null, winLimits, signal: ac.signal, yieldSignal: yieldAc.signal, out: p.out, err: p.err, onSpawn, onEvent, info: p.info, prestart: opts.prestart, ...events });
             // The kernel's whole-tree accounting (Job Object / cgroup) is the job's cost, pc and pc:gpu alike.
             const cpu = r.acct?.userS != null ? { userS: r.acct.userS, sysS: r.acct.kernelS } : null;
-            result = { code: r.code, syncMs: 0, runMs: r.ms, outTgz: null, sup: r, cpu, acct: r.acct, winLimits };
+            result = { code: r.code, yielded: r.yielded, poolFailure: r.reason === "cgroup-setup", syncMs: 0, runMs: r.ms, outTgz: null, sup: r, cpu, acct: r.acct, winLimits };
             describeSupervised(r, p.info);
-          } else result = await runLocal({ cmd: preflighted(cmd, process.platform !== "win32" || Boolean(windowsBash())), cwd: opts.cwd, env, signal: ac.signal, out: p.out, err: p.err, onSpawn });
+          } else result = await runLocal({ cmd: preflighted(cmd, process.platform !== "win32" || Boolean(windowsBash())), cwd: opts.cwd, env, signal: ac.signal, yieldSignal: yieldAc.signal, out: p.out, err: p.err, onSpawn });
+          if (result.yielded) {
+            yielded = yieldRequest;
+            p.info(`stopped: ${yielded}; yielding ${chosen.place} to its owner (exit ${EXIT_YIELD})`);
+          }
         }
       } finally {
-        if (watch) clearInterval(watch);
+        clearInterval(watch);
+        watch = null;
         if (gpu?.state === "granted") {
           await repointed;
           const rel = await releaseGpu({ jobId: id }, { url: opts.gpuBrokerUrl });
-          if (rel?.revoked) {
+          const brokerExit = process.platform === "win32" ? result.code === 1 : result.sup?.rootExit === 137 || result.signal === "SIGKILL";
+          if (!ac.signal.aborted && rel?.revoked && rel.cut && brokerExit && (!result.sup || result.sup.reason === "exit")) {
             yielded = rel.revoked;
             p.info(`stopped: ${rel.revoked}; yielding the local GPU to its owner (exit ${EXIT_YIELD})`);
-          } else p.info(`gpu broker: RTX 3070 released${rel?.resumed?.length ? `; ${rel.resumed.join(", ")} loading again` : ""}`);
+          } else if (rel?.revoked) p.info(`gpu broker: ${rel.revoked}`);
+          else p.info(`gpu broker: RTX 3070 released${rel?.resumed?.length ? `; ${rel.resumed.join(", ")} loading again` : ""}`);
         }
       }
     } else if (chosen.kind === "fleet" && !useFleetSsh) {

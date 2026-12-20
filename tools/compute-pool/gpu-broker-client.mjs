@@ -61,8 +61,8 @@ export async function repointGpu({ jobId, pid }, { url = gpuBrokerUrl() } = {}) 
   return post(url, "/acquire", { jobId, pid, resource: "pc:gpu" }, CONNECT_MS).catch(() => null);
 }
 
-/** Returns { revoked } (the Tier 0 reason when a game took the card mid-run, else null), or null if the broker is gone. */
+/** Returns the revocation reason and whether the broker's termination request succeeded. */
 export async function releaseGpu({ jobId }, { url = gpuBrokerUrl() } = {}) {
   const r = await post(url, "/release", { jobId }, 5000).catch(() => null);
-  return r ? { revoked: r.body.revoked ?? null, resumed: r.body.resumed ?? [] } : null;
+  return r ? { revoked: r.body.revoked ?? null, cut: r.body.cut === true, resumed: r.body.resumed ?? [] } : null;
 }

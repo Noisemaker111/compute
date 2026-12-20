@@ -175,7 +175,7 @@ export type BrokerOptions = {
   /** Extra game library folders (tests point one at a temp dir). */
   extraLibraries?: string[];
   /** Stops a revoked Tier 1 job's process tree (default: taskkill /T /F). */
-  killTree?: (pid: number) => void;
+  killTree?: (pid: number) => boolean | void;
   fetchImpl?: typeof fetch;
   /** Card-free check for retrying a resume a tenant refused as busy (default: nvidiaSmiCardProbe). */
   cardProbe?: CardProbe;
@@ -205,11 +205,11 @@ export const nvidiaSmiCardProbe: CardProbe = (tenants) =>
   });
 
 function defaultKillTree(pid: number) {
-  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-  else {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {}
+  if (process.platform === "win32") return spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).status === 0;
+  try {
+    return process.kill(pid, "SIGKILL");
+  } catch {
+    return false;
   }
 }
 
@@ -229,7 +229,7 @@ export class GpuBroker {
   private logFile: string | null;
   private watcher: Watcher;
   private fetchImpl: typeof fetch;
-  private killTree: (pid: number) => void;
+  private killTree: (pid: number) => boolean | void;
   private extraLibraries: string[];
   private memory = new AgentMemory();
   private server: ReturnType<typeof Bun.serve> | null = null;
@@ -409,8 +409,7 @@ export class GpuBroker {
       h.revoked = `The PC owner started ${names}`;
       this.watcher.unwatch(h.pid);
       this.log(`tier 0: stopping tier 1 job ${h.label} (pid ${h.pid} tree)`);
-      this.revokedLeases.set(h.id, h);
-      this.killTree(h.pid);
+      this.revokedLeases.set(h.id, { revoked: h.revoked, cut: this.killTree(h.pid) === true });
     }
     this.cancelResumeSettle();
     this.retry.kick?.(); // a pending resume retry ends: the card is the owner's
@@ -644,7 +643,7 @@ export class GpuBroker {
   }
 
   // ----- Tier 1 -----
-  private revokedLeases = new Map<string, Lease>();
+  private revokedLeases = new Map<string, { revoked: string; cut: boolean }>();
 
   async acquire(b: { jobId?: string; label?: string; pid?: number; summary?: string; resource?: string; graceMs?: number }): Promise<{ status: number; body: unknown }> {
     const t0 = performance.now();
@@ -716,7 +715,7 @@ export class GpuBroker {
     const revoked = b.jobId ? this.revokedLeases.get(b.jobId) : undefined;
     if (revoked) {
       this.revokedLeases.delete(b.jobId!);
-      return { status: 200, body: { ok: true, revoked: revoked.revoked } };
+      return { status: 200, body: { ok: true, ...revoked } };
     }
     if (!this.holder || this.holder.id !== b.jobId) return { status: 404, body: { ok: false, reason: "not-held" } };
     const h = this.clearHolder()!;
