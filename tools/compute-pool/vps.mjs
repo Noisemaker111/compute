@@ -26,6 +26,10 @@ export function vpsFiles(tools = TOOLS) {
     "compute.mjs",
     "compute-daemon.mjs",
     "command-family.ts", // ledger.mjs and history.mjs import it (Node strips its types)
+    "command-guards.ts",
+    "compute-pool/hook.ts",
+    "compute-pool/hook-shell.ts",
+    "compute-pool/windows-only.ts",
     "native.mjs", // compute.mjs and pc-top.mjs get pc-probe.exe from it (on Linux it only names the path)
     "compute-pool/disk-hygiene.ts", // `compute disk` runs it with bun
     "compute-pool/migrate.ts", // `compute migrate` runs it with bun (imports ../cli-kit/run.ts and ./hosts.ts)

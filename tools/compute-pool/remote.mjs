@@ -19,8 +19,8 @@
 // the bytes it has. A place that exists only for the job (endHost) ends once the job is over with no collect attached.
 // Markers carry a random nonce per job. `trace: true` adds one stderr line of per-phase times (remote-bench.mjs).
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -29,6 +29,7 @@ import { LINUX_CPU_CAP_PCT, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT, linuxParallelis
 import { poolSystemdArgs, slicePath, USER_CGROUP } from "./vps-guard.mjs";
 import { extractPlainSshHost, spawnViaMux } from "./ssh-mux.mjs";
 import { assertCloudAllowed } from "./state-dir.mjs";
+import { provisionScript } from "./provision.mjs";
 
 function isLoopbackSshTarget(sshArgs) {
   if (!Array.isArray(sshArgs) || sshArgs.length === 0) return false;
@@ -66,6 +67,7 @@ export function commandLine(parts) {
 export const PYTHON_SHIM_SH = String.raw`if ! command -v python >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then mkdir -p "/tmp/.cw-pybin-$J" && ln -sf "$(command -v python3)" "/tmp/.cw-pybin-$J/python" && export PATH="/tmp/.cw-pybin-$J:$PATH"; fi`;
 
 // (No dollar-brace anywhere in here: String.raw would keep the escape.)
+const PNPM_PROVISION_SH = provisionScript({}, { tools: ["pnpm"] });
 const DEPS_SH = String.raw`deps() {
   local d=$PWD lock= pm= install
   while :; do
@@ -82,6 +84,9 @@ const DEPS_SH = String.raw`deps() {
   if [[ $lock == pnpm-* ]]; then
     PNPM_DEPS=1
     STATUS_PATHS=(-- . ':(exclude,glob)**/node_modules/**')
+    if ! command -v pnpm >/dev/null && ! command -v corepack >/dev/null; then
+      %PNPM_PROVISION%
+    fi
     if command -v pnpm >/dev/null; then pm=pnpm
     elif command -v corepack >/dev/null; then
       # Expose pnpm to the command and its children without global Corepack changes.
@@ -146,14 +151,38 @@ cargo_target() {
   until [ -f "$d/Cargo.toml" ]; do { [ "$d" = "$D" ] || [ "$d" = / ]; } && return 0; up "$d"; d=$UP; done
   export CARGO_TARGET_DIR="$C/cargo-target/$KEY"
   echo "compute: cargo: shared target dir $CARGO_TARGET_DIR" >&2
-}`;
+}`.replace("%PNPM_PROVISION%", PNPM_PROVISION_SH);
 
 // A cross-built `cargo build` (cargo-target.mjs builds): list the top-level .exe and .dll of <target dir>/<sub> as
 // "index, workspace dir relative to the job, name, bytes, path". The workspace comes from cargo itself, so the caller
 // can put the files where its own build would have (<workspace>/target/...). No deps/, .pdb or incremental files.
 // (No dollar-brace in here: String.raw keeps the escape.)
+const CARGO_ARTIFACTS_SH = String.raw`export CW_ART_DIR="$R"
+cw_cargo_artifacts() {
+  local i=$1 mode=$2
+  shift 2
+  "$@" | python -c 'import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as out:
+    for line in sys.stdin:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            sys.stdout.write(line)
+            continue
+        if sys.argv[2] == "json":
+            sys.stdout.write(line)
+        elif row.get("reason") == "compiler-message":
+            sys.stderr.write(row.get("message", {}).get("rendered") or "")
+        if row.get("reason") == "compiler-artifact":
+            for name in row.get("filenames", []):
+                if name.lower().endswith((".exe", ".dll")):
+                    out.write(name + "\n")
+' "$CW_ART_DIR/artifacts-$i" "$mode"
+}
+export -f cw_cargo_artifacts`;
+
 const BUILD_BACK_SH = String.raw`built() {
-  local i=$1 dir=$2 man=$3 td=$4 sub=$5 ws base wsrel=.
+  local i=$1 dir=$2 man=$3 td=$4 sub=$5 tracked=$6 ws base f wsrel=.
   (
     cd "$dir" 2>/dev/null || exit 0
     if [ -n "$td" ]; then base=$td
@@ -164,7 +193,15 @@ const BUILD_BACK_SH = String.raw`built() {
       base=$(printenv CARGO_TARGET_DIR || echo "$ws/target")
       wsrel=$(realpath --relative-to="$(cd "$D" && pwd -P)" "$ws")
     fi
-    find "$base/$sub" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dll' \) -printf "$i\t$wsrel\t%f\t%s\t%p\n" 2>/dev/null
+    if [ "$tracked" = 1 ]; then
+      [ -s "$R/artifacts-$i" ] || exit 0
+      while IFS= read -r f; do
+        [ -f "$f" ] && [ ! -L "$f" ] && [ "$(basename "$(dirname "$f")")" = "$(basename "$sub")" ] || continue
+        printf '%s\t%s\t%s\t%s\t%s\n' "$i" "$wsrel" "$(basename "$f")" "$(stat -c %s -- "$f")" "$f"
+      done < <(sort -u "$R/artifacts-$i")
+    else
+      find "$base/$sub" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dll' \) -printf "$i\t$wsrel\t%f\t%s\t%p\n" 2>/dev/null
+    fi
   ) >> "$R/art"
 }`;
 
@@ -264,11 +301,13 @@ export function normalizeRemoteShellCmd(cmd) {
   );
 }
 
-export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, startAck = false }) {
+export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, startAck = false }) {
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shQuote(v)}`)
     .join("\n");
   const tb = Number(tarBytes) || 0;
+  const extraBytes = inputs?.tgz?.length ?? 0;
+  const overlay = extraBytes || inputs?.links.length;
   const cfg = [
     git?.origin ? `[remote "origin"]\n\turl = ${gitConfigValue(git.origin)}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n` : "",
     git?.user?.name || git?.user?.email ? `[user]\n${git.user.name ? `\tname = ${gitConfigValue(git.user.name)}\n` : ""}${git.user.email ? `\temail = ${gitConfigValue(git.user.email)}\n` : ""}` : "",
@@ -278,6 +317,7 @@ export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], en
 J=${shQuote(id)}; N=${shQuote(nonce)}
 C="${cache}"
 B="${base}"
+P=
 R="$C/runs/$J"
 EPH=${endHost ? 1 : "''"}
 UPU=${shQuote(upload?.url ?? "")}; UPT=${shQuote(upload?.token ?? "")}
@@ -297,7 +337,7 @@ FLOCK=0; command -v flock >/dev/null 2>&1 && FLOCK=1
 # under a HOME like C:/Users/... (Git Bash) failed with "Cannot connect to C:" and --out came back empty. Every
 # archive this script names is a local file. (The script's own tar only; the job's command is not affected.)
 tar() { command tar --force-local "$@"; }
-SLOT=0; [ -n "$H" ] && [ $FLOCK = 1 ] && SLOT=1
+SLOT=0; [ -n "$H" ] && [ $FLOCK = 1 ] && [ ${overlay ? 1 : 0} = 0 ] && SLOT=1
 BLF=; BLC=1; BLR=0
 ${boxLease ? boxLeaseAcquireSnippet({ id, ...boxLease }) : ""}
 watcher=; D=; pw=
@@ -354,7 +394,7 @@ cleanup() {
   elif [ $SLOT = 1 ]; then
     printf 'cleaning %s\\n' "$J" > "$D.state"
     if clean_slot "$H"; then printf 'clean %s\\n' "$H" > "$D.state"; else wipe "$D"; rm -f "$D.state"; fi
-  elif [ -n "$D" ]; then wipe "$D"; rm -f "$D.lock"
+  elif [ -n "$D" ]; then wipe "\${P:-$D}"; rm -f "\${P:-$D}.lock"
   fi
   [ -n "$BLF" ] && rm -f "$BLF"
   rm -rf "/tmp/cw-$J".* "/tmp/.cw-pybin-$J"
@@ -414,7 +454,7 @@ lease() {
   (cd "$S/objects" && { pwd -W 2>/dev/null || pwd; }) > .git/objects/info/alternates && cp .git/config "$D.gitconfig" || exit 70
 }
 # This shell's own temp files go as it exits; the tree goes in cleanup (the watcher's, once it runs).
-finish() { stop_pw; [ -n "$watcher" ] || endhost; rm -rf "/tmp/.cw-pybin-$J" "/tmp/cw-$J.sh" "/tmp/cw-$J.ws.tgz" "/tmp/cw-$J.list"; [ -n "$watcher" ] && [ $FLOCK = 1 ] || { cleanup; rm -rf "$R"; }; }
+finish() { stop_pw; [ -n "$watcher" ] || endhost; rm -rf "/tmp/.cw-pybin-$J" "/tmp/cw-$J.sh" "/tmp/cw-$J.ws.tgz" "/tmp/cw-$J.extra.tgz" "/tmp/cw-$J.list"; [ -n "$watcher" ] && [ $FLOCK = 1 ] || { cleanup; rm -rf "$R"; }; }
 # The caller's stop (K): the stop file first, then the pid, so a supervisor that writes the pid after it still stops.
 stop_job() { : > "$R/stop" 2>/dev/null; local p=; read -r p 2>/dev/null < "$R/pid" && { kill -TERM -- -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; }; }
 trap finish EXIT
@@ -449,6 +489,7 @@ if [ -n "$H" ]; then
 fi
 st store
 if [ ${tb} -gt 0 ]; then head -c ${tb} <&3 > "/tmp/cw-$J.ws.tgz" || { echo "compute: workspace receive failed" >&2; exit 70; }; fi
+${extraBytes ? `head -c ${extraBytes} <&3 > "/tmp/cw-$J.extra.tgz" || exit 70` : ""}
 st recv
 if [ $NEED = 1 ]; then
   us; t=$US
@@ -471,9 +512,9 @@ if [ $SLOT = 1 ]; then
   ${cfg ? `printf '%s' ${shQuote(cfg)} >> .git/config` : ":"}
   us; echo "compute: git: checked out \${H:0:9}\${BR:+ on $BR} in $(( (US - t) / 1000 )) ms (slot \${D##*/}\${H0:+, kept from \${H0:0:9}})" >&2
 else
-  D="$B/$J"
+  ${overlay ? `P="$B/$J"; D="$P"/${shQuote(inputs.rootName)}` : `D="$B/$J"`}
   mkdir -p "$D" && cd "$D" || exit 70
-  if [ $FLOCK = 1 ]; then exec 6>"$D.lock"; flock -n 6; fi
+  if [ $FLOCK = 1 ]; then exec 6>"\${P:-$D}.lock"; flock -n 6; fi
   if [ -n "$H" ]; then
     us; t=$US
     git -c init.defaultBranch=main init -q . || exit 70
@@ -499,6 +540,8 @@ if [ ${tb} -gt 0 ]; then
   mapfile -t TL < "/tmp/cw-$J.list"
 fi
 [ \${#DEL[@]} = 0 ] || rm -f -- "\${DEL[@]}"
+${extraBytes ? `tar --warning=no-timestamp -xzf "/tmp/cw-$J.extra.tgz" -C "$P" && rm -f "/tmp/cw-$J.extra.tgz" || exit 70` : ""}
+${inputs?.links.map((f) => `target="$P"/${shQuote(f.path)}; [ "$(realpath -m -- "$target")" = "$target" ] && mkdir -p -- "$(dirname -- "$target")" && cp -- "$HOME/.cache/compute-pool/inputs-v1/${f.sha256}" "$target" && chmod u+w "$target" || exit 70`).join("\n") ?? ""}
 st untar
 CW_START_ACK=${startAck ? 1 : 0}
 printf '%s\\n' "__CW_\${N}_SYNCED"
@@ -562,18 +605,25 @@ if [ -n "$H" ] && [ ${back ? 1 : 0} = 1 ] && cp .git/index "$IX" 2>/dev/null; th
     [ $ok = 0 ] || [ $(( \${#ps[@]} + \${#DEL[@]} )) = 0 ] || GIT_LITERAL_PATHSPECS=1 GIT_INDEX_FILE="$IX" git add -A -- "\${ps[@]}" "\${DEL[@]}" >/dev/null 2>&1 || ok=0
   fi
   { [ $ok = 1 ] || GIT_INDEX_FILE="$IX" git add -A . 2>/dev/null; } && T0=1
+  ${inputs?.localPaths?.length ? `GIT_LITERAL_PATHSPECS=1 GIT_INDEX_FILE="$IX" git add -f -- ${inputs.localPaths.map(shQuote).join(" ")} >/dev/null 2>&1 || T0=` : ""}
 fi
 st index0
 cd ${shQuote(rel || ".")} 2>/dev/null || { mkdir -p ${shQuote(rel || ".")} && cd ${shQuote(rel || ".")}; } || { echo "compute: failed to enter working directory ${rel || "."} from $PWD" >&2; printf '\\n%s 70 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 70; }
+${reportCwd ? `printf "%s %s\\n" ${shQuote(`__CW_${nonce}_CWD`)} "$(pwd -W 2>/dev/null || pwd -P)" >&2` : ""}
 ${DEPS_SH}
 us; dep_start=$US
 deps || { printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 69; }
+[ -z "$NM" ] || export PATH="$NM/.bin:$PATH"
+${inputs?.bin.length ? `export PATH="$P/.compute-bin:$PATH"` : ""}
 cargo_target
 us; dep_ms=$(( (US - dep_start) / 1000 ))
 st deps
+CW_SCRATCH=(.runs .scratch .tla ${rel ? [".runs", ".scratch", ".tla"].map((d) => shQuote(rel + "/" + d)).join(" ") : ""})
+[ -z "$T0" ] || touch "$R/started"
 ${exports}
 ${linuxParallelismSnippet()}
 ${PYTHON_SHIM_SH}
+${builds.some((b) => b.tracked) ? CARGO_ARTIFACTS_SH : ""}
 export COMPUTE_JOB_ID="$J" PYTHONUNBUFFERED=1
 CMD=${shQuote(cmd)}
 rust_ready() {
@@ -630,7 +680,7 @@ st outs
 if [ ${builds.length} -gt 0 ] && [ "$rc" = 0 ]; then
   ${BUILD_BACK_SH}
   : > "$R/art"
-  ${builds.map((b, i) => `built ${i} ${shQuote(b.dir ?? ".")} ${shQuote(b.manifest ?? "")} ${shQuote(b.typedTargetDir ?? "")} ${shQuote(b.sub)}`).join("\n  ")}
+  ${builds.map((b, i) => `built ${i} ${shQuote(b.dir ?? ".")} ${shQuote(b.manifest ?? "")} ${shQuote(b.typedTargetDir ?? "")} ${shQuote(b.sub)} ${b.tracked ? 1 : 0}`).join("\n  ")}
   an=0; ab=0
   while IFS=$'\\t' read -r i w f s p; do an=$((an + 1)); ab=$((ab + s)); done < "$R/art"
   if [ $an -gt ${AUTO_BACK_MAX_FILES} ] || [ $ab -gt ${AUTO_BACK_MAX_BYTES} ]; then
@@ -659,6 +709,15 @@ if [ -n "$T0" ]; then
         "? "*) f=\${e#? }; [ -f "$f" ] && [ ! -L "$f" ] && { chg+=("$f"); old+=(-); };;
       esac
     done < <(GIT_INDEX_FILE="$IX" git status --porcelain=v2 -z -uall --no-renames --ignore-submodules=all "\${STATUS_PATHS[@]}" 2>/dev/null)
+    # Ignored scratch outputs usable by the next local statement. Inputs are already in the private index,
+    # so an unchanged input is never counted and an edited input gets the ordinary conflict check on return.
+    while IFS= read -r -d '' f; do
+      [ -f "$f" ] && [ ! -L "$f" ] && [ "$f" -nt "$R/started" ] || continue
+      case "/$f/" in
+        */.env/*|*/.env.*/*|*/.ssh/*|*/node_modules/*|*/.git/*|*.sqlite/*|*.key/*|*.pem/*|*.pfx/*|*.p12/*|*/credentials.json/*) continue ;;
+      esac
+      chg+=("$f"); old+=(-)
+    done < <(GIT_INDEX_FILE="$IX" git ls-files -z --others --ignored --exclude-standard -- "\${CW_SCRATCH[@]}" 2>/dev/null)
     bytes=0
     if [ \${#chg[@]} -gt 0 ]; then while read -r s; do bytes=$((bytes + s)); done < <(stat -c %s -- "\${chg[@]}"); fi
     if [ \${#chg[@]} -gt ${AUTO_BACK_MAX_FILES} ] || [ $bytes -gt ${AUTO_BACK_MAX_BYTES} ]; then
@@ -676,6 +735,7 @@ if [ -n "$T0" ]; then
     while IFS= read -r -d '' e; do
       case $e in "! "*)
         f=\${e#! }; f=\${f%/}; k=\${f#${shQuote(rel ? `${rel.replace(/\/+$/, "")}/` : "")}}
+        case "/$f/" in */.runs/*|*/.scratch/*|*/.tla/*) continue;; esac
         [ "$D/$f" = "$NM" ] && continue
         if [ "$PNPM_DEPS" = 1 ]; then case /$f/ in */node_modules/*) continue;; esac; fi
         { [ -n "$k" ] && [ -n "\${seen[$k]+x}" ]; } || ign+=("$f");;
@@ -1486,13 +1546,17 @@ export async function applyOutputs(tgz, { dest, root = dest, conflictDir, builds
         const [i, wsRel, name] = line.split("\t");
         const b = builds[Number(i)];
         const from = path.join(tmp, ART_DIR, String(i), name ?? "");
-        if (!b || !name || name.includes("/") || !existsSync(from)) continue;
+        if (!b || !name || /[\\/:]/.test(name) || name === "." || name === ".." || !existsSync(from)) continue;
         const ws = path.resolve(root, wsRel ?? ".");
         if (!b.localTargetDir && ws !== path.resolve(root) && !ws.startsWith(path.resolve(root) + path.sep)) continue;
         const to = path.join(b.localTargetDir ?? path.join(ws, "target"), ...b.local.split("/"), name);
+        const temporary = to + ".compute-" + randomBytes(6).toString("hex");
         try {
           mkdirSync(path.dirname(to), { recursive: true });
-          copyFileSync(from, to);
+          copyFileSync(from, temporary);
+          const now = new Date();
+          utimesSync(temporary, now, now);
+          renameSync(temporary, to);
           built.push({ path: to, bytes: statSync(to).size });
         } catch (e) {
           // A running .exe is locked on Windows: keep the new one beside it rather than lose it.
@@ -1500,6 +1564,8 @@ export async function applyOutputs(tgz, { dest, root = dest, conflictDir, builds
           mkdirSync(path.dirname(saved), { recursive: true });
           copyFileSync(from, saved);
           kept.push({ path: to, saved, reason: `could not write it (${e.code ?? e.message})` });
+        } finally {
+          rmSync(temporary, { force: true });
         }
       }
     }

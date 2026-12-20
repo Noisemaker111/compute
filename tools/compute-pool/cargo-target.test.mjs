@@ -165,15 +165,16 @@ test("runJob places a Windows caller's cargo build only where it can be cross-bu
   // Explicit os=linux NEVER hijacks cargo build / clippy into Windows cargo-xwin.
   const linBuild = await runJob({ need: parseNeed("os=linux"), cmdParts: ["cargo build --release"], outs: [], sync: false, cwd: os.tmpdir(), dryRun: true, history: { rows: [], caps: vpsProbe({}, []) }, hostTriple: MSVC, sink }, snap());
   assert.equal(linBuild.place, "vps");
-  // Plain cargo clippy AND cargo build on a real cross-platform crate (no Windows deps in Cargo.toml) run natively on Linux WITHOUT os=linux!
-  // Meanwhile a Windows-only crate (windows-sys dep) still requires cargo-xwin cross-build!
+  // Clippy may run natively. Build outputs must match the caller even for a portable manifest.
   const crossDir = mkdtempSync(path.join(os.tmpdir(), "ct-crossplat-"));
   try {
     writeFileSync(path.join(crossDir, "Cargo.toml"), '[package]\nname = "server"\nversion = "0.1.0"\nedition = "2024"\n');
     const clippy = await runJob({ need: parseNeed("cpu"), cmdParts: ["cargo clippy --all-targets"], outs: [], sync: false, cwd: crossDir, dryRun: true, history: { rows: [], caps: vpsProbe({}, []) }, hostTriple: MSVC, sink }, snap());
     assert.equal(clippy.place, "vps");
     const build = await runJob({ need: parseNeed("cpu"), cmdParts: ["cargo build --release"], outs: [], sync: false, cwd: crossDir, dryRun: true, history: { rows: [], caps: vpsProbe({}, []) }, hostTriple: MSVC, sink }, snap());
-    assert.equal(build.place, "vps");
+    assert.equal(build.place, "pc");
+    const capableBuild = await runJob({ need: parseNeed("cpu"), cmdParts: ["cargo build --release"], outs: [], sync: false, cwd: crossDir, dryRun: true, history: { rows: [], caps: capable }, hostTriple: MSVC, sink }, snap());
+    assert.equal(capableBuild.place, "vps");
     writeFileSync(path.join(crossDir, "Cargo.toml"), '[package]\nname = "win-installer"\n[target.\'cfg(windows)\'.dependencies]\nwindows-sys = "0.59"\n');
     const winBuild = await runJob({ need: parseNeed("cpu"), cmdParts: ["cargo build --release"], outs: [], sync: false, cwd: crossDir, dryRun: true, history: { rows: [], caps: vpsProbe({}, []) }, hostTriple: MSVC, sink }, snap());
     assert.equal(winBuild.place, "pc");

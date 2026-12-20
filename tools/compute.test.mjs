@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { choosePlace } from "../compute-fleet/shared/lease.ts";
-import { findVpsNode, localEntry, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";
+import { findVpsNode, localEntry, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, printStatus, releaseHereUnderLoad, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";
 import { expandEach, substitute, waitSshReady } from "./compute-pool/job.mjs";
 import { buildCandidates, gpuCascade, leasedPcCores, leasedVpsCores, mergeRoutingOrder, parseNeed, pcPressure, routingKeyOf, vpsCapacityCores } from "./compute-pool/place.mjs";
 import { findDecision, formatWhy, logDecision } from "./compute-pool/decisions.mjs";
@@ -890,18 +890,41 @@ on_os_windows_bash.gate(test)("two jobs on one repo at once each get their own t
   }
 });
 
-test("local entry points stay here for shell lines and argv, including pnpm store paths", (t) => {
+test("workspace package shims can run remotely and pnpm store paths stay local", (t) => {
   const cwd = mkdtempSync(path.join(os.tmpdir(), "compute entry "));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(path.join(cwd, "node_modules/.bin"), { recursive: true });
   writeFileSync(path.join(cwd, "node_modules/.bin/vp"), "");
   const resolve = (...args) => localEntry(parseRunArgs(["--cwd", cwd, "--", ...args]));
-  assert.match(resolve("vp test run x").cmdParts[0], /node_modules\/\.bin\/vp' test run x$/);
-  assert.equal(resolve("vitest", "run").here, true);
+  assert.match(resolve("vp test run x").localCmdParts[0], /node_modules\/\.bin\/vp' test run x$/);
+  assert.deepEqual(resolve("vp test run x").cmdParts, ["vp test run x"]);
+  assert.equal(resolve("vitest", "run").here, false);
   assert.equal(resolve("node", "C:\\work\\node_modules\\.pnpm\\vitest@5_hash\\vitest.mjs").here, true);
-  assert.equal(resolve("node ./node_modules/vitest/vitest.mjs run").here, true);
+  assert.equal(resolve("node ./node_modules/vitest/vitest.mjs run").here, false);
   assert.equal(resolve("pnpm test").here, false);
-  assert.throws(() => localEntry({ ...resolve("vitest run"), cloud: true }), /require local execution/);
+  assert.equal(localEntry({ ...resolve("vitest run"), cloud: true }).here, false);
+});
+
+test("an overloaded host releases portable --here jobs and keeps machine-bound jobs", async (t) => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-spill-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, ".git"));
+  writeFileSync(path.join(cwd, "platform.test.ts"), "// windows-only\n");
+  const args = (...rest) => parseRunArgs(["--cwd", cwd, "--here", ...rest]);
+  const load = { cpuPct: 99 };
+  assert.equal((await releaseHereUnderLoad(args("--", "cargo build"), load, "win32")).cloud, true);
+  assert.equal((await releaseHereUnderLoad(args("--", "vp test"), load, "win32")).here, false);
+  for (const o of [
+    args("--", "bun test platform.test.ts"), args("--", "npm run dev"), args("--", "cargo test -- --help --serve"),
+    args("--until-port", "3000", "--", "cargo test"), args("--", "server.exe"),
+  ]) assert.equal((await releaseHereUnderLoad(o, load, "win32")).here, true);
+  assert.equal((await releaseHereUnderLoad(args("--", "bun test"), { cpuPct: 4 }, "win32")).here, true);
+});
+
+test("fast status reports measured CPU and overload without an active game", (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  printStatus({ pc: { local: true, host: "test", activeGames: [], ramFreeGb: 8, ramTotalGb: 16 } }, 0, { cpuPct: 92 });
+  assert.match(log.mock.calls[0].arguments[0], /^PC \(test\): CPU 92% \(overloaded\)/);
 });
 
 on_bash.gate(test)("disabled PC is a local fallback only after eligible remotes run out", async () => {
@@ -2478,6 +2501,39 @@ premise("bash", import.meta.url).gate(test)("command exits 69 and 75 run once, w
     const attempted = providers.slice(0, codes[0] === 127 ? 4 : 1).map((p) => p.id);
     assert.deepEqual(out, attempted);
     assert.equal(result.code, codes[attempted.length - 1]);
+  }
+});
+
+on_bash.gate(test)("a missing ignored input reruns only the entrypoint that declares safe retries", async (t) => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-input-retry-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, ".runs"));
+  writeFileSync(path.join(cwd, ".gitignore"), ".runs/\n");
+  writeFileSync(path.join(cwd, ".runs", "late.txt"), "arrived on retry");
+  const source = [
+    "import { readFileSync } from 'node:fs';",
+    "console.log(readFileSync(['.runs', 'late.txt'].join('/'), 'utf8'));",
+  ].join("\n");
+  writeFileSync(path.join(cwd, "safe.mjs"), "// compute: retry-safe\n" + source);
+  writeFileSync(path.join(cwd, "once.mjs"), source);
+  const git = (...args) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], { stdio: "ignore" });
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", "fixture");
+  for (const [script, expectedAttempts, expectedExit] of [["once.mjs", 1, 1], ["safe.mjs", 2, 0]]) {
+    let snapshots = 0;
+    const out = [];
+    const err = [];
+    const r = await runWithRetry(parseRunArgs(["--cwd", cwd, "--no-wait", "--", "node", script]), {
+      history: false, boat: { run: fakeBoat().run, transport: fakeSsh(cwd) },
+      sink: { out: (line) => out.push(line), err: (line) => err.push(line) },
+    }, () => {
+      snapshots++;
+      return { boat: { available: true, billing: boatBilling() } };
+    });
+    assert.equal(snapshots, expectedAttempts, err.join(""));
+    assert.equal(r.code, expectedExit, err.join(""));
+    assert.equal(out.some((line) => line.includes("arrived on retry")), expectedExit === 0);
   }
 });
 

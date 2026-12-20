@@ -23,7 +23,7 @@
 // --out (remote.mjs applyOutputs); a file edited here while the job ran is kept and the job's copy saved beside it.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -63,7 +63,8 @@ import { runUploadToken } from "./runs.mjs";
 import { ensureWinSupervise, EXIT as SUP_EXIT, Liveness, OutputSieve, SpinDetector, supervise, toRegex, tryDirectExec, windowsCommandLine } from "./supervise.mjs";
 import { assertCloudAllowed, isRealCloudBlocked, statePath } from "./state-dir.mjs";
 import { inputHost, readInputs, syncInputs } from "./inputs.mjs";
-import { gitSnapshot, snapshotWorkspace } from "./workspace.mjs";
+import { gitSnapshot, snapshotWorkspace, workspaceRoot } from "./workspace.mjs";
+import { workspaceInputs } from "./workspace-inputs.mjs";
 import { JobLive } from "./live.mjs";
 
 export const EXIT_POOL = 69;
@@ -211,28 +212,13 @@ async function runJobLive(opts, snap, id, live) {
     ? { cmd, changed: false, changes: [] }
     : normalizeForLinux(cmd, { cwd: opts.cwd, repoRoot, homeDir: os.homedir() });
   const linuxCmd = literalScript ? cmd : normalizeRemoteShellCmd(normMode === "active" ? linuxNorm.cmd : cmd);
-  // A cargo build typed on Windows means this PC's target ONLY when the crate itself is Windows-targeted
-  // (explicit --target *windows*, .cargo/config.toml windows target, Cargo.toml Windows deps/metadata, or synthetic
-  // unit-test dir with no Cargo.toml). Pure cross-platform/Linux crates build, check, and clippy natively on Linux
-  // cloud (Boat/Cloud-box/Colab/GCP) with zero `os=linux` flag required.
+  // Build products are for the caller. Checks may run natively unless the caller requests Windows.
   const explicitWinTarget = /--target(?:=|\s+)\S*windows/i.test(linuxCmd);
   const host = literalScript || opts.need?.os === "linux" ? null : (/\bcargo\b/.test(linuxCmd) ? (opts.hostTriple ?? (process.platform === "win32" ? hostTriple() : null)) : null);
-  let cross = host ? cargoForPlace(linuxCmd, { hostTriple: host, placeOs: "linux", cwd: opts.cwd }) : null;
-  if (cross && !explicitWinTarget && opts.need?.os !== "windows") {
-    const mp = /--manifest-path(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(linuxCmd);
-    const manifestFile = mp ? path.resolve(opts.cwd, mp[1] ?? mp[2] ?? mp[3]) : path.resolve(opts.cwd, "Cargo.toml");
-    try {
-      if (existsSync(manifestFile)) {
-        const toml = readFileSync(manifestFile, "utf8");
-        const cfgFile = path.join(path.dirname(manifestFile), ".cargo", "config.toml");
-        const cfgText = existsSync(cfgFile) ? readFileSync(cfgFile, "utf8") : "";
-        const isWinCrate =
-          /\b(?:windows|windows-sys|winapi|winsafe|windows-targets)\b|target_os\s*=\s*"windows"|cfg\(windows\)|test-os\s*=\s*\[\s*"windows"\s*\]/i.test(toml) ||
-          /target\s*=\s*"[^"]*windows/i.test(cfgText);
-        if (!isWinCrate) cross = null;
-      }
-    } catch {}
-  }
+  const cross = host ? cargoForPlace(linuxCmd, {
+    hostTriple: host, placeOs: "linux", cwd: opts.cwd,
+    artifactsOnly: !explicitWinTarget && opts.need?.os !== "windows", trackArtifacts: true,
+  }) : null;
   let crossUsed = null;
   // The last lines of output ride along in an issue's `how`.
   const tail = [];
@@ -262,9 +248,9 @@ async function runJobLive(opts, snap, id, live) {
   // none, the tools its command line names) on the target, before the command; a miss exits 78 in about a second and
   // names each need. Bash places only (cmd.exe on a PC without Git Bash runs the command as typed).
   const taskCommands = opts.task?.commands?.join("\n");
-  const preflighted = (c, bash = true) => !bash || opts.preflight === false ? c : withPreflight(c, need, {
+  const preflighted = (c, bash = true, toolsFrom = c) => !bash || opts.preflight === false ? c : withPreflight(c, need, {
     setup: opts.task?.setup ?? null,
-    tools: opts.task?.setup ? [] : commandLineTools(taskCommands ?? c, commandPrograms(taskCommands ?? c)),
+    tools: opts.task?.setup ? [] : commandLineTools(taskCommands ?? toolsFrom, commandPrograms(taskCommands ?? toolsFrom)),
   });
   let queueTargets = [];
   const degraded = (why, failedPlace = null, waitable = true, { record = true } = {}) => {
@@ -505,6 +491,7 @@ async function runJobLive(opts, snap, id, live) {
   let preempted = null; // { place, zone, how, ms }: Google reclaimed the Spot VM; the caller places the job again
   let outputAt = null; // { place, runDir?, kept? }: where output that did not come back lives (remote.mjs runOverSsh)
   let files = [];
+  let inputs = null;
   let kept = [];
   let openMs = null;
   let closeStart;
@@ -660,22 +647,42 @@ async function runJobLive(opts, snap, id, live) {
     const useFleetSsh = chosen.kind === "fleet" && Boolean(chosen.ssh) && !opts.fetchImpl;
     const remote = SNAPSHOT_KINDS.has(chosen.kind) || useFleetSsh;
     let ws = null;
+    let remoteCwd = "";
+    let remoteCmd = cross?.cmd ?? linuxCmd;
+    const collectInputs = async (cache, inline = false) => {
+      if (!ws || literalScript) return null;
+      try {
+        return await workspaceInputs(ws, opts.cwd, remoteCmd, { ...opts.repairInputs, cache, inline, signal: ac.signal });
+      } catch (error) {
+        p.err("compute: could not prepare command inputs: " + error.message);
+        return { error };
+      }
+    };
     if (remote && opts.sync) {
       // ms is the snapshot's own time; started early, it may already be done by now.
       const g = opts.workspace ? { ws: opts.workspace, ms: 0 } : await (gitSnap ?? timedGitSnapshot(opts.cwd));
       const ts = performance.now();
       ws = g.ws ?? snapshotWorkspace(opts.cwd);
+      inputs = await collectInputs(inputHost(chosen));
+      if (inputs?.error) return degraded(inputs.error.message, chosen.place, false);
       p.info(describeWorkspace(ws, g.ms + performance.now() - ts));
     } else if (chosen.kind === "fleet" && !useFleetSsh && opts.sync) {
       // A fleet machine without direct SSH keeps no git store, so it gets every file (ignored ones left out) in one bundle.
       const ts = performance.now();
-      ws = snapshotWorkspace(opts.cwd);
+      ws = workspaceRoot(opts.cwd);
+      inputs = await collectInputs(false, true);
+      if (inputs?.error) return degraded(inputs.error.message, chosen.place, false);
+      ws = snapshotWorkspace(opts.cwd, { workspace: ws, inputs });
       p.info(describeWorkspace(ws, performance.now() - ts));
       if (ws.tgz.length > FLEET_MAX_WORKSPACE) return degraded(`workspace is ${(ws.tgz.length / 1e6).toFixed(0)} MB gz, over the ${FLEET_MAX_WORKSPACE / 1e6} MB a fleet machine takes through the hub`, chosen.place, false);
     }
+    remoteCmd = inputs?.cmd ?? remoteCmd;
+    const remoteOuts = [...new Set([...opts.outs, ...(inputs?.outs ?? [])])];
+    if (inputs?.count) p.info(`command inputs: ${inputs.count} file(s)${inputs.siblings ? " including sibling working files" : ""}`);
 
     // 4. Run.
     if (chosen.kind === "local") {
+      const cmd = commandLine(opts.localCmdParts ?? opts.cmdParts);
       recordCommand(cmd);
       // On the local PC the job yields mid-run: a game starting (or, on the GPU, a hot card) stops it; the place check only ran at start.
       let watch = null;
@@ -756,21 +763,26 @@ async function runJobLive(opts, snap, id, live) {
     } else if (chosen.kind === "fleet" && !useFleetSsh) {
       const fleetNode = (snap.fleetNodes || []).find((n) => n.id === chosen.nodeId);
       const fleetBash = nodeOs(fleetNode) !== "windows";
+      if (fleetBash && cross?.builds.length) return degraded("this worker cannot return Windows build products without SSH", chosen.place);
       if (fleetBash && linuxNorm.changes.length) p.info(`os-normalize [${normMode}] (${linuxNorm.changes.join(", ")}): ${linuxNorm.cmd.slice(0, 200)}`);
-      const fleetCmd = fleetBash ? linuxCmd : windowsCommandLine(opts.cmdParts);
-      result = await runOnFleetNode(opts.hubCfg, chosen.nodeId, id, preflighted(recordCommand(fleetCmd), fleetBash), { ...p, out: remoteWatch.out(p.out), err: remoteWatch.out(p.err) }, ac.signal, { ws, outs: opts.outs, fetchImpl: opts.fetchImpl, kind: chosen.gpu ? "gpu" : "cpu" });
+      const fleetCmd = fleetBash ? remoteCmd : windowsCommandLine(opts.cmdParts);
+      const launch = preflighted(recordCommand(fleetCmd), fleetBash);
+      const binPath = fleetBash && inputs?.bin.length ? `export PATH="$PWD"/${shQuote(path.posix.relative(ws.remoteRel, ".compute-bin"))}:"$PATH"\n` : "";
+      result = await runOnFleetNode(opts.hubCfg, chosen.nodeId, id, binPath + launch, { ...p, out: remoteWatch.out(p.out), err: remoteWatch.out(p.err) }, ac.signal, { ws, outs: remoteOuts, fetchImpl: opts.fetchImpl, kind: chosen.gpu ? "gpu" : "cpu" });
     } else {
       const nonce = randomBytes(8).toString("hex");
       let sshArgs;
       let env = process.env;
-      let errLine = p.err;
+      const cwdMarker = `__CW_${nonce}_CWD `;
+      const noteErr = (l) => l.startsWith(cwdMarker) ? (remoteCwd = l.slice(cwdMarker.length)) : p.err(l);
+      let errLine = noteErr;
       let transport = {};
       if (chosen.kind === "boat") {
         // `boat ssh <id>` carries stdin through untouched; its own exit line for a non-zero command is noise (the marker has the code).
         sshArgs = [sbx.id];
         env = { ...process.env, BOAT_NO_UPDATE: "1" };
         transport = { transport: opts.boat?.transport ?? [findBoat() ?? "boat", "ssh"] };
-        errLine = (l) => (/^\{"error":"ssh command exited with status/.test(l) ? null : p.err(l));
+        errLine = (l) => (/^\{"error":"ssh command exited with status/.test(l) ? null : noteErr(l));
       } else if (chosen.kind === "colab") {
         knownHostsDir = mkdtempSync(path.join(os.tmpdir(), "compute-kh-"));
         const kh = path.join(knownHostsDir, "known_hosts").replace(/\\/g, "/");
@@ -826,10 +838,12 @@ async function runJobLive(opts, snap, id, live) {
           return null;
         });
       }
-      if (opts.inputFile) {
+      if (opts.inputFile || inputs?.files.size) {
         if (!inputHost(chosen)) throw Error("Refusing to transfer inputs to an unconfigured host");
         const start = performance.now();
-        const transfer = await syncInputs(readInputs(opts.inputFile), sshArgs, ac.signal, p.info);
+        const pinned = opts.inputFile ? readInputs(opts.inputFile) : new Map();
+        for (const [hash, file] of inputs?.files ?? []) pinned.set(hash, file);
+        const transfer = await syncInputs(pinned, sshArgs, ac.signal, p.info);
         decision.inputs = { ...transfer, ms: Math.round(performance.now() - start) };
       }
       const script = remoteScript({
@@ -839,10 +853,12 @@ async function runJobLive(opts, snap, id, live) {
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
         cmd: (opts.inputFile ? 'export COMPUTE_INPUTS="$HOME/.cache/compute-pool/inputs-v1"\n' : "") +
-          preflighted(recordCommand(crossUsed ? crossUsed.cmd : linuxCmd)),
+          preflighted(recordCommand(remoteCmd), true, crossUsed ? linuxCmd : remoteCmd),
         builds: crossUsed?.builds ?? [],
+        inputs,
+        reportCwd: Boolean(ws),
         rel: ws?.rel ?? "",
-        outs: opts.outs,
+        outs: remoteOuts,
         limits: chosen.limits ?? null,
         git: ws?.head ? { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted } : null,
         stat: Boolean(events.stall || events.spin),
@@ -905,8 +921,9 @@ async function runJobLive(opts, snap, id, live) {
         let reclaimed = null;
         const canReconnect = chosen.kind === "gcp" ? async () => !(notice || (reclaimed ??= await wasPreempted({ name: vm.name, zone: vm.zone, project: vm.project, run: opts.gcp?.run ?? gcloudRun }))) : undefined;
         const remoteOut = remoteSieve ? (l) => (keep(tail, l), live?.output(l), remoteSieve.pushLine(l)) : p.out;
-        const remoteErr = remoteSieve ? (l) => (keep(tail, l), keep(stderr, l), live?.output(l), remoteSieve.pushLine(l)) : errLine;
-        result = await runOverSsh({ id, sshArgs, script, tgz: ws?.tgz, env, signal: runAc.signal, out: remoteWatch.out(remoteOut), err: remoteWatch.out(remoteErr), info: p.info, onStat, onSynced, onHave, onNeed, onPreempted, onLeased, canReconnect, ...transport });
+        const remoteErr = remoteSieve ? (l) => l.startsWith(cwdMarker) ? noteErr(l) : (keep(tail, l), keep(stderr, l), live?.output(l), remoteSieve.pushLine(l)) : errLine;
+        const tgz = inputs?.tgz ? Buffer.concat([ws.tgz, inputs.tgz]) : ws?.tgz;
+        result = await runOverSsh({ id, sshArgs, script, tgz, env, signal: runAc.signal, out: remoteWatch.out(remoteOut), err: remoteWatch.out(remoteErr), info: p.info, onStat, onSynced, onHave, onNeed, onPreempted, onLeased, canReconnect, ...transport });
         if (remoteSieve) {
           const sum = remoteSieve.summary(fired?.code ?? result.code ?? 1, result.runMs ?? performance.now() - t0);
           for (const sl of sum.trimEnd().split("\n")) p0.out(sl);
@@ -948,14 +965,17 @@ async function runJobLive(opts, snap, id, live) {
       if (result.reattached) p.info(`reconnected ${result.reattached.length} time(s) after the connection dropped: ${result.reattached.map((r) => `${r.reached ? (r.exited ? "collected" : "reached") : "unreachable"} in ${secs(r.ms)}`).join(", ")}`);
       outputAt = result.runDir || result.kept ? { place: chosen.place, ...(result.runDir && { runDir: result.runDir }), ...(result.kept && { kept: result.kept }) } : null;
     }
+    result.remoteCwd = remoteCwd;
 
     // 5. Bring --out files and the files a git job changed back.
+    let buildProducts = 0;
     if (result.outTgz?.length) {
       const dest = ws ? path.join(ws.root, ws.rel) : opts.cwd;
       const conflictDir = opts.conflictDir ?? statePath("kept", id);
       const back = await applyOutputs(result.outTgz, { dest, root: ws?.root ?? dest, conflictDir, builds: crossUsed?.builds ?? [] });
       files = [...back.outs, ...back.auto];
       kept = back.kept;
+      buildProducts = back.built.length;
       const list = (xs) => `${xs.slice(0, 8).join(", ")}${xs.length > 8 ? ", ..." : ""}`;
       if (back.outs.length) p.info(`pulled back ${back.outs.length} --out file(s), ${(result.outTgz.length / 1e3).toFixed(1)} KB gz: ${list(back.outs)}`);
       if (back.auto.length) p.info(`brought back ${back.auto.length} file(s) the job changed: ${list(back.auto)}`);
@@ -963,6 +983,10 @@ async function runJobLive(opts, snap, id, live) {
       for (const k of kept) {
         p.info(k.reason ? `kept your checkout untouched (${k.reason}); the job's copy of ${k.path} is at ${k.saved}` : `kept your edit of ${k.path} (changed here while the job ran); the job's copy is at ${k.saved}`, true);
       }
+    }
+    if (result.code === 0 && crossUsed?.builds.length && buildProducts === 0) {
+      p.info("cargo succeeded remotely but no Windows build product was written locally; see the build and output diagnostics above", true);
+      result.code = 1;
     }
     cleanExit = true;
   } finally {
@@ -1181,7 +1205,7 @@ async function runJobLive(opts, snap, id, live) {
       }
     }
   }
-  return { id, code, place: where, tried: chosen.place, ms, files, kept, receipt: rc, queueTargets, queueNeed: need, ...(code === EXIT_POOL && (preempted || result.poolFailure) && { poolFailure: true }), ...(result.lost && !preempted && { lost: true }), ...(code === EXIT_YIELD && (yielded || result.yielded) && { yielded: true }), ...(preempted && { preempted }), ...(outputAt && { outputAt }), cross: crossUsed && { target: crossUsed.target, whole: crossUsed.whole }, ...((code === 127 || code === EXIT_PREFLIGHT) && { stderr: stderr.join("\n") }) };
+  return { id, code, place: where, tried: chosen.place, ms, files, kept, receipt: rc, queueTargets, queueNeed: need, ...(code === EXIT_POOL && (preempted || result.poolFailure) && { poolFailure: true }), ...(result.lost && !preempted && { lost: true }), ...(code === EXIT_YIELD && (yielded || result.yielded) && { yielded: true }), ...(preempted && { preempted }), ...(outputAt && { outputAt }), cross: crossUsed && { target: crossUsed.target, whole: crossUsed.whole }, ...(code !== 0 && { stderr: stderr.join("\n"), remoteCwd: result.remoteCwd, outTgz: Boolean(result.outTgz), commandExited: Boolean(result.exited) }) };
 }
 
 /** A line that names a failure in the usual tools' words (rustc, tsc, bun/node test runners, pytest, shells). */
@@ -1258,7 +1282,7 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
   const t0 = performance.now();
   const base = cfg.hubUrl.replace(/\/$/, "");
   const headers = { ...serviceTokenHeaders(cfg), "Content-Type": "application/json", Authorization: `Bearer ${cfg.adminToken}` };
-  const body = { cmd, name, kind, outs, rel: ws?.rel ?? "", ...(hostAccess ? { hostAccess: true } : {}) };
+  const body = { cmd, name, kind, outs, rel: ws?.remoteRel ?? ws?.rel ?? "", ...(hostAccess ? { hostAccess: true } : {}) };
   if (ws) body.tgz = ws.tgz.toString("base64");
   let jobId = null;
   if (signal?.aborted) return { code: 130, runMs: null, outTgz: null };

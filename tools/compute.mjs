@@ -30,6 +30,9 @@ import { parseArgs } from "node:util";
 import nodeModule from "node:module";
 import { mark, traceLine } from "./compute-pool/trace.mjs";
 import { nativeExe } from "./native.mjs";
+import { hostOverloaded, isPinnedLocal, readHostLoad } from "./compute-pool/host-guard.mjs";
+import { canRepairCommand, recoverableInputs } from "./compute-pool/workspace-inputs.mjs";
+import { isAllowedTool } from "./compute-pool/provision.mjs";
 
 // Every run loads ~30 modules and strips command-family.ts's types; Node's on-disk compile cache (os.tmpdir()/node-compile-cache,
 // keyed by each file's contents, NODE_DISABLE_COMPILE_CACHE=1 turns it off) makes that ~45 ms cheaper. It only covers modules
@@ -636,14 +639,16 @@ async function pickEnvCommand(argv) {
   }
 }
 
-export function printStatus(snap, elapsedMs) {
+export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
   const { pc, vps, colab, t3, fleet } = snap;
   if (pc.local) {
-    const gameStr = pc.activeGames.length ? `GAMING (${pc.activeGames.map((g) => g.name).join(", ")})` : "idle";
+    const cpuPct = pc.cpuPct ?? hostLoad?.cpuPct;
+    const overload = hostOverloaded(hostLoad ? { ...hostLoad, cpuPct } : { cpuPct });
+    const gameStr = pc.activeGames.length ? ` | GAMING (${pc.activeGames.map((g) => g.name).join(", ")})` : "";
     const gpuStr = pc.gpu
       ? `${pc.gpu.name}: ${pc.gpu.utilPct}% GPU, ${(pc.gpu.vramUsedMb / 1024).toFixed(1)}/${(pc.gpu.vramTotalMb / 1024).toFixed(1)} GB VRAM, ${pc.gpu.tempC}C`
       : "no NVIDIA GPU";
-    console.log(`PC (${pc.host}): ${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free`);
+    console.log(`PC (${pc.host}): CPU ${cpuPct == null ? "unknown" : `${cpuPct}%`}${overload ? " (overloaded)" : ""}${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free`);
     if (pc.gpuApps?.length) console.log(`  PC GPU held by: ${pc.gpuApps.map((a) => `${a.name}(pid ${a.pid}, ${(a.usedMb / 1024).toFixed(1)}G)`).join(", ")}`);
     if (pc.agentGames?.length) console.log(`  PC agent game tests: ${pc.agentGames.map((g) => `${g.name}(pid ${g.pid}, ${g.ramGb}G, headless/agent)`).join(", ")}`);
     if (pc.heavyLocal?.length) console.log(`  PC heavy jobs: ${pc.heavyLocal.map((h) => `${h.name}(${h.ramGb}G)`).join(", ")}`);
@@ -1115,6 +1120,10 @@ export function parseRunArgs(argv) {
     o.flags.push("--inputs");
   }
   if (o.detach && !(o.untilLog || o.untilPort || o.untilHttp)) throw new Error("--detach leaves a job running once its --until-log/--until-port/--until-http event fires; give one");
+  if (!o.scriptFile && o.cmdParts.length === 1) {
+    const encoded = /^@compute-shell:([A-Za-z0-9_-]+)$/.exec(o.cmdParts[0]);
+    if (encoded) o.cmdParts = [Buffer.from(encoded[1], "base64url").toString("utf8")];
+  }
   return o;
 }
 
@@ -1123,28 +1132,30 @@ export function parseRunArgs(argv) {
 export function localEntry(opts) {
   if (opts.scriptFile) return opts;
   const cmd = commandLine(opts.cmdParts);
-  let local = /(?:^|[\s"'\\/])node_modules[\\/]/i.test(cmd);
-  const head = /^(\s*(?:[A-Za-z_]\w*=\S+\s+)*)([\w.-]+)(?=\s|$)/.exec(cmd);
-  let cmdParts = opts.cmdParts;
-  if (head && ![".", ".."].includes(head[2])) {
+  const local = /(?:[A-Za-z]:[\\/]|[\s"']\/)[^\r\n"']*?[\\/]node_modules[\\/]|[\\/]node_modules[\\/]\.pnpm[\\/]/i.test(cmd);
+  const head = /^(\s*(?:[A-Za-z_]\w*=\S+\s+)*)(vp|vitest)(?=\s|$)/i.exec(cmd);
+  if (head) {
     const name = head[2];
-    local ||= /^(vp|vitest)(?:\.cmd)?$/i.test(name);
     for (let dir = path.resolve(opts.cwd); ; dir = path.dirname(dir)) {
       const bin = path.join(dir, "node_modules", ".bin", name);
-      if (existsSync(bin)) {
-        local = true;
-        // Never let an unrelated package shadow a system program (e.g. git).
-        if (/^(vp|vitest)$/i.test(name))
-          cmdParts = [head[1] + shQuote(bin.replaceAll("\\", "/")) + cmd.slice(head[0].length)];
-        break;
-      }
+      if (existsSync(bin)) return { ...opts, localCmdParts: [head[1] + shQuote(bin.replaceAll("\\", "/")) + cmd.slice(head[0].length)] };
       if (path.dirname(dir) === dir || existsSync(path.join(dir, ".git"))) break;
     }
   }
   if (!local) return opts;
   if (opts.cloud || opts.node || opts.need.quiet || (IS_WIN && opts.need.os === "linux" && !opts.here))
     throw new Error("node_modules entry points require local execution; use a portable package script for remote jobs");
-  return { ...opts, here: true, cmdParts, ...(cmdParts !== opts.cmdParts && { requestedCmd: cmd }) };
+  return { ...opts, here: true };
+}
+
+export async function releaseHereUnderLoad(o, load = o.here ? readHostLoad() : null, platform = process.platform) {
+  if (!o.here || o.node || o.scriptFile || o.need.local || o.need.gpu || o.untilPort || o.untilHttp || o.detach) return o;
+  const pressure = hostOverloaded(load);
+  if (!pressure) return o;
+  const { portableHeavy } = await import("./compute-pool/hook.ts");
+  const cmd = commandLine(o.cmdParts);
+  if (isPinnedLocal(cmd) || !portableHeavy(cmd, o.cwd, platform)) return o;
+  return { ...o, here: false, cloud: true, releasedHere: pressure };
 }
 
 export function withRepoProfile(opts) {
@@ -1209,6 +1220,7 @@ export function retryPlan(r, o) {
   if (r.code === 127 && nonRetryable127(r.stderr, Array.isArray(o.cmdParts) ? o.cmdParts.join(" ") : "")) return null;
   // The preflight found the place lacks a declared need (needs.mjs): another place may have it.
   if (r.code === EXIT_PREFLIGHT && r.tried && preflightMissing(r.stderr).length) return { exclude: [r.tried], why: `${r.tried} lacks ${preflightMissing(r.stderr).join(", ")}` };
+  if (r.code === 127 && r.commandExited && !canRepairCommand(commandLine(o.cmdParts), r, o.cwd)) return null;
   if (((r.poolFailure && r.code === EXIT_POOL) || r.code === 127) && r.tried) return { exclude: [r.tried], why: r.code === 127 ? `the command was not found on ${r.tried}` : `${r.tried} could not run it` };
   return null;
 }
@@ -1234,6 +1246,8 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
   // once, beside the box hop, instead of after placement (60-80 ms of git on Windows). First try only: a later try
   // takes its own, as before.
   let gitSnap;
+  const repairInputs = { paths: [], tools: [] };
+  const requestedTools = new Set();
   for (let attempt = 0; attempt < 4;) {
     if (signal?.aborted) return { ...result, code: 130 };
     // The live exclude set (and tier/probes) reach placementSnapshot: excluding vps after a failed try there
@@ -1253,18 +1267,36 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
     mark("snapshot");
     const deferred = Array.isArray(snap?.deferredPlaces) && snap.deferredPlaces.length > 0;
     const localFallback = !o.cloud && !o.node && !o.here && !deferred && (attempt === 3 ? "lastTry" : "reserve");
-    result = await runJob({ ...o, ...extra, hist, localFallback, exclude: [...exclude], queueExclude: [...queueExclude], retryOf, absorb: true, gcpAvoidZones: [...avoidZones], ...(gitSnap && { gitSnap }) }, snap);
+    result = await runJob({ ...o, ...extra, hist, localFallback, exclude: [...exclude], queueExclude: [...queueExclude], retryOf, repairInputs, absorb: true, gcpAvoidZones: [...avoidZones], ...(gitSnap && { gitSnap }) }, snap);
     // A job that stayed on this machine never used it: its git calls still end before this does (nothing outlives the run).
     await gitSnap?.catch(() => {});
     gitSnap = null;
     if (signal?.aborted) return { ...result, code: 130 };
     if (result.tried) lastAttempt = result;
+    if (attempt < 2 && o.sync && !o.here && !extra.task?.setup && canRepairCommand(commandLine(o.cmdParts), result, o.cwd)) {
+      const found = recoverableInputs(result.stderr, result.remoteCwd, o.cwd);
+      const paths = found.paths.filter((file) => !repairInputs.paths.includes(file));
+      const tools = found.tools.filter((tool) => !repairInputs.tools.includes(tool));
+      const required = found.requiredTools.filter((tool) => !requestedTools.has(tool) && !(tool in (o.need.tools ?? {})));
+      if (paths.length || tools.length || required.length) {
+        repairInputs.paths.push(...paths);
+        repairInputs.tools.push(...tools);
+        for (const tool of required) requestedTools.add(tool);
+        if (required.length) {
+          o = { ...o, need: { ...o.need, tools: { ...o.need.tools, ...Object.fromEntries(required.map((tool) => [tool, ""])) } } };
+          if (required.some((tool) => !isAllowedTool(tool))) exclude.add(result.tried);
+        }
+        retryOf ??= result.id;
+        process.stderr.write(`compute: ${result.tried} lacked ${[...paths, ...tools, ...required].join(", ")}; retrying with those dependencies\n`);
+        attempt++;
+        continue;
+      }
+    }
     const missingFile = result.code === 127 && result.tried ? missingWorkspaceFile(result.stderr) : null;
     if (missingFile) {
       // Not a missing tool: recording one would mark `bash` missing on a place that has it.
       const local = existsSync(path.resolve(o.cwd ?? process.cwd(), missingFile));
       say(`compute: ${missingFile} is not in the workspace ${result.tried} ran${local ? " (exists locally but was not synced)" : ""}; not trying other places\n`);
-      if (local && !o.inputFile) say("compute: for ignored data, use --inputs with a pinned manifest and read the files from $COMPUTE_INPUTS by digest\n");
       break;
     }
     if (result.code === EXIT_PREFLIGHT && result.tried) {
@@ -1373,7 +1405,8 @@ async function runCommand(argv, task) {
   try {
     const parsed = parseRunArgs(argv);
     if (parsed.help) return printHelp();
-    o = localEntry(withRepoProfile(parsed));
+    const portable = await releaseHereUnderLoad(withRepoProfile(parsed));
+    o = localEntry(portable);
   } catch (e) {
     console.error(`compute run: ${e.message}`);
     return 2;
@@ -1382,6 +1415,7 @@ async function runCommand(argv, task) {
     console.error("Usage: compute [--here] [--gpu[=<GB>|=<tier>|=3070!]] [--out <glob>]... <cmd...>   (compute help for more)");
     return 2;
   }
+  if (o.releasedHere) process.stderr.write(`compute: host overloaded (${o.releasedHere}); routing this portable build/test off the PC despite --here\n`);
   if (o.each) return runEach(o);
   const configuredHub = loadHubConfig();
   const hubCfg = configuredHub && queueHubAllowed(configuredHub) ? configuredHub : null;

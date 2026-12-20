@@ -230,7 +230,7 @@ function readCargo(words) {
  * whole: every segment is a cross-built compile or an OS-neutral `cd`/pipe reader, so a failure is the build's own.
  * opts: { hostTriple, placeOs, cwd, env (the caller's, for CARGO_TARGET_DIR), readFile (null = missing), cargoHome }
  */
-export function cargoForPlace(cmd, { hostTriple, placeOs, cwd = process.cwd(), env = process.env, readFile = (f) => readFileSync(f, "utf8"), cargoHome = env.CARGO_HOME || path.join(os.homedir(), ".cargo") } = {}) {
+export function cargoForPlace(cmd, { hostTriple, placeOs, cwd = process.cwd(), env = process.env, readFile = (f) => readFileSync(f, "utf8"), cargoHome = env.CARGO_HOME || path.join(os.homedir(), ".cargo"), artifactsOnly = false, trackArtifacts = false } = {}) {
   if (placeOs !== "linux" || !/-windows-msvc$/.test(hostTriple ?? "")) return null;
   try {
     const segs = segments(lex(cmd));
@@ -255,7 +255,7 @@ export function cargoForPlace(cmd, { hostTriple, placeOs, cwd = process.cwd(), e
       if (!c.sub) { whole = false; continue; }
       const here = path.resolve(cwd, dir);
       const manifestDir = c.manifest ? path.dirname(path.resolve(here, c.manifest)) : here;
-      if (!COMPILE.has(c.sub)) { whole = false; continue; }
+      if (!(artifactsOnly ? BRINGS_BACK : COMPILE).has(c.sub)) { whole = false; continue; }
       const cfg = cargoConfig(here, manifestDir, { readFile, home: cargoHome });
       const typed = c.targets[0] ?? cfg.target ?? null;
       const target = typed ?? hostTriple;
@@ -265,9 +265,24 @@ export function cargoForPlace(cmd, { hostTriple, placeOs, cwd = process.cwd(), e
       const from = c.globals[0]?.start ?? c.subWord.start;
       const add = c.targets.length ? "" : ` --target ${target}`;
       const globals = c.globals.length ? ` ${c.globals.map((g) => g.raw).join(" ")}` : "";
-      edits.push({ start: from, end: c.subWord.end, text: `xwin ${c.sub}${add}${globals}` });
+      const rewrite = { start: from, end: c.subWord.end, text: `xwin ${c.sub}${add}${globals}` };
+      edits.push(rewrite);
       if (!needs.some((n) => n.target === target)) needs.push({ tool: CROSS_TOOL, target });
       if (BRINGS_BACK.has(c.sub)) {
+        const end = seg.words.findIndex((w) => w.val === "--");
+        const format = seg.words.findIndex((w, i) => (end < 0 || i < end) && /^--message-format(?:=|$)/.test(w.val));
+        const value = format < 0 ? "" : seg.words[format].val.split("=")[1] ?? seg.words[format + 1]?.val ?? "";
+        if (trackArtifacts) {
+          edits.push({ start: c.cargoWord.start, end: c.cargoWord.start, text: `cw_cargo_artifacts ${builds.length} ${value.startsWith("json") ? "json" : "render"} ` });
+          if (!value.startsWith("json")) {
+            if (format < 0) rewrite.text += " --message-format=json-render-diagnostics";
+            else edits.push({
+              start: seg.words[format].start,
+              end: seg.words[format + (seg.words[format].val.includes("=") ? 0 : 1)].end,
+              text: "--message-format=json-render-diagnostics",
+            });
+          }
+        }
         const prof = profileDir(c.profile ?? "dev");
         const typedTargetDir = c.targetDir ?? c.env.CARGO_TARGET_DIR ?? null;
         const localBase = typedTargetDir != null ? path.resolve(here, typedTargetDir)
@@ -281,6 +296,7 @@ export function cargoForPlace(cmd, { hostTriple, placeOs, cwd = process.cwd(), e
           localTargetDir: localBase,
           sub: `${target}/${prof}`,
           local: typed ? `${target}/${prof}` : prof,
+          ...(trackArtifacts && { tracked: true }),
         });
       }
     }

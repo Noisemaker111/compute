@@ -9,10 +9,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { AUTO_BACK_MAX_FILES, extractOutputs, remoteScript, runOverSsh, shQuote } from "./remote.mjs";
+import { AUTO_BACK_MAX_FILES, applyOutputs, extractOutputs, remoteScript, runOverSsh, shQuote } from "./remote.mjs";
 import { remoteScript as oracleScript } from "./fixtures/remote-oracle.mjs";
 import { rmTree, settle } from "./fixtures/settle.mjs";
 import { gitSnapshot } from "./workspace.mjs";
+import { workspaceInputs } from "./workspace-inputs.mjs";
 import { premise } from "../premise.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
 const on_bash = premise("bash", import.meta.url);
@@ -55,21 +56,46 @@ function write(dir, files) {
  * it. `ws` null: a job without a workspace (a fresh dir). `base`: where fresh dirs go (default <cache>/jobs).
  * `prefix`: bash run before the script (fault injection). `env`, `limits`: as a pool job gets them.
  */
-async function run(script, ws, cmd, { cache, base = `${cache}/jobs`, outs = [], nonce = "n0", transport = [gitBash, "-c"], prefix = "", env = process.env, limits = null, endHost = "", startAck = false } = {}) {
+async function run(script, ws, cmd, { cache, base = `${cache}/jobs`, outs = [], nonce = "n0", transport = [gitBash, "-c"], prefix = "", env = process.env, limits = null, endHost = "", startAck = false, inputs = null } = {}) {
   const id = `cj-t${process.pid}${Math.random().toString(36).slice(2, 8)}`;
   const body = script({
-    id, nonce, tarBytes: ws?.tgz.length ?? 0, cmd, rel: ws?.rel ?? "", outs, limits, endHost, startAck,
+    id, nonce, tarBytes: ws?.tgz.length ?? 0, cmd, rel: ws?.rel ?? "", outs, limits, endHost, startAck, inputs,
     git: ws && { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted },
     base: sh(base), cache: sh(cache),
   });
   const out = [];
   const err = [];
   const r = await runOverSsh({
-    id, sshArgs: [], script: `command -v setsid >/dev/null || setsid() { "$@"; }\n${prefix}\n${body}`, tgz: ws?.tgz, env,
+    id, sshArgs: [], script: `command -v setsid >/dev/null || setsid() { "$@"; }\n${prefix}\n${body}`,
+    tgz: inputs?.tgz ? Buffer.concat([ws.tgz, inputs.tgz]) : ws?.tgz, env,
     out: (l) => out.push(l), err: (l) => err.push(l), onNeed: (tips) => ws.packFor(tips).pack, transport,
   });
   return { id, code: r.code, out, err, outTgz: r.outTgz, lost: r.lost, poolFailure: r.poolFailure, runDir: r.runDir };
 }
+
+on_bash.gate(test)("the remote sees sibling working files and ignored inputs and returns ignored scratch changes", async (t) => {
+  const { dir, git } = makeRepo({ ".gitignore": ".runs/\n", "src/main.js": "import '../../sibling/helper.js';\n" });
+  const sibling = path.join(path.dirname(dir), path.basename(dir) + "-sibling");
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-overlay-"));
+  t.after(() => rm(dir, sibling, cache));
+  write(dir, {
+    "src/main.js": `import '../../${path.basename(sibling)}/helper.js';\n`,
+    ".runs/input.txt": "ignored input",
+  });
+  mkdirSync(sibling);
+  write(sibling, { "helper.js": "sibling source", ".env": "fixture secret" });
+  const ws = await gitSnapshot(path.join(dir, "src"));
+  const plan = await workspaceInputs(ws, path.join(dir, "src"), "node main.js ../.runs/input.txt");
+  assert.equal(plan.count, 2);
+  const cmd = `cat ../../${path.basename(sibling)}/helper.js ../.runs/input.txt; test ! -e ../../${path.basename(sibling)}/.env && printf output > ../.runs/new.txt`;
+  const result = await run(remoteScript, ws, cmd, { cache, inputs: plan });
+  assert.equal(result.code, 0, result.err.join("\n"));
+  assert.match(result.out.join("\n"), /sibling sourceignored input/);
+  const outputs = await applyOutputs(result.outTgz, { root: dir, dest: path.join(dir, "src") });
+  assert.deepEqual(outputs.auto, [".runs/new.txt"]);
+  assert.equal(readFileSync(path.join(dir, ".runs/new.txt"), "utf8"), "output");
+  assert.equal(readFileSync(path.join(dir, ".runs/input.txt"), "utf8"), "ignored input");
+});
 
 function readdirIf(d) {
   try {

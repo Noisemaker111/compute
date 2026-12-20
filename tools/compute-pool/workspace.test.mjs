@@ -10,6 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { gitSnapshot, gitStarts, parseLsFilesEol, parseLsFilesStage, parseLsTree, parseStatusZ, tarEntries, workspaceRoot } from "./workspace.mjs";
+import { workspaceInputs } from "./workspace-inputs.mjs";
 import { premise } from "../premise.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
 const on_os_linux = premise("os=linux", import.meta.url);
@@ -396,4 +397,18 @@ on_os_linux.gate(test)("on POSIX, a file whose exec bit changed in the working t
   const dir = track(repo({ "s.sh": "#!/bin/sh\n" }));
   chmodSync(path.join(dir, "s.sh"), 0o755);
   await same(dir, "chmod");
+});
+test("large ignored inputs use the content cache and private inputs stay on the caller", async () => {
+  const dir = track(repo({ ".gitignore": ".scratch/\n.env\n" }));
+  const src = path.join(dir, ".scratch", "input.bin");
+  mkdirSync(path.dirname(src));
+  const data = Buffer.alloc(5 * 1024 ** 2, 42);
+  writeFileSync(src, data);
+  writeFileSync(path.join(dir, ".env"), "fixture");
+  const ws = await gitSnapshot(dir);
+  const result = await workspaceInputs(ws, dir, "node app.mjs .scratch/input.bin .env", { cache: true });
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  assert.deepEqual([...result.files.values()], [{ sha256, src, size: data.length }]);
+  assert.deepEqual(result.links, [{ sha256, path: path.basename(dir) + "/.scratch/input.bin" }]);
+  assert.equal(result.tgz, null);
 });

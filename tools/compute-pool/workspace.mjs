@@ -125,6 +125,25 @@ export function listWorkspace(root, isGit) {
   return out;
 }
 
+export function ignoredWorkspacePaths(root, paths) {
+  if (!paths.length) return new Set();
+  let out;
+  try {
+    out = git(root, ["check-ignore", "-z", "--stdin"], paths.join("\0") + "\0");
+  } catch (e) {
+    if (e.status !== 1) throw e;
+    out = e.stdout;
+  }
+  return new Set(out.toString("utf8").split("\0").filter(Boolean));
+}
+
+/** Avoid statting a large sibling checkout just to find out it exceeds the overlay budget. */
+export function siblingWorkspaceFiles(root, maxFiles) {
+  const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+  if (names.toString("utf8").split("\0", maxFiles + 2).length > maxFiles + 1) return null;
+  return parseLsFilesStageEol(git(root, ["ls-files", "-z", "-s", "--eol", "--cached", "--others", "--exclude-standard"]));
+}
+
 function octal(n, width) {
   return n.toString(8).padStart(width - 1, "0") + "\0";
 }
@@ -176,23 +195,27 @@ export function tarEntries(entries) {
   return Buffer.concat(parts);
 }
 
-function packFiles(root, files) {
-  const entries = [];
-  let bytes = 0;
+function packFiles(root, files, prefix = "", supplemental = []) {
+  const entries = [...supplemental];
+  let bytes = supplemental.reduce((n, entry) => n + entry.data.length, 0);
   for (const f of files) {
     const abs = path.join(root, f.path);
     let data = readFileSync(abs);
     if (f.crlfToLf && data.includes(13)) data = Buffer.from(data.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
     bytes += data.length;
-    entries.push({ path: f.path, data, exec: f.exec, mtime: statSync(abs).mtimeMs / 1000 });
+    entries.push({ path: prefix + f.path, data, exec: f.exec, mtime: statSync(abs).mtimeMs / 1000 });
   }
   return { files: entries.length, bytes, tgz: gzipSync(tarEntries(entries), { level: 6 }) };
 }
 
 /** Snapshot the caller's whole tree: { root, rel, files, bytes (raw), tgz (Buffer) }. */
-export function snapshotWorkspace(cwd) {
-  const { root, rel, git: isGit } = workspaceRoot(cwd);
-  return { root, rel, git: isGit, head: null, ...packFiles(root, listWorkspace(root, isGit)) };
+export function snapshotWorkspace(cwd, { workspace = workspaceRoot(cwd), inputs = null } = {}) {
+  const { root, rel, git: isGit } = workspace;
+  const prefix = inputs?.entries.length ? inputs.rootName + "/" : "";
+  const files = listWorkspace(root, isGit);
+  const supplemental = inputs?.entries ?? [];
+  const replaced = new Set(supplemental.map((entry) => entry.path));
+  return { root, rel, git: isGit, head: null, remoteRel: prefix + rel, ...packFiles(root, files.filter((f) => !replaced.has(prefix + f.path)), prefix, supplemental) };
 }
 
 /** Paths in `git status --porcelain=v1 -z --no-renames` output: everything that differs from HEAD, untracked included. */
