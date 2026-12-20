@@ -265,7 +265,22 @@ export function orderByFit(candidates, need, snap, reserve) {
       weighted.capacityCores = c.capacityCores != null ? Math.min(c.capacityCores, roomCores) : roomCores;
       weighted.capacityGb = c.capacityGb != null ? Math.min(c.capacityGb, roomGb) : roomGb;
       fitting.push({ cand: { ...weighted, why: `${c.why ?? ""}${c.why ? "; " : ""}fits: ${f.why.slice(c.place.length + 2)}` }, util: f.util });
-    } else behind.push({ cand: { ...weighted, fit: false, why: `${c.why ?? ""}${c.why ? "; " : ""}does not fit: ${f.why.slice(c.place.length + 2)}` }, util: f.util });
+    } else {
+      // A compiler or test runner sizes itself to the cores it gets (cargo, make -j, go test, ...). Kept last on a box
+      // whose free cores are short of its estimate, it is admitted with the cores that are free rather than refused
+      // by the box lease (2026-12-20: a first-seen Windows cargo build, which only vps could cross-build, asked 8 of
+      // vps's 7 pool cores and was refused every time, then ran on the owner's PC).
+      const coreFree = Math.floor(f.room.roomCores - f.leased.cores + 1e-9);
+      const ramFree = f.room.roomGb - f.leased.ramGb;
+      const elastic = ALL_CORES_RE.test(` ${snap?.cmd ?? ""}`) && coreFree >= 1 && weighted.cores > coreFree && weighted.ramGb <= ramFree + 1e-9;
+      if (elastic) {
+        weighted.cores = coreFree;
+        weighted.capacityCores = c.capacityCores != null ? Math.min(c.capacityCores, Math.floor(f.room.roomCores + 1e-9)) : Math.floor(f.room.roomCores + 1e-9);
+        weighted.capacityGb = Math.max(weighted.ramGb, Math.floor(f.room.roomGb + 1e-9));
+      }
+      const shrunk = elastic ? `; runs on the ${coreFree} free core(s) if tried` : "";
+      behind.push({ cand: { ...weighted, fit: false, why: `${c.why ?? ""}${c.why ? "; " : ""}does not fit: ${f.why.slice(c.place.length + 2)}${shrunk}` }, util: f.util });
+    }
   }
   const balancedFitting = balanceFittingFlatHosts(fitting).map((e) => e.cand);
   const behindCands = behind.map((e) => e.cand);

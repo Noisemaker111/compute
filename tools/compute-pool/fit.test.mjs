@@ -73,6 +73,16 @@ test("first-seen: a compiler or test runner counts as every core of the machine;
   const idle = devBox({ gameCores: 0, measureCores: 0, systemCores: 0, idleCores: 0 });
   assert.equal(fitFor(vpsC, need(), { vps: idle, cmd: "cargo build --release" }, R).fits, false);
   assert.equal(fitFor(vpsC, need(), { vps: idle, cmd: "cargo build --release", hist: hist({ boat: { parallelism: 3.4 } }) }, R).fits, true);
+  // Kept last there, the compiler is admitted with the cores that are free, not refused by the box lease for asking
+  // every core (2026-12-20: a Windows cross build only vps could run asked 8 of its 7 pool cores, then ran on the PC).
+  const last = orderByFit([vpsC], need(), { vps: idle, cmd: "cargo build -p horizon-ctl" }, R).candidates[0];
+  assert.equal(last.fit, false);
+  assert.ok(last.cores >= 1 && last.cores <= last.capacityCores, JSON.stringify(last));
+  assert.ok(last.cores < 8, JSON.stringify(last));
+  assert.match(last.why, /runs on the \d+ free core\(s\) if tried/);
+  // Not a compiler: a too-big ask stays as it is.
+  const plain = orderByFit([vpsC], need({ cores: 8 }), { vps: idle, cmd: "python3 tool.py" }, R).candidates[0];
+  assert.equal(plain.cores, 8);
   // Measured parallelism is capped at the machine: 16 cores measured on a big VM is "every core" on an 8-core box.
   assert.equal(jobWeight(need(), hist({ boat: { parallelism: 16 } }), "cargo build", vpsC, 8).cores, 8);
   // RAM: the place's own p90 when it is above what the need asks.
