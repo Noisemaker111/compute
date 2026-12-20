@@ -2,7 +2,7 @@
 // the hub's own choosePlace; plus runJob taking it instead of the hub and reporting to the hub in the background.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync as rmFile, watch } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync as rmFile, watch, writeFileSync } from "node:fs";
 // rmSync here waits for a remote job's after-exit cleanup before deleting (a plain rmSync raced it: ENOTEMPTY).
 import { rmTree as rmSync } from "./fixtures/settle.mjs";
 import os from "node:os";
@@ -509,4 +509,23 @@ test("every way onto vps is admitted by the box: ssh jobs in their own START eve
   assert.equal(boxAdmission(ssh, { boxLease: false }, real), null);
   assert.equal(boxAdmission(ssh, {}, { env: { COMPUTE_ALLOW_REAL_CLOUD: "0" } }), null, "tests never reach a real box");
   assert.equal(boxAdmission({ place: "boat:new", kind: "boat" }, {}, real), null);
+});
+
+on_os_linux_cmd_flock.gate(test)("a holder let go only removes a lease file that still names it: a supervisor that took it over keeps it", async () => {
+  const dir = tmpDir();
+  try {
+    let child;
+    const lease = await takeBoxLease({ id: "cj-over", cores: 1, ramGb: 1, capacityCores: 4 }, { holder: (env, signal) => (child = localHolder({ ...env, LEASE_DIR: dir }, signal)) });
+    assert.equal(lease.type, "placed");
+    // What remote.mjs's supervisor writes when it takes the file over: its own pid and start time (here this process).
+    const st = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+    const start = st.slice(st.lastIndexOf(")") + 2).split(" ")[19];
+    writeFileSync(path.join(dir, "cj-over.lease"), `${process.pid} ${start} 1 1 cj-over\n`);
+    const gone = new Promise((r) => child.once("close", r));
+    lease.release();
+    await gone;
+    assert.deepEqual(liveFiles(dir), ["cj-over.lease"], "the holder removed the supervisor's lease");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

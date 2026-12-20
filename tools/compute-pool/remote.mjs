@@ -301,7 +301,7 @@ export function normalizeRemoteShellCmd(cmd) {
   );
 }
 
-export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, startAck = false }) {
+export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, boxLeaseHeld = false, startAck = false }) {
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shQuote(v)}`)
     .join("\n");
@@ -340,6 +340,8 @@ tar() { command tar --force-local "$@"; }
 SLOT=0; [ -n "$H" ] && [ $FLOCK = 1 ] && [ ${overlay ? 1 : 0} = 0 ] && SLOT=1
 BLF=; BLC=1; BLR=0
 ${boxLease ? boxLeaseAcquireSnippet({ id, ...boxLease }) : ""}
+${boxLeaseHeld ? `# A lease holder (box-lease.mjs BOX_LEASE_SCRIPT) already admitted this job; the supervisor below takes its file over.
+BLF="\${LEASE_DIR:-/dev/shm/compute-box-leases-$UID}/$J.lease"` : ""}
 watcher=; D=; pw=
 # What a place that exists only for this job (a GCP VM) runs once the caller's connection is gone, whoever closed it:
 # a caller killed with no handler running leaves nobody to delete the VM, so the VM ends itself. Runs once.
@@ -781,6 +783,26 @@ printf '%s\\n' "__CW_\${N}_RUN" >&2
 us; cmd_start=$US
 set -m
 ( set +m; exec 3<&- 4>&- 5>&- 6>&- 7>&- 8>&- </dev/null
+  # The box lease (box-lease.mjs) moves to this supervisor before the command starts, under the lease lock: the job's
+  # main shell and a lease holder both end with the session (ssh dropped, the mux killing its group, the agent killed),
+  # while this supervisor and its command run on. A lease file already gone means its holder ended first and an
+  # admission may have given its room away: the command does not start, since it would run counted by nobody.
+  if [ -n "$BLF" ]; then
+    _bl_ok=
+    if { exec 8>"\${BLF%/*}/.lock"; } 2>/dev/null && flock -w 5 8; then
+      read -r _ _ _bl_c _bl_r _ 2>/dev/null < "$BLF" && read -r -a _bl_me 2>/dev/null < "/proc/$BASHPID/stat" &&
+        printf '%s %s %s %s %s\\n' "$BASHPID" "\${_bl_me[21]}" "$_bl_c" "$_bl_r" "$J" > "$BLF.$BASHPID" && mv -f "$BLF.$BASHPID" "$BLF" && _bl_ok=1
+      exec 8>&-
+    fi
+    if [ -z "$_bl_ok" ]; then
+      rm -f "$BLF.$BASHPID"
+      echo "compute: this job's box lease ended before its command started (its holder went first, so its room may be another job's now); the command did not run" | tee -a "$R/err.log" >&2
+      printf '%s %s\\n' "__CW_\${N}_FULL" "the box lease ended before the command started"
+      printf '\\n' > "$R/p"
+      printf '69 0 0m0s 0m0s 0 0\\n' > "$R/exit"
+      exit 69
+    fi
+  fi
   tee -p -a "$R/out.log" < "$R/o" 9>&- & t1=$!
   tee -p -a "$R/err.log" < "$R/e" >&2 9>&- & t2=$!
   setsid "\${RUN[@]}" > "$R/o" 2> "$R/e" 9>&- &
@@ -811,7 +833,6 @@ set -m
   [ ! -s "$R/pack.log" ] || cat "$R/pack.log" >&2 ) &
 sup=$!
 set +m
-[ -n "$BLF" ] && read -r -a _bl_sup 2>/dev/null < "/proc/$sup/stat" && printf '%s %s %s %s %s\\n' "$sup" "\${_bl_sup[21]}" "$BLC" "$BLR" "$J" > "$BLF" || true
 [ $FLOCK = 0 ] || exec 9>&-
 read -r pid < "$R/p"
 # TERM waits for a running awk (a trap runs after the foreground command) and cuts the sleep short, so no STAT line

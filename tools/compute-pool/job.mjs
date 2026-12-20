@@ -889,6 +889,8 @@ async function runJobLive(opts, snap, id, live) {
         git: ws?.head ? { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted } : null,
         stat: Boolean(events.stall || events.spin),
         ...(inlineBoxLease ? { boxLease: inlineBoxLease } : {}),
+        // A holder's vps lease dies with this process (the mux cancels the holder); the job's supervisor takes it over.
+        ...(box && chosen.place === "vps" ? { boxLeaseHeld: true } : {}),
         // A GCP VM exists for this job alone: it powers itself off once the job's connection is gone, and says when
         // Google reclaims it (gcp.mjs gcpEndHost, GCP_PREEMPTED_URL). A test transport gets neither unless it asks.
         ...(chosen.kind === "gcp" && {

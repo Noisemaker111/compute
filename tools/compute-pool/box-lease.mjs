@@ -17,8 +17,10 @@
 // counts), checks the same sums the hub's choosePlace does (compute-fleet/shared/lease.ts: RAM against capacityGb,
 // cores, each job at least 1, against capacityCores), writes its own lease file and prints `placed`, or prints
 // `full: ...` and exits. A placed holder then waits on stdin: the runner ends stdin to release it; a runner that dies
-// drops the mux client socket, the mux cancels the holder, and its file stops counting because its pid is gone. No
-// timer, sweep or TTL, same as the hub's socket. Every job that runs on the box (from any machine, and `--here` on the
+// drops the mux client socket, the mux cancels the holder, and its file stops counting because its pid is gone. A
+// remote job outlives its runner, so its supervisor takes the file over before the command starts (remote.mjs, same
+// lock) and the job stays counted until it ends; a holder only ever removes a file that still names it. No timer,
+// sweep or TTL, same as the hub's socket. Every job that runs on the box (from any machine, and `--here` on the
 // box itself) takes this lease, so the box's flock is the one place vps admission happens; two runners can never both
 // fit into the last cores.
 import { spawn } from "node:child_process";
@@ -71,7 +73,13 @@ case "$verdict" in
     exec 9>&-
     echo "$verdict"
     while read -r _; do :; done
-    rm -f "$d/$id.lease"
+    # Released, or the runner went: the file goes only while it still names this holder. A remote job's supervisor
+    # that took it over (remote.mjs) keeps it until that job ends, however the runner and this holder end.
+    p=
+    if exec 9>"$d/.lock" && flock -w 5 9; then
+      read -r p _ 2>/dev/null < "$d/$id.lease"
+      [ "$p" = "$$" ] && rm -f "$d/$id.lease"
+    fi
     ;;
   *) echo "$verdict" ;;
 esac

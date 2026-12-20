@@ -757,3 +757,108 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("folded boxLease in remoteScript STA
     rm(cache, leaseDir);
   }
 });
+
+// ---- a box lease lives as long as the job it admitted (tla-scratch box-crash.tla.ts, box-crash-inline.tla.ts) ----
+
+/** Lets a job blocked on `read < fifo` go, and never blocks itself (a FIFO opened read-write opens at once). */
+const letGo = (fifo) => execFileSync("bash", ["-c", `exec 3<>${fifo}; echo go >&3`]);
+
+/** One remote job through a real bash, with a promise per line the command prints. */
+function startJob({ id, cmd, cache, env, boxLease = null, boxLeaseHeld = false }) {
+  const out = [];
+  const err = [];
+  const waiters = [];
+  const script = remoteScript({ id, nonce: `bc-${id}`, tarBytes: 0, cmd, base: sh(`${cache}/jobs`), cache: sh(cache), boxLease, boxLeaseHeld });
+  const done = runOverSsh({
+    id, sshArgs: [], script, env, transport: ["bash", "-c"],
+    out: (l) => { out.push(l); for (const w of waiters.splice(0)) w(); },
+    err: (l) => err.push(l),
+  }).then((r) => ({ ...r, out, err }));
+  const printed = (line) => new Promise((resolve, reject) => {
+    const check = () => (out.includes(line) ? resolve() : waiters.push(check));
+    check();
+    done.then(() => !out.includes(line) && reject(new Error(`job ended before printing ${line}: ${err.join("\n")}`)));
+  });
+  return { done, printed };
+}
+
+on_os_linux_cmd_flock_cmd_setsid.gate(test)("a holder's box lease moves to the job's supervisor: the runner and its holder killed mid-job, the job stays counted until it ends", async () => {
+  const { localHolder, takeBoxLease } = await import("./box-lease.mjs");
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
+  const leaseDir = mkdtempSync(path.join(os.tmpdir(), "compute-box-lease-"));
+  const fifo = path.join(leaseDir, "go");
+  execFileSync("mkfifo", [fifo]);
+  let holderChild;
+  let job;
+  try {
+    const env = { ...process.env, LEASE_DIR: leaseDir };
+    const holder = (e, signal) => (holderChild = localHolder({ ...e, LEASE_DIR: leaseDir }, signal));
+    const lease = await takeBoxLease({ id: "cj-hold1", cores: 2, ramGb: 1, capacityCores: 2 }, { holder });
+    assert.equal(lease.type, "placed");
+    job = startJob({ id: "cj-hold1", cmd: `echo started; read -r _ < ${fifo}; echo done`, cache, env, boxLeaseHeld: true });
+    await job.printed("started");
+    // The agent is killed: the mux cancels its holder (SIGKILL, no handler). The job's supervisor runs on.
+    const gone = new Promise((r) => holderChild.once("close", r));
+    holderChild.kill("SIGKILL");
+    await gone;
+    const second = await takeBoxLease({ id: "cj-hold2", cores: 1, ramGb: 1, capacityCores: 2 }, { holder: (e, s) => localHolder({ ...e, LEASE_DIR: leaseDir }, s) });
+    if (second.type === "placed") second.release();
+    assert.equal(second.type, "full", "the running job was no longer counted once its holder died");
+    letGo(fifo);
+    const r = await job.done;
+    assert.equal(r.code, 0, r.err.join("\n"));
+    assert.deepEqual(r.out, ["started", "done"]);
+    const third = await takeBoxLease({ id: "cj-hold3", cores: 2, ramGb: 1, capacityCores: 2 }, { holder: (e, s) => localHolder({ ...e, LEASE_DIR: leaseDir }, s) });
+    assert.equal(third.type, "placed", "the ended job still held its cores");
+    third.release();
+  } finally {
+    holderChild?.kill("SIGKILL");
+    // The job must end and hear its D before settle() blocks this thread on its locks.
+    letGo(fifo);
+    await job?.done.catch(() => {});
+    settle(cache);
+    rm(cache, leaseDir);
+  }
+});
+
+on_os_linux_cmd_flock_cmd_setsid.gate(test)("a supervisor whose box lease is already gone does not start the command (it would run counted by nobody)", async () => {
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
+  const leaseDir = mkdtempSync(path.join(os.tmpdir(), "compute-box-lease-"));
+  try {
+    // No lease file: its holder ended and an admission pruned it before the supervisor could take it over.
+    const job = startJob({ id: "cj-pruned", cmd: "echo should-not-run", cache, env: { ...process.env, LEASE_DIR: leaseDir }, boxLeaseHeld: true });
+    const r = await job.done;
+    assert.equal(r.code, 69);
+    assert.match(r.boxFull ?? "", /box lease ended before the command started/);
+    assert.deepEqual(r.out, []);
+    assert.deepEqual(readdirIf(leaseDir).filter((f) => f.startsWith("cj-pruned")), [], "a half-written takeover was left behind");
+  } finally {
+    settle(cache);
+    rm(cache, leaseDir);
+  }
+});
+
+on_os_linux_cmd_flock_cmd_setsid.gate(test)("an inline box lease names the supervisor before the command starts, never only the job's main shell", async () => {
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
+  const leaseDir = mkdtempSync(path.join(os.tmpdir(), "compute-box-lease-"));
+  const fifo = path.join(leaseDir, "go");
+  execFileSync("mkfifo", [fifo]);
+  let job;
+  try {
+    job = startJob({ id: "cj-inl1", cmd: `echo started; read -r _ < ${fifo}`, cache, env: { ...process.env, LEASE_DIR: leaseDir }, boxLease: { cores: 1, ramGb: 1, capacityCores: 2 } });
+    await job.printed("started");
+    const [pid] = readFileSync(path.join(leaseDir, "cj-inl1.lease"), "utf8").trim().split(" ");
+    // The supervisor runs in a process group of its own (set -m), so the main shell's death (ssh dropped, the mux
+    // killing its group) leaves it, and its lease, alive. The main shell is never a group leader here.
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const pgid = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2];
+    assert.equal(pgid, pid, "the lease names a process that dies with the session");
+    letGo(fifo);
+    assert.equal((await job.done).code, 0);
+  } finally {
+    letGo(fifo);
+    await job?.done.catch(() => {});
+    settle(cache);
+    rm(cache, leaseDir);
+  }
+});
