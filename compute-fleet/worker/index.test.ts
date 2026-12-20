@@ -19,7 +19,7 @@ import {
   FRAME_PROCESS_EVENT,
   FRAME_TELEMETRY_DELTA,
 } from "../shared/telemetry-wire";
-import worker, { FleetHub, type Env } from "./index";
+import worker, { FleetHub, LEASE_ORPHAN_GRACE_MS, type Env } from "./index";
 
 function makeEnv(overrides: Partial<Env> = {}): Env {
   const stub = {
@@ -453,11 +453,12 @@ async function withFakeSockets(fn: () => Promise<void>) {
       this.peer.received.push(data);
       for (const f of this.peer.listeners.get("message") ?? []) f({ data });
     }
-    close() {
+    // A close carries its code to both ends (1000 is the runner's "done"; none is a dropped connection).
+    close(code?: number) {
       if (this.closed) return;
       this.closed = true;
-      for (const f of this.listeners.get("close") ?? []) f({});
-      if (this.peer && !this.peer.closed) this.peer.close();
+      for (const f of this.listeners.get("close") ?? []) f({ code } as { data?: unknown });
+      if (this.peer && !this.peer.closed) this.peer.close(code);
     }
   }
   const prevWsPair = (globalThis as Record<string, unknown>).WebSocketPair;
@@ -493,7 +494,7 @@ async function withFakeSockets(fn: () => Promise<void>) {
   }
 }
 
-type FakeSocket = { send(d: unknown): void; close(): void; received: unknown[] };
+type FakeSocket = { send(d: unknown): void; close(code?: number): void; received: unknown[] };
 const HUB = "https://compute.example.com";
 const ADMIN = { Authorization: "Bearer admin-secret" };
 
@@ -1055,5 +1056,87 @@ describe("FleetHub host guard policy & metrics (/api/guard-policy, /api/guard-me
     expect(pool.guardPolicy.normalizerMode).toBe("off");
     expect(pool.guardPolicy.hosts.pc.cpuCapPct).toBe(85);
     expect(pool.guardMetrics.totalJobs).toBe(1090);
+  });
+});
+
+describe("FleetHub pool leases survive a hub restart, a deploy or a dropped socket", () => {
+  const X = { place: "boat:sbx1", exclusive: true };
+  const openLeaseSocket = async (hub: FleetHub): Promise<FakeSocket> =>
+    ((await hub.fetch(new Request(`${HUB}/ws/lease?token=admin-secret`, { headers: { Upgrade: "websocket" } }))) as unknown as { webSocket: FakeSocket }).webSocket;
+  /** Sends a message and returns the hub's answer to it (the fake sockets deliver at once). */
+  const ask = (ws: FakeSocket, msg: Record<string, unknown>) => {
+    const before = ws.received.length;
+    ws.send(JSON.stringify(msg));
+    return JSON.parse(String(ws.received[before])) as Record<string, any>;
+  };
+  const place = (ws: FakeSocket, id: string, extra: Record<string, unknown> = {}) => ask(ws, { type: "place", job: { id, need: "cpu", cmd: id }, candidates: [X], ...extra });
+  const leaseList = async (hub: FleetHub) => ((await (await hub.fetch(new Request(`${HUB}/api/leases`, { headers: ADMIN }))).json()) as { leases: { id: string; place: string; exclusive: boolean }[] }).leases;
+
+  it("a restarted hub still holds every lease where it was, exclusive, until its runner resumes it", async () => {
+    // Replays the bad sequence: a runs on exclusive X; the hub restarts (deploy) and loses its memory; b asks for X.
+    await withFakeSockets(async () => {
+      const { state } = makeMockStorage();
+      const before = new FleetHub(state, makeEnv());
+      const a = await openLeaseSocket(before);
+      expect(place(a, "cj-a")).toMatchObject({ type: "placed", lease: { id: "cj-a", place: X.place, exclusive: true } });
+      const after = new FleetHub(state, makeEnv()); // same storage, nothing in memory
+      expect(await leaseList(after)).toMatchObject([{ id: "cj-a", place: X.place, exclusive: true }]);
+      const b = await openLeaseSocket(after);
+      expect(place(b, "cj-b")).toMatchObject({ type: "full" });
+      // a's runner reconnects and takes its lease back as it was.
+      const a2 = await openLeaseSocket(after);
+      expect(place(a2, "cj-a", { resume: true, candidates: [X] })).toMatchObject({ type: "placed", resumed: true, lease: { id: "cj-a", exclusive: true } });
+      expect(place(b, "cj-b")).toMatchObject({ type: "full" });
+      a2.close(1000); // done
+      expect(await leaseList(after)).toEqual([]);
+      expect(place(b, "cj-b")).toMatchObject({ type: "placed" });
+    });
+  });
+
+  it("a lease whose runner never comes back is let go once LEASE_ORPHAN_GRACE_MS has passed", async () => {
+    await withFakeSockets(async () => {
+      const { state } = makeMockStorage();
+      let clock = Date.parse("2026-12-20T12:00:00Z");
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      try {
+        const a = await openLeaseSocket(new FleetHub(state, makeEnv()));
+        place(a, "cj-a");
+        const after = new FleetHub(state, makeEnv());
+        const b = await openLeaseSocket(after);
+        clock += LEASE_ORPHAN_GRACE_MS - 1000;
+        expect(place(b, "cj-b")).toMatchObject({ type: "full" });
+        clock += 2000;
+        expect(place(b, "cj-b")).toMatchObject({ type: "placed" });
+        expect((await leaseList(after)).map((l) => l.id)).toEqual(["cj-b"]);
+        // And it is gone from storage: another restart does not bring it back.
+        expect((await leaseList(new FleetHub(state, makeEnv()))).map((l) => l.id)).toEqual(["cj-b"]);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+  });
+
+  it("a socket that drops keeps its lease for its runner; a done close lets it go at once", async () => {
+    await withFakeSockets(async () => {
+      const { state } = makeMockStorage();
+      const hub = new FleetHub(state, makeEnv());
+      const a = await openLeaseSocket(hub);
+      expect(place(a, "cj-a")).toMatchObject({ type: "placed", heartbeat: true });
+      a.close(); // dropped: no "done"
+      const b = await openLeaseSocket(hub);
+      expect(place(b, "cj-b")).toMatchObject({ type: "full" });
+      // A stop sent while a's runner is away reaches it once it is back.
+      const stop = await (await hub.fetch(new Request(`${HUB}/api/leases/cj-a/stop`, { method: "POST", headers: ADMIN }))).json();
+      expect(stop).toMatchObject({ ok: true, pending: true });
+      const a2 = await openLeaseSocket(hub);
+      expect(place(a2, "cj-a", { resume: true })).toMatchObject({ type: "placed", resumed: true });
+      expect(a2.received.map((m) => JSON.parse(String(m)).type)).toEqual(["placed", "stop"]);
+      expect(ask(a2, { type: "ping" })).toEqual({ type: "pong" });
+      // The first socket's late close does not take the lease from the resumed one.
+      a.close();
+      expect(place(b, "cj-b")).toMatchObject({ type: "full" });
+      a2.close(1000);
+      expect(place(b, "cj-b")).toMatchObject({ type: "placed" });
+    });
   });
 });

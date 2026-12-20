@@ -222,6 +222,22 @@ const RELAY_CHUNK = 512 * 1024;
 
 const MAX_PROCESS_EVENTS = 64;
 
+/**
+ * A pool lease whose runner's socket dropped without saying it was done (a hub restart or deploy, a network blip) is
+ * held this long for the runner to resume it, then let go. Leases are kept in storage ("lease:<id>"), so a restart
+ * restores them and they keep their places. A runner resumes within seconds of the hub answering again, and one that
+ * cannot reach the hub stops a job on an exclusive place by itself after LEASE_HOLD_MS (tools/compute-pool/hub.mjs:
+ * 8 min, with a ping every 20 s), well inside this, so an exclusive place is never let go under a job still on it.
+ */
+export const LEASE_ORPHAN_GRACE_MS = 10 * 60_000;
+
+/** What "lease:<id>" holds in storage. */
+interface StoredLease {
+  lease: Lease;
+  jobNum: number;
+  startedAtMs: number;
+}
+
 function telemetryToSample(t: NodeTelemetry): TelemetrySample {
   return {
     cpuPct: t.cpuPct,
@@ -314,8 +330,9 @@ export class FleetHub {
   private sockets = new Map<string, WebSocket>();
   private dashboardSockets = new Set<WebSocket>();
   private jobs = new Map<string, PendingJob>();
-  // Pool leases live exactly as long as the runner's socket: no TTL, no sweep.
-  private leases = new Map<string, { lease: Lease; ws: WebSocket; jobNum: number; startedAtMs: number }>();
+  // Pool leases, kept in storage too: one lives while its runner's socket does, or (ws null: the socket dropped, or a
+  // restart restored it) for LEASE_ORPHAN_GRACE_MS waiting for the runner to resume it.
+  private leases = new Map<string, { lease: Lease; ws: WebSocket | null; jobNum: number; startedAtMs: number; orphanSinceMs: number | null; stopPending?: boolean }>();
   // In-memory state populated once on cold wake so dashboard streams and 3 s telemetry ticks do 0 DO storage reads/writes.
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
@@ -373,7 +390,7 @@ export class FleetHub {
     if (this.loaded) return;
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
-        const [nodeMap, snap, hist, inviteMap, grantMap, viewMap, ticketMap, routing, guardPolicy, catalogMap, pairCodeMap, pairedMap, storedQueue, storedGpuLeases] = await Promise.all([
+        const [nodeMap, snap, hist, inviteMap, grantMap, viewMap, ticketMap, routing, guardPolicy, catalogMap, pairCodeMap, pairedMap, storedQueue, storedGpuLeases, storedLeases] = await Promise.all([
           this.state.storage.list<StoredNode>({ prefix: "node:" }),
           this.state.storage.get<StoredPoolSnapshot>("pool:snapshot"),
           this.state.storage.get<StoredPoolHistory>("pool:history"),
@@ -388,7 +405,15 @@ export class FleetHub {
           this.state.storage.list<PairedDevice>({ prefix: "paired:" }),
           this.state.storage.get<QueueJob[]>("queue:v1"),
           this.state.storage.get<GpuServiceLease[]>("gpu-leases:v1"),
+          this.state.storage.list<StoredLease>({ prefix: "lease:" }),
         ]);
+        // Pool leases from before a restart: each keeps its place, waiting for its runner to resume it.
+        const restoredAt = Date.now();
+        for (const l of storedLeases.values()) {
+          if (!l?.lease?.id || this.leases.has(l.lease.id)) continue;
+          this.leases.set(l.lease.id, { lease: l.lease, ws: null, jobNum: l.jobNum, startedAtMs: l.startedAtMs, orphanSinceMs: restoredAt });
+          this.nextJobNum = Math.max(this.nextJobNum, (Number(l.jobNum) || 0) + 1);
+        }
         for (const c of pairCodeMap.values()) this.pair.codes.set(c.id, c);
         for (const d of pairedMap.values()) this.pair.devices.set(d.deviceId, d);
         if (routing) this.routing = { ...defaultRoutingPolicy(), ...routing };
@@ -1047,6 +1072,44 @@ export class FleetHub {
     this.slotMeta.set(slot, { nodeId, label });
     this.broadcastBinary(encodeNodeIndex(this.streamBaseEpochSec, [{ nodeSlot: slot, nodeId, label }]));
     return slot;
+  }
+
+  /** Saves a pool lease (not awaited: the Durable Object's output gate holds its replies until the write lands). */
+  private persistLease(id: string): void {
+    const cur = this.leases.get(id);
+    if (!cur) return;
+    const stored: StoredLease = { lease: cur.lease, jobNum: cur.jobNum, startedAtMs: cur.startedAtMs };
+    void this.state.storage.put(`lease:${id}`, stored).catch(() => {});
+  }
+
+  /** A pool lease is over: gone from memory and storage, and its end recorded for the dashboard. */
+  private endLease(id: string, phase: "exit" | "stop", exitCode: number | null): void {
+    const cur = this.leases.get(id);
+    if (!cur) return;
+    this.leases.delete(id);
+    void this.state.storage.delete(`lease:${id}`).catch(() => {});
+    const cls = placeClassOf(cur.lease.place);
+    const nodeId = cls === "fleet" ? cur.lease.place.slice(6) : cls;
+    const nodeLabel = this.nodes.get(nodeId)?.label ?? cur.lease.place;
+    const kind: ProcessKind = /gpu|vram|rtx|l4|a100|h100/i.test(cur.lease.need) ? "lease-gpu" : "lease-cpu";
+    this.recordProcessEvent({
+      nodeId,
+      nodeLabel,
+      jobNum: cur.jobNum,
+      phase,
+      kind,
+      exitCode,
+      durationMs: Math.max(0, Date.now() - cur.startedAtMs),
+      repo: cleanRepoName(cur.lease.repo, cur.lease.cmd),
+      cmd: cur.lease.cmd,
+    });
+  }
+
+  /** Lets go of leases whose runner has not resumed them within LEASE_ORPHAN_GRACE_MS. */
+  private expireOrphanLeases(now = Date.now()): void {
+    for (const [id, cur] of this.leases) {
+      if (!cur.ws && cur.orphanSinceMs != null && now - cur.orphanSinceMs > LEASE_ORPHAN_GRACE_MS) this.endLease(id, "stop", null);
+    }
   }
 
   private recordProcessEvent(args: {
@@ -2508,12 +2571,16 @@ export class FleetHub {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // 1b. Pool lease socket (admin): `place` chooses and takes a place in one synchronous step; closing releases it.
+    // 1b. Pool lease socket (admin): `place` chooses and takes a place in one synchronous step; a "done" close (1000)
+    // or `release` lets it go. A socket that just drops leaves its lease for the runner to resume (`place` with
+    // resume: true, or the same job id), kept in storage across a restart; LEASE_ORPHAN_GRACE_MS later it goes.
     if (url.pathname === "/ws/lease") {
       if (!this.isAdminRequest(req, token)) return new Response("Unauthorized", { status: 401 });
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return new Response("Expected WebSocket", { status: 426 });
       }
+      // Restored leases count before the first place after a restart.
+      await this.ensureLoaded();
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       server.accept();
@@ -2522,27 +2589,20 @@ export class FleetHub {
         (server as unknown as { binaryType?: string }).binaryType = "arraybuffer";
       } catch {}
       let leaseId: string | null = null;
-      const release = (stopped = false) => {
-        if (leaseId) {
-          const cur = this.leases.get(leaseId);
-          this.leases.delete(leaseId);
-          if (cur) {
-            const cls = placeClassOf(cur.lease.place);
-            const nodeId = cls === "fleet" ? cur.lease.place.slice(6) : cls;
-            const nodeLabel = this.nodes.get(nodeId)?.label ?? cur.lease.place;
-            const kind: ProcessKind = /gpu|vram|rtx|l4|a100|h100/i.test(cur.lease.need) ? "lease-gpu" : "lease-cpu";
-            this.recordProcessEvent({
-              nodeId,
-              nodeLabel,
-              jobNum: cur.jobNum,
-              phase: stopped ? "stop" : "exit",
-              kind,
-              exitCode: stopped ? 130 : 0,
-              durationMs: Math.max(0, Date.now() - cur.startedAtMs),
-              repo: cleanRepoName(cur.lease.repo, cur.lease.cmd),
-              cmd: cur.lease.cmd,
-            });
-          }
+      // Only this socket's own lease: one a runner resumed on a newer socket is that socket's.
+      const own = () => (leaseId && this.leases.get(leaseId)?.ws === server ? leaseId : null);
+      const release = () => {
+        const id = own();
+        if (id) this.endLease(id, "exit", 0);
+        leaseId = null;
+      };
+      // Dropped without a "done": the lease waits for its runner to resume it.
+      const dropped = () => {
+        const id = own();
+        const cur = id ? this.leases.get(id) : null;
+        if (cur) {
+          cur.ws = null;
+          cur.orphanSinceMs = Date.now();
         }
         leaseId = null;
       };
@@ -2553,11 +2613,31 @@ export class FleetHub {
         } catch {
           return;
         }
+        if (msg.type === "ping") {
+          server.send(JSON.stringify({ type: "pong" }));
+          return;
+        }
         if (msg.type === "place") {
           // No await between the check and the take: the Durable Object runs this whole block alone.
           release();
+          this.expireOrphanLeases();
           const job = (msg.job || {}) as Partial<Lease>;
           const candidates = (Array.isArray(msg.candidates) ? msg.candidates : []) as Candidate[];
+          // The runner of a lease the hub still holds takes it back as it was (same place, same exclusivity): after a
+          // restart, a dropped socket, or a socket that has not closed here yet.
+          const prior = job.id ? this.leases.get(String(job.id)) : undefined;
+          if (prior && (msg.resume === true || !prior.ws)) {
+            prior.ws = server;
+            prior.orphanSinceMs = null;
+            leaseId = prior.lease.id;
+            const chosen = candidates.find((c) => c.place === prior.lease.place) ?? { place: prior.lease.place, exclusive: prior.lease.exclusive };
+            server.send(JSON.stringify({ type: "placed", lease: prior.lease, chosen, skipped: [], resumed: true, heartbeat: true }));
+            if (prior.stopPending) {
+              prior.stopPending = false;
+              server.send(JSON.stringify({ type: "stop" }));
+            }
+            return;
+          }
           const requiredDigest =
             typeof msg.requiredEnvDigest === "string" && msg.requiredEnvDigest.trim()
               ? msg.requiredEnvDigest.trim()
@@ -2609,7 +2689,8 @@ export class FleetHub {
           };
           const jobNum = this.nextJobNum++;
           leaseId = lease.id;
-          this.leases.set(lease.id, { lease, ws: server, jobNum, startedAtMs });
+          this.leases.set(lease.id, { lease, ws: server, jobNum, startedAtMs, orphanSinceMs: null });
+          this.persistLease(lease.id);
           const cls = placeClassOf(lease.place);
           const nodeId = cls === "fleet" ? lease.place.slice(6) : cls;
           const nodeLabel = this.nodes.get(nodeId)?.label ?? lease.place;
@@ -2625,39 +2706,50 @@ export class FleetHub {
             repo: cleanRepoName(lease.repo, lease.cmd),
             cmd: lease.cmd || lease.need || "job",
           });
-          server.send(JSON.stringify({ type: "placed", lease, chosen, skipped }));
+          // heartbeat: this hub answers pings and keeps a dropped lease for its runner (hub.mjs keys off it).
+          server.send(JSON.stringify({ type: "placed", lease, chosen, skipped, heartbeat: true }));
           return;
         }
         if (msg.type === "update" && leaseId) {
-          const cur = this.leases.get(leaseId);
+          const id = own();
+          const cur = id ? this.leases.get(id) : null;
           if (cur) {
             if (typeof msg.place === "string" && msg.place) cur.lease.place = msg.place;
             if (typeof msg.detail === "string") cur.lease.detail = msg.detail.slice(0, 200);
             if (typeof msg.why === "string") cur.lease.why = msg.why.slice(0, 200);
+            this.persistLease(cur.lease.id);
           }
           server.send(JSON.stringify({ type: "updated" }));
           return;
         }
         if (msg.type === "release") {
-          release(false);
+          release();
           server.send(JSON.stringify({ type: "released" }));
         }
       });
-      server.addEventListener("close", () => release(false));
-      server.addEventListener("error", () => release(true));
+      server.addEventListener("close", (ev) => ((ev as CloseEvent | undefined)?.code === 1000 ? release() : dropped()));
+      server.addEventListener("error", () => dropped());
       return new Response(null, { status: 101, webSocket: client });
     }
 
     if (req.method === "GET" && url.pathname === "/api/leases") {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
+      await this.ensureLoaded();
+      this.expireOrphanLeases();
       return jsonResponse({ leases: Array.from(this.leases.values(), (v) => v.lease) });
     }
 
     const leaseStop = /^\/api\/leases\/([^/]+)\/stop$/.exec(url.pathname);
     if (req.method === "POST" && leaseStop) {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
+      await this.ensureLoaded();
       const cur = this.leases.get(decodeURIComponent(leaseStop[1]));
       if (!cur) return jsonResponse({ error: "No such lease" }, 404);
+      // A lease waiting for its runner gets the stop the moment the runner resumes it.
+      if (!cur.ws) {
+        cur.stopPending = true;
+        return jsonResponse({ ok: true, lease: cur.lease, pending: true });
+      }
       try {
         cur.ws.send(JSON.stringify({ type: "stop" }));
       } catch {}

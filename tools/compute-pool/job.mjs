@@ -372,6 +372,7 @@ async function runJobLive(opts, snap, id, live) {
   const withBox = (box, hub) => ({
     update: (fields) => hub?.update(fields) ?? Promise.resolve(null),
     onStop: (fn) => hub?.onStop(fn),
+    onLost: (fn) => hub?.onLost?.(fn),
     close() {
       box.release();
       hub?.close();
@@ -496,6 +497,13 @@ async function runJobLive(opts, snap, id, live) {
   lease?.onStop(() => {
     p.info("stop requested through the hub");
     ac.abort();
+  });
+  // The hub keeps a lease across its restarts and the runner takes it back (hub.mjs openLease); when that fails for
+  // good the job hears it here. On an exclusive place (a GPU, a warm VM) another job may be there now, so it stops.
+  lease?.onLost?.((info) => {
+    decision.leaseLost = info.reason;
+    p.info(`LEASE LOST on ${chosen.place}: ${info.reason}${info.exclusive ? "; stopping, since this place takes one job at a time" : "; the job goes on, but the hub no longer counts it"}`);
+    if (info.exclusive) ac.abort();
   });
   // The event flags, handed to the local supervisor as is; off this machine (remoteWatch) they are matched here.
   const events = { untilLog: opts.untilLog, untilPort: opts.untilPort, untilHttp: opts.untilHttp, failOn: opts.failOn, stall: opts.stall, spin: opts.spin, detach: opts.detach, sift: opts.sift, directExec: opts.directExec };
