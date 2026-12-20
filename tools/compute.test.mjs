@@ -2486,7 +2486,7 @@ on_bash.gate(test)("a remote exit 127 learns the missing executable before retry
   assert.ok(out.some((line) => /\d+\.\d+\.\d+/.test(line)));
 });
 
-premise("bash", import.meta.url).gate(test)("command exits 69 and 75 run once, while 127 still advances up to four places", async () => {
+premise("bash", import.meta.url).gate(test)("an already executed command returning 69, 75, or 127 runs once", async () => {
   for (const codes of [[69, 0], [75, 0], [127, 127, 127, 127, 0]]) {
     const out = [];
     const cmd = 'printf "%s\\n" "$COMPUTE_PLACE"; exit "${COMPUTE_PLACE#*:}"';
@@ -2498,7 +2498,7 @@ premise("bash", import.meta.url).gate(test)("command exits 69 and 75 run once, w
     const result = await runWithRetry(parseRunArgs(["--no-wait", "--", cmd]), {
       history: false, supervise: false, sink: { out: (line) => out.push(line.replace(/^\[[^\]]+\] /, "").trimEnd()), err: () => {} },
     }, () => ({ extraProviders: providers }));
-    const attempted = providers.slice(0, codes[0] === 127 ? 4 : 1).map((p) => p.id);
+    const attempted = providers.slice(0, 1).map((p) => p.id);
     assert.deepEqual(out, attempted);
     assert.equal(result.code, codes[attempted.length - 1]);
   }

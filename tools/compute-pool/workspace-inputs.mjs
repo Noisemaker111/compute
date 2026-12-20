@@ -92,13 +92,13 @@ export function missingDependency(stderr, remoteCwd = "") {
 }
 
 /** A command that failed before its entrypoint ran, or a repeatable compiler invocation. */
-export function canRepairCommand(cmd, { code, stderr, tried, lost, yielded, poolFailure, outTgz } = {}, cwd = process.cwd()) {
+export function canRepairCommand(cmd, { code, stderr, tried, lost, yielded, poolFailure, outTgz, commandStarted } = {}, cwd = process.cwd()) {
   if (!tried || /^pc(?::|$)|^here$/.test(tried) || lost || yielded || poolFailure || outTgz || code === 0) return false;
   const tokens = words(cmd);
   if (!tokens.length || tokens.some((t) => t.sep || t.dyn || /^[\w]*[<>]/.test(t.raw))) return false;
   const argv = tokens.map((t) => t.val).filter((v) => !/^\w+=/.test(v));
   const head = path.posix.basename(slash(argv[0] ?? "")).replace(/\.exe$/i, "");
-  if (code === 78 && /^compute preflight: missing /m.test(stderr ?? "")) return true;
+  if (code === 78) return commandStarted !== true && /^compute preflight: missing /m.test(stderr ?? "");
   if (code === 127 && new RegExp("^(?:[^:\\r\\n]+: )*" + head.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&") + ": command not found\\r?$", "m").test(stderr ?? "")) return true;
   const entry = argv[1];
   if (entry && !entry.startsWith("-") && /^(?:bun|node|python3?)$/.test(head)) {

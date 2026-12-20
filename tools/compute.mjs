@@ -1219,7 +1219,7 @@ export function retryPlan(r, o) {
   if (r.yielded && r.tried) return { exclude: [r.tried], why: `${r.tried} gave the job back` };
   if (r.code === 127 && nonRetryable127(r.stderr, Array.isArray(o.cmdParts) ? o.cmdParts.join(" ") : "")) return null;
   // The preflight found the place lacks a declared need (needs.mjs): another place may have it.
-  if (r.code === EXIT_PREFLIGHT && r.tried && preflightMissing(r.stderr).length) return { exclude: [r.tried], why: `${r.tried} lacks ${preflightMissing(r.stderr).join(", ")}` };
+  if (r.code === EXIT_PREFLIGHT && r.commandStarted !== true && r.tried && preflightMissing(r.stderr).length) return { exclude: [r.tried], why: `${r.tried} lacks ${preflightMissing(r.stderr).join(", ")}` };
   if (r.code === 127 && r.commandExited && !canRepairCommand(commandLine(o.cmdParts), r, o.cwd)) return null;
   if (((r.poolFailure && r.code === EXIT_POOL) || r.code === 127) && r.tried) return { exclude: [r.tried], why: r.code === 127 ? `the command was not found on ${r.tried}` : `${r.tried} could not run it` };
   return null;
@@ -1299,7 +1299,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
       say(`compute: ${missingFile} is not in the workspace ${result.tried} ran${local ? " (exists locally but was not synced)" : ""}; not trying other places\n`);
       break;
     }
-    if (result.code === EXIT_PREFLIGHT && result.tried) {
+    if (result.code === EXIT_PREFLIGHT && result.commandStarted !== true && result.tried) {
       // VM-boot facts: what the preflight found missing there is recorded, so placement skips it next time.
       try {
         recordPlaceLacks(result.tried.split(":")[0], preflightMissing(result.stderr));

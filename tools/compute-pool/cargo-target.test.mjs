@@ -202,7 +202,7 @@ const FAKE_CARGO = String.raw`cargo() {
 }
 export -f cargo`;
 
-async function crossBuild(typed) {
+async function crossBuild(typed, empty = false) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "ct-repo-"));
   const cache = mkdtempSync(path.join(os.tmpdir(), "ct-cache-"));
   const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ...a], { stdio: "ignore" });
@@ -217,12 +217,18 @@ async function crossBuild(typed) {
     const plan = cargoForPlace(`cargo build${typed ? ` --target ${MSVC}` : ""} --manifest-path installer/Cargo.toml`, { hostTriple: MSVC, placeOs: "linux", cwd: dir, env: {}, readFile: none, cargoHome: null });
     const ws = await gitSnapshot(dir);
     const id = `cj-ct${process.pid}${typed ? "t" : "n"}`;
-    const script = `command -v setsid >/dev/null || setsid() { "$@"; }\n${FAKE_CARGO}\n` + remoteScript({
+    const fake = empty ? FAKE_CARGO.replace("mkdir -p", "return 0; mkdir -p") : FAKE_CARGO;
+    const script = `command -v setsid >/dev/null || setsid() { "$@"; }\n${fake}\n` + remoteScript({
       id, nonce: "ct1", tarBytes: ws.tgz.length, cmd: plan.cmd, rel: ws.rel, builds: plan.builds,
       git: { key: ws.key, head: ws.head, branch: ws.branch, deleted: ws.deleted }, base: `${sh(cache)}/jobs`, cache: sh(cache),
     });
     const err = [];
     const r = await runOverSsh({ id, sshArgs: [], script, tgz: ws.tgz, env: process.env, out: () => {}, err: (l) => err.push(l), onNeed: (tips) => ws.packFor(tips).pack, transport: [gitBash, "-c"] });
+    if (empty) {
+      assert.equal(r.code, 1, err.join("\n"));
+      assert.ok(err.some((line) => line.includes("without any Windows .exe or .dll artifacts")));
+      return;
+    }
     assert.equal(r.code, 0, err.join("\n"));
     assert.ok(err.some((l) => /compute: cargo: bringing back 2 build product\(s\)/.test(l)), err.join("\n"));
     const back = await applyOutputs(r.outTgz, { dest: dir, root: dir, builds: plan.builds, conflictDir: path.join(cache, "kept") });
@@ -239,3 +245,4 @@ async function crossBuild(typed) {
 
 on_bash.gate(test)("a cross-built cargo build brings its .exe/.dll back to <target>/debug when no --target was typed", () => crossBuild(false));
 on_bash.gate(test)("a cross-built cargo build brings its .exe/.dll back to <target>/<triple>/debug when --target was typed", () => crossBuild(true));
+on_bash.gate(test)("an artifact build that exits zero with no Windows outputs makes Compute fail", () => crossBuild(false, true));

@@ -254,12 +254,12 @@ export function preflightScript(need, { tools = [] } = {}) {
 }
 
 /** The command the target runs: provision/activate allowed needs, then the task's setup script, then preflight, then the command. */
-export function withPreflight(cmd, need, { setup = null, tools = [], provision = true } = {}) {
+export function withPreflight(cmd, need, { setup = null, tools = [], provision = true, ready = "" } = {}) {
   const prov = provision ? provisionScript(need, { jdkScanSh: JDK_SCAN_SH, tools }) : "";
   const pre = preflightScript(need, { tools });
   const setupLine = setup ? `bash ./${setup.replace(/^\.\//, "")} || { echo ${q(`compute: setup ${setup} failed`)} >&2; exit 1; }` : "";
-  if (!prov && !pre && !setupLine) return cmd;
-  return [prov, setupLine, pre, cmd].filter(Boolean).join("\n");
+  if (!prov && !pre && !setupLine && !ready) return cmd;
+  return [prov, setupLine, pre, ready, cmd].filter(Boolean).join("\n");
 }
 
 /** The needs a failed preflight named (its stderr), as facts `lacks` keys ("java 17", "systemd user", "tool bun"). */

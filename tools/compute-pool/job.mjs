@@ -57,7 +57,7 @@ import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
 import { logGuardEvent, normalizerMode, parallelismEnv, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
 import { recordRunAsync } from "./issue-log.mjs";
-import { applyOutputs, commandLine, normalizeRemoteShellCmd, remoteScript, runLocal, runOverSsh, windowsBash } from "./remote.mjs";
+import { applyOutputs, commandLine, normalizeRemoteShellCmd, remoteScript, runLocal, runOverSsh, shQuote, windowsBash } from "./remote.mjs";
 import { holdOwnership } from "./owner-watch.mjs";
 import { runUploadToken } from "./runs.mjs";
 import { ensureWinSupervise, EXIT as SUP_EXIT, Liveness, OutputSieve, SpinDetector, supervise, toRegex, tryDirectExec, windowsCommandLine } from "./supervise.mjs";
@@ -248,9 +248,10 @@ async function runJobLive(opts, snap, id, live) {
   // none, the tools its command line names) on the target, before the command; a miss exits 78 in about a second and
   // names each need. Bash places only (cmd.exe on a PC without Git Bash runs the command as typed).
   const taskCommands = opts.task?.commands?.join("\n");
-  const preflighted = (c, bash = true, toolsFrom = c) => !bash || opts.preflight === false ? c : withPreflight(c, need, {
+  const preflighted = (c, bash = true, toolsFrom = c, ready = "") => !bash || opts.preflight === false ? c : withPreflight(c, need, {
     setup: opts.task?.setup ?? null,
     tools: opts.task?.setup ? [] : commandLineTools(taskCommands ?? toolsFrom, commandPrograms(taskCommands ?? toolsFrom)),
+    ready,
   });
   let queueTargets = [];
   const degraded = (why, failedPlace = null, waitable = true, { record = true } = {}) => {
@@ -648,6 +649,7 @@ async function runJobLive(opts, snap, id, live) {
     const remote = SNAPSHOT_KINDS.has(chosen.kind) || useFleetSsh;
     let ws = null;
     let remoteCwd = "";
+    let commandStarted = null;
     let remoteCmd = cross?.cmd ?? linuxCmd;
     const collectInputs = async (cache, inline = false) => {
       if (!ws || literalScript) return null;
@@ -774,15 +776,21 @@ async function runJobLive(opts, snap, id, live) {
       let sshArgs;
       let env = process.env;
       const cwdMarker = `__CW_${nonce}_CWD `;
-      const noteErr = (l) => l.startsWith(cwdMarker) ? (remoteCwd = l.slice(cwdMarker.length)) : p.err(l);
-      let errLine = noteErr;
+      const startMarker = `__CW_${nonce}_COMMAND`;
+      commandStarted = opts.preflight === false ? null : false;
+      const noteErr = (l) => {
+        if (l.startsWith(cwdMarker)) { remoteCwd = l.slice(cwdMarker.length); return true; }
+        if (l === startMarker) { commandStarted = true; return true; }
+        return false;
+      };
+      let errLine = p.err;
       let transport = {};
       if (chosen.kind === "boat") {
         // `boat ssh <id>` carries stdin through untouched; its own exit line for a non-zero command is noise (the marker has the code).
         sshArgs = [sbx.id];
         env = { ...process.env, BOAT_NO_UPDATE: "1" };
         transport = { transport: opts.boat?.transport ?? [findBoat() ?? "boat", "ssh"] };
-        errLine = (l) => (/^\{"error":"ssh command exited with status/.test(l) ? null : noteErr(l));
+        errLine = (l) => (/^\{"error":"ssh command exited with status/.test(l) ? null : p.err(l));
       } else if (chosen.kind === "colab") {
         knownHostsDir = mkdtempSync(path.join(os.tmpdir(), "compute-kh-"));
         const kh = path.join(knownHostsDir, "known_hosts").replace(/\\/g, "/");
@@ -853,7 +861,7 @@ async function runJobLive(opts, snap, id, live) {
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
         cmd: (opts.inputFile ? 'export COMPUTE_INPUTS="$HOME/.cache/compute-pool/inputs-v1"\n' : "") +
-          preflighted(recordCommand(remoteCmd), true, crossUsed ? linuxCmd : remoteCmd),
+          preflighted(recordCommand(remoteCmd), true, crossUsed ? linuxCmd : remoteCmd, `printf '%s\\n' ${shQuote(startMarker)} >&2`),
         builds: crossUsed?.builds ?? [],
         inputs,
         reportCwd: Boolean(ws),
@@ -921,9 +929,10 @@ async function runJobLive(opts, snap, id, live) {
         let reclaimed = null;
         const canReconnect = chosen.kind === "gcp" ? async () => !(notice || (reclaimed ??= await wasPreempted({ name: vm.name, zone: vm.zone, project: vm.project, run: opts.gcp?.run ?? gcloudRun }))) : undefined;
         const remoteOut = remoteSieve ? (l) => (keep(tail, l), live?.output(l), remoteSieve.pushLine(l)) : p.out;
-        const remoteErr = remoteSieve ? (l) => l.startsWith(cwdMarker) ? noteErr(l) : (keep(tail, l), keep(stderr, l), live?.output(l), remoteSieve.pushLine(l)) : errLine;
+        const remoteErr = remoteSieve ? (l) => (keep(tail, l), keep(stderr, l), live?.output(l), remoteSieve.pushLine(l)) : errLine;
+        const watchedErr = remoteWatch.out(remoteErr);
         const tgz = inputs?.tgz ? Buffer.concat([ws.tgz, inputs.tgz]) : ws?.tgz;
-        result = await runOverSsh({ id, sshArgs, script, tgz, env, signal: runAc.signal, out: remoteWatch.out(remoteOut), err: remoteWatch.out(remoteErr), info: p.info, onStat, onSynced, onHave, onNeed, onPreempted, onLeased, canReconnect, ...transport });
+        result = await runOverSsh({ id, sshArgs, script, tgz, env, signal: runAc.signal, out: remoteWatch.out(remoteOut), err: (l) => { if (!noteErr(l)) watchedErr(l); }, info: p.info, onStat, onSynced, onHave, onNeed, onPreempted, onLeased, canReconnect, ...transport });
         if (remoteSieve) {
           const sum = remoteSieve.summary(fired?.code ?? result.code ?? 1, result.runMs ?? performance.now() - t0);
           for (const sl of sum.trimEnd().split("\n")) p0.out(sl);
@@ -966,6 +975,7 @@ async function runJobLive(opts, snap, id, live) {
       outputAt = result.runDir || result.kept ? { place: chosen.place, ...(result.runDir && { runDir: result.runDir }), ...(result.kept && { kept: result.kept }) } : null;
     }
     result.remoteCwd = remoteCwd;
+    result.commandStarted = commandStarted;
 
     // 5. Bring --out files and the files a git job changed back.
     let buildProducts = 0;
@@ -1205,7 +1215,7 @@ async function runJobLive(opts, snap, id, live) {
       }
     }
   }
-  return { id, code, place: where, tried: chosen.place, ms, files, kept, receipt: rc, queueTargets, queueNeed: need, ...(code === EXIT_POOL && (preempted || result.poolFailure) && { poolFailure: true }), ...(result.lost && !preempted && { lost: true }), ...(code === EXIT_YIELD && (yielded || result.yielded) && { yielded: true }), ...(preempted && { preempted }), ...(outputAt && { outputAt }), cross: crossUsed && { target: crossUsed.target, whole: crossUsed.whole }, ...(code !== 0 && { stderr: stderr.join("\n"), remoteCwd: result.remoteCwd, outTgz: Boolean(result.outTgz), commandExited: Boolean(result.exited) }) };
+  return { id, code, place: where, tried: chosen.place, ms, files, kept, receipt: rc, queueTargets, queueNeed: need, ...(code === EXIT_POOL && (preempted || result.poolFailure) && { poolFailure: true }), ...(result.lost && !preempted && { lost: true }), ...(code === EXIT_YIELD && (yielded || result.yielded) && { yielded: true }), ...(preempted && { preempted }), ...(outputAt && { outputAt }), cross: crossUsed && { target: crossUsed.target, whole: crossUsed.whole }, ...(code !== 0 && { stderr: stderr.join("\n"), remoteCwd: result.remoteCwd, outTgz: Boolean(result.outTgz), commandExited: chosen.kind === "local" || Boolean(result.exited), commandStarted: result.commandStarted }) };
 }
 
 /** A line that names a failure in the usual tools' words (rustc, tsc, bun/node test runners, pytest, shells). */

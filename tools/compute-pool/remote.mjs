@@ -683,8 +683,12 @@ if [ ${builds.length} -gt 0 ] && [ "$rc" = 0 ]; then
   ${builds.map((b, i) => `built ${i} ${shQuote(b.dir ?? ".")} ${shQuote(b.manifest ?? "")} ${shQuote(b.typedTargetDir ?? "")} ${shQuote(b.sub)} ${b.tracked ? 1 : 0}`).join("\n  ")}
   an=0; ab=0
   while IFS=$'\\t' read -r i w f s p; do an=$((an + 1)); ab=$((ab + s)); done < "$R/art"
-  if [ $an -gt ${AUTO_BACK_MAX_FILES} ] || [ $ab -gt ${AUTO_BACK_MAX_BYTES} ]; then
+  if [ $an = 0 ]; then
+    echo "compute: cargo: build exited successfully without any Windows .exe or .dll artifacts" >&2
+    rc=1
+  elif [ $an -gt ${AUTO_BACK_MAX_FILES} ] || [ $ab -gt ${AUTO_BACK_MAX_BYTES} ]; then
     echo "compute: cargo: $an build product(s) ($(( ab / 1000000 )) MB) not brought back (over ${AUTO_BACK_MAX_FILES} files or ${AUTO_BACK_MAX_BYTES / 1e6} MB); name what you need with --out" >&2
+    rc=1
   elif [ $an -gt 0 ]; then
     : > "$R/art.m"
     while IFS=$'\\t' read -r i w f s p; do
@@ -713,6 +717,8 @@ if [ -n "$T0" ]; then
     # so an unchanged input is never counted and an edited input gets the ordinary conflict check on return.
     while IFS= read -r -d '' f; do
       [ -f "$f" ] && [ ! -L "$f" ] && [ "$f" -nt "$R/started" ] || continue
+      k=\${f#${shQuote(rel ? `${rel.replace(/\/+$/, "")}/` : "")}}
+      [ -z "\${seen[$k]+x}" ] || continue
       case "/$f/" in
         */.env/*|*/.env.*/*|*/.ssh/*|*/node_modules/*|*/.git/*|*.sqlite/*|*.key/*|*.pem/*|*.pfx/*|*.p12/*|*/credentials.json/*) continue ;;
       esac
