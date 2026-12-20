@@ -750,6 +750,33 @@ export function bakeList(missing: MissingEntry[], target: TargetId): string[] {
 
 const APT: Record<string, string> = { git: "git", jq: "jq", zstd: "zstd", rsync: "rsync", rg: "ripgrep", python3: "python3" };
 
+/** Oldest clang-cl the Windows SDK and MSVC headers that cargo-xwin fetches accept (older ones stop on the headers). */
+export const CLANG_CL_MIN_MAJOR = 19;
+const CROSS_LLVM = 20;
+
+/**
+ * A Windows caller's `cargo build` runs on a Linux place as `cargo xwin build --target x86_64-pc-windows-msvc`
+ * (cargo-target.mjs) and its .exe comes back. That needs cargo-xwin, clang-cl >= CLANG_CL_MIN_MAJOR, lld-link and
+ * llvm-lib on PATH; Ubuntu 24.04's default clang is 18, so LLVM 20 is installed beside it and only these three names
+ * point at it. Idempotent: a box that already has a new enough clang-cl and both tools changes nothing.
+ */
+export function windowsCrossSteps(): string[] {
+  const bin = `/usr/lib/llvm-${CROSS_LLVM}/bin`;
+  return [
+    "",
+    `step 'Windows cross builds: cargo-xwin, clang-cl >= ${CLANG_CL_MIN_MAJOR}, lld-link, llvm-lib'`,
+    "cl_major=$(clang-cl --version 2>/dev/null | grep -oE 'version [0-9]+' | grep -oE '[0-9]+' | head -n1 || true)",
+    `if [ -z "$cl_major" ] || [ "$cl_major" -lt ${CLANG_CL_MIN_MAJOR} ] || ! have lld-link || ! have llvm-lib; then`,
+    `  apt_install clang-${CROSS_LLVM} lld-${CROSS_LLVM} llvm-${CROSS_LLVM}`,
+    `  $SUDO ln -sf ${bin}/clang /usr/local/bin/clang-cl`,
+    `  $SUDO ln -sf ${bin}/lld-link /usr/local/bin/lld-link`,
+    `  $SUDO ln -sf ${bin}/llvm-lib /usr/local/bin/llvm-lib`,
+    "fi",
+    "have cargo-xwin || $SUDO env PATH=\"$PATH\" cargo install --locked cargo-xwin --root /usr/local",
+    `clang-cl --version | head -n1; cargo-xwin --version | head -n1`,
+  ];
+}
+
 /**
  * An idempotent Ubuntu 24.04 bash script that puts every listed tool on the system PATH (/usr/local/bin or /usr/bin), links
  * python -> python3, and ends by verifying every union tool (exit 1 if any is still missing or older than the union asks).
@@ -1054,6 +1081,7 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
     else V.push(`chk ${t} ${q(t === "java" ? (javaVersion(min(t)) ?? "") : (min(t) ?? ""))} ${((TOOLCHAINS as any)[t]?.args ?? ["--version"]).filter((a: string) => !a.startsWith("--query") && !a.startsWith("--format")).map(q).join(" ")}`);
   }
   V.push('echo "TOOLCHAINS_VERIFY bad=$BAD"', '[ "$BAD" -eq 0 ]');
+  if (verifyTools.includes("cargo")) L.push(...windowsCrossSteps());
   L.push(
     "",
     `step 'verify every union tool${opts.verifyUser ? ` as ${opts.verifyUser}` : ""}'`,

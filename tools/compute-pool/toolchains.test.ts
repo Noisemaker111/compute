@@ -16,7 +16,7 @@ import { factsFor, PROBE_SH, readSeeds } from "./facts.mjs";
 // @ts-ignore plain .mjs module
 import { missingTool, placeTools } from "./history.mjs";
 import {
-  bakeBoat, bakeGcp, bakeList, bakeVps, boatTarget, buildBakeScript, buildMatrix, cellStatus, cli, CORE_TOOLS, fleetUnion, gcpTarget, javaVersion,
+  bakeBoat, bakeGcp, bakeList, bakeVps, boatTarget, buildBakeScript, CLANG_CL_MIN_MAJOR, buildMatrix, cellStatus, cli, CORE_TOOLS, fleetUnion, gcpTarget, javaVersion,
   loadPinnedEnv, normVersion, OCI_IMAGE_DEFAULT, ociProbeScript, parseCargo, parseEnvVerifyJson, parseGoMod, parseGradle, parseMise, parseMiseVars, parseOciProbe, parsePackageJson, parsePom, parseProperties, parsePyproject, parseRemoteProbe,
   parseRustToolchain, probeOci, remoteProbeScript, scanRepoToolchains, status, unionWithPinnedEnv, verifyBakeOutput,
   type EnvManifest, type Exec, type FleetUnion, type GcpRunner, type GcpSshRunner, type MissingEntry, type Target,
@@ -211,6 +211,22 @@ describe("targets and matrix", () => {
   });
 });
 
+describe("bake script: Windows cross builds", () => {
+  // 2026-12-20: a Windows caller's `cargo build -p horizon-ctl` cross-built on vps stopped in the MSVC headers because
+  // vps's clang-cl was Ubuntu's clang 18; the headers cargo-xwin fetches need clang-cl >= 19.
+  test("a fleet that builds Rust gets cargo-xwin and clang-cl >= 19 with lld-link and llvm-lib", () => {
+    const s = buildBakeScript(["cargo"], "vps");
+    expect(s).toContain(`clang-cl >= ${CLANG_CL_MIN_MAJOR}`);
+    expect(s).toContain(`[ "$cl_major" -lt ${CLANG_CL_MIN_MAJOR} ]`);
+    expect(s).toContain("apt_install clang-20 lld-20 llvm-20");
+    for (const t of ["clang /usr/local/bin/clang-cl", "lld-link /usr/local/bin/lld-link", "llvm-lib /usr/local/bin/llvm-lib"]) expect(s).toContain(`/usr/lib/llvm-20/bin/${t}`);
+    expect(s).toContain("have cargo-xwin || ");
+  });
+  test("a fleet without Rust gets no cross toolchain", () => {
+    expect(buildBakeScript(["go"], "vps")).not.toContain("cargo-xwin");
+  });
+});
+
 describe("bake script", () => {
   const missing: MissingEntry[] = [
     { target: "vps", tool: "go", status: "missing", have: null, need: "1.24.7", neededBy: ["monitor"] },
@@ -256,7 +272,8 @@ describe("bake script", () => {
       writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`);
       chmodSync(path.join(dir, name), 0o755);
     };
-    for (const [t, v] of Object.entries(ALL_PRESENT)) if (!without.includes(t)) put(t, `echo '${v.replace(/'/g, "")}'`);
+    const cross = { "clang-cl": "Ubuntu clang version 20.1.2 (0ubuntu1)", "lld-link": "Ubuntu LLD 20.1.2", "llvm-lib": "llvm-lib 20.1.2", "cargo-xwin": "cargo-xwin-xwin 0.24.2" };
+    for (const [t, v] of Object.entries({ ...ALL_PRESENT, ...cross })) if (!without.includes(t)) put(t, `echo '${v.replace(/'/g, "")}'`);
     put("rustup", `case "$1 $2" in "toolchain list") echo 1.99.1-x86_64-unknown-linux-gnu;; *) echo "rustup $*" >> '${log}'; exit 1;; esac`);
     put("dpkg", `[ "$1" = "--print-architecture" ] && echo amd64; exit 0`);
     put("id", `echo 1000`);
@@ -281,6 +298,17 @@ describe("bake script", () => {
     expect(r.status).toBe(0);
     expect(existsSync(log) ? readFileSync(log, "utf8") : "").toBe("");
   }, 60_000); // Hang backstop for the many Git Bash subprocesses. Assertions use the verifier result.
+  onBash.gate(test)("clang-cl 18: installs LLVM 20 for Windows cross builds (the stubbed apt failure stops the script)", () => {
+    const { dir, log } = stubs(["clang-cl"]);
+    writeFileSync(path.join(dir, "clang-cl"), "#!/bin/sh\necho 'Ubuntu clang version 18.1.3 (1ubuntu1)'\n");
+    chmodSync(path.join(dir, "clang-cl"), 0o755);
+    writeFileSync(path.join(dir, "dpkg"), '#!/bin/sh\n[ "$1" = "--print-architecture" ] && { echo amd64; exit 0; }\ncase "$2" in clang-20|lld-20|llvm-20) exit 1;; esac\nexit 0\n');
+    // sudo logs every call; let the index refresh through so the install itself is what fails.
+    writeFileSync(path.join(dir, "sudo"), `#!/bin/sh\necho "sudo $*" >> '${log}'\ncase "$*" in *"apt-get update"*) exit 0;; esac\nexit 1\n`);
+    const r = run(buildBakeScript(["cargo"], "vps"), dir);
+    expect(readFileSync(log, "utf8")).toMatch(/apt-get .*install .*clang-20 lld-20 llvm-20/);
+    expect(r.status).not.toBe(0);
+  }, 60_000);
   onBash.gate(test)("missing go: fetches the go.dev tarball (and the failed fetch stops the script non-zero)", () => {
     const { dir, log } = stubs(["go"]);
     const r = run(buildBakeScript(["go"], "vps", { union }), dir);
