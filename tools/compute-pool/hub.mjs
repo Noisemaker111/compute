@@ -88,7 +88,7 @@ export async function hubFetch(cfg, urlPath, init = {}, serviceTokenFile) {
   try {
     json = JSON.parse(text);
   } catch {}
-  if (!res.ok) throw new Error(`hub ${urlPath}: HTTP ${res.status} ${json?.error || text.slice(0, 120)}`);
+  if (!res.ok) throw Object.assign(new Error(`hub ${urlPath}: HTTP ${res.status} ${json?.error || text.slice(0, 120)}`), { status: res.status });
   return json;
 }
 

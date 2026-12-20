@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { hubConfigFile, hubFetch, loadHubConfig, serviceTokenHeaders } from "./hub.mjs";
 import { repoOf } from "./ledger.mjs";
 import { parseNeed } from "./place.mjs";
@@ -172,7 +173,8 @@ function waitOnQueueEvents(cfg, id, signal) {
       else resolve(job);
     };
     const abort = () => finish(signal.reason);
-    const connect = setTimeout(() => finish(new Error(`queue ${id}: event stream did not connect`)), 5000);
+    const interrupted = (detail) => Object.assign(new Error(`queue ${id}: ${detail}`), { code: "QUEUE_EVENTS_INTERRUPTED" });
+    const connect = setTimeout(() => finish(interrupted("event stream did not connect")), 5000);
     const receive = (jobs) => {
       const job = jobs?.find((item) => item.id === id);
       if (TERMINAL_JOB_STATUS.has(job?.status)) finish(null, job);
@@ -195,7 +197,7 @@ function waitOnQueueEvents(cfg, id, signal) {
       if (msg?.type === "queue_state") receive(msg.queue?.jobs);
     });
     const disconnect = () => {
-      if (!read.signal.aborted) finish(new Error(`queue ${id}: event stream disconnected`));
+      if (!read.signal.aborted) finish(interrupted("event stream disconnected"));
     };
     sock.addEventListener("error", disconnect, { once: true });
     sock.addEventListener("close", disconnect, { once: true });
@@ -207,6 +209,7 @@ export async function waitQueueJob(cfg, id, { signal, onOutput } = {}) {
   if (!id) throw new Error("queue wait requires a job id");
   let previous = [];
   let previousText = "";
+  let backoffMs = 250;
   for (;;) {
     signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(QUEUE_WAIT_MS + 5000);
@@ -216,9 +219,23 @@ export async function waitQueueJob(cfg, id, { signal, onOutput } = {}) {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
     } catch (error) {
-      if (!/HTTP (?:404|405|501)\b/.test(error.message)) throw error;
-      return waitOnQueueEvents(cfg, id, signal);
+      signal?.throwIfAborted();
+      if ([404, 405, 501].includes(error.status)) {
+        try {
+          return await waitOnQueueEvents(cfg, id, signal);
+        } catch (eventError) {
+          error = eventError;
+        }
+      }
+      signal?.throwIfAborted();
+      const transient = error instanceof TypeError || error.name === "TimeoutError" || error.name === "AbortError" ||
+        error.code === "QUEUE_EVENTS_INTERRUPTED" || error.status === 408 || error.status === 429 || error.status >= 500;
+      if (!transient) throw error;
+      await delay(backoffMs, undefined, { signal });
+      backoffMs = Math.min(backoffMs * 2, 5000);
+      continue;
     }
+    backoffMs = 250;
     const job = update?.job ?? update;
     const output = update?.outputTail ?? job?.outputTail;
     if (output != null && onOutput) {
@@ -251,6 +268,7 @@ export async function enqueueAndWait({ onQueued, onOutput, cfg = loadHubConfig()
     onQueued?.(job);
     return await waitQueueJob(cfg, job.id, { signal, onOutput });
   } catch (error) {
+    if (!signal?.aborted) throw error;
     try {
       await cancelQueueJob(cfg, job.id);
     } catch (cancelError) {

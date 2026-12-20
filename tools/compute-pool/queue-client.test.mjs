@@ -183,6 +183,25 @@ test("queue wait aborts its open request and cancels the durable job without a b
   await assert.rejects(waitQueueJob({ ...cfg, hubUrl: "https://example.invalid" }, "qj-guard"), /blocked by COMPUTE_ALLOW_REAL_CLOUD=0/);
 });
 
+test("queue wait survives a redeploy and a connection reset after the job succeeds", async (t) => {
+  const seen = [];
+  let waits = 0;
+  const job = { id: "qj-redeploy", status: "succeeded", exitCode: 0 };
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url.includes("/wait?")) {
+      if (++waits === 1) return res.writeHead(503).end("restarting");
+      if (waits === 2) return req.socket.destroy();
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ job }));
+  });
+  const { url } = await listenLoopback(server);
+  t.after(() => closeServer(server));
+  assert.deepEqual(await enqueueAndWait({ cfg: { hubUrl: url, adminToken: "test" }, cmd: "true" }), job);
+  assert.equal(waits, 3);
+  assert.equal(seen.filter((route) => route.endsWith("/cancel")).length, 0);
+});
+
 test("older hubs deliver terminal queue status through the dashboard event stream", async (t) => {
   const seen = [];
   let socket;
