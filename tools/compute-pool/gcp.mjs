@@ -22,6 +22,8 @@ import os from "node:os";
 import path from "node:path";
 import { readConfig } from "./config.mjs";
 import { assertCloudAllowed, statePath } from "./state-dir.mjs";
+import { openLease } from "./hub.mjs";
+import { localLock } from "./local-lock.mjs";
 
 export const gcpConfigFile = () => process.env.COMPUTE_GCP_CONFIG || statePath("gcp.json");
 export const gcpPricesFile = () => statePath("gcp-prices.json");
@@ -736,12 +738,58 @@ export function readyCommand(gpu) {
   return `systemctl is-system-running --wait >/dev/null 2>&1; test -f /var/lib/compute-pool/booted${gpu ? " && nvidia-smi -L" : ""} && nproc && free -g | awk '/^Mem:/{print $2 " GB RAM"}'`;
 }
 
+/** The lock name a GCP launch holds from its spend check through its create (local-lock.mjs; the hub's place of the same name). */
+export const GCP_BUDGET_LOCK = "gcp-budget";
+export const GCP_BUDGET_PLACE = "gcp:budget";
+
 /**
- * Everything before a job gets a VM: billing account, orphan sweep, spend guard, quota, then create.
+ * The lock a GCP launch holds from its spend reading through its create, so two launches never both pass the floor on
+ * one reading. This machine's own lock first (launches here wait their turn, woken by the holder's release), then, with
+ * a hub configured, an exclusive hub lease on GCP_BUDGET_PLACE for a launch on another machine. The hub has no queue, so
+ * a budget another machine holds refuses this launch, and a configured hub that cannot be reached refuses it too: only
+ * the hub could rule out another machine's launch. With no hub configured there is only this machine.
+ * Returns ({ signal, onWait }) => Promise<{ release() }>, the shape openGcp's budgetLock takes.
+ */
+export function gcpBudgetLock({ hubCfg = null, jobId = "", open, hubDown = () => null } = {}) {
+  return async ({ signal, onWait } = {}) => {
+    const local = await localLock(GCP_BUDGET_LOCK, { signal, onWait });
+    if (!hubCfg) return local;
+    let lease = null;
+    try {
+      const down = hubDown();
+      if (down != null) throw new Error(`the hub was unreachable ${down} s ago, and only it can rule out a launch on another machine`);
+      lease = await (open ?? openLease)(hubCfg, { signal });
+      const res = await lease.place(
+        { id: `${jobId || "gcp"}-budget`, need: "gcp budget", cores: 0, host: os.hostname(), pid: process.pid, cmd: "GCP spend check and VM create" },
+        [{ place: GCP_BUDGET_PLACE, exclusive: true }],
+      );
+      if (res.type !== "placed") {
+        const h = res.skipped?.find((s) => s.place === GCP_BUDGET_PLACE)?.holder;
+        throw new Error(`another machine is checking the GCP budget right now${h ? ` (${h.id}, since ${h.startedAt})` : ""}; try again in a minute`);
+      }
+    } catch (e) {
+      lease?.close();
+      local.release();
+      throw e;
+    }
+    return {
+      release() {
+        lease.close();
+        local.release();
+      },
+    };
+  };
+}
+
+/**
+ * Everything before a job gets a VM: billing account, orphan sweep, quota, then, under the budget lock, a fresh VM
+ * list and spend reading, the spend guard and the create. Two launches with one reading between them could each pass
+ * the floor that only one fits above, so the lock is held from the reading until the new VM is listed.
  * liveJobIds: Set of job ids holding hub leases (null when the hub is unreachable: no sweep).
+ * budgetLock: ({ signal, onWait }) => Promise<{ release() }> (gcpBudgetLock; default: this machine's lock only).
  * Returns { ok, vm?, usdH?, spec?, reason }.
  */
-export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [] }) {
+export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [], budgetLock = gcpBudgetLock() }) {
   if (!cfg.project) return { ok: false, reason: "GCP project is not configured (run `compute init --gcp-project <id>` or set COMPUTE_GCP_PROJECT)" };
   const spec = machineFor(need);
   if (!spec) return { ok: false, reason: need.gpu ? `no GCP GPU we have quota for matches "${need.text}" (T4, L4, A100 80GB)` : `no e2 machine has ${need.ramGb} GB RAM` };
@@ -756,25 +804,33 @@ export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(
   const b = billing.ok ? JSON.parse(billing.out) : {};
   if (!b.billingEnabled || (cfg.billingAccount && b.billingAccountName !== cfg.billingAccount))
     return { ok: false, reason: `${cfg.project} is not on the free-credit billing account (${b.billingAccountName || billing.err.slice(0, 120) || "none"}); refusing to spend` };
-  let vms = listed;
-  if (liveJobIds) {
-    const swept = await sweepOrphans({ vms: listed, liveJobIds, project: cfg.project, run, log });
-    vms = listed.filter((v) => !swept.includes(v.name));
-  }
-  const spend = await readSpend({ run, cfg, prices, listed: vms, signal });
-  const diskGb = spec.tier ? 150 : 20;
-  const usdH = hourlyUsd(spec, prices, diskGb);
-  // Pool VMs still running may bill up to their own cap: hold that back too.
-  const reserved = vms.filter((v) => v.labels?.["compute-pool"] === "1").reduce((s, v) => s + (specOfMachine(v.machine) ? hourlyUsd(specOfMachine(v.machine), prices, 20) : 5) * cfg.maxHours, 0);
-  const guard = creditGuard({ creditUsd: cfg.creditUsd, spentUsd: spend.usd + reserved, floorUsd: cfg.floorUsd, worstUsd: usdH * hours });
-  log(`gcp: ${guard.ok ? "" : "refused: "}${guard.reason} (spent ~$${spend.usd.toFixed(2)} since ${cfg.creditAsOf.slice(0, 10)}${reserved ? `, $${reserved.toFixed(2)} held for running pool VMs` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
-  if (!guard.ok) return { ok: false, reason: guard.reason };
+  if (liveJobIds) await sweepOrphans({ vms: listed, liveJobIds, project: cfg.project, run, log });
   const quota = quotaFits(spec, region.ok ? JSON.parse(region.out).quotas : [], proj.ok ? JSON.parse(proj.out).quotas : []);
   if (!quota.ok) return { ok: false, reason: `GCP quota: ${quota.why}` };
-  const name = `pool-${id.replace(/^cj-/, "")}`;
-  const c = await createVm({ name, spec, cfg: avoidZones.length ? { ...cfg, zones: zonesAvoiding(cfg.zones, avoidZones) } : cfg, hours, pubKey, image, run, signal, log, prices, labels: { "compute-pool": "1", job: id, host } });
-  if (!c.ok) return { ok: false, reason: `no zone had a Spot ${spec.machine}${spec.tier ? ` + ${spec.tier}` : ""} (${c.tried.map((t) => `${t.zone}: ${t.message.slice(0, 50)}`).join("; ")})`, tried: c.tried };
-  return { ok: true, vm: c.vm, usdH: c.usdH, spec, hours, project: cfg.project, reason: guard.reason };
+  let lock;
+  try {
+    lock = await budgetLock({ signal, onWait: () => log("gcp: another launch is checking the budget and creating its VM; waiting for it (one at a time, so two never both pass the floor)") });
+  } catch (e) {
+    return { ok: false, reason: `GCP budget lock: ${e.message}` };
+  }
+  try {
+    // Read under the lock: every VM an earlier launch made is listed now, held back at its own cap.
+    const vms = await listVms({ run, project: cfg.project, signal });
+    const spend = await readSpend({ run, cfg, prices, listed: vms, signal });
+    const diskGb = spec.tier ? 150 : 20;
+    const usdH = hourlyUsd(spec, prices, diskGb);
+    // Pool VMs still running may bill up to their own cap: hold that back too.
+    const reserved = vms.filter((v) => v.labels?.["compute-pool"] === "1").reduce((s, v) => s + (specOfMachine(v.machine) ? hourlyUsd(specOfMachine(v.machine), prices, 20) : 5) * cfg.maxHours, 0);
+    const guard = creditGuard({ creditUsd: cfg.creditUsd, spentUsd: spend.usd + reserved, floorUsd: cfg.floorUsd, worstUsd: usdH * hours });
+    log(`gcp: ${guard.ok ? "" : "refused: "}${guard.reason} (spent ~$${spend.usd.toFixed(2)} since ${cfg.creditAsOf.slice(0, 10)}${reserved ? `, $${reserved.toFixed(2)} held for running pool VMs` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
+    if (!guard.ok) return { ok: false, reason: guard.reason };
+    const name = `pool-${id.replace(/^cj-/, "")}`;
+    const c = await createVm({ name, spec, cfg: avoidZones.length ? { ...cfg, zones: zonesAvoiding(cfg.zones, avoidZones) } : cfg, hours, pubKey, image, run, signal, log, prices, labels: { "compute-pool": "1", job: id, host } });
+    if (!c.ok) return { ok: false, reason: `no zone had a Spot ${spec.machine}${spec.tier ? ` + ${spec.tier}` : ""} (${c.tried.map((t) => `${t.zone}: ${t.message.slice(0, 50)}`).join("; ")})`, tried: c.tried };
+    return { ok: true, vm: c.vm, usdH: c.usdH, spec, hours, project: cfg.project, reason: guard.reason };
+  } finally {
+    lock.release();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

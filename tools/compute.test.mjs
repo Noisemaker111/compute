@@ -1650,7 +1650,10 @@ function fakeGcloud({ billing = "billingAccounts/EXAMPLE-FREE-CREDIT", listed = 
     if (a.startsWith("compute instances create")) {
       if (fails-- > 0) return { ok: false, code: 1, out: "", err: "ERROR: ZONE_RESOURCE_POOL_EXHAUSTED: stockout" };
       const zone = args.find((x) => x.startsWith("--zone=")).slice(7);
-      vms.push({ name: args[3], zone: `zones/${zone}`, status: "RUNNING", machineType: "zones/z/machineTypes/x", labels: {} });
+      // What GCP lists for the new VM: its machine, its labels and its cap, as the create asked.
+      const flag = (k) => args.find((x) => x.startsWith(`--${k}=`))?.slice(k.length + 3);
+      const labels = Object.fromEntries((flag("labels") ?? "").split(",").filter(Boolean).map((kv) => kv.split("=")));
+      vms.push({ name: args[3], zone: `zones/${zone}`, status: "RUNNING", machineType: `zones/${zone}/machineTypes/${flag("machine-type") ?? "x"}`, labels, creationTimestamp: new Date().toISOString(), scheduling: { provisioningModel: "SPOT", maxRunDuration: { seconds: String(parseInt(flag("max-run-duration") ?? "0", 10)) } } });
       return ok([{ name: args[3], zone: `zones/${zone}`, networkInterfaces: [{ accessConfigs: [{ natIP: "10.9.8.7" }] }] }]);
     }
     if (a.startsWith("compute instances delete")) {
@@ -1685,6 +1688,44 @@ test("the spend guard refuses a job that could take the free credit below the fl
   const m = await openGcp({ need: parseNeed("cpu"), id: "cj-moved", hours: 1, liveJobIds: null, pubKey: "k", run: moved.run, cfg: testGcpCfg });
   assert.match(m.reason, /not on the free-credit billing account \(billingAccounts\/PAID-ACCOUNT\)/);
   assert.ok(!moved.calls.some((c) => c[2] === "create"));
+});
+
+test("two GCP launches at once never both pass the $5 floor: the second reads the spend after the first VM exists (tla-scratch gcp-credit.tla.ts)", async () => {
+  const { openGcp, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
+  // Room above the floor for one e2-standard-2 at its 2 h cap (~$0.09), not two.
+  const cfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 5.15, creditAsOf: new Date(Date.now() - 60_000).toISOString() };
+  const g = fakeGcloud();
+  const open = (id) => openGcp({ need: parseNeed("cpu"), id, hours: 2, liveJobIds: null, pubKey: "k", run: g.run, cfg });
+  // Before: both listed no pool VM and read the same spend, both passed the guard, and both created a VM.
+  const [a, b] = await Promise.all([open("cj-aaa111"), open("cj-bbb222")]);
+  assert.equal([a, b].filter((r) => r.ok).length, 1, `${a.reason} | ${b.reason}`);
+  assert.match([a, b].find((r) => !r.ok).reason, /below the \$5 floor/);
+  assert.equal(g.calls.filter((c) => c[2] === "create").length, 1, "two VMs were created on one spend reading");
+});
+
+test("a GCP launch takes the hub's budget place too (another machine's launch), and a hub that cannot be reached refuses it", async () => {
+  const { gcpBudgetLock, GCP_BUDGET_PLACE } = await import("./compute-pool/gcp.mjs");
+  const placed = [];
+  let held = false;
+  const hub = async () => ({
+    async place(job, cands) {
+      placed.push(cands);
+      if (held) return { type: "full", skipped: [{ place: GCP_BUDGET_PLACE, reason: "held", holder: { id: "cj-other-budget", startedAt: "now" } }] };
+      held = true;
+      return { type: "placed", lease: { id: job.id }, chosen: cands[0] };
+    },
+    close() {},
+  });
+  const lock = gcpBudgetLock({ hubCfg: { hubUrl: "http://hub.invalid", adminToken: "t" }, jobId: "cj-1", open: hub });
+  const mine = await lock();
+  assert.deepEqual(placed[0], [{ place: GCP_BUDGET_PLACE, exclusive: true }]);
+  mine.release();
+  // Another machine holds the budget: refused, and this machine's own lock is let go again.
+  await assert.rejects(lock(), /another machine is checking the GCP budget/);
+  const down = gcpBudgetLock({ hubCfg: { hubUrl: "http://hub.invalid", adminToken: "t" }, jobId: "cj-2", open: hub, hubDown: () => 12 });
+  await assert.rejects(down(), /unreachable 12 s ago/);
+  const local = await gcpBudgetLock()();
+  local.release();
 });
 
 test("opening a GCP VM sweeps pool VMs whose job lost its lease, then makes a capped self-deleting Spot VM, trying zones in turn", async () => {

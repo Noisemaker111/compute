@@ -40,7 +40,7 @@ import { debitCapacity } from "./capacity.mjs";
 import { appendUsage, receipt } from "./cost.mjs";
 import { mark } from "./trace.mjs";
 import {
-  deleteByName, deleteVm, forgetGcpWarm, GCP_WARM_IDLE_S, gcpEndHost, GCP_PREEMPTED_URL,
+  deleteByName, deleteVm, forgetGcpWarm, gcpBudgetLock, GCP_WARM_IDLE_S, gcpEndHost, GCP_PREEMPTED_URL,
   gcpHubPayload, gcpInventory, gcpSshArgs, gcloudRun, loadGcpConfig, loadPrices, markGcpWarmBusy,
   openGcp, readyCommand, reapIdleGcpWarm, touchGcpWarm, wasPreempted, writeGcpStatus,
 } from "./gcp.mjs";
@@ -649,6 +649,8 @@ async function runJobLive(opts, snap, id, live) {
           signal: ac.signal,
           log: p.info,
           avoidZones: opts.gcpAvoidZones ?? [],
+          // One launch at a time from its spend reading to its create: this machine's lock, and the hub's for others.
+          budgetLock: opts.gcp?.budgetLock ?? gcpBudgetLock({ hubCfg: opts.hubCfg, jobId: id, open: opts.openLease, hubDown: hubDownRecently }),
         });
         if (!o.ok) return degraded(`GCP: ${o.reason}`, chosen.place);
         vm = { ...o.vm, project: o.project };
