@@ -26,6 +26,7 @@ const SEED_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "facts
 export const PROBED_TOOLS = [
   "bun", "node", "npm", "cargo", "rustc", "cargo-xwin", "go", "python3", "python", "java", "javac", "gradle", "mvn", "git", "rg", "jq",
   "docker", "kache", "cc", "gcc", "zstd", "rsync", "tar", "curl", "unzip", "mise", "watch-run", "systemd-run", "nvidia-smi",
+  "pnpm", "corepack", "pkg-config", "x86_64-w64-mingw32-gcc", "clang-cl", "lld-link",
 ];
 
 /** Bash probe: "key value" lines (parseProbe). Under a second on the build-box; starts no JVM for JDKs with a release file. */

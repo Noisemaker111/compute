@@ -122,6 +122,11 @@ export const TOOLCHAINS = {
   // The Linux cross toolchain for Windows msvc targets (cargo-target.mjs); with rustTargets it decides who may take a
   // Windows caller's `cargo build`.
   "cargo-xwin": { args: ["--version"] },
+  pnpm: { args: ["--version"] },
+  "pkg-config": { args: ["--version"] },
+  "x86_64-w64-mingw32-gcc": { args: ["--version"] },
+  "clang-cl": { args: ["--version"] },
+  "lld-link": { args: ["--version"] },
   rustc: { args: ["--version"] },
   kache: { args: ["--version"] },
   java: { args: ["-version"], parse: javaMajor },
