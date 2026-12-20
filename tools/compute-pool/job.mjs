@@ -1265,7 +1265,7 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
   // Keep reading after a stop, including one that races the hub's first
   // "started" message. Aborting the HTTP stream immediately loses the job id.
   const stream = new AbortController();
-  let backstop, cancellation, exited = false, yielded = false;
+  let backstop, cancellation, exited = false, yielded = false, poolFailure = false;
   const cancel = () => {
     backstop ??= setTimeout(() => stream.abort(), 30_000);
     if (!jobId || cancellation || exited) return;
@@ -1325,6 +1325,7 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
       exited = !ev.error;
       code = Number(ev.code ?? 1);
       yielded = exited && code === EXIT_YIELD && ev.yielded === true;
+      poolFailure = exited && ev.poolFailure === true;
     }
   };
   try {
@@ -1345,7 +1346,7 @@ export async function runOnFleetNode(cfg, nodeId, name, cmd, p, signal, { ws = n
     cleanup();
   }
   if (!exited && !signal?.aborted) p.info(`fleet: exit unconfirmed for ${jobId ?? name} on ${nodeId}`, true);
-  return { code: signal?.aborted ? 130 : exited ? code : EXIT_POOL, exited: exited && !yielded, yielded, lost: !exited, runMs: performance.now() - t0, outTgz: outChunks.length ? Buffer.concat(outChunks) : null };
+  return { code: signal?.aborted ? 130 : exited ? code : EXIT_POOL, exited: exited && !yielded && !poolFailure, poolFailure, yielded, lost: !exited, runMs: performance.now() - t0, outTgz: outChunks.length ? Buffer.concat(outChunks) : null };
 }
 
 /**

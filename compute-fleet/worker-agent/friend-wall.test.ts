@@ -65,7 +65,7 @@ describe("friend mode", () => {
       await W.runWorkerJob(msg, ws, null, null, opts);
       expect(sent).toEqual([
         { type: "job_error", jobId: msg.jobId, message: expect.stringMatching(/^Refused: .*nothing ran/) },
-        { type: "job_exit", jobId: msg.jobId, code: 126 },
+        { type: "job_exit", jobId: msg.jobId, code: 126, poolFailure: true },
       ]);
     }
     W.setWallReady(false);
@@ -142,7 +142,7 @@ premise("os=windows", import.meta.url).gate(describe)("a real friend job on Wind
     );
     expect(expiredHub.sent).toEqual([
       { type: "job_error", jobId: "host-exp", message: expect.stringMatching(/^Refused: .*nothing ran/) },
-      { type: "job_exit", jobId: "host-exp", code: 126 },
+      { type: "job_exit", jobId: "host-exp", code: 126, poolFailure: true },
     ]);
 
     // Env parser strictly clamps absurdly long durations to HOST_ACCESS_MAX_SEC (8 hours).

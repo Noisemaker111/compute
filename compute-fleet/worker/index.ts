@@ -2383,13 +2383,14 @@ export class FleetHub {
           const jid = String(msg.jobId || "");
           const pending = this.jobs.get(jid);
           const code = Number(msg.code ?? 1);
+          const yielded = code === 75 && msg.yielded === true;
           if (pending && !pending.binaryWorker) {
             const n = this.nodes.get(pending.nodeId);
             this.recordProcessEvent({
               nodeId: pending.nodeId,
               nodeLabel: n?.label ?? pending.nodeId,
               jobNum: pending.jobNum,
-              phase: code === 130 || code === 75 ? "stop" : "exit",
+              phase: code === 130 || yielded ? "stop" : "exit",
               kind: pending.kind,
               tsMs: nowMs,
               exitCode: code,
@@ -2400,7 +2401,7 @@ export class FleetHub {
           }
           const qj = this.runningQueueJob(nodeId, jid);
           if (qj) {
-            if (code === 75) {
+            if (yielded) {
               const errMsg = typeof msg.error === "string" && msg.error.trim()
                 ? msg.error.trim()
                 : `Preempted on ${qj.assignedNodeLabel ?? nodeId} (exit 75)`;
@@ -2419,7 +2420,7 @@ export class FleetHub {
             await Promise.all(writes);
             this.broadcastQueueState();
           }
-          await this.finishJob(jid, { type: "exit", code });
+          await this.finishJob(jid, { type: "exit", code, ...(yielded && { yielded }), ...(msg.poolFailure === true && { poolFailure: true }) });
         }
       });
 

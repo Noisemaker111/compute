@@ -517,7 +517,27 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
     });
   });
 
-  it("auto-requeues exit 75 up to maxRetries and wakes immediately when activeGame transitions to null", async () => {
+  it("reports a queued command's own 75 as terminal", async () => {
+    await withMockWebSockets(async () => {
+      const { state } = makeMockStorage();
+      const hub = new FleetHub(state, makeEnv());
+      const ws = await connectWorker(hub, { id: "runner", label: "runner", cores: 8 });
+      const response = await hub.fetch(new Request(`${ORIGIN}/api/queue`, {
+        method: "POST", headers: ADMIN_JSON,
+        body: JSON.stringify({ cmd: "exit 75", need: { kind: "cpu" }, maxRetries: 2 }),
+      }));
+      const { job } = await response.json() as { job: QueueJob };
+      const run = queueRunId(ws, job.id);
+      ws.received.length = 0;
+      ws.send(JSON.stringify({ type: "job_exit", jobId: run, code: 75 }));
+      await flushMicrotasks();
+      const list = await (await hub.fetch(new Request(`${ORIGIN}/api/queue`, { headers: ADMIN }))).json() as { jobs: QueueJob[] };
+      expect(list.jobs.find((item) => item.id === job.id)).toMatchObject({ status: "failed", exitCode: 75 });
+      expect(ws.received).toEqual([]);
+    });
+  });
+
+  it("auto-requeues worker yields up to maxRetries and wakes immediately when activeGame transitions to null", async () => {
     await withMockWebSockets(async () => {
       const { state } = makeMockStorage();
       const hub = new FleetHub(state, makeEnv());
@@ -556,7 +576,7 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
 
       // Worker exits with 75 (attempt 1 of 2 retries) -> requeues and re-dispatches since GPU is still eligible.
       gpuWs.received.length = 0;
-      gpuWs.send(JSON.stringify({ type: "job_exit", jobId: firstRun, code: 75, error: "GPU temp spike" }));
+      gpuWs.send(JSON.stringify({ type: "job_exit", jobId: firstRun, code: 75, yielded: true, error: "GPU temp spike" }));
       await flushMicrotasks();
       let list = (await (await hub.fetch(new Request(`${ORIGIN}/api/queue`, { headers: ADMIN }))).json()) as { jobs: QueueJob[] };
       let job = list.jobs.find((j) => j.id === created.job.id)!;
@@ -564,7 +584,7 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
       expect(job.status).toBe("running");
 
       // Worker exits with 75 (attempt 2 of 2 retries) -> still requeues.
-      gpuWs.send(JSON.stringify({ type: "job_exit", jobId: queueRunId(gpuWs, created.job.id), code: 75 }));
+      gpuWs.send(JSON.stringify({ type: "job_exit", jobId: queueRunId(gpuWs, created.job.id), code: 75, yielded: true }));
       await flushMicrotasks();
       list = (await (await hub.fetch(new Request(`${ORIGIN}/api/queue`, { headers: ADMIN }))).json()) as { jobs: QueueJob[] };
       job = list.jobs.find((j) => j.id === created.job.id)!;
@@ -573,7 +593,7 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
 
       // Worker exits with 75 (attempt 3 > maxRetries 2) -> transitions cleanly to failed!
       const wait = hub.fetch(new Request(`${ORIGIN}/api/queue/${created.job.id}/wait`, { headers: ADMIN }));
-      gpuWs.send(JSON.stringify({ type: "job_exit", jobId: queueRunId(gpuWs, created.job.id), code: 75 }));
+      gpuWs.send(JSON.stringify({ type: "job_exit", jobId: queueRunId(gpuWs, created.job.id), code: 75, yielded: true }));
       expect(await (await wait).json()).toMatchObject({ done: true, job: { status: "failed", exitCode: 75 } });
       await flushMicrotasks();
       list = (await (await hub.fetch(new Request(`${ORIGIN}/api/queue`, { headers: ADMIN }))).json()) as { jobs: QueueJob[] };

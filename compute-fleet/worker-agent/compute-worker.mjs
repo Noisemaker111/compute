@@ -1629,11 +1629,11 @@ export async function repointGpuBroker({ jobId, pid }, { url = resolveGpuBrokerU
   return gpuBrokerPost(url, "/acquire", { jobId, pid, resource: "pc:gpu" }, GPU_BROKER_CONNECT_MS).catch(() => null);
 }
 
-/** Releases a granted gpu-broker lease; returns { revoked, resumed } or null if broker is gone. */
+/** Releases a granted gpu-broker lease and reports any confirmed termination. */
 export async function releaseGpuBroker({ jobId }, { url = resolveGpuBrokerUrl() } = {}) {
   if (!url) return null;
   const r = await gpuBrokerPost(url, "/release", { jobId }, GPU_BROKER_RELEASE_MS).catch(() => null);
-  return r ? { revoked: r.body?.revoked ?? null, resumed: r.body?.resumed ?? [] } : null;
+  return r ? { revoked: r.body?.revoked ?? null, cut: r.body?.cut === true, resumed: r.body?.resumed ?? [] } : null;
 }
 
 let nextLocalJobNum = 1;
@@ -1643,11 +1643,15 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
   const send = (obj) => {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
   };
-  const emitExit = (code, reason = null) => {
+  const emitExit = (code, reason = null, source = "command") => {
     if (serviceLease) {
       send({ type: "gpu_service_exit", leaseId: jobId, jobId, code, ...(reason ? { reason } : {}) });
     }
-    send({ type: "job_exit", jobId, code });
+    send({
+      type: "job_exit", jobId, code,
+      ...(source === "yield" && { yielded: true, error: reason }),
+      ...(source === "pool" && { poolFailure: true }),
+    });
   };
   const onProcessEvent = opts?.onProcessEvent ?? null;
 
@@ -1665,7 +1669,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
   if (!plan.ok) {
     const reason = `Refused: ${plan.reason}; nothing ran (jobs here only run inside the sandbox wall)`;
     send({ type: "job_error", jobId, message: reason });
-    emitExit(EXIT_NO_WALL, reason);
+    emitExit(EXIT_NO_WALL, reason, "pool");
     return;
   }
   const jobNum = nextLocalJobNum++;
@@ -1685,7 +1689,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
         const reason = `gpu-broker refused: ${acq.detail}`;
         send({ type: "job_chunk", jobId, stream: "stderr", data: `compute: ${reason}; requeueing (exit ${EXIT_PREEMPTED})\n` });
         send({ type: "job_error", jobId, message: reason });
-        emitExit(EXIT_PREEMPTED, reason);
+        emitExit(EXIT_PREEMPTED, reason, "yield");
         return;
       }
       if (acq.state === "granted") {
@@ -1694,7 +1698,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     }
     const reason = `Refused by node limits: ${allow.reason}`;
     send({ type: "job_error", jobId, message: reason });
-    emitExit(125, reason);
+    emitExit(125, reason, "pool");
     return;
   }
 
@@ -1721,7 +1725,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
       const reason = `gpu-broker refused: ${acq.detail}`;
       send({ type: "job_chunk", jobId, stream: "stderr", data: `compute: ${reason}; requeueing (exit ${EXIT_PREEMPTED})\n` });
       send({ type: "job_error", jobId, message: reason });
-      emitExit(EXIT_PREEMPTED, reason);
+      emitExit(EXIT_PREEMPTED, reason, "yield");
       return;
     }
     // state === "absent": no local gpu-broker running; fall back cleanly to nvidia-smi + game check.
@@ -1778,7 +1782,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     if (!x.ok) {
       const reason = `workspace unpack failed: ${x.err.slice(0, 300)}`;
       send({ type: "job_error", jobId, message: reason });
-      emitExit(70, reason);
+      emitExit(70, reason, "pool");
       await cleanup();
       return;
     }
@@ -1790,7 +1794,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     if (!m.ok) {
       const reason = `copy-on-write store mount failed: ${(m.stderr || m.stdout).slice(0, 300)}`;
       send({ type: "job_error", jobId, message: reason });
-      emitExit(70, reason);
+      emitExit(70, reason, "pool");
       await cleanup();
       return;
     }
@@ -1828,7 +1832,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     // Unreachable when the plan is honest; kept so a future edit can never turn a walled job into a bare one.
     const reason = "Refused: the sandbox wall is not available; nothing ran";
     send({ type: "job_error", jobId, message: reason });
-    emitExit(EXIT_NO_WALL, reason);
+    emitExit(EXIT_NO_WALL, reason, "pool");
     await cleanup();
     return;
   }
@@ -1836,7 +1840,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     const reason = `working directory does not exist: ${cwd}`;
     send({ type: "job_chunk", jobId, stream: "stderr", data: `compute: ${reason}\n` });
     send({ type: "job_error", jobId, message: reason });
-    emitExit(1, reason);
+    emitExit(1, reason, "pool");
     await cleanup();
     return;
   }
@@ -1943,12 +1947,12 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     })();
   });
 
-  child.on("close", async (code) => {
+  child.on("close", async (code, signal) => {
     if (tempWatch) clearInterval(tempWatch);
     await reaped;
     runningProcs.delete(jobId);
     const rel = await releaseBrokerOnce();
-    if (rel?.revoked) {
+    if (!entry.cancelled && rel?.revoked && rel.cut && (IS_WIN ? code === 1 : signal === "SIGKILL")) {
       entry.revoked = rel.revoked;
       send({ type: "job_chunk", jobId, stream: "stderr", data: `compute: gpu-broker revoked lease (${rel.revoked}); requeueing (exit ${EXIT_PREEMPTED})\n` });
     }
@@ -1984,15 +1988,15 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
       exitCode,
       durationMs: Math.max(0, Date.now() - startedAtMs),
     });
-    emitExit(exitCode, entry.revoked || entry.hot || null);
+    emitExit(exitCode, entry.revoked || entry.hot || null, entry.revoked ? "yield" : entry.hot ? "pool" : "command");
     await cleanup();
     finish();
   });
   child.on("error", async (err) => {
     if (tempWatch) clearInterval(tempWatch);
     runningProcs.delete(jobId);
-    const rel = await releaseBrokerOnce();
-    const exitCode = rel?.revoked ? EXIT_PREEMPTED : 1;
+    await releaseBrokerOnce();
+    const exitCode = 1;
     onProcessEvent?.({
       phase: "exit",
       jobNum,
@@ -2001,7 +2005,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
       durationMs: Math.max(0, Date.now() - startedAtMs),
     });
     send({ type: "job_error", jobId, message: err.message });
-    emitExit(exitCode, rel?.revoked || err.message);
+    emitExit(exitCode, err.message, "pool");
     await cleanup();
     finish();
   });

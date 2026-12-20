@@ -2091,6 +2091,9 @@ test("remote until-log preserves placement failure and ignores output after stop
     signal: ac.signal, sink: { out: (line) => { if (line.includes("stop here")) ac.abort(); }, err: () => {} },
   };
   const failures = await runJob({ ...opts, fetchImpl: async () => new Response("busy", { status: 409 }) }, snap);
+  const setupFailure = await runJob({
+    ...opts, fetchImpl: async () => new Response('{"type":"exit","code":69,"poolFailure":true}\n'),
+  }, snap);
   const stopped = await runJob({
     ...opts,
     fetchImpl: async (url) => url.endsWith("/cancel") ? new Response("{}") : new Response([
@@ -2099,8 +2102,9 @@ test("remote until-log preserves placement failure and ignores output after stop
       { type: "exit", code: 143 },
     ].map((event) => JSON.stringify(event)).join("\n")),
   }, snap);
-  assert.deepEqual([failures.code, stopped.code], [69, 130]);
+  assert.deepEqual([failures.code, setupFailure.code, stopped.code], [69, 69, 130]);
   assert.equal(failures.poolFailure, true);
+  assert.equal(setupFailure.poolFailure, true);
 });
 
 test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU work; first only for --here, local or a Windows-only command", () => {

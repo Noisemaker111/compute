@@ -661,7 +661,7 @@ function createMockBrokerServer(modeRef) {
   return { server, calls };
 }
 
-test("compute-worker.mjs gpu-broker acquire/release, exit 75 on game preempt/revoke, gpu_service_start, and absent fallback", async () => {
+test("compute-worker.mjs yields on broker refusal and preserves a completed command's exit on revocation", async () => {
   const W = await import("../../compute-fleet/worker-agent/compute-worker.mjs");
   globalThis.WebSocket ??= { OPEN: 1 };
 
@@ -722,6 +722,7 @@ test("compute-worker.mjs gpu-broker acquire/release, exit 75 on game preempt/rev
     );
     assert.equal(entry2, undefined);
     assert.equal(run2.sent.find((m) => m.type === "job_exit")?.code, 75);
+    assert.equal(run2.sent.find((m) => m.type === "job_exit")?.yielded, true);
     assert.ok(!run2.sent.some((m) => m.type === "job_chunk" && m.stream === "stdout" && m.data.includes("should-not-run")));
 
     // 3. Broker denies 423 (locked) on gpu_service_start -> emits gpu_service_exit + job_exit code 75
@@ -736,7 +737,7 @@ test("compute-worker.mjs gpu-broker acquire/release, exit 75 on game preempt/rev
     assert.equal(run3.sent.find((m) => m.type === "gpu_service_exit")?.code, 75);
     assert.equal(run3.sent.find((m) => m.type === "job_exit")?.code, 75);
 
-    // 4. Broker revokes mid-run -> release returns revoked -> exits 75 so FleetHub requeues
+    // 4. The command exits cleanly before the broker reports a revocation on release.
     modeRef.mode = "revoke-mid-run";
     broker.calls.length = 0;
     const run4 = makeWs();
@@ -748,8 +749,8 @@ test("compute-worker.mjs gpu-broker acquire/release, exit 75 on game preempt/rev
     );
     await entry4.done;
     assert.ok(run4.sent.some((m) => m.type === "gpu_service_started" && m.leaseId === "gl-revoked"));
-    assert.equal(run4.sent.find((m) => m.type === "gpu_service_exit")?.code, 75);
-    assert.equal(run4.sent.find((m) => m.type === "job_exit")?.code, 75);
+    assert.equal(run4.sent.find((m) => m.type === "gpu_service_exit")?.code, 0);
+    assert.equal(run4.sent.find((m) => m.type === "job_exit")?.code, 0);
     assert.ok(broker.calls.some((c) => c.path === "/release" && c.body?.jobId === "gl-revoked"));
 
     // 5. Broker NOT running (closed port) -> falls back cleanly without breaking GPU jobs
