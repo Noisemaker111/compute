@@ -45,7 +45,7 @@ A job that declares nothing still gets a preflight: the tools its command line n
 
 ## Example project
 
-For the `smoke` task above, supply `scripts/setup.sh` and `tools/job.ts` in the project. The setup script should prepare the sample dataset on the selected machine. The `data` field checks that it exists and does not upload it. For files supplied by the caller, see [pinned inputs](cli.md#scripts-and-pinned-inputs).
+The `smoke` task above assumes your project supplies the setup script and TypeScript entry point shown in the JSON. Replace both with paths from your own project. The setup script should prepare the sample dataset on the selected machine. The `data` field checks that it exists and does not upload it. For files supplied by the caller, see [pinned inputs](cli.md#scripts-and-pinned-inputs).
 
 ```bash
 compute do --list

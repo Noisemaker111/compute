@@ -109,7 +109,13 @@ Removed from `compute run` (each exits 2 with one line saying what to do instead
 
 ### Scripts and pinned inputs
 
-For a multiline Bash job, pass `compute --file scripts/build.sh` or pipe the script into `compute --file -`. The file supplies the command. Do not append a second command. For a single pipeline, quote the entire shell line so the pipe runs on the selected machine.
+For a multiline Bash job, pass `compute --file <path>` or pipe the script into `compute --file -`. The file supplies the command. Do not append a second command.
+
+```bash
+printf 'pwd\ngit status --short\n' | compute --here --file -
+```
+
+For a single pipeline, quote the entire shell line so the pipe runs on the selected machine.
 
 For a large input outside Git, use `--inputs` with a nonempty JSON array. Each row names a regular file relative to the manifest and its lowercase SHA-256 digest. For example, this digest is for the three bytes `abc` without a newline.
 
