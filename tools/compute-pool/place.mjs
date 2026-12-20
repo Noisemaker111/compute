@@ -572,6 +572,9 @@ function buildRaw(need, snap) {
           exclusive: false,
           ramGb: need.ramGb,
           capacityGb,
+          // How many pool jobs the PC takes at once, counted on the PC itself too (job.mjs PC_SLOT_LOCK): a job the
+          // hub never saw (hub down) is otherwise counted by nothing.
+          pcSlots: slots,
           kind: "local",
           why: `every free remote place is full or down; local PC is idle (no game${pc.cpuPct != null ? `, CPU ${pc.cpuPct}%` : ""}, ${ramFree} GB RAM free${vram ? `, ${vram}` : ""}); up to ${slots} jobs at once; yields if a game starts`,
         };

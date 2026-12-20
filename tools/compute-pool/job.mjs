@@ -53,6 +53,7 @@ import { hubOnlyVpsUse, localHolder, muxHolder, takeBoxLease } from "./box-lease
 import { appendLedger, repoOf } from "./ledger.mjs";
 import { acquireGpu, releaseGpu, repointGpu } from "./gpu-broker-client.mjs";
 import { buildCandidates, nodeOs, pcPressure, quietMissing } from "./place.mjs";
+import { tryLocalSlot } from "./local-lock.mjs";
 import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
 import { logGuardEvent, normalizerMode, parallelismEnv, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
@@ -116,6 +117,9 @@ export function boxHolderFor(c, opts = {}, { platform = process.platform, env = 
   if (c.kind !== "ssh" || !c.ssh || env.COMPUTE_SSH_MUX === "0") return null;
   return muxHolder(c.ssh);
 }
+
+/** The local slots (local-lock.mjs tryLocalSlot) a pool job on the owner's PC holds while it runs there. */
+export const PC_SLOT_LOCK = "pc-slot";
 
 /**
  * How the box admits a vps candidate, so a job on vps is always counted by the box's own flock (box-lease.mjs):
@@ -401,6 +405,27 @@ async function runJobLive(opts, snap, id, live) {
       chosen = hubCandidates[0];
     }
   }
+  // The owner's PC is his first: never more pool jobs on it than its slots (place.mjs pcSlots), hub or no hub. The hub
+  // counts them against the candidate's capacity, but a job that runs without a lease (hub down) is counted by nothing
+  // there, so every runner on this machine first takes one of the PC's slots here (local-lock.mjs: free again the
+  // moment its holder lets go or dies). With none free the PC is not a candidate.
+  let pcSlot = null;
+  const pcCand = hubCandidates.find((c) => c.place === "pc" && c.pcSlots);
+  if (pcCand) {
+    let slotErr = null;
+    pcSlot = await (opts.takePcSlot ?? tryLocalSlot)(PC_SLOT_LOCK, pcCand.pcSlots).catch((e) => ((slotErr = e.message), null));
+    if (!pcSlot) {
+      const why = slotErr ? `pc: could not count its pool jobs (${slotErr})` : `pc: all ${pcCand.pcSlots} of its pool job slot(s) are taken by jobs on this machine`;
+      p.info(`overflow: ${why}`);
+      decision.overflow.push(why);
+      hubCandidates = hubCandidates.filter((c) => c !== pcCand);
+      if (!hubCandidates.length) {
+        box?.release();
+        return degraded(`every place is taken: ${decision.overflow.join("; ")}`);
+      }
+      if (chosen === pcCand) chosen = hubCandidates[0];
+    }
+  }
   // Only a job the box will admit on vps is lease=box on the hub; any other vps lease is one box admission counts.
   const hubVps = hubCandidates.find((c) => c.place === "vps");
   const hubBoxTag = Boolean(hubVps && boxWay(hubVps));
@@ -422,6 +447,7 @@ async function runJobLive(opts, snap, id, live) {
       const res = await lease.place(leaseJob(hubBoxTag), hubCandidates.map(asCandidate));
       if (res.type !== "placed") {
         lease.close();
+        pcSlot?.release();
         const held = [...decision.overflow, ...(res.skipped || []).map((s) => `${s.place} ${s.reason}${s.holder ? ` by ${s.holder.id} (${s.holder.cmd.slice(0, 60)}, since ${s.holder.startedAt})` : ""}`)];
         return degraded(`every place is taken: ${held.join("; ") || res.error || "no answer"}`);
       }
@@ -434,6 +460,9 @@ async function runJobLive(opts, snap, id, live) {
       lease = null;
     }
   } else p.info("no lease registry configured (~/.compute-fleet/hub.json); running without a lease");
+  // A PC slot is held for as long as the job runs on the PC (closed with the lease); placed elsewhere it goes now.
+  if (pcSlot && chosen.place !== "pc") pcSlot.release();
+  else if (pcSlot) lease = withBox(pcSlot, lease);
   // The hub (or a hub-less run) put the job on vps without the box having been asked: the box still has the last word,
   // and a box that does not admit it (full, or no answer) keeps it off vps.
   if (!box && !inlineBoxLease && chosen.place === "vps") {
