@@ -28,11 +28,12 @@ import { HOST_SHARE_STATE, readHostShareFull } from "./host-share.mjs";
 import { hostOverloaded, isPinnedLocal, normalizerMode, readHostLoad } from "./host-guard.mjs";
 import { repoOf } from "./ledger.mjs";
 // @ts-ignore plain .mjs module
-import { classifyOsCapability, normalizeForLinux } from "./os-abstraction.mjs";
+import { classifyOsCapability, normalizeForLinux, translatePsEnvPrefix } from "./os-abstraction.mjs";
 import { provenEntry, readProven, UNSAFE } from "./proven.mjs";
 // @ts-ignore plain .mjs module
 import { statePath } from "./state-dir.mjs";
 import { coordinatesJobs, windowsOnlyWhy } from "./windows-only.ts";
+import { statements } from "./hook-shell.ts";
 export { coordinatesJobs, hostOverloaded, windowsOnlyWhy };
 
 const SHELL_TOOLS = new Set(["Bash", "bash", "shell", "local_shell", "shell_command", "exec_command"]);
@@ -43,7 +44,7 @@ export const HEAVY = [
   /^bun\s+run\s+(?:check|test|build|check-types)(?=[\s:]|$)/,
   /^bun\s+(?:\.\/)?(?:scripts|tools)\/check\.ts\b/,
   /^(?:(?:bun\s+x|bunx|npx|pnpm\s+exec|pnpm\s+dlx)\s+)?(?:vitest|jest)\b/,
-  /^cargo\s+(?:test|build|check|clippy|bench|nextest)\b/,
+  /^cargo\s+(?:\+\S+\s+)?(?:test|build|rustc|check|clippy|bench|nextest|b|c|t)\b/,
   /^go\s+(?:test|build|vet)\b/,
   /^(?:\.\/)?(?:gradlew|mvnw)\b/,
   /^(?:gradle|mvn)\b/,
@@ -73,7 +74,7 @@ const HOST_ONLY = new Set(
 );
 /** Host-only by shape: Windows scripts and binaries, PowerShell Verb-Noun cmdlets, Windows paths, deploys, watch and dev modes, a repo's Windows-bound scripts/check.mjs. */
 const PWSH_CMDLET_RE = /(?:^|[\s;|&(])(?:Get|Set|New|Remove|Invoke|Stop|Start|Restart|Add|Clear|Copy|Move|Rename|Test|Out|Write|Read|Format|Measure|Where|ForEach|Select|ConvertFrom|ConvertTo|Export|Import|Resolve|Enable|Disable|Wait|Join|Split|Push|Pop|Show|Enter|Exit|Find|Install|Uninstall|Update|Save|Register|Unregister|Compare|Sort|Group|Tee)-[A-Z][A-Za-z0-9]+\b/;
-const HOST_ONLY_RE = /\.(?:ps1|cmd|bat|exe)\b|(?:^|[\s"'=])(?:[a-z]:[\\/]|\/[a-z]\/)|\bdeploy\b|--watch\b|(?:^|\s)(?:-w|watch|dev|serve|preview)(?=\s|$)|scripts\/check\.mjs|--here\b|COMPUTE_HOOK_OFF/i;
+const HOST_ONLY_RE = /\.(?:ps1|cmd|bat)\b|(?:^|[\s"'=])(?:[a-z]:[\\/]|\/[a-z]\/)|\bdeploy\b|--(?:watch|serve)\b|(?:^|\s)(?:-w|watch|dev|serve|preview)(?=\s|$)|scripts\/check\.mjs|--here\b|COMPUTE_HOOK_OFF|--target(?:=|\s+)\S+\.exe\b/i;
 
 export const HEAVY_CPU_S = 4;
 export const HEAVY_PROCS = 80;
@@ -169,7 +170,7 @@ const keyOf = (repo: string | null, sig: string) => `${String(repo ?? "").toLowe
 // Bumped whenever what the cache sums changes, so an older heavy-cache.json is rebuilt instead of trusted.
 const CACHE_V = 3;
 /** Never heavy on their own: a history row that says so measured a compound line or a wrapper, not them. */
-const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true sleep tee xargs env time".split(" "));
+const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true false sleep tee xargs env time date pwd cd export set return exit".split(" "));
 // Runs a command needs in this repo's history before its average moves it.
 export const HEAVY_MIN_RUNS = 2;
 
@@ -261,7 +262,9 @@ const sq = (s: string) => `'${s.split("'").join(`'\\''`)}'`;
  * quoted body splits it into several arguments and cmd.exe expands `%VAR%`, so such bodies stay put. `''` means a
  * quote to pwsh but nothing to the bash that runs the job, so it stays put too. Anything else quotes as `'..''..'`.
  */
-const psq = (s: string) => (/["%]|''/.test(s) ? null : `'${s.split("'").join("''")}'`);
+const psq = (s: string) => /["%]/.test(s)
+  ? `'@compute-shell:${Buffer.from(s).toString("base64url")}'`
+  : `'${s.replaceAll("'", "''")}'`;
 export type { Quote };
 
 type Seams = { proven?: ReturnType<typeof readProven>; agg?: Agg; watchRunSsh?: boolean; platform?: string; normalizerMode?: "off" | "log-only" | "active"; hostLoad?: { cpuPct?: number | null; ramUsedPct?: number | null; at?: number } | false | null };
@@ -300,26 +303,90 @@ export function whyMove(body: string, repo: string, seams: Seams = {}, dir?: str
   return windowsOnlyWhy(body, dir) ? null : why;
 }
 
+const leaf = (cmd: string) => cmd.replace(/^(?:(?:time(?:\s+-p)?|timeout\s+\d+(?:\.\d+)?[smhd]?|exec-sift\s+(?:--tail\s+\d+\s+)?--)\s+)*/, "");
+
+export function portableHeavy(cmd: string, cwd: string, platform = process.platform): boolean {
+  const body = normalizeForLinux(leaf(cmd), { cwd, repoRoot: repoOf(cwd) }).cmd;
+  const prog = program(body);
+  return !hostOnly(body) && !infoOnly(prog) && HEAVY.some((r) => r.test(prog)) &&
+    !coordinatesJobs(body, cwd) && (platform !== "win32" || !windowsOnlyWhy(body, cwd));
+}
+
+/** Interpolate simple double-quoted variables where the caller's shell can preserve one argv word. */
+function quoteBody(body: string, dialect: Quote): string | null {
+  const words = body.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g) ?? [];
+  const expansions: Array<{ word: string; at: number }> = [];
+  let from = 0;
+  for (const word of words) {
+    const at = body.indexOf(word, from);
+    from = at + word.length;
+    const active = word.replace(/'[^']*'|\\./g, "");
+    if (!/[$`]/.test(active)) continue;
+    if (dialect !== "posix" || !/^"(?:[^"$`\\]|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*)+"$/.test(word)) return null;
+    expansions.push({ word, at });
+  }
+  if (dialect === "pwsh") {
+    const bashBody = body.replace(/'(?:[^']|'')*'/g, (word) => sq(word.slice(1, -1).replaceAll("''", "'")));
+    return psq(bashBody);
+  }
+  let quoted = "", cursor = 0;
+  for (const { word, at } of expansions) {
+    quoted += sq(body.slice(cursor, at)) + `"$(printf '%q' ${word})"`;
+    cursor = at + word.length;
+  }
+  return quoted + sq(body.slice(cursor));
+}
+
+function moveStatement(body: string, cwd: string, seams: Seams, quote: Quote, bindings: string): string | null {
+  if (!body || /^(?:cd|set-location|compute|pushd|popd|set|export)\b/i.test(body) || isPinnedLocal(body)) return null;
+  const command = leaf(body);
+  const wrapper = body.slice(0, body.length - command.length);
+  if (quote === "posix" && command.startsWith("(") && command.endsWith(")")) {
+    const nested = rewrite(command.slice(1, -1), cwd, seams, quote);
+    return nested ? `${wrapper}(${nested})` : null;
+  }
+  const repo = repoOf(cwd);
+  if (!repo) return null;
+  const mode = seams.normalizerMode ?? normalizerMode();
+  const normalized = mode === "active"
+    ? normalizeForLinux(bindings + command, { cwd, repoRoot: repo, homeDir: os.homedir() }).cmd
+    : command;
+  if (hostOnly(normalized) || !whyMove(normalized, repo, seams, cwd)) return null;
+  const arg = quoteBody(normalized, quote);
+  return arg == null ? null : `${wrapper}compute -- ${arg}`;
+}
+
 /** The rewritten command, or null to leave it alone. */
 export function rewrite(command: string, cwd: string, seams: Seams = {}, quote: Quote = "posix"): string | null {
-  if (/^\s*compute\b/.test(command)) return null;
-  if (isPinnedLocal(command)) return null;
-  // Remap Windows/PowerShell syntax & in-repo paths before splitLine when normalizerMode === "active" (default);
-  // in "log-only" or "off", pass the exact typed command through untouched.
-  const mode = seams.normalizerMode ?? normalizerMode();
-  const baseCwd = cwd || process.cwd();
-  const inputCmd = mode === "active"
-    ? normalizeForLinux(command, { cwd: baseCwd, repoRoot: repoOf(baseCwd), homeDir: os.homedir() }).cmd
-    : command;
-  const line = splitLine(inputCmd);
-  if (!line || hostOnly(line.body)) return null;
-  const quoted = quote === "pwsh" ? psq(line.body) : sq(line.body);
-  if (!quoted) return null;
-  const dir = line.cds.reduce(resolveDir, cwd || process.cwd());
-  const repo = repoOf(dir);
-  if (!repo) return null; // compute ships a git working tree; outside one there is nothing to ship
-  if (!whyMove(line.body, repo, seams, dir)) return null;
-  return `${line.prefix}compute -- ${quoted}${line.suffix}`;
+  if (command.length > 32_768) return null;
+  const active = (seams.normalizerMode ?? normalizerMode()) === "active";
+  const input = active && quote === "posix" ? translatePsEnvPrefix(command).cmd : command;
+  let dir = cwd || process.cwd(), cursor = 0, output = "", bindings = "", previous = "";
+  for (const s of statements(input, quote)) {
+    const end = Math.min(s.end, s.redirect < 0 ? s.end : s.redirect, s.pipes[0] ?? s.end);
+    const raw = input.slice(s.start, end);
+    const body = raw.trim();
+    const cd = /^(?:cd|Set-Location)\s+(?:--\s+)?(?:"([^"$`]+)"|'([^']+)'|([^\s$`]+))$/i.exec(body);
+    if (cd && !s.opaque && end === s.end && s.next !== "||" && previous !== "||") {
+      dir = resolveDir(dir, cd[1] ?? cd[2] ?? cd[3]);
+    }
+    const binding = /^\$env:\w+=['"]?[\w.,:/+-]*['"]?$/i.test(body);
+    if (quote === "pwsh" && active && binding) bindings += body + "; ";
+    const filters = s.pipes.every((at, i) => {
+      const p = input.slice(at + 1, s.pipes[i + 1] ?? s.end).trim();
+      return FILTER_RE.test(p) || /^(?:tee|select|Tee-Object)(?:\s|$)/i.test(p);
+    });
+    if (!s.opaque && s.next !== "&" && filters && !cd && !binding && !/^[\w]+=(?![^\s]*\s+\S)/.test(body)) {
+      const moved = moveStatement(body, dir, seams, quote, bindings);
+      if (moved) {
+        const at = s.start + raw.indexOf(body);
+        output += input.slice(cursor, at) + moved;
+        cursor = at + body.length;
+      }
+    }
+    previous = s.next;
+  }
+  return cursor ? output + input.slice(cursor) : null;
 }
 
 /**

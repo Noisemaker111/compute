@@ -111,23 +111,15 @@ test("host-only, unsafe, plumbed and non-repo lines pass through untouched", () 
     "powershell -NoProfile -Command Get-Process",
     "compute --here bun test",
     "compute -- 'bun test'",
-    "bun test > out.log",
-    "bun test >> out.log 2>&1",
-    "bun test; echo done",
-    "bun test || true",
     "bun test &",
     "bun test $ARGS",
-    'bun test "$FILE"',
     "bun test `ls`",
     "bun test $(ls)",
-    "bun test | tee out.log",
     "bun test | xargs echo",
     "bun test --watch",
     "vitest -w",
     "bun test C:/Users/x/foo.test.ts",
     "bun test /c/Users/x/foo.test.ts",
-    "cargo test && git push",
-    "git status && cargo test", // only cd may come first
     "cargo build --target x86_64-pc-windows-msvc.exe",
     "bun test tools/compute-pool/hook.test.ts --here",
     "COMPUTE_HOOK_OFF=1 bun test",
@@ -135,13 +127,28 @@ test("host-only, unsafe, plumbed and non-repo lines pass through untouched", () 
     "docker build .",
     "wrangler deploy",
     "npm run dev",
-    "bun test\nrm -rf x",
   ])
     expect([c, moved(c)]).toEqual([c, null]);
   expect(moved("bun test", outside)).toBeNull(); // nothing to ship outside a git repo
   expect(hookOutput(ev("bun test"), { ...seams, env: { COMPUTE_JOB_ID: "cj-1" } })).toBe(""); // already inside a pool job
   expect(hookOutput(ev("bun test"), { ...seams, env: { COMPUTE_HOOK_OFF: "1" } })).toBe("");
   expect(hookOutput(ev("bun test", { tool_name: "Edit" }), { ...seams, env: {} })).toBe("");
+});
+
+test("compound agent lines route each heavy statement and preserve the caller's shell plumbing", () => {
+  expect(moved('cd app; cargo build --locked -p server --release 2>&1 | grep -E "^(error|warning)" | head -20; ls -la target/release/server.exe'))
+    .toBe('cd app; compute -- \'cargo build --locked -p server --release\' 2>&1 | grep -E "^(error|warning)" | head -20; ls -la target/release/server.exe');
+  expect(moved('cd app; s=$(date +%s); cargo build 2>&1 | tail -1; echo "build $(( $(date +%s)-s ))s"; timeout 1800 ./target/iterate/server.exe --serve'))
+    .toBe('cd app; s=$(date +%s); compute -- \'cargo build\' 2>&1 | tail -1; echo "build $(( $(date +%s)-s ))s"; timeout 1800 ./target/iterate/server.exe --serve');
+  expect(moved("exec-sift --tail 5 -- cargo build || (time (cargo.exe build --offline))"))
+    .toBe("exec-sift --tail 5 -- compute -- 'cargo build' || (time (compute -- 'cargo build --offline'))");
+  expect(moved("timeout 600 node --test app/test.mjs; X=1 bun test > log 2>&1\nls log"))
+    .toBe("timeout 600 compute -- 'node --test app/test.mjs'; compute -- 'X=1 bun test' > log 2>&1\nls log");
+  expect(moved("cat <<'EOF'\ncargo build; bun test\nEOF\nbun test || true"))
+    .toBe("cat <<'EOF'\ncargo build; bun test\nEOF\ncompute -- 'bun test' || true");
+  expect(moved('FILE=app/test.ts; bun test "$FILE"; echo done'))
+    .toBe('FILE=app/test.ts; compute -- \'bun test \'"$(printf \'%q\' "$FILE")"\'\'; echo done');
+  expect(moved("echo `ls; cargo build`; cargo check")).toBe("echo `ls; cargo build`; compute -- 'cargo check'");
 });
 
 test("splitLine keeps a quoted Windows cd and refuses escapes inside double quotes", () => {
@@ -203,8 +210,10 @@ test("Codex: heavy lines come back with allow and Codex's own schema; on Windows
     permissionDecision: "allow",
     updatedInput: { command: "watch-run ssh --stall 300s t3 -- 'cargo test'" },
   });
-  // pwsh hands compute.cmd a quoted body with `"` split in two and cmd.exe expands %VAR%: those stay on this PC.
-  for (const c of ['bun test -t "a b"', "bun test %CD%", "bun test -t 'it''s'", "git status", "compute --here bun test", "wrangler deploy", "bun run deploy"])
+  const encoded = codex('bun test -t "a b"; Get-Content log')?.updatedInput.command;
+  expect(Buffer.from(/@compute-shell:([\w-]+)/.exec(encoded)?.[1] ?? "", "base64url").toString()).toBe('bun test -t "a b"');
+  expect(encoded.endsWith("; Get-Content log")).toBe(true);
+  for (const c of ["git status", "compute --here bun test", "wrangler deploy", "bun run deploy"])
     expect([c, codex(c)]).toEqual([c, null]);
 });
 
