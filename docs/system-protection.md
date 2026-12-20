@@ -1,6 +1,6 @@
-# System-wide Compute protection
+# System-wide Compute protection proposal
 
-Revised December 17, 2026. Implementation and live verification are pending.
+**Design and rollout criteria.** This document describes proposed behavior and open verification work. See [current supervision](architecture.md#3-job-execution-and-supervision) and [security boundaries](security.md) for what the released tools enforce.
 
 Keep the computer responsive and recoverable while finishing as much work as possible. Measure everything on the host. Manage the work we launch. Personal applications, Windows, drivers and essential recovery services have priority and are never automatic termination targets. If they alone exceed a target, yield all eligible automation and report the remaining pressure.
 

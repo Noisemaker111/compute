@@ -1,16 +1,17 @@
 # Quickstart Guide
 
-Go from a fresh machine to running sandboxed, off-PC routed jobs and a self-hosted Fleet Hub in a few minutes.
+Start with a local command. Continue to the hub sections if you want a shared dashboard or more machines.
 
 ## Prerequisites
 
-- **Node.js 22.6+** (required for the `compute` CLI and native TypeScript type stripping; Node 22.18+ or 24+ runs with zero experimental warnings)
-- **Git** (required for cloning and workspace sync)
-- **Bun 1.2+** (optional for the core CLI; required for self-hosting `compute-fleet/` and running TypeScript subcommands such as `compute disk`, `compute migrate`, `compute host`, `compute toolchains`, `compute gpu`, and `compute pc-sandbox`)
+- **Node.js 24** is recommended. The installers accept Node 22.6 or later. Node versions before 22.18 can require experimental TypeScript stripping.
+- **Git** is needed for cloning and workspace sync. On Windows, install Git for Windows with Git Bash for shell commands.
+- **Windows** builds the launcher and probes with the .NET Framework C# compiler. The native job supervisor builds with Cargo and the MSVC linker. Install [Rust](https://rustup.rs/) and Visual Studio Build Tools with the C++ workload before running Windows jobs.
+- **Bun 1.2+** runs the hub and TypeScript tools such as `compute disk`, `compute host`, `compute migrate` and `compute toolchains`.
 
 ## 1. Install Compute
 
-Both installers run strictly in user space—no `sudo` or Windows administrator prompt is required.
+The installers write to your user account. After installation, open a new terminal and run `compute help`. If the command is missing, check that the bin directory below is on your `PATH`.
 
 ### macOS & Linux
 
@@ -104,13 +105,15 @@ compute --here -- echo "hello from compute"
 compute why last
 ```
 
-Run your repository's tests—Compute auto-discovers `package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, or `compute.json` and routes off your PC first when remote capacity is configured:
+In a trusted project, preview its discovered tasks and run tests locally. If a game is active, Compute can decline a local job to keep resources available.
 
 ```bash
-compute test
+compute do --list
+compute test --dry-run
+compute test --here
 ```
 
-Run any arbitrary command and inspect how Compute placed it:
+For a project with an npm build script, the following job can run remotely. Review [workspace sync](security.md#what-gets-synced) and [provider costs](cloud.md) first.
 
 ```bash
 compute status --fast
@@ -118,19 +121,19 @@ compute -- npm run build
 compute why last
 ```
 
-Wait on real OS events instead of blind sleeps when starting dev servers or long builds:
+Use readiness events for dev servers and inactivity checks for long builds. The port example stops the process tree when the port opens.
 
 ```bash
 # Exit 0 the instant port 5173 accepts connections
 compute --here --until-port 5173 -- bun run dev
 
-# Fail fast on fatal output or true deadlock (CPU + I/O + stdout all flat for 60s)
+# Fail fast on fatal output or inactivity (CPU + I/O + stdout all flat for 60s)
 compute --fail-on "FATAL|panicked" --stall 60 -- cargo build
 ```
 
 ## 5. Run the Fleet Hub Locally
 
-Preview the full Fleet Hub Worker, Durable Object, and live dashboard on loopback with zero Cloudflare credentials:
+Use a [source checkout](https://github.com/Noisemaker111/compute). From its root, start a loopback hub without Cloudflare credentials. Keep the development token on this machine.
 
 ```bash
 cd compute-fleet
@@ -142,12 +145,14 @@ Open `http://127.0.0.1:8787/?token=dev-admin-token-local` in your browser.
 
 ## 6. Self-Host the Fleet Hub on Cloudflare
 
-From the repository root, sign in to Cloudflare and deploy the hub. Skip login if you already configured a Cloudflare API token and account ID.
+Deploying creates resources in your Cloudflare account and can incur charges. Use a clean Git checkout that matches `origin/main`, with no tracked edits. The production script fetches that branch and checks it before deploying. Start at the repository root. If you are still in `compute-fleet`, omit the first command. Skip login if the API token and account ID are already configured.
 
 ```bash
 cd compute-fleet
 bun install
 bunx wrangler login
+bun run plan
+# After reviewing the plan
 bun run deploy
 ```
 
@@ -164,5 +169,5 @@ Run `bun run plan` in `compute-fleet/` at any time to preview changes before dep
 
 - Connect a Linux server, local Windows sandbox, local GPU broker, or friend's PC: [Connecting Machines](machines.md)
 - Add optional GCP Spot, Boat.dev, or Colab burst providers: [Cloud Burst & Migration](cloud.md)
-- Review every subcommand and environment variable: [CLI & Configuration Reference](cli.md)
-- Inspect the sandbox and pairing guarantees: [Security Model](security.md)
+- Look up commands and configuration: [CLI & Configuration Reference](cli.md)
+- Review sandbox limits and pairing: [Security Model](security.md)

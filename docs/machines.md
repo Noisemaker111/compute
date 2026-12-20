@@ -4,9 +4,9 @@ Compute routes workloads across machines you own (Linux servers, secondary PCs, 
 
 ## Remote Linux Server (Bare Metal or VPS)
 
-A remote Linux machine is usually the highest-leverage CPU offload target: fast NVMe, persistent caches, zero cold-boot wait, and sub-100 ms dispatch over Compute's multiplexed SSH relay.
+Choose **SSH** to run commands on a trusted server. If you already have a Fleet Hub and want a managed worker, use [node enrollment](#enroll-a-linux-worker-in-the-hub). Updating an existing CLI installation and enrolling a worker are separate operations.
 
-### 1. Configure Non-Interactive SSH
+### Configure non-interactive SSH
 
 Add a host entry in `~/.ssh/config` with key-based authentication:
 
@@ -29,57 +29,61 @@ Register the server in Compute:
 compute init --non-interactive --vps my-server --vps-login deploy
 ```
 
-### 2. Install Compute on the Linux Host
+### Enroll a Linux worker in the hub
+
+With a configured hub and SSH access, preview enrollment before installing the worker. The server needs a systemd user session. Enrollment can enable linger, install a service and provision tools.
+
+```bash
+compute node add my-server --dry-run
+# After reviewing the plan
+compute node add my-server
+compute node
+```
+
+Use `--no-bake` to skip toolchain provisioning. Reserve `--dedicated` for servers where the fleet can use the whole machine.
+
+### Update an existing CLI installation
 
 The job account uses the configured SSH user and host. Set `vps.jobAlias` in your local configuration or `COMPUTE_VPS_JOB_ALIAS` for a separate SSH profile. Set `vps.hostname` or `COMPUTE_VPS_HOSTNAME` when the machine reports a different hostname.
 
-Install the CLI, pool modules, telemetry daemon, and disk hygiene script on an already provisioned server. The installer leaves credentials on this machine by default. Only pass `--sync-hub` if you intend to share your local hub credentials with the trusted server. Configure any Cloudflare credentials on that server separately.
+Run the following from the source checkout. This maintenance script expects an existing `compute-agent.service` user unit, `compute` and Bun on the remote PATH, and a working systemd user manager. It updates the installed files and restarts that service. The installer leaves credentials on this machine by default. Only pass `--sync-hub` if you intend to share your local hub credentials with the trusted server. Configure any Cloudflare credentials on that server separately.
 
 ```bash
 node tools/compute-pool/vps.mjs --install
 ```
 
-Verify the remote installation stays in sync with your local checkout (dry check, no writes):
+Compare installed files and run remote CLI diagnostics without reinstalling. The installer refuses a checkout missing the server’s installed commit. Fetch the latest public history before updating.
 
 ```bash
 node tools/compute-pool/vps.mjs
 ```
 
-### 3. Enable Fluid `SCHED_IDLE` Sharing (`compute vps-guard`)
+### Review Linux host protection
 
-If your Linux server also runs latency-sensitive services (web apps, databases, game servers), install Compute's work-conserving cgroup v2 guard so pool jobs consume 100% of idle CPU without starving host services:
+Run these on the Linux server. If the server reports a different name from the SSH alias, set `COMPUTE_VPS_HOSTNAME` to its hostname on that machine. Start with the inspection commands.
 
 ```bash
-# Inspect current kernel cgroup and PSI state
 compute vps-guard --status
-
-# Preview the systemd slice units without changing anything
 compute vps-guard --dry-run
-
-# Apply the systemd units (requires root on the Linux host)
-compute vps-guard --apply
 ```
 
-How `vps-guard` works:
+**Review the effect on other users before applying.** Running `compute vps-guard --apply` as root changes host-wide systemd settings. The policy can lower the CPU weight of login slices outside Compute, with exceptions for configured game logins. Check the proposed units, account names and cgroup delegation on your host. Installing this guard is optional.
 
-- Local and SSH pool jobs run inside `compute-pool.slice` with `CPUWeight=idle` (kernel `SCHED_IDLE`) and a lower I/O weight (`IOWeight=10`) when I/O delegation is enabled.
-- No artificial core caps are imposed unless you explicitly set core or RAM sliders on the Fleet Hub dashboard.
-- Compute reads `system.slice` Pressure Stall Information (PSI) for CPU, memory, and I/O alongside live CPU load and active leases. When host services feel pressure, new pool jobs automatically spill over to other machines or cloud burst providers.
-- Game host share (`tools/compute-pool/host-share.mjs`): `--apply` also makes every login slice (`user-<uid>.slice`) idle-weight except the game logins (`GAME_LOGINS`), so agent shells, other servers and builds only use CPU the game servers leave. The daemon splits host CPU from cgroup `cpu.stat` into game, measurement, system and idle-slice cores over 10 s; a new job that would push idle-slice work past the cores games leave (less one core) goes elsewhere with the reason `game host share full`. `compute status` prints the split and the jobs moved off.
-
-### 4. Pre-Bake Toolchains
+### Prepare toolchains
 
 Keep remote toolchains aligned with your repositories:
 
 ```bash
 compute toolchains status
 compute toolchains scan
+compute toolchains bake vps
+# Only after reviewing the proposed changes
 compute toolchains bake vps --apply
 ```
 
 ## Windows Local Sandbox (`compute pc-sandbox`)
 
-On Windows, `compute pc-sandbox` runs an isolated standalone T3 server (`t3 serve`, with its own `T3CODE_HOME`) inside a single kill-on-close Windows Job Object so agent sessions cannot leak ghost processes or run unchecked on your desktop:
+This optional feature needs a compatible T3 installation. It starts a separate T3 server with its own `T3CODE_HOME`. The default Windows Job Object manages process lifetime and limits. For file access restrictions, review the dedicated account option below.
 
 ```bash
 # Start the sandbox daemon (detached from the caller's job)
@@ -95,7 +99,7 @@ compute pc-sandbox limits --cpu-pct 60 --ram-mb 16384
 compute pc-sandbox pause
 compute pc-sandbox resume
 
-# Tear down the entire sandbox (<1 ms, 0 survivors)
+# Stop the sandbox and its process tree
 compute pc-sandbox stop
 
 # Optional: register a per-user logon entry (HKCU Run, no admin)
@@ -104,7 +108,7 @@ compute pc-sandbox install
 
 ### Dedicated Account Isolation (`--user compute-agent`)
 
-For stronger OS-level isolation on Windows (preventing sandboxed code from reading your personal profile or opening your other processes while preserving normal Node/Bun stdio pipes), provision a standard local account once and launch the sandbox under it:
+Review the proposed permissions and shared development directories before creating a standard local account. This step changes Windows account and directory permissions.
 
 ```bash
 # Dry-run the account plan first
@@ -113,7 +117,7 @@ compute pc-sandbox setup-user
 # Create the standard local account (single UAC prompt)
 compute pc-sandbox setup-user --apply
 
-# Verify all 5 isolation checks live
+# Run the live isolation checks
 compute pc-sandbox prove-user-wall
 
 # Start the sandbox under the isolated account
@@ -135,35 +139,23 @@ compute gpu install    # Optional per-user logon entry (HKCU Run, no admin)
 compute gpu stop
 ```
 
-## Friend Sharing (`compute-give.exe`)
+## Pair a Windows PC
 
-Friends can lend spare CPU/GPU capacity to your Fleet Hub with zero setup, zero admin rights, and one-click revocation.
+Only pair with a trusted hub. The hub supplies the worker program. Review [execution boundaries](security.md#execution-boundaries) before sharing.
 
-### 1. Owner Mints a Pairing Code
+1. On the hub, use **Share** or run `compute pair mint`. Send the six-digit code privately. It expires after two minutes and is single-use.
+2. On the Windows PC, set resource limits in [Compute Give](../apps/compute-give/README.md). Keep Full PC access off, choose **Allow resource usage** and enter the code.
+3. Confirm the sandbox status in the app. On the hub, check `compute pair` and `compute node` for the device and node identifiers.
+4. To stop sharing, revoke in the app or run `compute pair revoke <device>` with the identifier from `compute pair`.
 
-In your Fleet Hub dashboard, click **Share / Invite** and mint a **6-digit pairing code**. Each code is:
-
-- Valid for **2 minutes**
-- **Single-use**
-- Burned after **3 wrong attempts**
-
-### 2. Friend Connects with `compute-give.exe`
-
-`compute-give.exe` is a single standalone Windows executable (built from `apps/compute-give/` via `cargo build --release` and optionally served from your Fleet Hub at `/download/compute-give.exe`).
-
-1. On first launch (**Not allowed** state), `compute-give.exe` makes **zero network requests**, spawns **zero child processes**, and writes **zero worker files**.
-2. The friend sets their preferred CPU/GPU/temperature limits, clicks **Allow resource usage**, and types the 6-digit code.
-3. The app redeems the code at `POST <hub>/api/pair/redeem`, seals the returned per-device token (`cg_...`) using Windows DPAPI (`%LOCALAPPDATA%\ComputeGive\pairing.dpapi`), fetches `<hub>/worker.mjs` (plus a SHA-256-verified Node runtime if Node 22+ is not installed), and launches the worker inside a kill-on-close Job Object.
-4. Every remote job runs strictly inside a zero-capability Windows AppContainer (`--wall`) + Job Object. The window displays **Sandbox Wall ON** only when the worker confirms `"wall": true`.
-5. Clicking **Revoke access** stops all active jobs immediately, terminates the worker tree, deletes `pairing.dpapi`, and notifies the hub so the device token can never reconnect.
-
-To point `compute-give.exe` at your self-hosted Fleet Hub, set `COMPUTE_HUB_URL=https://compute.example.com` (plain `http://` is permitted only for `127.0.0.1` / `localhost`).
+**Direct commands can run outside the sandbox during a timed grant.** Use `compute node run <node> --sandbox -- <cmd...>` for a sandboxed job on a paired PC. Read [Timed Full PC access](security.md#timed-full-pc-access) before changing the mode.
 
 ### Building `compute-give.exe` from Source
 
 ```powershell
-cd apps/compute-give
-cargo build --release
+# From the repository root, replace the URL with your trusted hub
+$env:COMPUTE_GIVE_HUB_URL = "https://compute.example.com"
+cargo build --release --manifest-path apps/compute-give/Cargo.toml
 # Output: apps/compute-give/target/release/compute-give.exe
 ```
 

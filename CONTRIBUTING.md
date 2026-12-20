@@ -1,13 +1,21 @@
 # Contributing to Compute
 
-Contributions, bug reports, and security reviews are welcome. Compute emphasizes fast, hermetic tests and real end-to-end verification before merging.
+[The public repository](https://github.com/Noisemaker111/compute) is the development home. Branch from its `main` and submit changes here. There is no separate export or mirror step. If you have an older checkout with unrelated history, start with a fresh clone and transfer only reviewed source changes.
+
+```bash
+git clone https://github.com/Noisemaker111/compute.git
+cd compute
+git remote -v
+```
+
+Keep local configuration and notes outside the tracked tree. This repository ignores `compute.json` for machine-specific task overrides. In projects that share tasks, use [the task schema](docs/cli.md#computejson-repo-task-format) with portable values.
 
 ## Prerequisites
 
-- **Node.js 22.6+** (22.18+ or 24+ recommended)
+- **Node.js 24** recommended for checks and the hub
 - **Bun 1.2+** (for `compute-fleet/` and TypeScript test suites)
 - **Git**
-- **Windows:** Rust with MSVC build tools and `.NET Framework csc.exe` (included with Windows) to build the native helpers.
+- **Windows** needs Git Bash, Rust with MSVC build tools, and the .NET Framework C# compiler for the native helpers.
 
 ## Before your first commit
 
@@ -17,7 +25,7 @@ Keep local configuration in `~/.compute-fleet/`. For additional checks, put a JS
 
 ## Running the Full Check Suite
 
-One command runs every build, unit test, Tear concurrency model, Fleet Hub check, and audit:
+Run the main check from the repository root. It installs the locked dependencies and can place platform-specific tests on configured machines. The Windows sharing app has [separate Rust tests](apps/compute-give/README.md#commands).
 
 ```bash
 node scripts/check.mjs
@@ -31,7 +39,7 @@ What `node scripts/check.mjs` runs:
 4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pc-sandbox` fluid limits, `pool-state`, and `compute-fleet` leases.
 5. **Fleet Hub (`compute-fleet/`)**: worker agent bundling, TypeScript typecheck, Vitest suite, and Vite production build.
 
-The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. No companion repositories or global developer utilities are required.
+The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. The CLI and hub build from this checkout. Some Windows integration tests also require a desktop and a local T3 installation. GitHub’s privacy workflow checks content separately from these tests.
 
 To run targeted suites during development:
 
@@ -62,7 +70,7 @@ Compute uses `@anomaly/tear` to catch async races in stateful coordinators. When
 
 ```bash
 # Pool, GPU broker, and pc-sandbox models (200 interleavings each)
-tear test \
+bun run tear test \
   tools/gpu-broker/gpu-broker.tear.ts \
   tools/pc-sandbox/fluid.tear.ts \
   tools/compute-pool/pool-state.tear.ts \

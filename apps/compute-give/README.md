@@ -1,15 +1,14 @@
-<!-- compute-give: the Rune desktop app + tray icon a PC owner uses to lend their PC to the pool: offline Allow screen, 6-digit code pairing (DPAPI-sealed device token), self-installed sandboxed worker (worker.rs), sliders/profiles, pause/stop, one-click Revoke. -->
 # Compute Give
 
-One exe is the whole install on a friend's PC: it fetches and runs the worker itself once allowed.
+Compute Give lets you share a Windows PC with a trusted Fleet Hub. The app fetches the worker from that hub after you pair. See [pairing and build instructions](../../docs/machines.md#pair-a-windows-pc).
 
-Three states, one window plus a notification-area (tray) icon:
+## Choose the access level
 
-1. **Not allowed** (first run, after Revoke): what it does, the Sandbox Wall, the limits to set, and **Allow resource usage**. No network request, no child process, no worker file: nothing at all leaves the PC.
-2. **Entering a code**: six digits (spaces/hyphens dropped, `123 456`), sent once to the hub.
-3. **Allowed**: "Setting up sandboxed worker…" while the worker is fetched and started (`src/worker.rs`), then live usage, job, profiles, sliders, Pause, Stop job, **Revoke access** (one click: stops jobs, ends the worker and every process it started, deletes the pairing, tells the hub best-effort).
+**Sandboxed sharing is the default.** Leave Full PC access off, set limits, choose **Allow resource usage** and enter the hub’s six-digit code. Check that the app confirms the sandbox before accepting jobs.
 
-Closing the window hides it to the tray (left-click brings it back; right-click: Open, Allow / Pause / Resume, Revoke access, Quit). Quit removes the icon and stops the worker (the pairing stays, so the next launch starts it again). One instance per Windows account; a second launch shows the first.
+**Full PC access runs host commands as your Windows user.** Only grant it to an operator you trust with your files and credentials. The timer starts at 30 minutes and can be set from 5 minutes to 8 hours. Choose **Revoke pairing** or **Back to sandbox** for expiry. Use **Lock sandbox** to end host access early. Read the [security model](../../docs/security.md#timed-full-pc-access) for direct-command behavior.
+
+Closing the window hides the app in the tray. Quit stops the app-managed worker but keeps the pairing for the next launch. Revoke removes the local pairing and attempts to notify the hub. If offline, verify revocation on the hub as well.
 
 ## The worker it runs (`src/worker.rs`)
 
@@ -27,15 +26,23 @@ Once allowed, or at launch with a valid pairing:
 - `POST <hub>/api/pair/revoke`, `Authorization: Bearer <deviceToken>`, `{ deviceId }`. 2xx, 401, 404 and 410 all count as revoked.
 - `GET <hub>/worker.mjs`: the standalone worker bundle (`compute-fleet/scripts/bundle-agent.mjs`).
 - Hub address: `COMPUTE_HUB_URL`, else `hubUrl` from `~/.compute-fleet/config.json` or `hub.json`, else build-time `COMPUTE_GIVE_HUB_URL` (placeholder `https://compute.example.com`; plain `http://` only to `127.0.0.1`/`localhost`). Deliberately not editable in the window. WinHTTP: system TLS + certificate checks, TLS 1.2+, redirects off, answer size caps.
-- Pairing file: `%LOCALAPPDATA%\ComputeGive\pairing.dpapi` (override `COMPUTE_GIVE_PAIRING`, which also moves `worker\` and `runtime\`), DPAPI CurrentUser with entropy `compute-give/pairing/v1`; plaintext is JSON `{ v, hubUrl, deviceId, deviceToken, label, pairedAt }`. Only the app opens it; the worker gets the token from the app's spawn.
-- Worker `/status` must say `"wall": true` when every job runs behind the AppContainer + Job Object wall; the window shows "Sandbox Wall ON" only then (otherwise "not confirmed", amber).
+- Pairing file: `%LOCALAPPDATA%\ComputeGive\pairing.dpapi` (override `COMPUTE_GIVE_PAIRING`, which also moves `worker\` and `runtime\`), DPAPI CurrentUser with entropy `compute-give/pairing/v1`; the sealed record includes the hub, device identifier, token, label, pairing time and any access timer. Only the app opens it; the worker gets the token from the app's spawn.
+- Worker `/status` exposes the sandbox status and any live `hostAccess` grant. Check the grant separately from sandbox availability.
+
 - While allowed, the app talks to the worker's control API (`127.0.0.1:<controlPort>`, `Authorization: Bearer <controlToken>`) from `%USERPROFILE%\.compute-worker\config.json` (override `--config <path>` or `COMPUTE_GIVE_CONFIG`). Profiles live beside it in `profiles.json`.
 
 ## Commands
 
-- Tests: `COMPUTE_HOOK_OFF=1 cargo test` (Windows: DPAPI, WinHTTP, Job Objects and node are real; loopback stand-in hub and worker; every scene laid out headless with an overflow check). Needs Node 22+ or Bun on `PATH`.
-- Real-world proofs (slow, network): `COMPUTE_HOOK_OFF=1 cargo test -- --ignored real_` downloads the real node.exe from nodejs.org (SHA-256 checked) and runs the hub's real worker bundle behind the app.
+From the repository root on Windows with Rust, MSVC build tools and Node or Bun installed, run the following in PowerShell.
+
+```powershell
+cargo test --manifest-path apps/compute-give/Cargo.toml
+$env:COMPUTE_GIVE_HUB_URL = "https://compute.example.com"
+cargo build --release --manifest-path apps/compute-give/Cargo.toml
+```
+
+Replace the example URL with your own hub before distributing the executable. Network integration tests are opt-in with `cargo test --manifest-path apps/compute-give/Cargo.toml -- --ignored real_`.
+
 - Real exe end to end: `bun apps/compute-give/scripts/e2e.ts [--exe <path>]` drives the release exe headless (Allow, code, submit) against a loopback hub serving the real worker bundle: Sandbox Wall ON, token on no command line, 0 processes left after exit and after a hard kill.
-- Windows exe: `COMPUTE_HOOK_OFF=1 cargo build --release` (the compute hook would otherwise build it on the Linux VPS). A worktree can share the main checkout's build cache with `CARGO_TARGET_DIR=<main checkout>\apps\compute-give\target`.
-- Snaps (point the config and pairing at a temp folder so a snap never touches the real ones): `COMPUTE_GIVE_CONFIG=<tmp>\config.json COMPUTE_GIVE_PAIRING=<tmp>\pairing.dpapi target/release/compute-give.exe --scene <offline-unpaired|enter-code|enter-code-error|setting-up|paired-sandboxed|work|away|gaming|auto-paused|paused|custom|saved|offline> --snap snaps/<name>.png --size 420x640`
-- No worker, no hub: `--demo`.
+
+- From the app directory, run `.\target\release\compute-give.exe --demo` for a preview without a worker or hub.

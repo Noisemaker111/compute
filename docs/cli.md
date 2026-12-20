@@ -103,13 +103,36 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 
 <!-- /generated:commands -->
 
-`--cloud` still parses and does nothing: compute already keeps jobs off your PC while the server, Boat, fleet machines or Colab have room. `--no-paid` skips GCP for one job; `compute priority off gcp` does it for every job. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
+For normal placement, leave out the legacy `--cloud` flag. `--no-paid` skips GCP for one job; `compute priority off gcp` does it for every job. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
 
 Removed from `compute run` (each exits 2 with one line saying what to do instead): `--queue` and `--priority` (use `compute queue add`), `--gcp-hours` (pool VMs delete themselves after 2 h), `--keep-warm`, `--cpu`, `--local-gpu` (use `--gpu=3070!`), `--sync`, `--gpu-type` (use `--gpu=<tier>`), `--project`, `--name`, `--script`.
 
+### Scripts and pinned inputs
+
+For a multiline Bash job, pass `compute --file scripts/build.sh` or pipe the script into `compute --file -`. The file supplies the command. Do not append a second command. For a single pipeline, quote the entire shell line so the pipe runs on the selected machine.
+
+For a large input outside Git, use `--inputs` with a nonempty JSON array. Each row names a regular file relative to the manifest and its lowercase SHA-256 digest. For example, this digest is for the three bytes `abc` without a newline.
+
+```json
+[
+  {
+    "path": "sample.txt",
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  }
+]
+```
+
+Save that manifest as `inputs.json` next to the sample. From that directory, run the following in Bash.
+
+```bash
+compute --inputs inputs.json -- 'cat "$COMPUTE_INPUTS/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"'
+```
+
+This requires one remote Linux CPU job on a configured SSH host. Files are cached by digest and can outlive the job. Keep private manifests and inputs outside the synced project and only use a host authorized to receive them.
+
 ### Event-Driven Supervision Flags
 
-Available on `compute` / `compute run` (never uses blind sleeps or guessed wall-clock timeouts):
+Use these flags before the command with `compute` or `compute run`.
 
 | Flag | Behavior |
 |---|---|
@@ -118,7 +141,7 @@ Available on `compute` / `compute run` (never uses blind sleeps or guessed wall-
 | `--until-http <url>` | Run `--here` and exit `0` the instant `<url>` returns HTTP 2xx–3xx. |
 | `--detach <log>` | (Windows) Keep the server running after an `--until-*` event, redirecting output to `<log>`. |
 | `--fail-on <regex>` | Tear down immediately with exit `1` if output matches `<regex>`. |
-| `--stall <seconds>` | Deadlock detection: exit `124` only when aggregate CPU, I/O bytes, and stdout/stderr of the entire tree are **all** flat for `<seconds>`. Quiet compiles never trip it. |
+| `--stall <seconds>` | Deadlock detection: exit `124` only when aggregate CPU, I/O bytes, and stdout/stderr of the entire tree are **all** flat for `<seconds>`. A quiet compile that is still using CPU is active. |
 
 ### Hardware Asks (`--need`)
 
@@ -135,13 +158,15 @@ Declared needs: `java=17` (repeat, or `java=8+17`), `systemd=user`, `tool=bun@1.
 | `69` | Pool could not place or start the job (`compute: degraded:` prints why; tried at up to four places). |
 | `75` | Local PC yielded mid-run (owner started a game or GPU exceeded thermal cap; tried elsewhere). |
 | `78` | Preflight: the place lacks a declared need (one `compute preflight: missing ...` line each; recorded for that place, tried elsewhere). |
-| `124` | True deadlock detected by `--stall` (CPU, I/O, and output all flat). |
+| `124` | Inactivity detected by `--stall` (CPU, I/O, and output all flat). |
 | `125` | OS crash reporter (`WerFault.exe`, `CrashReportClient.exe`) detected inside the job. |
 | `126` | Process exited before the requested `--until-*` event occurred. |
 | `127` | Command/executable not found (missing tool is recorded in history; tried elsewhere). |
 | `130` | Stopped by signal (`Ctrl-C` or `compute stop`). |
 
 ## `compute.json` Repo Task Format
+
+In this public source tree, `compute.json` stays local. For your own projects, see [declared needs](needs.md) for setup scripts, tool requirements, and output globs.
 
 Place a `compute.json` file at the root of any Git repository (or add `"compute": { "tasks": { ... } }` in `package.json`) to define named tasks for `compute check`, `compute test`, `compute build`, and `compute do <name>`:
 
@@ -188,7 +213,7 @@ Task and step fields:
 
 ## Configuration & State Files
 
-All local state lives under `~/.compute-fleet/` (or `$COMPUTE_STATE_DIR` when set):
+The CLI uses `~/.compute-fleet/` by default. Set `COMPUTE_STATE_DIR` to change the CLI state directory. The Git privacy rules and [Windows pairing state](../apps/compute-give/README.md) have separate paths.
 
 | File | Purpose |
 |---|---|
@@ -211,6 +236,11 @@ All local state lives under `~/.compute-fleet/` (or `$COMPUTE_STATE_DIR` when se
 |---|---|
 | `COMPUTE_STATE_DIR` | Override the `~/.compute-fleet` state directory (evaluated dynamically on every call; ideal for hermetic tests and profiles). |
 | `COMPUTE_ALLOW_REAL_CLOUD` | Set to `0` to fail closed (`RealCloudBlockedError`) before spawning any unmocked SSH, `gcloud`, `boat`, or cloud CLI process. |
+| `COMPUTE_VPS_ALIAS` / `COMPUTE_VPS_LOGIN` | SSH host and optional user configured by `compute init --vps my-server --vps-login deploy`. |
+| `COMPUTE_VPS_JOB_ALIAS` | Separate SSH profile for job execution. Overrides the combined user and host. |
+| `COMPUTE_VPS_HOSTNAME` | Hostname reported by the server when it differs from the SSH alias. |
+| `COMPUTE_ENV_DIR` | Directory containing a pinned `mise.toml` and its `verify.ts` verifier. |
+| `COMPUTE_PRIVACY_RULES` | Path to local Git audit rules. Defaults to `~/.compute-fleet/privacy-rules.json`. |
 | `COMPUTE_HUB_URL` | Override the Fleet Hub URL for CLI calls and `compute-give.exe`. |
 | `COMPUTE_HUB_TOKEN` | Override the Fleet Hub admin bearer token (paired with `COMPUTE_HUB_URL`). |
 | `COMPUTE_HUB_CONFIG` | Override the path to `hub.json`. |

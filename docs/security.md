@@ -1,50 +1,40 @@
 # Security Model
 
-Use trusted commands on your own machines. A Windows Job Object or Linux process group controls process lifetime. Commands can still read files and use credentials available to the account running them. The Windows sharing app adds a separate AppContainer boundary.
+Before running a job, decide which files the destination can see and which account will execute the command. Resource limits control CPU, memory, and process lifetime. They do not make an untrusted command safe to run under your account.
 
 ## What gets synced
 
-Treat a remote machine as a recipient of your repository. Compute can send Git objects for HEAD, tracked edits and untracked files, including changes outside the current subdirectory. The remote can retain Git objects between jobs. Ignoring a file does not remove it from earlier commits. Review `git status --short --untracked-files=all` and the repository history before using a provider. Use `--here` to keep a job local.
+Treat a remote machine as a recipient of your repository. Compute can send Git objects for HEAD, tracked edits and untracked files, including changes outside the current subdirectory. Remote machines can retain Git objects and [pinned inputs](cli.md#scripts-and-pinned-inputs) between jobs. Ignoring a file does not remove it from prior commits. Review `git status --short --untracked-files=all` and the history before using a provider. Use `--here` to keep a job local.
 
-## Threat Model & Boundaries
+Keep personal settings, tokens, host inventories, logs and billing records out of source control. The [contributor hooks](../CONTRIBUTING.md#before-your-first-commit) check for known patterns. They cannot identify every secret. If you publish a credential, revoke or rotate it immediately, even if you have already removed the file.
 
-| Layer | Mechanism | What it prevents |
-|---|---|---|
-| **Lent Windows PCs (Friends)** | Windows AppContainer (`--wall`) + Kill-on-Close Job Object (`worker-exec.exe`) | Jobs reading the host user's personal files, credentials, or browser profiles; `OpenProcess(PROCESS_VM_READ)` against owner processes; outbound network exfiltration; ghost background processes after job exit or revoke. |
-| **Local Windows Jobs & Sandbox** | Kill-on-Close Windows Job Object (`win-supervise.exe`, `pc-sandbox-supervisor.exe`) + optional isolated local user (`--user compute-agent`) | Orphaned subprocesses outliving a command; runaway RAM/CPU; access to personal folders/processes when running under `--user compute-agent`. |
-| **Linux Jobs & Servers** | Per-job `systemd` user scopes (`cgroup v2`, `cgroup.kill`) + `compute-pool.slice` (`CPUWeight=idle`) | Orphaned process trees holding SSH pipes open; pool workloads starving latency-sensitive host services. |
-| **Friend Pairing & Credentials** | 2-minute single-use 3-strike 6-digit codes + SHA-256-hashed `cg_` tokens + Windows DPAPI | Brute-forcing pairing codes; storing plaintext device tokens on the hub or in process command lines (`argv`). |
-| **Fleet Hub API** | `ADMIN_TOKEN` + `JOIN_TOKEN` + optional Cloudflare Access JWT verification inside the Worker | Unauthorized job dispatch, node registration, or dashboard access. |
-| **Tests & Local Dev** | `COMPUTE_STATE_DIR` + `COMPUTE_ALLOW_REAL_CLOUD=0` | Tests mutating real `~/.compute-fleet/` state or accidentally spawning live SSH/cloud VMs. |
+## Execution boundaries
 
-## Windows AppContainer Wall (`--wall`)
+| Where the command runs | What to expect |
+|---|---|
+| Local workstation | The job runs with your account’s file and network access. Windows Job Objects manage the process tree and resource limits. |
+| SSH server or Linux worker | The server account determines file permissions. A systemd scope or process group controls cleanup. Use a dedicated account or container for separate access rights. |
+| Paired Windows PC, sandboxed | A per-job AppContainer restricts file, network and process access. A Job Object controls the process tree. |
+| Paired Windows PC, timed Full PC access | A host job runs as the signed-in Windows user. It can access that user’s files, credentials and network. |
+| Local T3 sandbox | The default Job Object provides lifecycle control. The optional restricted token or separate Windows account adds access controls. Review the allowed paths before enabling it. |
 
-Every job executed on a friend's PC via `compute-give.exe` runs inside `worker-exec.exe --wall` (`compute-fleet/worker-agent/worker-exec.cs`), which requires neither Hyper-V nor administrator privileges:
+## Timed Full PC access
 
-1. **Zero capabilities:** Each job launches inside a fresh per-job Windows AppContainer with zero capability SIDs—no network capability, no Documents library, and no access to the host user's profile (`%USERPROFILE%`).
-2. **Explicit path ACLs:** Only `--cwd` receives read/write access for the container SID, and explicitly passed `--ro` runtime directories receive read+execute. `TEMP` and `TMP` are redirected into the container's own temporary profile directory.
-3. **Process memory wall:** Host process objects carry a no-read-up mandatory label and grant no ACE to the AppContainer SID, so `OpenProcess(PROCESS_VM_READ)` against any host process fails with `ERROR_ACCESS_DENIED`.
-4. **Automatic cleanup:** On job exit or revocation, `worker-exec.exe` removes the temporary ACEs and deletes the AppContainer profile. Profiles left behind by a hard power loss or killed supervisor are swept automatically on the next `--wall` run.
-5. **Verified status:** The worker's `/status` endpoint reports `"wall": true` only when AppContainer enforcement is active; `compute-give.exe` displays **Sandbox Wall ON** only when confirmed (and warns in amber otherwise).
+**Leave this off unless you trust the hub operator with your Windows account.** Compute Give offers a timer from 5 minutes to 8 hours, initially 30 minutes. The PC owner chooses whether expiry revokes the pairing or returns to sandboxed sharing. Revocation is the default. Use **Lock sandbox** to end host access early.
 
-## Zero-Ghost Process Teardown
+While the timer is active, `compute node run` can automatically choose host access for that paired PC. To require sandboxed execution on a paired PC, use `--sandbox`. The `--host-access` flag requires a live grant and fails if the timer has expired. Check `compute pair` before dispatching work.
 
-### Windows Job Objects
+When the grant ends, the worker stops unsandboxed jobs. Expiry cannot undo changes a job already made or recall data it sent. If the app cannot reach the hub during revocation, confirm the device is gone from `compute pair` or revoke it at the hub.
 
-`win-supervise.exe`, `worker-exec.exe`, and `pc-sandbox-supervisor.exe` all use the same kernel containment pattern:
+## Windows AppContainer wall
 
-- The root child process is created with `CREATE_SUSPENDED` and assigned to a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` before executing a single instruction.
-- Breakaway is disabled, so detached grandchildren (such as `start /b`) inherit the job unconditionally.
-- Owner sliders apply hard CPU rate caps (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`), core affinity, and hard job memory limits (`JOB_OBJECT_LIMIT_JOB_MEMORY`). OS process priority is **always Normal**—Compute never uses `BELOW_NORMAL` priority throttling.
-- When the root exits—or when the user clicks **Revoke** or stops a job—the supervisor calls `TerminateJobObject` and waits on an I/O completion port for the kernel's `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` notification. Teardown completes in under 1 ms with 0 surviving processes.
-- If the supervisor itself crashes or is killed, the OS closes the job handle and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminates the entire tree automatically.
+For sandboxed paired jobs the Windows helper runs with `--wall`. If it cannot establish the required wall, the worker refuses the job. Each job uses a fresh AppContainer with no network capability. The job directory receives read/write access, selected runtime paths receive read/execute access, and temporary files go to the container profile. On exit the helper removes its access grants and profile. A later run sweeps abandoned profiles.
 
-### Linux `cgroup v2` Scopes
+The app downloads worker code from its configured hub. Pair only with a trusted operator. The job sandbox protects against commands inside it and does not isolate the worker itself from the PC.
 
-On Linux, `tools/compute-pool/supervise.mjs` launches jobs in per-job `systemd` user scopes under `compute-pool.slice`:
+## Process cleanup
 
-- On exit, failure, or cancellation, the entire scope is terminated via `cgroup.kill` and verified empty (`cgroup.events` `populated 0`).
-- When `systemd` user scopes are unavailable (e.g., minimal containers), the supervisor falls back to an isolated process group (`kill -pgid`).
+The native Windows supervisor and worker helper use kill-on-close Job Objects to contain descendants. On Linux, the supervisor uses systemd user scopes when available and can fall back to a process group. Cleanup and resource controls depend on the OS, permissions and delegated controllers.
 
 ## Friend Pairing Codes & DPAPI Token Storage
 
@@ -62,7 +52,7 @@ Pairing in `compute-fleet/worker/pair.ts` and `apps/compute-give/` is engineered
 - **Windows DPAPI on the client:** `compute-give.exe` seals `{ hubUrl, deviceId, deviceToken, label, pairedAt }` with Windows DPAPI (`CurrentUser`, entropy `compute-give/pairing/v1`) into `%LOCALAPPDATA%\ComputeGive\pairing.dpapi`.
 - **Zero-exposure runtime handoff:** When `compute-give.exe` spawns the worker, `COMPUTE_DEVICE_TOKEN` is passed strictly in the child's environment block—never on the command line (`argv`) and never written to a plaintext config file.
 - **Same-origin enforcement & strict TLS:** `compute-give.exe` uses WinHTTP with system TLS 1.2+ certificate validation, HTTP redirects disabled, response size caps, and rejects any redeem response whose `hubUrl` does not match the origin requested. Plain `http://` is allowed only for `127.0.0.1` / `localhost`.
-- **Instant revocation:** Clicking **Revoke access** (or revoking from the hub dashboard) closes the worker WebSocket with code `4003`, kills running jobs immediately, prevents reconnect, and deletes `pairing.dpapi`.
+- **Revocation.** The app stops its worker, removes the local pairing and attempts to notify the hub. The hub invalidates the device token and closes a connected worker’s socket.
 
 ## Fleet Hub Authentication & Fail-Closed Defaults
 
@@ -71,16 +61,8 @@ Pairing in `compute-fleet/worker/pair.ts` and `apps/compute-give/` is engineered
 - **Minimal public bypasses:** Only zero-secret bootstrap scripts (`/install.sh`, `/install.ps1`, `/uninstall.*`), the worker bundle (`/worker.mjs`, `/worker-exec.cs`), the standalone `compute-give.exe` download, `/ws/worker`, and rate-limited pairing/guest routes bypass Access.
 - **Field-by-field guest allowlisting:** Guest View sessions construct state via `buildViewState` field by field rather than object cloning, ensuring new telemetry or metadata fields stay private by default.
 
-## Hermetic Test Isolation
+## Test isolation
 
-Every test suite and local dry run can enforce two Layer-0 guardrails (`tools/compute-pool/state-dir.mjs`):
-
-- `COMPUTE_STATE_DIR=<temp-dir>`: Redirects all Compute state files (`config.json`, `hub.json`, `gcp.json`, `hosts.json`, usage ledgers, warm-VM state) away from `~/.compute-fleet`. Evaluated dynamically at call time, never frozen at module import.
-- `COMPUTE_ALLOW_REAL_CLOUD=0`: Fails closed with `RealCloudBlockedError` (`COMPUTE_REAL_CLOUD_BLOCKED`) before spawning any unmocked `ssh`, `gcloud`, `boat`, or cloud CLI process. `node scripts/check.mjs` sets both automatically.
-
-## Known Limitations
-
-- **AppContainer `--wall` is Windows-only:** Linux remote workers rely on OS user isolation and `systemd` cgroup v2 scopes rather than a filesystem namespace mount unless you run the worker inside a dedicated Linux user/container.
-- **Trusted owner repos on your own PC:** `compute --here` isolates process lifetime (0 ghosts) via a Job Object or cgroup scope, not filesystem permissions, because local commands intentionally edit your working tree. Use `compute pc-sandbox start --user compute-agent` or a remote Linux server when you want filesystem isolation for local agent sessions.
+Set `COMPUTE_STATE_DIR` to a temporary directory and `COMPUTE_ALLOW_REAL_CLOUD=0` for local tests. These controls redirect CLI state and block guarded cloud and SSH calls. They are not a network sandbox. The full repository check can place missing tests on real machines. Use `node scripts/check.mjs --here-only` to prevent that placement and inspect any checks reported as **NOT RUN**.
 
 For vulnerability reporting instructions, see [SECURITY.md](../SECURITY.md).

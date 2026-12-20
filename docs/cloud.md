@@ -1,10 +1,10 @@
 # Cloud Burst & Server Migration
 
-Cloud providers are strictly optional in Compute. You can run entirely on your own desktop and Linux server, or wire in burst providers with hard spend guards and automatic teardown.
+Cloud providers are optional. Use `compute --here` for local work. `--no-paid` excludes GCP for one job, but Boat plan hours and Colab units can still be consumed. Check `compute credits` before a large run.
 
 ## Google Cloud Platform (GCP Spot VMs)
 
-Compute provisions short-lived GCP Spot VMs for CPU and GPU bursts (`T4`, `L4`, `A100`) and enforces hard spend ceilings before launching any instance.
+Compute provisions short-lived GCP Spot VMs for CPU and GPU bursts (`T4`, `L4`, `A100`) and checks projected cost against your configured credit floor before launch. This estimate cannot cap other usage on the same billing account.
 
 ### Prerequisites & Configuration
 
@@ -59,8 +59,8 @@ Compute supports Boat.dev sandboxes for fast burst CPU workloads:
 
 - **Plan-hours-only guard:** Before launching a sandbox, Compute checks `boat billing --json` live and refuses to start if the launch would incur wallet/overage charges or dip below the plan-hour reserve.
 - **Zero-secret isolation:** Sandboxes launch with `--no-env` so stored account secrets are never injected into pool VMs.
-- **Warm VM reuse:** Short jobs can reuse idle `pool-warm-<type>-<hex>` sandboxes to avoid cold-start overhead. Warm VMs carry a hard 30-minute `--ttl` ceiling (`COMPUTE_BOAT_WARM_TTL_S`), a 10-minute idle reap window (`COMPUTE_BOAT_WARM_IDLE_S`), and a cap of 2 idle warm VMs at once.
-- **Automatic cleanup:** Sandboxes are deleted on exit, error, or Ctrl-C, and orphaned `pool-*` sandboxes without an active hub lease are swept on launch.
+- **Warm VM reuse:** Short jobs can reuse idle `pool-warm-<type>-<hex>` sandboxes to avoid cold-start overhead. Warm VMs carry a hard 30-minute `--ttl` ceiling (`COMPUTE_BOAT_WARM_TTL_S`), a 10-minute idle reap window (`COMPUTE_BOAT_WARM_IDLE_S`), and a maximum of four idle warm VMs, reduced as available plan hours fall.
+- **Automatic cleanup:** Non-reusable sandboxes are cleaned up after a job. Warm instances can remain until the idle or TTL limit. Orphaned `pool-*` sandboxes without an active hub lease are swept on launch.
 
 ## Google Colab
 
@@ -126,17 +126,17 @@ compute catalog remove <id>
 
 ## Rented-Host Registry (`compute host`)
 
-Track rented servers, renewal dates, billing cards, and safe cancellations in `~/.compute-fleet/hosts.json`:
+The rented-host registry lives in `~/.compute-fleet/hosts.json`. Use `--file` to work with a separate registry. Keep it outside Git. The example below uses a documentation address and an example monthly price in USD.
 
 ```bash
+compute host add --alias my-server --provider other --ip 203.0.113.10 --plan "Example VPS" --monthly 25
 compute host list
 compute host show my-server
-compute host add --alias my-server --provider "ExampleHost" --ip 203.0.113.10
-compute host set my-server --renewal 2027-01-15
-compute host mark-cancelled my-server --date 2027-01-15
-compute host cancel my-server           # Dry run
-compute host cancel my-server --apply   # Execute cancellation checklist
+compute host set my-server --renewal-day 15
+compute host cancel my-server
 ```
+
+`compute host cancel` previews the cancellation. For supported provider accounts, `--apply` can actually cancel service. Only use `compute host mark-cancelled my-server --date YYYY-MM-DD` after the provider confirms the date. Updating the local record alone does not stop billing.
 
 ## One-Command Linux Server Migration (`compute migrate`)
 
@@ -156,9 +156,11 @@ Prints a 6-bucket `/srv` disk breakdown, flags small-file transfer traps and dor
 compute migrate --from my-server --to ubuntu@203.0.113.20 --dry-run
 ```
 
-Writes a full plan manifest under `~/.compute-fleet/migrations/` without touching either host.
+Reads source and destination details over SSH and writes the plan under `~/.compute-fleet/migrations/`. Review it before allowing changes.
 
 ### 3. Execute the Resumable Migration
+
+**This step can interrupt services and change DNS and SSH routing.** Back up the source and verify the destination, cutover window and rollback plan first. Check `compute help migrate` for options such as `--keep-source-running`, `--no-dns` and `--no-ssh-config`.
 
 ```bash
 compute migrate --from my-server --to ubuntu@203.0.113.20
@@ -166,7 +168,7 @@ compute migrate --from my-server --to ubuntu@203.0.113.20
 
 Stages run in order (`preflight` → `bootstrap` → `sync` → `cutover` → `routing` → `verify`) and can be resumed from any stage with `--stage <name>+`.
 
-Smart defaults (zero flags required):
+The migration uses the following defaults.
 
 - Skips regenerable caches (`--include-caches` to copy them) and re-clones clean Git repos (`--no-reclone-clean` to copy them).
 - Streams small-file directories as `tar | zstd` rather than slow per-file `rsync`.
@@ -174,7 +176,7 @@ Smart defaults (zero flags required):
 - Defers dormant directories until after live service verification (`--skip-cold` / `--include-cold`).
 - Updates `~/.ssh/config` so `my-server` points to the new IP while keeping the old server reachable as `my-server-old` (`--no-ssh-config` to skip).
 - Updates DNS zones inferred from the Caddyfile (`--dns-zone <domain>` or `--no-dns`), updates `~/.compute-fleet/hosts.json`, and marks the matching catalog offer current.
-- Pass `--full` to copy every byte verbatim.
+- Review the `--full` plan if you need a more complete copy. Verify the resulting files and services before retiring the source.
 
 Inspect stage timings versus their theoretical physics floor after any run:
 

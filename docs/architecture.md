@@ -1,6 +1,6 @@
 # Architecture
 
-Compute is split into four cooperating layers: the local capability router (`tools/`), the self-hosted Fleet Hub (`compute-fleet/`), OS-native process sandboxes (`worker-exec.cs`, `win-supervise.cs`, `pc-sandbox`, `vps-guard.mjs`), and the standalone friend-sharing app (`apps/compute-give/`).
+Compute is split into four cooperating layers: the local capability router (`tools/`), the self-hosted Fleet Hub (`compute-fleet/`), OS-native process sandboxes (`tools/compute-supervise/`, `worker-exec.cs`, `pc-sandbox`, `vps-guard.mjs`), and the standalone friend-sharing app (`apps/compute-give/`).
 
 ## System Overview
 
@@ -26,36 +26,33 @@ Compute is split into four cooperating layers: the local capability router (`too
 
 `tools/compute-pool/place.mjs` turns a job's capability need (`cpu`, `cpu:16g`, `gpu:24g`, etc.) into an ordered candidate list:
 
-- **Off-PC first for CPU:** Configured remote Linux servers, fleet machines, and optional cloud burst providers rank ahead of the local workstation. The local PC is only offered last—and only when it is genuinely idle.
+- **CPU placement.** The router prefers eligible remote capacity. With the default CPU order, the local workstation can precede GCP. Routing policy, local-only commands, active games, resource pressure and measured fit can change or exclude candidates.
+
 - **Perceived smoothness, not raw CPU%:** On Windows, `pc-probe` (`tools/compute/smooth.cs`) runs a 270 ms sample measuring 2 ms timer wake-up lateness (`p99 >= 4 ms`), dropped 60 Hz frames (`>= 2`), and compositor drops alongside CPU utilization and RAM headroom (`PC_HEADROOM_GB = 8`, `PC_CORES_KEPT = 4`). If an interactive game is running, the PC is excluded from placement and any running local pool job yields with exit code `75` so it can retry elsewhere.
 - **Command history (`history.mjs`):** Tracks measured RAM, core count, duration, and missing executables per command signature (`command-family.ts`). Places missing a required binary (exit `127`) are automatically skipped on retry and future runs.
 - **Fit by measured weight (`fit.mjs`):** A job's expected cores are its measured parallelism (CPU-seconds over the command's run time) and its expected RAM its p90 peak; a first-seen compiler or test runner counts as every core. Each shared machine's room is measured live: on a Linux host with the daemon's cgroup split, cores minus game, testmap and system services (reserved first, plus one core kept), minus other non-pool work; elsewhere, cores minus measured CPU and reserved cores. Leases already held there are added to the job's weight. A place where the job does not fit moves behind every place where it does (never dropped), cloud VMs always fit, and a fitting candidate carries its room as lease capacity so simultaneous jobs cannot double-book it. `node tools/compute-pool/fit-replay.mjs` replays a decisions ledger through this order.
 - **Hub lease arbitration (`compute-fleet/shared/lease.ts`):** When a Fleet Hub is configured, the CLI opens `/ws/lease` and submits its ordered candidates. `choosePlace` atomically grants the first candidate whose remaining core/RAM/GPU capacity is not held by another active lease—so parallel jobs fan out across the pool instead of piling onto one node. Leases are tied to the WebSocket lifetime, so a crashed CLI never leaves a stale lock.
 - **Explainability (`decisions.mjs`):** Every placement writes a structured decision record inspected via `compute why last`.
 
-## 2. Fleet Hub: Cloudflare Worker + Durable Object
+## 2. Fleet Hub and workers
 
-`compute-fleet/` runs as a single Cloudflare Worker serving static React dashboard assets (`dist/`), HTTP APIs, and WebSockets backed by a single `FleetHub` Durable Object (`compute-fleet/worker/index.ts`):
+The optional Fleet Hub runs on Cloudflare Workers. A `FleetHub` Durable Object coordinates connected machines, leases and the queue. The Worker serves the React dashboard, the simpler `/basic` page and the worker bundle. See [local preview and hosting](quickstart.md#5-run-the-fleet-hub-locally).
 
-- **Binary Delta Wire Codec (`shared/telemetry-wire.ts`):** Worker agents, `pc-sandbox`, the FleetHub Durable Object, and the browser dashboard share one compact binary framing protocol:
-  - `0x01` `FRAME_TELEMETRY_DELTA`: bitmask + varint/u8 deltas for 11 metrics (`cpuPct`, `cpuTempC`, `gpuUtilPct`, `gpuTempC`, `vramUsedMb`, `ramFreeMb`, `diskFreeGb`, `frameDrops`, `wakeP99TenthsMs`, `activeGame`, `workspaceUsedMb`). Fields change-filter against `DEFAULT_TELEMETRY_THRESHOLDS` so idle machines emit near-zero bytes.
-  - `0x02` `FRAME_PROCESS_EVENT`: compact start/stop/exit process lifecycle events with truncated repo/command labels.
-  - `0x03` `FRAME_NODE_INDEX`: maps 1-byte `nodeSlot` IDs to node IDs and labels.
-- **Zero Durable Object storage writes for telemetry:** High-frequency telemetry samples and ring buffers live strictly in Durable Object memory (`TelemetryRing`), keeping Cloudflare Durable Object storage writes at **0** for live monitoring. Only low-frequency configuration changes (node limits, routing policy, server catalog, paired device hashes, job history) touch Durable Object storage.
-- **Immediate DO rollover:** Configured with `codeUpdateStrategy: { mode: "immediate" }` in `compute-fleet/alchemy.run.ts`. Because workers and lease sockets auto-reconnect and re-acquire leases in under 1 second, deploys roll out immediately without getting pinned behind long-lived WebSockets.
-- **Standalone worker bundle:** `compute-fleet/scripts/bundle-agent.mjs` strips erasable TypeScript types from `shared/telemetry-wire.ts` and inlines the worker agent (`worker-agent/compute-worker.mjs`) and C# sandbox source (`worker-agent/worker-exec.cs`) so the hub serves a single zero-dependency `/worker.mjs` to remote machines and `compute-give.exe`.
+- **Telemetry.** The shared codec in `compute-fleet/shared/telemetry-wire.ts` encodes changed measurements, process events and machine identifiers. The hub keeps recent samples in memory. Reconnecting clients may need a fresh snapshot.
+- **Persistent data.** Node limits, routing policy, catalog entries, device token hashes and job history are separate from the live telemetry stream.
+- **Worker distribution.** The bundle script packages the agent, telemetry codec and Windows helper source for `/worker.mjs`. A hub deployment can replace the code clients download. Only use a hub you trust.
 
-## 3. Persistent Multiplexed SSH Relay (`ssh-mux`)
+## 3. Job execution and supervision
 
-OpenSSH `ControlMaster` is unavailable on native Windows OpenSSH, causing cold SSH job dispatch to pay ~700 ms per handshake. `tools/compute-pool/ssh-mux.mjs` solves this identically on Windows and Linux:
+The SSH relay in `tools/compute-pool/ssh-mux.mjs` reuses a connection for concurrent jobs. Direct SSH is the fallback. Set `COMPUTE_SSH_MUX=0` to disable multiplexing. A remote working copy can persist between jobs, so [review the sync boundary](security.md#what-gets-synced) before choosing a host.
 
-- A lightweight local loopback daemon maintains a single persistent SSH connection to the remote host running `node ~/.local/lib/compute/compute-pool/ssh-mux.mjs --relay`.
-- Multiple concurrent jobs multiplex over that single SSH stream using a 9-byte binary header `[kind: u8][streamId: u32 LE][length: u32 LE]` followed by payload bytes (chunked at `<= 64 KiB`), with frame kinds `HELLO`, `START`, `STDIN`, `STDOUT`, `STDERR`, `EXIT`, `CANCEL`, `PING`, `PONG`, and `QUIT`.
-- Dispatch latency drops from ~700 ms to ~35–80 ms, with keepalive pings (`20 s` interval, `3 s` pong timeout) and automatic idle shutdown (`120 s` relay idle, `15 min` daemon idle). Disable anytime with `COMPUTE_SSH_MUX=0`.
+On Windows, Cargo builds the Rust supervisor in `tools/compute-supervise/` as `win-supervise.exe`. The CLI and the standard local T3 guard use Windows Job Objects. The separate C# helper handles optional restricted-token and local-user modes. A paired worker uses its own AppContainer helper unless the owner grants [timed host access](security.md#timed-full-pc-access) and the job asks for it.
+
+On Linux, supervision uses a systemd scope when available or a process group otherwise. CPU and I/O weights depend on the machine’s controllers and host policy.
 
 ## 4. Immutable Toolchain Verification Gate (`env-gate`)
 
-`tools/compute-pool/env-gate.mjs` verifies that a target machine matches a pinned toolchain manifest before accepting workloads:
+For workloads that request `env-verified`, `tools/compute-pool/env-gate.mjs` checks an optional pinned toolchain manifest. Supply `mise.toml` and `verify.ts` via `COMPUTE_ENV_DIR`, `~/.compute-fleet/env` or `/opt/compute-env`.
 
 - Computes a deterministic short SHA-256 digest (`sha256:<16-hex>`) over the LF-normalized `mise.toml` manifest.
 - Executes `env/verify.ts --json` and parses `{ ok, passed, total, failed }` strictly fail-closed (malformed JSON, non-zero exit, missing counts, or any failed check yields `ok: false`).
@@ -69,3 +66,5 @@ Compute's stateful concurrency primitives are verified under adversarial interle
 - `tools/pc-sandbox/fluid.tear.ts` — concurrent slider limit updates, pause/resume transitions, and teardown races in `pc-sandbox`.
 - `tools/compute-pool/pool-state.tear.ts` — concurrent warm-VM state, orphan sweep, and lease interactions.
 - `compute-fleet/shared/lease.tear.ts` — concurrent `choosePlace` lease grants, releases, and capacity accounting invariants (alongside property-based tests in `shared/lease.pbt.test.ts`).
+
+- `compute-fleet/shared/queue.tear.ts` — queue state and lease interactions under concurrent operations.
