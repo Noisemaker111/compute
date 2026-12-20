@@ -528,7 +528,8 @@ async function runJobLive(opts, snap, id, live) {
         heldFrom = Date.now();
         tier = chosen.spec?.type ?? null;
         boatRate = chosen.spec?.rate ?? 1;
-        touchWarmSandbox(sbx.id, heldFrom, warmStateFile, { type: tier, name: sbx.name });
+        // busyBy: an orphan sweep leaves a warm VM a job here is using alone, lease or not (boat.mjs sweepOrphans).
+        touchWarmSandbox(sbx.id, heldFrom, warmStateFile, { type: tier, name: sbx.name, busyBy: id });
         live?.setPlace(`boat:${sbx.id}`);
         p.info(`boat: reusing warm ${tier ? `${tier} ` : ""}VM ${sbx.id} (0 starts)`);
         await lease?.update({ place: `boat:${sbx.id}`, detail: chosen.spec ? `warm ${chosen.spec.type} ${chosen.spec.vcpu} vCPU/${chosen.spec.ramGb} GB` : "warm" });
@@ -1121,7 +1122,7 @@ async function runJobLive(opts, snap, id, live) {
       }
       if (keepWarm) { // no-warm-cache: ok (Boat free-start rate-limit VM reuse)
         openBoats.delete(sbx.id);
-        touchWarmSandbox(sbx.id, Date.now(), warmStateFile, { type: tier, name: sbx.name });
+        touchWarmSandbox(sbx.id, Date.now(), warmStateFile, { type: tier, name: sbx.name, busyBy: null });
         p.info(`kept Boat VM ${sbx.id} warm (reused by next job; auto-reaped after ${Math.round(boatWarmIdleS() / 60)}m idle or ${Math.round(boatWarmTtlS() / 60)}m TTL)`);
       } else {
         if (opts.keep && !overMax && !ac.signal.aborted && !boatDead) p.info("--keep does not keep Boat VMs when warm mode is off or plan hours are low; deleting");

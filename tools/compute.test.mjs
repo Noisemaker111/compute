@@ -1728,12 +1728,12 @@ test("a GCP launch takes the hub's budget place too (another machine's launch), 
   local.release();
 });
 
-test("opening a GCP VM sweeps pool VMs whose job lost its lease, then makes a capped self-deleting Spot VM, trying zones in turn", async () => {
+test("opening a GCP VM sweeps stopped pool VMs whose job lost its lease, then makes a capped self-deleting Spot VM, trying zones in turn", async () => {
   const { openGcp, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
   const g = fakeGcloud({
     createFails: 1,
     listed: [
-      { name: "pool-dead", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-dead" } },
+      { name: "pool-dead", zone: "zones/us-central1-a", status: "TERMINATED", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-dead" } },
       { name: "pool-live", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-live" } },
       { name: "model-server-dec", zone: "zones/us-east4-c", status: "RUNNING", machineType: "zones/z/machineTypes/g2-standard-16", labels: {} },
     ],
@@ -1743,13 +1743,38 @@ test("opening a GCP VM sweeps pool VMs whose job lost its lease, then makes a ca
   assert.equal(r.ok, true, r.reason);
   assert.deepEqual(r.vm, { name: "pool-abc123", zone: "us-central1-b", ip: "10.9.8.7" });
   const deletes = g.calls.filter((c) => c[2] === "delete").map((c) => c[3]);
-  assert.deepEqual(deletes, ["pool-dead"], "only the orphan goes; another job's VM and non-pool VMs stay");
+  assert.deepEqual(deletes, ["pool-dead"], "only the powered-off orphan goes; another job's VM and non-pool VMs stay");
   const creates = g.calls.filter((c) => c[2] === "create");
   assert.equal(creates.length, 2, "the stocked-out zone is skipped for the next");
   const args = creates[1];
   for (const want of ["--provisioning-model=SPOT", "--instance-termination-action=DELETE", "--max-run-duration=5400s", "--machine-type=e2-standard-2", "--project=example-compute-proj"]) assert.ok(args.includes(want), want);
   assert.ok(args.some((a) => a.startsWith("--labels=") && a.includes("compute-pool=1") && a.includes("job=cj-abc123")));
   assert.ok(log.some((l) => /held for running pool VMs/.test(l)), "the other pool VM's worst case is held back from the credit");
+});
+
+test("a GCP VM still running a job is never swept as an orphan, whatever the hub's lease list says", async () => {
+  // Replays the bad sequence: a job runs on its VM with no hub lease (it started while the hub was down, a hub
+  // restart lost its lease, or it reuses a warm VM labelled with the job that made it), and another GCP job opens
+  // and sweeps. Only a VM that runs nothing (powered off) or is past its own cap may go.
+  const { sweepOrphans, gcpVmIsDone, parseVm } = await import("./compute-pool/gcp.mjs");
+  const now = Date.parse("2026-12-20T12:00:00Z");
+  const iso = (ms) => new Date(ms).toISOString();
+  const vm = (name, job, status, startedMinAgo, capS = 7200) => parseVm({ name, zone: "zones/us-central1-a", status, machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job }, creationTimestamp: iso(now - startedMinAgo * 60e3), scheduling: { provisioningModel: "SPOT", maxRunDuration: { seconds: capS } } }, { now });
+  const vms = [
+    vm("pool-hubdown", "cj-hubdown", "RUNNING", 30), // started while the hub was down: never had a lease
+    vm("pool-warmreuse", "cj-maker", "RUNNING", 50), // a warm VM job cj-next reuses; cj-maker's lease is long gone
+    vm("pool-booting", "cj-booting", "PROVISIONING", 1),
+    vm("pool-off", "cj-gone", "TERMINATED", 40), // its job's connection broke and it powered itself off
+    vm("pool-overdue", "cj-stuck", "RUNNING", 150), // 2 h cap + margin passed: GCP should have deleted it
+  ];
+  const deleted = [];
+  const run = async (args) => (args[2] === "delete" ? (deleted.push(args[3]), { ok: true, out: "" }) : { ok: true, out: "" });
+  const warmFile = path.join(mkdtempSync(path.join(os.tmpdir(), "gcp-sweep-")), "gcp-warm.json");
+  const gone = await sweepOrphans({ vms, liveJobIds: new Set(["cj-next"]), project: "p", run, warmFile, now });
+  assert.deepEqual(gone.sort(), ["pool-off", "pool-overdue"]);
+  assert.deepEqual(deleted.sort(), ["pool-off", "pool-overdue"]);
+  assert.equal(gcpVmIsDone(vms[0], now), null, "a running VM inside its cap may be serving a job");
+  assert.match(gcpVmIsDone(vms[3], now), /TERMINATED/);
 });
 
 const fakeSsh = process.platform === "win32" && !existsSync(gitBash) ? null : (home, { readyFails = false, jobDies = false } = {}) => [
@@ -2429,6 +2454,9 @@ test("one broken command is one issue: different temp paths and flags fold into 
 function fakeBoat(billing = boatBilling()) {
   const sandboxes = [];
   const calls = [];
+  // What each VM says when asked whether a job runs on it (boat.mjs boatVmBusy): idle unless listed here.
+  const busy = new Set();
+  const silent = new Set();
   let n = 0;
   const raw = { limits: { canStart: billing.canStart, keepGoing: { enabled: billing.keepGoing }, nextStartDollars: billing.nextStartUsd, planIncluded: { periodEnd: billing.planEnd, vmHoursRemaining: billing.planHoursLeft }, wallet: { balanceDollars: billing.walletUsd }, machineTypes: [] } };
   const run = async (args) => {
@@ -2442,6 +2470,10 @@ function fakeBoat(billing = boatBilling()) {
       sandboxes.push({ id, name: args[args.indexOf("--name") + 1], state: "ready", type: typeIdx >= 0 ? args[typeIdx + 1] : null, createdAt: new Date().toISOString() });
       return ok(`${JSON.stringify({ event: "created", id })}\n${JSON.stringify({ event: "ready", id, state: "ready" })}`);
     }
+    if (args[0] === "ssh") {
+      if (silent.has(args[1]) || !sandboxes.some((s) => s.id === args[1])) return { ok: false, code: 255, out: "", err: "ssh: connect timed out" };
+      return ok(busy.has(args[1]) ? "CW_BUSY" : "CW_IDLE");
+    }
     if (args[0] === "delete") {
       const i = sandboxes.findIndex((s) => s.id === args[1]);
       if (i >= 0) sandboxes.splice(i, 1);
@@ -2449,7 +2481,7 @@ function fakeBoat(billing = boatBilling()) {
     }
     return { ok: false, code: 2, out: "", err: `unknown ${args[0]}` };
   };
-  return { run, calls, sandboxes };
+  return { run, calls, sandboxes, busy, silent };
 }
 
 on_bash.gate(test)("a CPU job on Boat: VM from plan hours, workspace in, output live, --out back, VM deleted, $0 receipt", async () => {
@@ -2629,13 +2661,49 @@ on_bash.gate(test)("Boat refused at open (deadline passed) creates nothing and o
   }
 });
 
-test("opening Boat sweeps pool sandboxes whose job lost its lease, and leaves everything else alone", async () => {
+test("opening Boat sweeps pool sandboxes whose job lost its lease and that run nothing, and leaves everything else alone", async () => {
   const { sweepOrphans } = await import("./compute-pool/boat.mjs");
   const b = fakeBoat();
   b.sandboxes.push({ id: "bx_1", name: "pool-aaaaaa", state: "ready" }, { id: "bx_2", name: "pool-bbbbbb", state: "ready" }, { id: "bx_3", name: "t3-host", state: "ready" });
   const gone = await sweepOrphans({ sandboxes: [...b.sandboxes], liveJobIds: new Set(["cj-bbbbbb"]), run: b.run });
   assert.deepEqual(gone, ["bx_1"]);
   assert.deepEqual(b.sandboxes.map((s) => s.id), ["bx_2", "bx_3"]);
+  assert.deepEqual(b.calls.filter((c) => c[0] === "ssh").map((c) => c[1]), ["bx_1"], "the VM itself was asked; the leased one and non-pool ones were not");
+});
+
+test("a Boat sandbox still running a job is never swept as an orphan, whatever the hub's lease list says", async () => {
+  // Replays the bad sequence: jobs run with no hub lease (started while the hub was down, a hub restart lost the
+  // lease, a warm VM reused by a job other than the one named in it) and another Boat job opens and sweeps.
+  const { BOAT_WARM_IDLE_S, sweepOrphans, touchWarmSandbox } = await import("./compute-pool/boat.mjs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-boatbusy-"));
+  const warmFile = path.join(dir, "boat-warm.json");
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const iso = (ms) => new Date(ms).toISOString();
+  try {
+    const b = fakeBoat();
+    b.sandboxes.push(
+      { id: "bx_hubdown", name: "pool-aaaaaa", state: "running", createdAt: iso(now - 30 * 60e3), expiresAt: iso(now + 90 * 60e3) },
+      { id: "bx_unreachable", name: "pool-bbbbbb", state: "running", createdAt: iso(now - 30 * 60e3), expiresAt: iso(now + 90 * 60e3) },
+      { id: "bx_reused_here", name: "pool-warm-large-111111", state: "running", type: "large", createdAt: iso(now - 25 * 60e3) },
+      { id: "bx_reused_there", name: "pool-warm-large-222222", state: "running", type: "large", createdAt: iso(now - 25 * 60e3) },
+      { id: "bx_expired", name: "pool-cccccc", state: "running", createdAt: iso(now - 3 * 3600e3), expiresAt: iso(now - 60 * 60e3) },
+      { id: "bx_stopped", name: "pool-dddddd", state: "stopped" },
+    );
+    b.busy.add("bx_hubdown").add("bx_reused_there").add("bx_expired");
+    b.silent.add("bx_unreachable");
+    // A job on this machine took the warm VM 15 min ago (longer than the idle window) and still runs on it.
+    touchWarmSandbox("bx_reused_here", now - 15 * 60e3, warmFile, { busyBy: "cj-next" });
+    touchWarmSandbox("bx_reused_there", now - (BOAT_WARM_IDLE_S + 60) * 1000, warmFile);
+    const log = [];
+    const gone = await sweepOrphans({ sandboxes: [...b.sandboxes], liveJobIds: new Set(), livePlaces: new Set(), now, run: b.run, warmStateFile: warmFile, log: (l) => log.push(l) });
+    assert.deepEqual(gone.sort(), ["bx_expired", "bx_stopped"], "only what runs nothing, or is past its own expiry, goes");
+    assert.deepEqual(b.sandboxes.map((s) => s.id).sort(), ["bx_hubdown", "bx_reused_here", "bx_reused_there", "bx_unreachable"]);
+    assert.ok(!b.calls.some((c) => c[0] === "ssh" && c[1] === "bx_reused_here"), "a VM a job here is using is not even asked");
+    assert.ok(log.some((l) => /kept pool sandbox pool-aaaaaa .*a job runs on it/.test(l)), log.join("\n"));
+    assert.ok(log.some((l) => /kept pool sandbox pool-bbbbbb .*did not say/.test(l)), log.join("\n"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("Boat boots the configured warm snapshot; when it's gone the VM boots plain and the log says so", async () => {

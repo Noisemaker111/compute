@@ -346,11 +346,40 @@ export function deleteSandboxDetached(id, bin) {
 }
 
 /**
- * Sweep orphaned pool sandboxes:
- * - Legacy single-use sandboxes (`pool-<hex>`) whose job holds no live hub lease.
- * - Warm sandboxes (`pool-warm-*`) not held by a live hub lease (`!livePlaces.has("boat:" + s.id)`):
- *   deleted if stopped/failed, idle past BOAT_WARM_IDLE_S (from boat-warm.json or createdAt), or over BOAT_MAX_WARM.
- * Returns the ids deleted.
+ * Is a compute job running on this VM? Asked on the VM itself, so it holds for a job no hub lease names (one that
+ * started while the hub was down, or on another machine). A job's shell holds /tmp/cw-<id>.main from its start and its
+ * supervisor holds <cache>/runs/<id>/run.lock until it has packed (remote.mjs), so a lock nobody can take is a job.
+ * Prints CW_BUSY or CW_IDLE; anything else (no flock, an unreachable VM) is not an answer.
+ */
+export const BOAT_BUSY_CHECK = `for f in /tmp/cw-cj-*.main "$HOME"/.cache/compute-pool/runs/*/run.lock; do [ -e "$f" ] || continue; flock -n "$f" true || { echo CW_BUSY; exit 0; }; done; echo CW_IDLE`;
+
+/** "busy", "idle" or "unknown" for a sandbox, asked over `boat ssh` (BOAT_BUSY_CHECK) within `timeoutMs`. */
+export async function boatVmBusy(s, { run = boatRun, timeoutMs = 20_000 } = {}) {
+  const r = await run(["ssh", s.id, BOAT_BUSY_CHECK], { signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
+  const out = String(r?.out ?? "");
+  return /\bCW_BUSY\b/.test(out) ? "busy" : /\bCW_IDLE\b/.test(out) ? "idle" : "unknown";
+}
+
+/** Past its own expiry by this much a sandbox serves nothing (Boat deletes it at its TTL). */
+export const BOAT_PAST_TTL_MARGIN_MS = 10 * 60_000;
+
+/** True when a sandbox is past its expiry (or, with none listed, past BOAT_MAX_HOURS from its creation). */
+export function isSandboxExpired(s, now = Date.now()) {
+  const exp = Date.parse(s?.expiresAt ?? "");
+  const created = Date.parse(s?.createdAt ?? "");
+  const end = Number.isFinite(exp) ? exp : Number.isFinite(created) ? created + BOAT_MAX_HOURS * 3600e3 : NaN;
+  return Number.isFinite(end) && now > end + BOAT_PAST_TTL_MARGIN_MS;
+}
+
+/**
+ * Sweep orphaned pool sandboxes. No hub lease is not proof a job is over: one that started while the hub was down,
+ * whose lease a hub restart lost, or that reuses a warm VM another job made, runs with none. So a sandbox no live
+ * lease holds goes only when it runs nothing:
+ * - dead (stopped/failed) or past its own expiry: deleted.
+ * - single-use (`pool-<hex>`): deleted once the VM itself says no job runs there (boatVmBusy).
+ * - warm (`pool-warm-*`): one a job on this machine is using (busyBy in boat-warm.json) stays; one idle past
+ *   BOAT_WARM_IDLE_S (from boat-warm.json or createdAt) or over BOAT_MAX_WARM goes once the VM itself says idle.
+ * Busy or no answer keeps it: its TTL ends it. Returns the ids deleted.
  */
 export async function sweepOrphans({
   sandboxes,
@@ -363,27 +392,33 @@ export async function sweepOrphans({
   maxWarm = BOAT_MAX_WARM,
   idleS = boatWarmIdleS(),
   warmStateFile = boatWarmStateFile(),
+  busyCheck = (s) => boatVmBusy(s, { run }),
 }) {
   const state = readWarmState(warmStateFile);
   const toDelete = [];
   const idleWarm = [];
+  const busyHere = (id, st = state) => Boolean(st[id] && typeof st[id] === "object" && st[id].busyBy);
   for (const s of sandboxes || []) {
-    if (/^pool-[0-9a-f]+$/.test(s.name)) {
-      if (!liveJobIds.has(`cj-${s.name.slice(5)}`) && !livePlaces.has(`boat:${s.id}`)) {
-        toDelete.push({ s, why: "its job has no lease", dead: false });
-      }
-      continue;
-    }
-    const warm = parseWarmName(s.name);
-    if (!warm) continue;
-    if (livePlaces.has(`boat:${s.id}`) || liveJobIds.has(`cj-${warm.tag}`)) continue;
+    const legacy = /^pool-[0-9a-f]+$/.test(s.name);
+    const warm = legacy ? null : parseWarmName(s.name);
+    if (!legacy && !warm) continue;
+    if (livePlaces.has(`boat:${s.id}`) || liveJobIds.has(`cj-${legacy ? s.name.slice(5) : warm.tag}`)) continue;
     if (isSandboxDead(s)) {
-      toDelete.push({ s, why: `warm VM is ${s.state}`, dead: true });
+      toDelete.push({ s, why: `it is ${s.state}`, sure: true });
       continue;
     }
+    if (isSandboxExpired(s, now)) {
+      toDelete.push({ s, why: "it is past its expiry", sure: true });
+      continue;
+    }
+    if (legacy) {
+      toDelete.push({ s, why: "its job has no lease", sure: false });
+      continue;
+    }
+    if (busyHere(s.id)) continue;
     const lastMs = warmLastUsedMs(s, state);
     if (lastMs != null && now - lastMs >= idleS * 1000) {
-      toDelete.push({ s, why: `warm VM idle ${Math.round((now - lastMs) / 1000)} s (>= ${idleS} s)`, dead: false });
+      toDelete.push({ s, why: `warm VM idle ${Math.round((now - lastMs) / 1000)} s (>= ${idleS} s)`, sure: false });
       continue;
     }
     idleWarm.push({ s, lastMs: lastMs ?? 0 });
@@ -391,22 +426,31 @@ export async function sweepOrphans({
   if (idleWarm.length > maxWarm) {
     idleWarm.sort((a, b) => b.lastMs - a.lastMs);
     for (const extra of idleWarm.slice(maxWarm)) {
-      toDelete.push({ s: extra.s, why: `over BOAT_MAX_WARM (${maxWarm})`, dead: false });
+      toDelete.push({ s: extra.s, why: `over BOAT_MAX_WARM (${maxWarm})`, sure: false });
     }
   }
   const reapedIds = [];
   await Promise.all(
-    toDelete.map(async ({ s, why, dead }) => {
-      // Re-check live lease & concurrent touchWarmSandbox right before deleting (prevents TOCTOU against concurrent leaseWarm).
+    toDelete.map(async ({ s, why, sure }) => {
+      if (!sure) {
+        const busy = await busyCheck(s);
+        if (busy !== "idle") {
+          log(`boat: kept pool sandbox ${s.name} (${s.id}): no lease names it but ${busy === "busy" ? "a job runs on it" : "it did not say whether a job runs on it"}; its TTL ends it`);
+          return;
+        }
+      }
+      // Last, right before deleting: a lease or a job here that took it while this looked (concurrent leaseWarm).
       if (isLeased && (await isLeased(s))) return;
-      if (!dead && isWarmPoolSandbox(s)) {
-        const currentLast = readWarmState(warmStateFile)[s.id]?.lastUsedMs ?? null;
+      if (!sure && isWarmPoolSandbox(s)) {
+        const current = readWarmState(warmStateFile);
+        if (busyHere(s.id, current)) return;
+        const currentLast = current[s.id]?.lastUsedMs ?? null;
         const scannedLast = state[s.id]?.lastUsedMs ?? null;
         if (currentLast != null && (scannedLast == null || currentLast > scannedLast)) return;
       }
       const r = await deleteSandbox({ id: s.id, run });
       if (r.gone) reapedIds.push(s.id);
-      log(r.gone ? `boat: deleted orphan pool sandbox ${s.name} (${s.id}; ${why})` : `boat: could not delete orphan ${s.id}: ${r.out}`);
+      log(r.gone ? `boat: deleted orphan pool sandbox ${s.name} (${s.id}; ${why}${sure ? "" : ", and no job runs on it"})` : `boat: could not delete orphan ${s.id}: ${r.out}`);
     }),
   );
   if (reapedIds.length) {
@@ -493,7 +537,7 @@ export async function openBoat({
   }
   if (!c.ready) return { ok: false, reason: `boat new failed: ${c.why}` };
   const ready = c.ready;
-  if (isWarm) touchWarmSandbox(ready.id, now(), warmStateFile, { type: spec.type, name });
+  if (isWarm) touchWarmSandbox(ready.id, now(), warmStateFile, { type: spec.type, name, busyBy: id });
   log(`boat: ${spec.type} VM ${ready.id} (${name}${from ? `, from ${from}` : ", plain"}) ready in ${((performance.now() - t0) / 1000).toFixed(1)} s, TTL ${(ttlS / 3600).toFixed(1)} h`);
   return { ok: true, sandbox: { id: ready.id, name }, spec, ttlS, warm: isWarm, billing: b.billing, from };
 }

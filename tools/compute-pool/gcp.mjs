@@ -702,26 +702,39 @@ export async function reapIdleGcpWarm({ maxWarm = GCP_MAX_WARM, idleS = GCP_WARM
   return drop.map((v) => v.name);
 }
 
-/** Delete pool VMs whose job no longer holds a hub lease (preserving fresh idle warm CPU VMs within GCP_WARM_IDLE_S). */
+/** GCP states in which a VM runs nothing (a guest poweroff leaves a Spot VM TERMINATED, still listed). */
+export const GCP_STOPPED = new Set(["TERMINATED", "STOPPED", "SUSPENDED"]);
+/** Past its own max-run-duration by this much, a VM GCP should have deleted serves no job (24 h is openGcp's longest cap). */
+export const GCP_PAST_CAP_MARGIN_MS = 10 * 60_000;
+
+/** Why a lease-less pool VM can no longer be serving a job ("stopped", "past its cap"), or null when it may be. */
+export function gcpVmIsDone(v, now = Date.now()) {
+  if (GCP_STOPPED.has(v.status)) return `it is ${v.status}`;
+  const end = Date.parse(v.endsAt ?? "");
+  const created = Date.parse(v.created ?? "");
+  const cap = Number.isFinite(end) ? end : Number.isFinite(created) ? created + 24 * 3600e3 : NaN;
+  return Number.isFinite(cap) && now > cap + GCP_PAST_CAP_MARGIN_MS ? "it is past its max run duration" : null;
+}
+
+/**
+ * Delete pool VMs whose job is over. A job with no hub lease is not a job that is over: one that started while the
+ * hub was down, or whose lease a hub restart lost, still runs on its VM. So a pool VM whose job holds no lease goes
+ * only when it runs nothing (stopped: once its job's connection is gone it powers itself off, gcpEndHost, and a warm VM
+ * powers off when idle) or is past its own cap. A running one is left alone: it ends itself.
+ */
 export async function sweepOrphans({ vms, liveJobIds, project, run = gcloudRun, log = () => {}, warmFile = gcpWarmStateFile(), now = Date.now() }) {
-  const warm = readGcpWarm(warmFile);
-  const orphans = vms.filter((v) => {
-    if (v.labels?.["compute-pool"] !== "1") return false;
-    if (liveJobIds.has(v.labels.job)) return false;
-    const w = warm[v.name];
-    if (w && w.lastUsedMs && now - w.lastUsedMs <= GCP_WARM_IDLE_S * 1000 && now - (w.createdMs ?? now) <= GCP_WARM_MAX_AGE_S * 1000) {
-      return false;
-    }
-    return true;
-  });
+  const orphans = vms
+    .filter((v) => v.labels?.["compute-pool"] === "1" && !liveJobIds.has(v.labels.job))
+    .map((v) => ({ v, why: gcpVmIsDone(v, now) }))
+    .filter((o) => o.why);
   await Promise.all(
-    orphans.map(async (v) => {
+    orphans.map(async ({ v, why }) => {
       const r = await deleteVm({ name: v.name, zone: v.zone, project, run });
       forgetGcpWarm(v.name, { file: warmFile });
-      log(r.gone ? `gcp: deleted orphan pool VM ${v.name} (job ${v.labels.job} has no lease)` : `gcp: could not delete orphan ${v.name}: ${r.out}`);
+      log(r.gone ? `gcp: deleted orphan pool VM ${v.name} (job ${v.labels.job} has no lease and ${why})` : `gcp: could not delete orphan ${v.name}: ${r.out}`);
     }),
   );
-  return orphans.map((v) => v.name);
+  return orphans.map((o) => o.v.name);
 }
 
 /** ssh options + destination for a pool VM. */
