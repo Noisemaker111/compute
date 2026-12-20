@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { historyAgg, hookOutput, rewrite, splitLine } from "./hook.ts";
+import { historyAgg, hookOutput, hostOnly, rewrite, splitLine } from "./hook.ts";
 import { readProven, recordProof } from "./proven.mjs";
 import { logGuardEvent } from "./host-guard.mjs";
 
@@ -99,6 +99,12 @@ test("a proven command and a command heavy in this repo's history move too; ligh
   expect(moved("make wrapped")).toBe("compute -- 'make wrapped'"); // the shell wrapper's cd/export is not a compound
   expect(moved("cp a.txt b.txt")).toBeNull();
   expect(rewrite("make all", path.join(tmp), seams)).toBeNull(); // outside any git repo: nothing to ship
+});
+
+test("portmap stays on the PC: its corpora and notes exist nowhere else", () => {
+  expect(hostOnly("portmap show UWorld::Tick")).toBe("portmap");
+  expect(hostOnly("cd C:/x && portmap lint --changed")).not.toBeNull();
+  expect(hostOnly("cargo test -p portmap")).toBe("portmap"); // whole-word rule: building the small crate stays local too
 });
 
 test("host-only, unsafe, plumbed and non-repo lines pass through untouched", () => {
