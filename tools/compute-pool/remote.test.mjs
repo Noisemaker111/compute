@@ -19,6 +19,18 @@ const on_bash = premise("bash", import.meta.url);
 const on_os_linux_cmd_flock_cmd_setsid = premise("os=linux,cmd:flock,cmd:setsid", import.meta.url);
 const on_os_linux_cmd_flock_systemd_user = premise("os=linux,cmd:flock,systemd-user", import.meta.url);
 
+test("every test file that runs a remote job removes its folders with rmTree, which waits for the job's after-exit cleanup", () => {
+  // 2026-12-21: runner-seats.test.mjs removed a job's cache with a plain rmSync while the job's cleanup still wrote
+  // to it (ENOTEMPTY on a busy door runner), the same race remote.test.mjs hit on 2026-12-12.
+  const root = path.join(import.meta.dirname, "..");
+  const files = readdirSync(root, { recursive: true }).filter((f) => f.endsWith(".test.mjs") && !f.includes("node_modules"));
+  const bare = files.filter((f) => {
+    const s = readFileSync(path.join(root, f), "utf8");
+    return /\brunOverSsh\(/.test(s) && !/import \{[^}]*\brmTree\b[^}]*\} from "[^"]*fixtures\/settle\.mjs"/.test(s);
+  });
+  assert.deepEqual(bare, []);
+});
+
 on_bash.gate(test)("the remote sees sibling working files and ignored inputs and returns ignored scratch changes", async (t) => {
   const { dir, git } = makeRepo({ ".gitignore": ".runs/\n", "src/main.js": "import '../../sibling/helper.js';\n" });
   const sibling = path.join(path.dirname(dir), path.basename(dir) + "-sibling");

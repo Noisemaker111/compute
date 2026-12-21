@@ -2,13 +2,14 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ago, JobLive, jobLogFile, liveLine, psLines, readLiveJobs, resolveJob, tailJob } from "./live.mjs";
 import { MarkerStream, remoteScript, runOverSsh } from "./remote.mjs";
+import { rmTree } from "./fixtures/settle.mjs";
 import { premise } from "../premise.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
 const on_bash = premise("bash", import.meta.url);
@@ -64,7 +65,7 @@ test("a job silent for 2.5 minutes gets exactly 2 heartbeat lines with place, el
     const log = readFileSync(jobLogFile("cj-abc123", dir), "utf8");
     assert.match(log, /start\n.*still running.*\n.*still running.*\n.*end\n/s, "heartbeats land in the job's log too");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTree(dir);
   }
 });
 
@@ -84,7 +85,7 @@ test("a place that reports no CPU/RSS still gets the heartbeat, saying so, witho
     assert.match(beats[1], /still running on fleet:box, 2m, job CPU\/RSS not reported by this place, no output from the job yet \(last compute line: cj-abc123 -> fleet:box: idle\)$/);
     live.close(0);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTree(dir);
   }
 });
 
@@ -116,7 +117,7 @@ test("compute ps shows each job's last output line with its age, CPU and RSS; a 
     assert.equal(readLiveJobs({ dir })[0].status, "done");
     assert.match(liveLine({ ...jobs[0], updatedAt: new Date(now() - 120_000).toISOString() }, now()), /\(state 2m old\)/);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTree(dir);
   }
 });
 
@@ -133,7 +134,7 @@ test("compute tail resolves ids, prefixes and last; -n keeps the last lines", as
     await tailJob("cj-abc123", { dir, lines: 2, write: (s) => (out += s) });
     assert.equal(out, "two\nthree\n");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmTree(dir);
   }
 });
 
@@ -167,7 +168,7 @@ async function samplerRun(tag, { resident = false } = {}) {
     });
     return { r, out, seen, took: performance.now() - hiAt };
   } finally {
-    rmSync(base, { recursive: true, force: true });
+    rmTree(base);
   }
 }
 
@@ -222,7 +223,7 @@ onWindows.gate(test)("offline stop waits for the Windows job and its detached ch
   } finally {
     abort.abort();
     await job;
-    rmSync(dir, { recursive: true, force: true });
+    rmTree(dir);
   }
 });
 

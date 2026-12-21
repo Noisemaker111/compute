@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { remoteScript, runOverSsh } from "./remote.mjs";
 import { runnerSeatSnippet } from "./runner-seats.mjs";
+import { rmTree } from "./fixtures/settle.mjs";
 import { premise } from "../premise.mjs";
 
 const onLinux = premise("os=linux,cmd:flock,cmd:setsid", import.meta.url);
@@ -23,7 +24,7 @@ onLinux.gate(test)("a box that is no door runner (no seats file) takes no seat a
   const r = seat(dir, 4);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^RSD= RSC=$/m);
-  rmSync(dir, { recursive: true, force: true });
+  rmTree(dir);
 });
 
 test("a test run never takes the box's live seats: COMPUTE_ALLOW_REAL_CLOUD=0 without its own seat dir skips them", () => {
@@ -54,7 +55,7 @@ onLinux.gate(test)("a job takes seats beside a door run, pinned to the door's cp
   writeFileSync(path.join(dir, "job-gone.lock", "seats"), "2");
   assert.equal(seat(dir, 6, { id: "cj-d" }).status, 0);
   assert.equal(existsSync(path.join(dir, "job-gone.lock")), false);
-  rmSync(dir, { recursive: true, force: true });
+  rmTree(dir);
 });
 
 test("the remote script takes the seat at its start, hands it to the supervisor, pins the command, and frees it when the command ends", () => {
@@ -87,8 +88,8 @@ onLinux.gate(test)("a real job on a door runner holds its seat (by its superviso
   assert.equal(r.code, 0);
   assert.ok(holder && holder !== process.pid, "a live supervisor pid held the seat");
   assert.equal(existsSync(lock), false, "the seat is back once the command ended");
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(cache, { recursive: true, force: true });
+  rmTree(dir);
+  rmTree(cache);
 });
 
 test("seats replace the Linux throttles: a remote job sets no thread cap, no CPUQuota and no idle CPU weight", async () => {
