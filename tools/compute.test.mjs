@@ -2211,7 +2211,7 @@ test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU w
   assert.deepEqual(buildCandidates(cpu, down).candidates.map((c) => c.place), ["pc"]);
   // ...but never while he plays or while the PC is busy.
   assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ activeGames: [{ name: "Marathon" }] }) }).candidates, []);
-  assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ cpuPct: 60 }) }).candidates, []);
+  assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ cpuPct: 70 }) }).candidates, []); // at the 70% whole-PC target
   // --here and --need local run on the PC first, as before.
   assert.deepEqual(buildCandidates(cpu, { ...snap, here: true }).candidates.map((c) => c.place), ["pc"]);
   assert.deepEqual(buildCandidates(parseNeed("local"), snap).candidates.map((c) => c.place), ["pc"]);

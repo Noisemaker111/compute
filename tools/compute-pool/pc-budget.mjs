@@ -39,7 +39,7 @@ export function pcOverTarget(pc, cores = 1, opts = {}) {
   const target = opts.targetPct ?? PC_TARGET_PCT;
   if (room == null) return "no live whole-PC CPU reading, so no room is assumed";
   const need = jobPct(cores, Number(pc?.cores) || 0);
-  if (need <= room) return null;
+  if (room > 0 && need <= room) return null; // at the target is full
   const gaming = Boolean(pc?.game) || Boolean(pc?.activeGames?.length);
   const gameNote = gaming ? `, the game counted at >= ${opts.gameFloorPct ?? GAME_FLOOR_PCT}%` : "";
   return `CPU ${pc.cpuPct}%${gameNote}: ${Math.max(0, room)}% left under the ${target}% whole-PC target, the job needs ~${Math.round(need)}%`;

@@ -18,6 +18,8 @@ test("a job that would push the PC past the target does not start there; one tha
   assert.match(pcOverTarget(pc, 6), /20% left under the 70% whole-PC target, the job needs ~25%/);
   assert.match(pcOverTarget({ cpuPct: 30, cores: 24, activeGames: [{ name: "ROB RUN.exe" }] }, 6), /the game counted at >= 35%/);
   assert.match(pcOverTarget({ cores: 24 }, 1), /no live whole-PC CPU reading/);
+  assert.match(pcOverTarget({ cpuPct: 70 }), /0% left/, "at the target is full, even with unknown cores");
+  assert.equal(pcOverTarget({ cpuPct: 60 }), null);
 });
 
 test("a queued PC job waits for room and starts when the PC drops under target; no reading never blocks it", async () => {
