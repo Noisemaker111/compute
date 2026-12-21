@@ -64,6 +64,9 @@ function words(cmd) {
   try { return lex(cmd); } catch { return []; }
 }
 
+const LIBSSL_DEV = "libssl-dev";
+const OPENSSL_MISSING = /Could not find openssl via pkg-config|Package openssl was not found in the pkg-config search path|failed to run custom build command for `openssl-sys\b/;
+
 /** Files and tools named by a recognized failure. Addresses outside the job must still pass workspace admission. */
 export function missingDependency(stderr, remoteCwd = "") {
   const text = String(stderr);
@@ -88,6 +91,9 @@ export function missingDependency(stderr, remoteCwd = "") {
   const tools = [...text.matchAll(/^(?:compute preflight: missing tool ([\w.+-]+)(?: \([^)]*\))?|(?:[^:\r\n]+: )*([\w.+-]+): (?:command not found|not found))\r?$/gm)]
     .map((m) => m[1] ?? m[2]);
   for (const [, linker, pkgConfig] of text.matchAll(/\blinker `([\w.+-]+)` not found|\b(pkg-config) (?:could not be found|is not installed)/g)) tools.push(linker ?? pkgConfig);
+  // openssl-sys's build script on a box without OpenSSL headers: the package is what the box lacks (needs.mjs preflight
+  // checks it with pkg-config, so the retry only lands where it is present, and a miss is recorded as that place's lack).
+  if (OPENSSL_MISSING.test(text)) tools.push(LIBSSL_DEV);
   return { paths: [...new Set(paths)], tools: [...new Set(tools)] };
 }
 

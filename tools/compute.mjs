@@ -79,6 +79,7 @@ const [
   { EXIT_PREFLIGHT, hasDeclaredNeeds, preflightMissing },
   { resolve: resolveEntry, SUBCOMMAND_WORDS },
   { hostShareLines, hostShareVerdict, hostSplitBetween, movedOff, passwdLogins, readHostUsage },
+  { readClosedPlaces },
 ] = await Promise.all([
   import("./compute-pool/colab.mjs"),
   import("./compute-pool/gpu-broker-client.mjs"),
@@ -114,6 +115,7 @@ const [
   import("./compute-pool/needs.mjs"),
   import("./compute-api/spec.ts"),
   import("./compute-pool/host-share.mjs"),
+  import("./compute-pool/game-host.mjs"),
 ]);
 mark("imports");
 
@@ -920,6 +922,11 @@ export async function placementSnapshot(need, opts = {}) {
     hop: probes?.hop ?? startBoxHop,
   };
   const excluded = new Set(exclude ?? []);
+  // Hosts closed to pool work (game-host.mjs, hosts.json poolWork: false): never probed, never hopped to, never first.
+  // A --here job on the box itself is the user's pin and keeps it (the here branch below).
+  const closedPlaces = opts.closedPlaces ?? readClosedPlaces();
+  const vpsClosed = closedPlaces.vps && !here ? { reachable: false, error: closedPlaces.vps } : null;
+  if (vpsClosed) excluded.add("vps");
   // The built-in order from the capacity ledger (cost-order.mjs); null on a machine with no ledger. A cancelled host
   // still paid into the future counts only once the hub shows it as a fleet node, so the order is re-read with the nodes.
   const ledger = opts.costOrder === undefined ? readCapacity() : null;
@@ -986,16 +993,16 @@ export async function placementSnapshot(need, opts = {}) {
     const { colab, gcp } = cold();
     return { vps: view, vpsNode: fleetFacts.vpsNode, fleetNodes: [], leases: [], colab, gcp, onVps: IS_VPS, routing: fleetFacts.routing, costOrder: early, ...deferred("vps is first and answered for itself"), boxHop: hop };
   }
-  const vpsP = view ?? (opts.skipDeadVps ? { reachable: false, error: opts.skipDeadVps } : P.vps());
+  const vpsP = vpsClosed ?? view ?? (opts.skipDeadVps ? { reachable: false, error: opts.skipDeadVps } : P.vps());
   const fleetP = P.fleet();
   const { colab, gcp } = cold();
   const [vps, fleet] = await Promise.all([vpsP, fleetP]);
   const fleetNodes = fleet?.nodes ?? [];
   const vpsNode = findVpsNode(fleetNodes);
   const hostSshByNode = readHostSshByNode();
-  const base = { vps, fleetNodes, vpsNode, hostSshByNode, leases: fleet?.leases ?? [], colab, gcp, onVps: IS_VPS, routing: fleet?.routing ?? null, boxHop: hop, costOrder: orderFor(fleetNodes) };
+  const base = { vps, fleetNodes, vpsNode, hostSshByNode, leases: fleet?.leases ?? [], colab, gcp, onVps: IS_VPS, routing: fleet?.routing ?? null, boxHop: hop, costOrder: orderFor(fleetNodes), closedPlaces };
   if (opts.inputFile) return { ...base, boat: noInputTransport, pc: null };
-  const first = cpuRoutingOrder({ routing: base.routing, fleetNodes, vpsNode, costOrder: base.costOrder })[0];
+  const first = cpuRoutingOrder({ routing: base.routing, fleetNodes, vpsNode, costOrder: base.costOrder, closedPlaces })[0];
   if (tier !== "full" && !shareFull(vps) && first === "vps" && vps?.reachable && !excluded.has("vps")) {
     return {
       ...base,
@@ -1344,7 +1351,16 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
         for (const tool of required) requestedTools.add(tool);
         if (required.length) {
           o = { ...o, need: { ...o.need, tools: { ...o.need.tools, ...Object.fromEntries(required.map((tool) => [tool, ""])) } } };
-          if (required.some((tool) => !isAllowedTool(tool))) exclude.add(result.tried);
+          if (required.some((tool) => !isAllowedTool(tool))) {
+            exclude.add(result.tried);
+            // A package compute cannot install (libssl-dev for openssl-sys): the place's lack is recorded, so placement
+            // skips it for jobs that need the package until a probe (`compute caps`) or a bake clears it.
+            try {
+              recordPlaceLacks(result.tried.split(":")[0], required.filter((tool) => !isAllowedTool(tool)).map((tool) => `tool ${tool}`));
+            } catch (error) {
+              process.stderr.write(`compute: could not save what ${result.tried} lacks (${error.message})\n`);
+            }
+          }
         }
         retryOf ??= result.id;
         process.stderr.write(`compute: ${result.tried} lacked ${[...paths, ...tools, ...required].join(", ")}; retrying with those dependencies\n`);
@@ -1812,7 +1828,8 @@ async function runOnNamedNode(o, cfg) {
     console.error(`compute run --node: machine "${o.node}" not found in fleet.`);
     return EXIT_POOL;
   }
-  const snap = { fleetNodes: [n], vpsNode: null, hostSshByNode: readHostSshByNode(), colab: { available: false }, gcp: { available: false, error: "skipped (--node)" }, pc: null };
+  // --node is an explicit pin: it runs on the named machine even when hosts.json closes it to pool work (game-host.mjs).
+  const snap = { fleetNodes: [n], vpsNode: null, hostSshByNode: readHostSshByNode(), colab: { available: false }, gcp: { available: false, error: "skipped (--node)" }, pc: null, closedPlaces: {} };
   return (await runJob({ ...o, hubCfg: cfg, need: { ...o.need }, signal: installSignalHandlers() }, snap)).code;
 }
 

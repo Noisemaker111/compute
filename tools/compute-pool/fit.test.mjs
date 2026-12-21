@@ -1,4 +1,5 @@
 // fit.mjs: a job's measured weight against each machine's measured room, and the order placement takes from it.
+import "./test-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { choosePlace } from "../../compute-fleet/shared/lease.ts";

@@ -204,6 +204,14 @@ export function commandLineTools(cmd, programs) {
 }
 
 /**
+ * Tool needs that are system library packages, not programs on PATH: the bash that succeeds when the box has them.
+ * `tool=libssl-dev` is what workspace-inputs.mjs names after an openssl-sys build fails for want of OpenSSL headers.
+ */
+export const LIBRARY_TOOLS = Object.freeze({
+  "libssl-dev": "{ command -v pkg-config >/dev/null 2>&1 && pkg-config --exists openssl; } || dpkg -s libssl-dev >/dev/null 2>&1",
+});
+
+/**
  * The preflight: bash that checks every need on the target and, when any is missing, prints one line per missing need
  * (PREFLIGHT_PREFIX + what) and exits EXIT_PREFLIGHT before the long command starts. Runs in about a second (no JVM
  * starts when JDKs carry their release file). `tools` adds command-line tools for a job that declares nothing.
@@ -228,7 +236,8 @@ export function preflightScript(need, { tools = [] } = {}) {
     else checks.push(`command -v ${q(name)} >/dev/null 2>&1 || cw_miss ${q(`tool ${name} (not on PATH)`)}`);
   }
   for (const [name, min] of Object.entries(declared)) {
-    if (!min) {
+    if (Object.hasOwn(LIBRARY_TOOLS, name)) checks.push(`${LIBRARY_TOOLS[name]} || cw_miss ${q(`tool ${name} (package not installed)`)}`);
+    else if (!min) {
       if (name === "cargo" || name === "rustc") checks.push(...cargoCheck(name));
       else checks.push(`command -v ${q(name)} >/dev/null 2>&1 || cw_miss ${q(`tool ${name} (not on PATH)`)}`);
     } else
