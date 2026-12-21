@@ -1,5 +1,6 @@
 // The vps lease taken on the box (box-lease.mjs): the real bash holder under flock, raced, killed and checked against
 // the hub's own choosePlace; plus runJob taking it instead of the hub and reporting to the hub in the background.
+import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync as rmFile, watch, writeFileSync } from "node:fs";
