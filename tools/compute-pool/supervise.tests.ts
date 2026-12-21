@@ -4,14 +4,14 @@
 import "./test-env.mjs";
 import { afterAll, describe, expect } from "bun:test";
 import { partTest } from "./fixtures/part-bun-test.ts";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { issueFor, issueLogWarm, issuesLedgerPath, mayResolve, programOf, recordRun, recordRunAsync, whereCommand } from "./issue-log.mjs";
 import { commandLine, MarkerStream } from "./remote.mjs";
-import { ensureWinSupervise, acctToCost, cgroupAcct, EXIT, Liveness, linuxScopeCommand, OutputSieve, prestartWinSupervise, quoteWinArg, SpinDetector, startLines, supervise, tryDirectExec } from "./supervise.mjs";
+import { ensureWinSupervise, acctToCost, cgroupAcct, EXIT, Liveness, LinuxTree, linuxScopeCommand, OutputSieve, prestartWinSupervise, quoteWinArg, SpinDetector, startLines, supervise, tryDirectExec } from "./supervise.mjs";
 import { premise } from "../premise.mjs";
 import { nativeExe } from "../native.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
@@ -236,6 +236,25 @@ describe("the job's real cost is the kernel's whole-tree accounting", () => {
     if (IS_WIN) expect(a.peakRamMb).not.toBeNull();
     console.log(`whole-tree cost: user ${a.userS.toFixed(2)} s, kernel ${a.kernelS.toFixed(2)} s, ${a.procs} processes, peak ${a.peakRamMb?.toFixed(0)} MB, wall ${(r.ms / 1000).toFixed(2)} s`);
   }, 30_000); // three Node starts in a row; a busy Windows desktop takes seconds per process start
+
+  onLinux.gate(test)("a tree that has emptied keeps its last CPU and I/O totals, so a sample after the root's exit never reads 0", async () => {
+    // A process group of one: Node writes 1 MiB, says so, and exits when its stdin closes. Once it is reaped nothing of
+    // the tree is left to read; before the fix that sample reported I/O 0 B and CPU 0 ms.
+    const f = path.join(tmp, "tree-io.bin");
+    const code = `require('fs').writeFileSync(${JSON.stringify(f)},Buffer.alloc(2**20,1));console.log('written');process.stdin.on('end',()=>process.exit(0));process.stdin.resume()`;
+    const child = spawn(NODE, ["-e", code], { detached: true, stdio: ["pipe", "pipe", "ignore"] });
+    await new Promise((r) => child.stdout!.once("data", r));
+    const tree = new LinuxTree(child.pid!, null);
+    const live = tree.stat();
+    expect(live.active).toBe(1);
+    expect(live.io).toBeGreaterThanOrEqual(2 ** 20);
+    child.stdin!.end();
+    await new Promise((r) => child.once("exit", r));
+    const gone = tree.stat();
+    expect(gone.active).toBe(0);
+    expect(gone.io).toBe(live.io);
+    expect(gone.cpuMs).toBe(live.cpuMs);
+  });
 
   test("cgroupAcct reads a scope's cpu.stat, memory.peak and io.stat in the Job Object's units; acctToCost makes ledger units", () => {
     const cg = mkdtempSync(path.join(tmp, "cg-"));

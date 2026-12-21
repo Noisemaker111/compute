@@ -617,7 +617,7 @@ const procRss = (pid) => {
   }
 };
 
-class LinuxTree {
+export class LinuxTree {
   /** cg: the scope's cgroup dir, known before systemd-run makes it (null: no systemd, the process group is the tree). */
   constructor(pid, cg, unit = null) {
     this.pid = pid;
@@ -650,6 +650,12 @@ class LinuxTree {
     this.verify();
     const pids = this.pids();
     const cg = this.cg;
+    // An empty tree has nothing left to read: rchar/wchar go with each process (a reaped child's go to its parent, and
+    // the root has no parent in the tree), and the scope's cpu.stat goes with the scope. Its last reading stands in
+    // (short by at most one stat interval), so the totals never fall to 0 in the gap between the root's exit and the
+    // supervisor hearing of it. A sample in that gap reported "I/O 0 B" for a writer that had written 2 MB (a door runner,
+    // the stall perf test beside a dd fsync writer, 1 run in 12).
+    if (!pids.length && this.lastRead) return { ...this.lastRead, active: 0, rss: 0 };
     const io = pids.reduce((a, p) => a + procIo(p), 0) + (cg ? blockIo(cg) : 0);
     const cpuMs = cg ? (readNum(path.join(cg, "cpu.stat"), /usage_usec (\d+)/) ?? 0) / 1000 : pids.reduce((a, p) => a + (procStat(p)?.cpuTicks ?? 0), 0) * TICK_MS;
     // Resident memory now (the heartbeat's RSS): the scope's memory.current, else the process group's rss pages.
@@ -657,6 +663,7 @@ class LinuxTree {
     // systemd removes a scope the moment its last process exits, so a tree already empty when the root exits leaves
     // nothing to read at the end: the last sample's totals stand in (short by at most one stat interval).
     this.lastAcct = cgroupAcct(cg) ?? this.lastAcct;
+    if (pids.length) this.lastRead = { cpuMs, io };
     return { cpuMs, io, active: pids.length, rss };
   }
   /** Kills everything in the tree once (the exit, the pipes closing and an event may all ask); resolves when the kernel reports it empty. */
