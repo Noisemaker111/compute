@@ -207,7 +207,7 @@ export function winRamCapMb(totalBytes = os.totalmem(), pct = WIN_RAM_CAP_PCT) {
 /**
  * Resolved Windows Job Object ceiling for local compute jobs on the local Windows PC.
  * Reads dialed values from guard-policy.json (env COMPUTE_WIN_CPU_CAP_PCT / COMPUTE_WIN_RAM_CAP_PCT override).
- * Returns null only when COMPUTE_WIN_UNCAP=1 or both dials are at 100% with normal prio/IO.
+ * Returns null only when COMPUTE_WIN_UNCAP=1 or both dials are at 100% with normal prio/IO (the default).
  */
 export function winJobLimits({ totalBytes = os.totalmem(), env = process.env, policy = null } = {}) {
   if (env?.COMPUTE_WIN_UNCAP === "1") return null;
@@ -217,8 +217,10 @@ export function winJobLimits({ totalBytes = os.totalmem(), env = process.env, po
   return {
     cpuPct,
     ramMb: winRamCapMb(totalBytes, ramPct),
-    belowNormal: env?.COMPUTE_WIN_NORMAL_PRIO !== "1",
-    bgIo: env?.COMPUTE_WIN_NORMAL_IO !== "1",
+    // Work that runs gets Normal priority and I/O so it finishes instead of crawling; the cap and placement are the one
+    // budget (2026-12-21: BELOW_NORMAL by default starved gates on a busy PC, and they were rerun). Opt back in per run.
+    belowNormal: env?.COMPUTE_WIN_BELOW_NORMAL === "1",
+    bgIo: env?.COMPUTE_WIN_BG_IO === "1",
   };
 }
 

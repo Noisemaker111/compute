@@ -77,7 +77,7 @@ print("ready",flush=True)
 
 export async function syncInputs(files, sshArgs, signal, log, transport) {
   if (!transport) assertCloudAllowed("ssh", sshArgs.join(" "));
-  const [bin, ...args] = transport ?? ["ssh", ...sshArgs, "nice -n 10 python3 -c " + shQuote(receiver)];
+  const [bin, ...args] = transport ?? ["ssh", ...sshArgs, "python3 -c " + shQuote(receiver)];
   const child = spawn(bin, args, { windowsHide: true, signal, stdio: ["pipe", "pipe", "pipe"] });
   const done = once(child, "close").then(([code]) => code, () => -1);
   let errors = "";

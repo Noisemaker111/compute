@@ -106,7 +106,7 @@ export async function runCalibration({ caps = [50, 65, 75, 85, 100], burnMs = 20
     }, Math.min(800, Math.floor(burnMs * 0.45)));
     try {
       const winLimits = process.platform === "win32"
-        ? { cpuPct: capPct, ramMb: winRamCapMb(os.totalmem(), 60), belowNormal: capPct < 100, bgIo: capPct < 100 }
+        ? { cpuPct: capPct, ramMb: winRamCapMb(os.totalmem(), 60), belowNormal: false, bgIo: false }
         : null;
       const linuxLimits = process.platform !== "win32" && capPct < 100
         ? { cores: null, cpuQuotaPct: linuxCpuQuotaPct(cores, capPct), ramGb: null, memHighPct: 75, slice: "compute-pool.slice", cpuWeight: "idle", ioWeight: 50 }
