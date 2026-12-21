@@ -10,7 +10,7 @@ test("blocks local operations and credential files even when force-added", () =>
 });
 
 test("matches synthetic credentials, machine identifiers and local rules without returning values", () => {
-  for (const value of ["ghp_" + "a".repeat(30), "build-box-" + "abcdef", "worker." + "tail1234.ts.net"]) {
+  for (const value of ["ghp_" + "a".repeat(30), "build-box-" + "abcdef", "worker." + "tail1234.ts.net"]) { // public-leak: ok (synthetic fixtures)
     const result = inspect("src/main.ts", Buffer.from(value), GENERIC_LEAK_RULES);
     assert.ok(result && !result.includes(value));
   }
@@ -23,7 +23,7 @@ test("matches synthetic credentials, machine identifiers and local rules without
 test("project and repo names pass; a hostname fails", () => {
   const passes = ["Fixes the OpenARK tame summon", "see Noisemaker111/OpenARK and jgengine, mc-hyper, tokens-and-context, t3code-custom"];
   for (const text of passes) assert.equal(inspect("docs/notes.md", Buffer.from(text), GENERIC_LEAK_RULES), null, text);
-  assert.equal(inspect("docs/notes.md", Buffer.from("ssh to build." + "tail9f3a.ts.net"), GENERIC_LEAK_RULES), "tailscale-host");
+  assert.equal(inspect("docs/notes.md", Buffer.from("ssh to build." + "tail9f3a.ts.net"), GENERIC_LEAK_RULES), "tailscale-host"); // public-leak: ok (synthetic fixture)
 });
 
 test("local rules marked personal never block; machine ones do", async () => {
