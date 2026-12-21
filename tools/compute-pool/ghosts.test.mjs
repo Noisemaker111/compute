@@ -61,3 +61,17 @@ test("ghosts: a 61 s old ghost is reported at a 60 s grace and not at 120 s", ()
   assert.equal(at(60_000), 1);
   assert.equal(at(120_000), 0);
 });
+
+test("ghosts: Jon's Steam-launched game is never a ghost, even inside a settled session's tree or with every thread settled", () => {
+  const steamGame = [
+    { pid: 70, ppid: 999, name: "steam.exe", cmd: `"C:\\Program Files (x86)\\Steam\\steam.exe"`, createdMs: ago(9000), wsMb: 200 },
+    { pid: 71, ppid: 70, name: "start_protected_game.exe", cmd: "start_protected_game.exe", createdMs: ago(900), wsMb: 5 },
+    { pid: 72, ppid: 71, name: "ROB RUN.exe", cmd: `"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Rob Run\\ROB RUN.exe"`, createdMs: ago(900), wsMb: 4300 },
+  ];
+  const g = findGhosts({ procs: [...procs, ...steamGame], root: 10, threads, sessionThread: (s) => SESS[s] ?? null, now: NOW, graceMs: 60_000 });
+  assert.ok(!g.some((x) => [70, 71, 72].includes(x.pid)));
+  // Steam under a parked session (an agent started it): the session is not reaped, because the kill would end the game.
+  const underSession = steamGame.map((x) => (x.pid === 70 ? { ...x, ppid: 31 } : x));
+  const g2 = findGhosts({ procs: [...procs, ...underSession], root: 10, threads, sessionThread: (s) => SESS[s] ?? null, now: NOW, graceMs: 60_000 });
+  assert.ok(!g2.some((x) => x.pid === 30), "the parked session holding Steam is left alone");
+});
