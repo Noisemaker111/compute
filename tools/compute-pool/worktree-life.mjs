@@ -8,7 +8,7 @@
 // local changes; --reap lists (and with --apply removes) the finished ones keepWhy() clears; nothing else ever deletes.
 import { execFile } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { readdirSync, rmdirSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -58,7 +58,7 @@ export function offTrunkCommits(cherryOut) {
 
 /** One worktree's state. `now` for tests. */
 export async function inspect(dir, now = Date.now()) {
-  const st = { path: dir, ageDays: null, trunk: null, onTrunk: null, offTrunk: null, changes: null, ignored: null, lastCommitDays: null, error: null };
+  const st = { path: dir, branch: null, ageDays: null, trunk: null, onTrunk: null, offTrunk: null, changes: null, ignored: null, lastCommitDays: null, error: null };
   try {
     const s = statSync(dir);
     st.ageDays = (now - (s.birthtimeMs || s.ctimeMs)) / DAY;
@@ -69,6 +69,8 @@ export async function inspect(dir, now = Date.now()) {
   const t = await git(dir, ["log", "-1", "--format=%ct"]);
   if (t.code !== 0) return { ...st, error: t.err.split("\n")[0] || "git log failed" };
   st.lastCommitDays = (now - Number(t.out) * 1000) / DAY;
+  const b = await git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  st.branch = b.code === 0 ? b.out : null;
   st.trunk = await trunkRef(dir);
   if (st.trunk) {
     if ((await git(dir, ["merge-base", "--is-ancestor", "HEAD", st.trunk])).code === 0) st.offTrunk = 0;
@@ -119,7 +121,7 @@ export function formatSummary(s) {
 }
 
 /** T3's threads with a worktree, read-only from its state DB: {path, open, quietMs}. null when unreadable: callers reap nothing.
- *  open = not settled, archived or deleted; quietMs = time since its last update. */
+ *  archived = archived or deleted (settled, snoozed and parked threads are not); quietMs = time since its last update. */
 export async function t3Threads(db = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite"), now = Date.now()) {
   try {
     const { DatabaseSync } = await import("node:sqlite");
@@ -130,7 +132,7 @@ export async function t3Threads(db = path.join(os.homedir(), ".t3", "userdata", 
         .all()
         .map((r) => ({ ...JSON.parse(r.payload_json), archived: r.archived_at, deleted: r.deleted_at }))
         .filter((t) => t.worktreePath)
-        .map((t) => ({ path: t.worktreePath, open: !(t.settledAt || t.archivedAt || t.archived || t.deleted || t.deletedAt), quietMs: now - Date.parse(t.updatedAt ?? 0) }));
+        .map((t) => ({ path: t.worktreePath, branch: t.branch ?? null, archived: !!(t.archivedAt || t.archived || t.deleted || t.deletedAt), quietMs: now - Date.parse(t.updatedAt ?? 0) }));
     } finally {
       h.close();
     }
@@ -140,11 +142,14 @@ export async function t3Threads(db = path.join(os.homedir(), ".t3", "userdata", 
 }
 
 const k = (p) => path.resolve(p).replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
-/** Why worktree `w` must stay, or null when it is safe to remove: its HEAD is on trunk, it has no uncommitted, untracked or
- *  ignored files (node_modules/ aside: reinstallable), and every T3 thread bound to it or to its task folder (the folder
- *  holding one checkout per repo) is finished and quiet for `quietMs`. Unknown thread state keeps everything. */
-export function keepWhy(w, threads, quietMs = 3_600_000) {
+/** Why worktree `w` must stay, or null when it is safe to remove. Removable only when ALL hold: its HEAD is on trunk (every
+ *  commit is on the remote), it has no uncommitted, untracked or ignored files (node_modules/ aside: reinstallable), its branch
+ *  is not in `protect` (parked work), and at least one T3 thread owns it (bound to it, or to its task folder: one checkout per
+ *  repo) and every such thread is archived or deleted and quiet for `quietMs`. Settled, snoozed and parked threads keep
+ *  theirs; a worktree no thread owns is kept (helpers, ad-hoc checkouts); unknown state keeps everything. */
+export function keepWhy(w, threads, quietMs = 3_600_000, protect = new Set()) {
   if (w.error) return `state unknown: ${w.error}`;
+  if (w.branch && protect.has(w.branch)) return `branch ${w.branch} is protected`;
   if (w.onTrunk !== true) return w.offTrunk > 0 ? `${w.offTrunk} commit(s) not on trunk` : "trunk unknown";
   if (w.changes !== 0) return w.changes === null ? "status unknown" : `${w.changes} uncommitted/untracked file(s)`;
   if (w.ignored === null) return "ignored files unknown";
@@ -152,8 +157,20 @@ export function keepWhy(w, threads, quietMs = 3_600_000) {
   if (!threads) return "T3 thread state unreadable";
   const me = k(w.path), folder = path.posix.dirname(me);
   const mine = threads.filter((t) => { const p = k(t.path); return p === me || path.posix.dirname(p) === folder && /\/\.t3\/worktrees\/projects\//.test(me); });
-  const busy = mine.find((t) => t.open || t.quietMs < quietMs);
-  return busy ? (busy.open ? "its T3 thread is open" : "its T3 thread finished under an hour ago") : null;
+  if (!mine.length) return "no T3 thread owns it";
+  const hit = mine.find((t) => t.branch && protect.has(t.branch));
+  if (hit) return `its thread's branch ${hit.branch} is protected`;
+  if (mine.some((t) => !t.archived)) return "its T3 thread is not archived";
+  return mine.some((t) => t.quietMs < quietMs) ? "its T3 thread was archived under an hour ago" : null;
+}
+
+/** Branches never reaped: one per line in ~/.compute-fleet/worktree-protect.txt (# comments). */
+export function protectedBranches(file = path.join(os.homedir(), ".compute-fleet", "worktree-protect.txt")) {
+  try {
+    return new Set(readFileSync(file, "utf8").split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
 }
 
 /** inspect() over many dirs, `n` at a time; `onEach` sees each result as it lands (for a progress log). */
@@ -183,10 +200,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     // Removes only what keepWhy clears, with `git worktree remove` (no --force: git itself refuses a dirty one), then the
     // emptied task folder. Dry run unless --apply.
     const threads = await t3Threads();
+    const protect = protectedBranches();
     const apply = args.includes("--apply");
     const res = { removed: [], failed: [], kept: {} };
     for (const w of ws) {
-      const why = keepWhy(w, threads);
+      const why = keepWhy(w, threads, undefined, protect);
       if (why) {
         const key = why.replace(/\b\d+\b/g, "N").replace(/ignored .*/, "ignored files");
         res.kept[key] = (res.kept[key] ?? 0) + 1;
@@ -194,7 +212,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       }
       if (!apply) { res.removed.push(w.path); continue; }
       const r = await git(w.path, ["worktree", "remove", w.path]);
-      if (r.code !== 0) { res.failed.push(`${w.path}: ${r.err.split("\n")[0]}`); continue; }
+      // git deletes the files and the registration, then may fail to remove the folder itself while another process
+      // (a file watcher) has it open: that is a removal with an empty folder left, not a failure.
+      const emptied = r.code !== 0 && (() => { try { return readdirSync(w.path).length === 0; } catch { return true; } })();
+      if (r.code !== 0 && !emptied) { res.failed.push(`${w.path}: ${r.err.split("\n")[0]}`); continue; }
+      if (emptied) try { rmdirSync(w.path); } catch {}
       res.removed.push(w.path);
       if (/\/\.t3\/worktrees\/projects\/[^/]+$/.test(k(path.dirname(w.path)))) try { rmdirSync(path.dirname(w.path)); } catch {}
     }

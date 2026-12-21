@@ -7,11 +7,11 @@ import { fileURLToPath } from "node:url";
 import { checkExclusions, isWorktreeRoot, outsideWhy, strayWorktrees, worktreeRoots } from "./defender-worktrees.mjs";
 import { findWorktrees, finished, keepWhy, offTrunkCommits, summarize } from "./worktree-life.mjs";
 
-test("worktree-life: --reap clears only landed, clean, file-free worktrees of finished, quiet threads", () => {
+test("worktree-life: --reap clears only landed, clean, file-free worktrees whose T3 threads are all archived and quiet", () => {
   const H = 3_600_000;
   const root = "C:\\Users\\me\\.t3\\worktrees\\Projects\\t3-abc";
-  const w = (o = {}) => ({ path: `${root}\\game`, error: null, onTrunk: true, offTrunk: 0, changes: 0, ignored: "", ...o });
-  const done = [{ path: `${root}\\tools`, open: false, quietMs: 5 * H }]; // the thread is bound to a sibling repo in the task folder
+  const w = (o = {}) => ({ path: `${root}\\game`, branch: "t3/abc", error: null, onTrunk: true, offTrunk: 0, changes: 0, ignored: "", ...o });
+  const done = [{ path: `${root}\\tools`, branch: "t3/abc", archived: true, quietMs: 5 * H }]; // thread bound to a sibling repo in the task folder
   assert.equal(keepWhy(w(), done), null);
   assert.match(keepWhy(w({ onTrunk: false, offTrunk: 2 }), done), /2 commit\(s\) not on trunk/);
   assert.match(keepWhy(w({ changes: 3 }), done), /3 uncommitted/);
@@ -20,11 +20,26 @@ test("worktree-life: --reap clears only landed, clean, file-free worktrees of fi
   assert.match(keepWhy(w({ changes: null }), done), /unknown/);
   assert.match(keepWhy(w({ onTrunk: null, offTrunk: null }), done), /trunk unknown/);
   assert.match(keepWhy(w(), null), /unreadable/, "no T3 state: keep everything");
-  assert.match(keepWhy(w(), [{ path: `${root}\\tools`, open: true, quietMs: 9 * H }]), /open/);
-  assert.match(keepWhy(w(), [{ path: `${root}\\game`, open: false, quietMs: 0.5 * H }]), /under an hour/);
-  // A per-repo worktree is not a task folder: another thread's sibling worktree does not hold it.
+  // Settled, snoozed or parked (anything not archived) keeps it: the 2026-12-21 cleanup removed 92 settled threads' checkouts.
+  assert.match(keepWhy(w(), [{ ...done[0], archived: false }]), /not archived/);
+  assert.match(keepWhy(w(), [...done, { path: `${root}\\game`, archived: false, quietMs: 9 * H }]), /not archived/);
+  assert.match(keepWhy(w(), [{ ...done[0], quietMs: 0.5 * H }]), /under an hour/);
+  assert.match(keepWhy(w(), []), /no T3 thread owns it/, "helpers and ad-hoc worktrees stay");
+  // A per-repo worktree is not a task folder: another thread's sibling worktree does not own it.
   const solo = { ...w(), path: "C:\\Users\\me\\.t3\\worktrees\\game\\t3-1" };
-  assert.equal(keepWhy(solo, [{ path: "C:\\Users\\me\\.t3\\worktrees\\game\\t3-2", open: true, quietMs: 0 }]), null);
+  assert.match(keepWhy(solo, [{ path: "C:\\Users\\me\\.t3\\worktrees\\game\\t3-2", archived: true, quietMs: 9 * H }]), /no T3 thread owns it/);
+});
+
+test("worktree-life: --reap never selects a parked branch, by the worktree's branch or its thread's", () => {
+  const parked = "hq/reload-smooth hq/middle-click t3/tame-phone hq/ko-panel-icons hq/weapon-wheel-equipped hq/chat-prompts hq/wireless-power hq/shrink-gate hq/use-other-inv-fix hq/ettin-page hq/next-move-dialogue next-move-learning hq/check-green pre-push-trunk-only t3/e9967b0a t3/remote-first-placement hq/background-waits hq/idle-session-restart hq/cross-project-delegate hq/land-cross-project t3/fcafd6d8 t3/168f23db hq/old-habits".split(" ");
+  const protect = new Set(parked);
+  const root = "C:\\Users\\me\\.t3\\worktrees\\Projects\\t3-p";
+  for (const b of parked) {
+    const clean = { path: `${root}\\game`, branch: b, error: null, onTrunk: true, offTrunk: 0, changes: 0, ignored: "" };
+    const archived = [{ path: `${root}\\game`, branch: b, archived: true, quietMs: 1e9 }];
+    assert.match(keepWhy(clean, archived, undefined, protect) ?? "SELECTED", /protected/, b);
+    assert.match(keepWhy({ ...clean, branch: null }, archived, undefined, protect) ?? "SELECTED", /protected/, `${b} via its thread`);
+  }
 });
 
 const HOME = "C:\\Users\\me";
