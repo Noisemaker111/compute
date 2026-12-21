@@ -157,6 +157,26 @@ export async function probeFleetHub() {
   }
 }
 
+/**
+ * Idle cores on the remote Linux machines right now (fleet machines by their telemetry and sliders, the VPS by what its
+ * games leave), for `compute top --check`: the PC's saturation only counts as a failure when work had somewhere to go.
+ */
+export async function remoteIdleCores() {
+  const [fleet, vps] = await Promise.all([probeFleetHub(), probeVps().catch(() => null)]);
+  const vpsNode = findVpsNode(fleet.nodes);
+  let idle = 0;
+  for (const n of fleet.nodes) {
+    if (!n.online || n.id === vpsNode?.id || n.id === "pc-sandbox" || n.limits?.enabled === false || nodeOs(n) === "windows") continue;
+    const cores = Math.min(Number(n.hardware?.cores) || 0, Number(n.limits?.maxCores) || Infinity);
+    idle += cores * Math.max(0, 1 - (Number(n.telemetry?.cpuPct ?? 100) || 0) / 100);
+  }
+  if (vps?.reachable) {
+    const share = hostShareVerdict(vps.hostSplit, 0);
+    idle += share ? share.share : Math.max(0, Number(vps.cores) - Number(vps.load1 ?? vps.cores));
+  }
+  return idle;
+}
+
 /** The fleet node that is the VPS itself, so it is counted once (as the VPS) and its sliders apply to pool jobs there. */
 export function findVpsNode(nodes) {
   return (nodes || []).find((n) => n.hardware?.hostname === VPS_HOSTNAME || n.label === VPS_HOSTNAME) ?? null;
@@ -1158,6 +1178,47 @@ export async function releaseHereUnderLoad(o, load = o.here ? readHostLoad() : n
   return { ...o, here: false, cloud: true, releasedHere: pressure };
 }
 
+/**
+ * Where a job has to run, read from its repo's own marks (windows-only.ts), for every caller: the hook asked this
+ * before, and an agent's own `compute -- ...` or a harness router did not. Twice on 2026-12-21 `timeout 590 cargo test
+ * -p <crate>` (test-os = ["windows"]) went to a Linux box and failed with exit 101 while the PC was busy.
+ *   - `// compute: here` (it changes this machine): --here, wherever the caller is.
+ *   - Windows-only, caller on Windows: --here on this PC, queued for a PC slot under its Job Object ceiling
+ *     (job.mjs), never a Linux box. A compile-only cargo build the cross toolchain builds whole may still leave.
+ *   - Windows-only, caller elsewhere: need os=windows, so only a Windows machine takes it, or it is refused by name.
+ * A need the caller typed (--need os=..., local, --node) wins. --cloud has no Windows place: refused, with the reason.
+ */
+export async function withPin(o, { platform = process.platform, triple } = {}) {
+  if (o.node || o.scriptFile || o.need.local || o.need.os || o.need.gpu) return o;
+  const cmd = commandLine(o.cmdParts);
+  const { hereOnlyWhy, windowsOnlyWhy } = await import("./compute-pool/windows-only.ts");
+  const here = hereOnlyWhy(cmd, o.cwd);
+  if (here) {
+    if (o.cloud) throw new Error(`${here}: it runs on the machine that started it, and --cloud never uses this one`);
+    return { ...o, here: true, pinned: here };
+  }
+  const win = windowsOnlyWhy(cmd, o.cwd);
+  if (!win) return o;
+  if (platform !== "win32") return { ...o, need: parseNeed(`${o.need.text},os=windows`), pinned: win };
+  const { cargoForPlace, hostTriple } = await import("./compute-pool/cargo-target.mjs");
+  if (cargoForPlace(cmd, { hostTriple: triple ?? hostTriple(), placeOs: "linux", cwd: o.cwd, artifactsOnly: true })?.whole) return o;
+  if (o.cloud) throw new Error(`needs Windows (${win}), and --cloud never uses this PC, the only Windows place`);
+  return { ...o, here: true, pinned: win };
+}
+
+/**
+ * A heavy build or test that runs on this Windows PC (--here, or pinned here) takes a PC slot first, waiting for one
+ * when all are held (job.mjs): six workers that each start a 10-minute gate at once queue on the PC instead of freezing
+ * it together (2026-12-21 01:43). Not inside another compute job (its parent already holds the slot, and waiting on
+ * it would deadlock), not for a server or detached run (it would hold the slot for its whole life), not on a dry run.
+ */
+export async function withPcAdmission(o, { platform = process.platform, env = process.env } = {}) {
+  if (platform !== "win32" || !o.here || o.dryRun || o.node || env.COMPUTE_JOB_ID) return o;
+  if (o.untilLog || o.untilPort || o.untilHttp || o.detach || o.need.gpu || o.scriptFile) return o;
+  const { heavyHere } = await import("./compute-pool/hook.ts");
+  return heavyHere(commandLine(o.cmdParts), o.cwd) ? { ...o, pcAdmit: true } : o;
+}
+
 export function withRepoProfile(opts) {
   const profile = loadRepoProfile(opts.cwd);
   const tokens = profileNeedTokens(profile);
@@ -1405,7 +1466,7 @@ async function runCommand(argv, task) {
     const parsed = parseRunArgs(argv);
     if (parsed.help) return printHelp();
     const portable = await releaseHereUnderLoad(withRepoProfile(parsed));
-    o = localEntry(portable);
+    o = await withPin(localEntry(portable));
   } catch (e) {
     console.error(`compute run: ${e.message}`);
     return 2;
@@ -1415,6 +1476,8 @@ async function runCommand(argv, task) {
     return 2;
   }
   if (o.releasedHere) process.stderr.write(`compute: host overloaded (${o.releasedHere}); routing this portable build/test off the PC despite --here\n`);
+  if (o.pinned) process.stderr.write(`compute: ${o.here ? "runs on this machine" : "needs a Windows machine"}: ${o.pinned}\n`);
+  o = await withPcAdmission(o);
   if (o.each) return runEach(o);
   const configuredHub = loadHubConfig();
   const hubCfg = configuredHub && queueHubAllowed(configuredHub) ? configuredHub : null;

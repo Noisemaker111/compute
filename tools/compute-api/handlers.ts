@@ -415,6 +415,12 @@ export const handlers: Handlers = {
         const pc = await pool("pc-top.mjs");
         const hist = await pc.fetchPcHistory({});
         if (!hist) throw new ApiError("the PC meter is not running; `compute top start` starts it (`compute top install` also at logon); `compute top vps` shows the VPS.", 3);
+        if (i.check) {
+          const ceilingPct = (await pool("host-guard.mjs")).winJobLimits()?.cpuPct ?? 100;
+          const verdict = pc.saturationVerdict(pc.pcHourReport(hist), { remoteIdleCores: await (await cli()).remoteIdleCores(), ceilingPct });
+          if (!verdict) throw new ApiError("the PC meter has no full minute yet; NOT RUN", 3);
+          return { host: "pc", report: { check: verdict } };
+        }
         return { host: "pc", report: { pc: true, ...(pc.pcHourReport(hist, { top: i.units ?? 12 }) ?? {}), probe: hist.probe } };
       }
       if (local) return { host: "here", report: await top.localReport({ window: i.window ?? 2 }) };
@@ -429,7 +435,12 @@ export const handlers: Handlers = {
       // A box running this API answers { host, report }; an older one answers the bare report.
       return { host: i.host ?? "vps", report: parsed.report ?? parsed };
     },
+    exit: (o) => ((o.report as any).check?.ok === false ? 1 : 0),
     async print(o, i) {
+      if ((o.report as any).check) {
+        console.log((o.report as any).check.lines.join("\n"));
+        return;
+      }
       if ((o.report as any).pc) {
         const pc = await pool("pc-top.mjs");
         console.log(pc.formatPcHour(o.report));

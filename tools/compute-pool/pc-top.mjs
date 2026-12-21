@@ -203,6 +203,28 @@ export function formatPcHour(r, { label = "pc" } = {}) {
   return lines.join("\n");
 }
 
+/**
+ * The PC-saturation check (`compute top --check`), on real load: FAIL when, in the last `window` minutes, this PC spent
+ * `minBad` or more minutes at `busyPct`+ CPU with agent work above the ceiling one compute job gets here (`ceilingPct`,
+ * the Job Object cap), while the remote machines had `minIdle` or more idle cores right now. Agent work under the
+ * ceiling is what a queued, clamped PC job may use; above it, work that could have queued or moved ran raw on the PC.
+ * Returns { ok, bad, lines } (bad: the offending minutes), or null with no meter data.
+ */
+export function saturationVerdict(r, { remoteIdleCores, ceilingPct, window = 15, busyPct = 90, minBad = 3, minIdle = 6 } = {}) {
+  if (!r?.minutes?.length) return null;
+  const recent = r.minutes.slice(-window).filter((m) => m.pct != null);
+  const bad = recent.filter((m) => m.pct >= busyPct && m.agentPct > ceilingPct);
+  const idle = Number(remoteIdleCores) || 0;
+  const ok = !(bad.length >= minBad && idle >= minIdle);
+  const hhmm = (t) => new Date(t).toISOString().slice(11, 16);
+  const lines = [
+    `${ok ? "PASS" : "FAIL"}: last ${recent.length} min on this PC, ${bad.length} minute(s) at >= ${busyPct}% CPU with agent work above the ${ceilingPct}% ceiling; remote machines have ${idle.toFixed(1)} idle cores now`,
+    ...bad.map((m) => `  ${hhmm(m.t)} UTC  CPU ${Math.round(m.pct)}%  agent ${Math.round(m.agentPct)}%`),
+  ];
+  if (!ok) lines.push(`  agent work ran on the PC past its ceiling while ${idle.toFixed(1)} remote cores sat idle: \`compute top\` names the families`);
+  return { ok, bad, lines };
+}
+
 // ---------- the daemon's life on the PC: start / stop / status / install (the GPU broker's pattern) ----------
 const DAEMON = path.join(HERE, "..", "compute-daemon.mjs");
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";

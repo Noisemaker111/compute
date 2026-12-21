@@ -52,8 +52,8 @@ import { hubDownRecently, hubFetch, listLeases, markHubDown, openLease, reportLe
 import { hubOnlyVpsUse, localHolder, muxHolder, takeBoxLease } from "./box-lease.mjs";
 import { appendLedger, repoOf } from "./ledger.mjs";
 import { acquireGpu, releaseGpu, repointGpu } from "./gpu-broker-client.mjs";
-import { buildCandidates, nodeOs, pcPressure, quietMissing } from "./place.mjs";
-import { tryLocalSlot } from "./local-lock.mjs";
+import { buildCandidates, nodeOs, PC_CORES_PER_JOB, pcPressure, quietMissing } from "./place.mjs";
+import { localSlot, tryLocalSlot } from "./local-lock.mjs";
 import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
 import { logGuardEvent, normalizerMode, parallelismEnv, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
@@ -120,6 +120,15 @@ export function boxHolderFor(c, opts = {}, { platform = process.platform, env = 
 
 /** The local slots (local-lock.mjs tryLocalSlot) a pool job on the owner's PC holds while it runs there. */
 export const PC_SLOT_LOCK = "pc-slot";
+
+/**
+ * How many heavy jobs that must run on the owner's PC (--here, or pinned there) run at once: the cores one job's Job
+ * Object ceiling allows, against the PC_CORES_PER_JOB a build takes, at least one. 24 cores at a 35% ceiling: one.
+ * Two at 35% each plus a game and Defender is the 100% the owner saw; one is not.
+ */
+export function pcHeavySlots(cores = os.cpus().length, capPct = winJobLimits()?.cpuPct ?? 100) {
+  return Math.max(1, Math.floor((cores * capPct) / 100 / PC_CORES_PER_JOB));
+}
 
 /**
  * How the box admits a vps candidate, so a job on vps is always counted by the box's own flock (box-lease.mjs):
@@ -426,6 +435,24 @@ async function runJobLive(opts, snap, id, live) {
       }
       if (chosen === pcCand) chosen = hubCandidates[0];
     }
+  }
+  // A heavy job that has to run on this PC (--here or pinned by its repo's marks: compute.mjs withPcAdmission) queues
+  // for a PC slot instead of starting beside every other one. The wait ends on a holder's release or death.
+  if (opts.pcAdmit && !pcSlot && chosen.place === "pc") {
+    const slots = opts.pcHeavySlots ?? pcHeavySlots();
+    const waitFrom = performance.now();
+    try {
+      pcSlot = await (opts.waitPcSlot ?? localSlot)(PC_SLOT_LOCK, slots, {
+        signal: opts.signal,
+        onWait: () => p.info(`queued: the PC runs ${slots} heavy job(s) at a time and all are taken; this one starts when one ends`, true),
+      });
+    } catch (e) {
+      box?.release();
+      return degraded(`stopped while queued for a PC slot (${e.message})`, null, false);
+    }
+    const waited = Math.round(performance.now() - waitFrom);
+    decision.pcSlot = { slot: pcSlot.slot, of: slots, waitedMs: waited };
+    if (waited >= 1000) p.info(`pc slot ${pcSlot.slot + 1} of ${slots} taken after ${secs(waited)} queued`, true);
   }
   // Only a job the box will admit on vps is lease=box on the hub; any other vps lease is one box admission counts.
   const hubVps = hubCandidates.find((c) => c.place === "vps");

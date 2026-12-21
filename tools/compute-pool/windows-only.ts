@@ -10,6 +10,9 @@
 //   - a Cargo crate with `test-os = [...]` (any table) that does not list "linux" (game `[package.metadata.game-test]`);
 //   - a script or test file whose first 1 KB says `[\w-]+ check: this PC` or `windows-only` (Compute's host mark);
 //   - a script, test file or crate source that reads a Windows-only artifact, such as ARK's client `ShooterGame.pdb`.
+// Used by placement too (compute.mjs withPin): an agent's own `compute -- ...` and a harness router obey the same marks.
+// A script whose first 1 KB says `compute: here` changes the machine it runs on and runs where it was started (hereOnlyWhy).
+// Wrappers (`timeout 590`, `time`, `env`, `nice`, `exec-sift --`) and `cd x &&` are seen through (statementsOf).
 // `cargo` resolves `-p`/`--package`, `--manifest-path`, `--workspace` and the cwd's crate or workspace; `bun`/`node`
 // resolve the script, the named test files, or a test sweep's files; `bun run`/`npm test` follow package.json scripts.
 // Every scan exits at the first mark it finds and skips target/, node_modules/ and .git.
@@ -20,6 +23,8 @@ import { classifyOsCapability } from "./os-abstraction.mjs";
 
 /** First-lines marks: a file that only runs on the Windows PC says so near its top. */
 const HEAD_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*(?:[\w-]+ check: this PC\b|windows-only\b)/im;
+/** A script that must run on the machine that started it (it changes that machine's own settings): `// compute: here`. */
+const HERE_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*compute: here\b/im;
 /** Windows-only artifacts a file may read: a Linux box has none of these, so a run there skips or fakes the check. */
 const READS_WINDOWS_ARTIFACT = /\bShooterGame\.pdb\b/;
 /** `test-os = ["windows"]` (or any list without "linux") in a Cargo.toml. */
@@ -269,12 +274,64 @@ function treeRoot(dir: string): string {
   return path.parse(path.resolve(dir)).root;
 }
 
+/** Wrappers that run the rest of their words as the command: `timeout 590 cargo test` is a cargo test. */
+const WRAPPER = /^(?:(?:timeout\s+(?:-[a-z]+(?:\s+\S+)?\s+)*\d+(?:\.\d+)?[smhd]?|time(?:\s+-p)?|nice(?:\s+-n\s*-?\d+)?|env(?:\s+-i)?|exec-sift\s+(?:--tail\s+\d+\s+)?--)\s+)+/;
+
+/**
+ * The simple statements of a line, each with the directory it runs in: `cd crate && timeout 590 cargo test -p x`
+ * is `cargo test -p x` in crate. A wrapper or a `cd` hid a whole line from the marks before (2026-12-21: `timeout
+ * 590 cargo test -p <crate>` went to a Linux box twice, exit 101, though its crate says test-os = ["windows"]).
+ */
+function statementsOf(body: string, dir: string): Array<{ body: string; dir: string }> {
+  const out: Array<{ body: string; dir: string }> = [];
+  let here = dir;
+  for (const raw of body.split(/&&|\|\||;|\n|\|/)) {
+    const s = raw.trim().replace(WRAPPER, "");
+    if (!s) continue;
+    const cd = /^(?:cd|pushd)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/.exec(s);
+    if (cd) {
+      here = path.resolve(here, cd[1] ?? cd[2] ?? cd[3]);
+      continue;
+    }
+    out.push({ body: s, dir: here });
+  }
+  return out;
+}
+
 /** Why `body`, run in `dir`, must stay on the Windows PC (the repo marks what it runs as Windows-only), else null. */
 export function windowsOnlyWhy(body: string, dir: string): string | null {
   try {
     const cap = classifyOsCapability(body);
     if (cap.scope === "windows-only") return cap.reason ?? "Windows-only command";
-    return windowsOnlyIn(body, dir, treeRoot(dir), 0);
+    const root = treeRoot(dir);
+    for (const s of statementsOf(body, dir)) {
+      const why = windowsOnlyIn(s.body, s.dir, root, 0);
+      if (why) return why;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Why `body` must run on the machine that typed it, else null: a script whose first 1 KB says `compute: here` (it
+ * reads or changes this machine: its global git config, its installed tools, its desktop). Only the repo knows that, so
+ * it says so in the file; nothing is inferred from a command's name.
+ */
+export function hereOnlyWhy(body: string, dir: string): string | null {
+  try {
+    for (const s of statementsOf(body, dir)) {
+      const [runner, ...args] = wordsOf(s.body);
+      if (!runner) continue;
+      const script = /^(bun|node|tsx|deno|python3?|bash|sh)(?:\.exe)?$/i.test(path.basename(runner))
+        ? args.find((a) => !a.startsWith("-") && a !== "run")
+        : runner;
+      if (!script || !/\.(?:[cm]?[jt]sx?|py|sh)$/i.test(script)) continue;
+      const file = path.resolve(s.dir, script);
+      if (HERE_MARK.test(readHead(file, 1024))) return `${path.basename(file)} is marked compute: here`;
+    }
+    return null;
   } catch {
     return null;
   }

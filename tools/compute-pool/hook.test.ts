@@ -322,15 +322,39 @@ test("from a Windows PC, a command the repo marks Windows-only stays here; the s
     const out = hookOutput(ev(c, { cwd: w }), { ...seams, env: {}, platform: "linux" });
     return out ? JSON.parse(out).hookSpecificOutput.updatedInput.command : null;
   };
-  // Windows-only: stays on the PC, as written.
+  // Windows-only: stays on the PC, through `compute --here` (a PC slot and the Job Object ceiling), never `compute --`.
   for (const c of ["cargo test -p payload", "cargo test --package symbols", "cargo test", "cargo test --workspace", "bun run check", "bun tools/check.ts", "bun test tools/host.test.ts", "bun test", "bun test tools"])
-    expect([c, win(c)]).toEqual([c, null]);
-  expect(win("cargo test", path.join(w, "crates", "payload"))).toBeNull();
-  expect(win("cargo build --manifest-path crates/symbols/Cargo.toml")).toBeNull();
+    expect([c, win(c)]).toEqual([c, `compute --here -- '${c}'`]);
+  expect(win("cargo test", path.join(w, "crates", "payload"))).toBe("compute --here -- 'cargo test'");
+  expect(win("cargo build --manifest-path crates/symbols/Cargo.toml")).toBe("compute --here -- 'cargo build --manifest-path crates/symbols/Cargo.toml'");
+  // A wrapper or a cd does not hide the mark (2026-12-21: `timeout 590 cargo test -p <a test-os windows crate>` went to Linux twice).
+  expect(win("timeout 590 cargo test -p payload")).toBe("timeout 590 compute --here -- 'cargo test -p payload'");
+  expect(win("cd crates/payload && cargo test 2>&1 | tail -5")).toBe("cd crates/payload && compute --here -- 'cargo test' 2>&1 | tail -5");
+  // A light Windows-only command is left exactly as written.
+  expect(win("cargo metadata --format-version 1")).toBeNull();
   // Not marked (or marked Linux-fine): still moves.
   for (const c of ["cargo test -p plain", "cargo test -p server", "bun test tools/plain.test.ts", "npm test"])
     expect([c, win(c)]).toEqual([c, `compute -- '${c}'`]);
   expect(win("cargo test", path.join(w, "crates", "plain"))).toBe("compute -- 'cargo test'");
   // On Linux there is no Windows place to keep it on: the marks change nothing.
   expect(lin("cargo test -p payload")).toBe("compute -- 'cargo test -p payload'");
+});
+
+test("a script marked `compute: here` never moves, even when a busy PC spills everything else", () => {
+  const w = path.join(tmp, "hererepo");
+  mkdirSync(path.join(w, ".git"), { recursive: true });
+  mkdirSync(path.join(w, "tools"), { recursive: true });
+  writeFileSync(path.join(w, "tools", "install.ts"), `#!/usr/bin/env bun\n// compute: here (writes this machine's global git config)\n`);
+  writeFileSync(path.join(w, "tools", "other.ts"), `// nothing special\n`);
+  const busy = { ...seams, env: {}, hostLoad: { cpuPct: 95, ramUsedPct: 40, at: Date.now() } };
+  const run = (c: string, platform: string) => {
+    const out = hookOutput(ev(c, { cwd: w }), { ...busy, platform });
+    return out ? JSON.parse(out).hookSpecificOutput.updatedInput.command : null;
+  };
+  for (const platform of ["win32", "linux"]) {
+    expect(run("bun tools/install.ts --global", platform)).toBeNull();
+    expect(run("timeout 60 bun tools/install.ts", platform)).toBeNull();
+  }
+  // The spillover still moves an unmarked script off the busy PC.
+  expect(run("bun tools/other.ts", "win32")).toBe("compute -- 'bun tools/other.ts'");
 });

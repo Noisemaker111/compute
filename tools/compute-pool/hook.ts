@@ -32,9 +32,9 @@ import { classifyOsCapability, normalizeForLinux, translatePsEnvPrefix } from ".
 import { provenEntry, readProven, UNSAFE } from "./proven.mjs";
 // @ts-ignore plain .mjs module
 import { statePath } from "./state-dir.mjs";
-import { coordinatesJobs, windowsOnlyWhy } from "./windows-only.ts";
+import { coordinatesJobs, hereOnlyWhy, windowsOnlyWhy } from "./windows-only.ts";
 import { statements } from "./hook-shell.ts";
-export { coordinatesJobs, hostOverloaded, windowsOnlyWhy };
+export { coordinatesJobs, hereOnlyWhy, hostOverloaded, windowsOnlyWhy };
 
 const SHELL_TOOLS = new Set(["Bash", "bash", "shell", "local_shell", "shell_command", "exec_command"]);
 
@@ -301,6 +301,9 @@ export function whyMove(body: string, repo: string, seams: Seams = {}, dir?: str
   // The one host-only list decides for every caller, not only rewrite(): a harness router may ask whyMove directly, and
   // the fluid spillover then moved `portmap status` off a busy PC though HOST_ONLY names it.
   if (hostOnly(body)) return null;
+  // A script that changes this machine (`// compute: here`: a git-hook installer writing the global git config) is never
+  // moved, busy PC or not: on a job box it changes a machine that is thrown away and leaves this one as it was.
+  if (dir && hereOnlyWhy(body, dir)) return null;
   const plat = seams.platform ?? process.platform;
   if (plat === "win32" && classifyOsCapability(body).scope === "linux-only") return "Linux-only command";
   const why = heavyWhy(body, repo, seams);
@@ -314,7 +317,20 @@ export function portableHeavy(cmd: string, cwd: string, platform = process.platf
   const body = normalizeForLinux(leaf(cmd), { cwd, repoRoot: repoOf(cwd) }).cmd;
   const prog = program(body);
   return !hostOnly(body) && !infoOnly(prog) && HEAVY.some((r) => r.test(prog)) &&
-    !coordinatesJobs(body, cwd) && (platform !== "win32" || !windowsOnlyWhy(body, cwd));
+    !coordinatesJobs(body, cwd) && !hereOnlyWhy(body, cwd) && (platform !== "win32" || !windowsOnlyWhy(body, cwd));
+}
+
+/**
+ * A heavy build or test (the HEAVY list, or a history of heavy runs in this repo): on the owner's PC it waits for a PC
+ * slot and runs inside the Job Object ceiling, however it got there (--here, or pinned by its repo's marks).
+ */
+export function heavyHere(cmd: string, cwd: string, agg?: Agg): boolean {
+  const body = leaf(cmd.trim()).replace(/^(?:env|nice(?:\s+-n\s*-?\d+)?)\s+/, "");
+  const prog = program(body);
+  if (infoOnly(prog)) return false;
+  if (HEAVY.some((r) => r.test(prog))) return true;
+  const repo = repoOf(cwd);
+  return Boolean(repo && heavyByHistory(agg ?? historyAgg(), repo, body));
 }
 
 /** Interpolate simple double-quoted variables where the caller's shell can preserve one argv word. */
@@ -356,9 +372,21 @@ function moveStatement(body: string, cwd: string, seams: Seams, quote: Quote, bi
   const normalized = mode === "active"
     ? normalizeForLinux(bindings + command, { cwd, repoRoot: repo, homeDir: os.homedir() }).cmd
     : command;
-  if (hostOnly(normalized) || !whyMove(normalized, repo, seams, cwd)) return null;
-  const arg = quoteBody(normalized, quote);
-  return arg == null ? null : `${wrapper}compute -- ${arg}`;
+  if (hostOnly(normalized)) return null;
+  if (whyMove(normalized, repo, seams, cwd)) {
+    const arg = quoteBody(normalized, quote);
+    return arg == null ? null : `${wrapper}compute -- ${arg}`;
+  }
+  // Heavy work its repo pins to this PC (Windows-only, or `compute: here`) used to run raw: no slot, no ceiling, beside
+  // every other agent's (2026-12-21 02:15: one Windows-only crate's `cargo build` took 9 of 24 cores while the PC sat at 99%
+  // and the remote boxes idled). It goes through `compute --here` instead: it queues for a PC slot and runs inside the
+  // Job Object ceiling, on this PC as before.
+  if ((seams.platform ?? process.platform) === "win32" && heavyHere(command, cwd, seams.agg) &&
+      (windowsOnlyWhy(command, cwd) || hereOnlyWhy(command, cwd))) {
+    const arg = quoteBody(command, quote);
+    return arg == null ? null : `${wrapper}compute --here -- ${arg}`;
+  }
+  return null;
 }
 
 /** The rewritten command, or null to leave it alone. */

@@ -315,6 +315,7 @@ export const OPS = [
       host: t.optional(t.string({ description: "vps, pc or an ssh host (default: this machine when it is Linux, else vps)" })),
       window: t.optional(t.number({ minimum: 0.1, maximum: 60, default: 2, description: "Seconds to sample" })),
       units: t.optional(t.integer({ minimum: 1, default: 12, description: "Rows to show" })),
+      check: t.optional(t.boolean({ description: "Windows PC: exit 1 when agent work past the PC's ceiling saturated it in the last 15 min while remote cores sat idle" })),
       json,
     }),
     args: ["host"], output: t.object({ host: t.string(), report: t.record(t.unknown()) }),
@@ -443,7 +444,7 @@ for (const v of ["stop", "status", "install", "uninstall"]) LEGACY.push({ ...LEG
 /** The run verbs (compute.mjs runCommand): compute <cmd...>, its flags, map/each and the repo tasks. Help text only; parseRunArgs owns the flags. */
 export const RUN_USAGE = [
   "compute <cmd...>                   Run it wherever is best now (history, hardware, local PC smoothness); output streams, changed files come back",
-  "compute --here <cmd...>            Run it on this machine at normal priority, still logged and timed",
+  "compute --here <cmd...>            Run it on this machine, still logged and timed; on the Windows PC a heavy build or test queues for a PC slot and runs under the Job Object ceiling",
   "compute --gpu[=<GB>|=<tier>|=3070!] <cmd...>   A GPU (any, with GB of VRAM, a Colab tier like h100); 3070! pins the local GPU",
   "compute --out <glob> <cmd...>      Also bring back files git ignores (build output); repeatable; compute.json `artifacts` saves typing it",
   "compute --inputs <json> <cmd...>   Cache pinned files by SHA-256 under $COMPUTE_INPUTS on a configured Linux SSH host",

@@ -13,7 +13,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | Command | Description |
 |---|---|
 | `compute <cmd...>` | Run it wherever is best now (history, hardware, local PC smoothness); output streams, changed files come back |
-| `compute --here <cmd...>` | Run it on this machine at normal priority, still logged and timed |
+| `compute --here <cmd...>` | Run it on this machine, still logged and timed; on the Windows PC a heavy build or test queues for a PC slot and runs under the Job Object ceiling |
 | `compute --gpu[=<GB>\|=<tier>\|=3070!] <cmd...>` | A GPU (any, with GB of VRAM, a Colab tier like h100); 3070! pins the local GPU |
 | `compute --out <glob> <cmd...>` | Also bring back files git ignores (build output); repeatable; compute.json `artifacts` saves typing it |
 | `compute --inputs <json> <cmd...>` | Cache pinned files by SHA-256 under $COMPUTE_INPUTS on a configured Linux SSH host |
@@ -41,7 +41,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute credits set <id> --json <json>` | Save what only a person knows about one row (remaining, expiresAt, cancelAt, note ...) | `credits.set` |
 | `compute credits import <file>` | Save many rows from a JSON file (an array of rows, or { rows, gcpAnchors }) | `credits.import` |
 | `compute status [--fast] [--local] [--json]` | Every place, its live load, prices and 24 h / 30 d usage | `status` |
-| `compute top [<host>] [--window <n>] [--units <n>] [--json]` | What is using a Linux box: per login and systemd unit (cores, RAM, swap, IO, CPU wait) from cgroup accounting, the busiest processes, and the last hour from compute-daemon. On the Windows PC, bare `compute top` is the PC's last hour (CPU, agent work vs the rest, top process families) from its meter (compute-daemon :3779) | `top` |
+| `compute top [<host>] [--window <n>] [--units <n>] [--check] [--json]` | What is using a Linux box: per login and systemd unit (cores, RAM, swap, IO, CPU wait) from cgroup accounting, the busiest processes, and the last hour from compute-daemon. On the Windows PC, bare `compute top` is the PC's last hour (CPU, agent work vs the rest, top process families) from its meter (compute-daemon :3779) | `top` |
 | `compute pick [<need>] [--json]` | Where a job with that need would go now (a dry run); `thread`: where a T3 sub-thread goes | `pick` |
 | `compute why [<job>] [--json]` | Why a job went where it did: history, candidates, places passed over, how it ended | `why` |
 | `compute ps [--json]` | Running pool jobs (hub leases) on every machine; under each job started here, its last output line and age, CPU and RSS | `ps` |
@@ -263,3 +263,14 @@ The CLI uses `~/.compute-fleet/` by default. Set `COMPUTE_STATE_DIR` to change t
 | `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | Optional Cloudflare Access service token headers for Fleet Hub API requests. |
 | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | Credentials for deploying `compute-fleet/` via `bun run deploy`. |
 | `COMPUTE_REPO_URL` | Default Git URL cloned by `install.sh` and `install.ps1`. |
+
+## Where a job has to run
+
+A repo says in its own files where its work must run, and every caller obeys it: the Bash hook, a harness router, and `compute -- ...` typed by hand.
+
+- **Windows-only:** a Cargo crate whose `test-os = [...]` leaves out `"linux"`, a script or test file whose first 1 KB says `<name> check: this PC` or `windows-only`, or a source that reads a Windows-only artifact. From the Windows PC such a job runs `--here` (queued for a PC slot, under the Job Object ceiling) and never on a Linux box. A compile-only `cargo build` that the cross toolchain builds whole may still leave. From another machine it needs a Windows machine and is refused by name when there is none.
+- **This machine:** a script whose first 1 KB has a `// compute: here` (or `# compute: here`) line changes the machine it runs on (its global git config, its installed tools), so it always runs where it was started, however busy that machine is.
+
+Wrappers and `cd` do not hide a mark: `cd crate && timeout 590 cargo test` is read as `cargo test` in `crate`. A need you type (`--need os=linux`, `--node`) wins.
+
+On the Windows PC, `compute top --check` exits 1 when, in the last 15 minutes, 3 or more minutes ran at 90%+ CPU with agent work above the PC's Job Object ceiling while the remote machines had 6 or more idle cores.

@@ -113,3 +113,32 @@ export async function tryLocalSlot(name, slots) {
   }
   return null;
 }
+
+/**
+ * Takes one of `slots` slots, waiting while every one is held: the wait ends when any holder releases or dies (its
+ * connection closes), never on a timer. onWait() is called once, the first time all are found held.
+ */
+export async function localSlot(name, slots, { signal, onWait } = {}) {
+  const n = Math.max(1, Math.floor(slots));
+  let told = false;
+  for (;;) {
+    if (signal?.aborted) throw new Error("slot wait cancelled");
+    const got = await tryLocalSlot(name, n);
+    if (got) return got;
+    if (!told) {
+      told = true;
+      onWait?.();
+    }
+    const ac = new AbortController();
+    const stop = () => ac.abort();
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) ac.abort(); // cancelled while the slots were being tried: an abort event will not come again
+    try {
+      // The first holder to go wakes this waiter; the other watches are dropped (their rejections are expected).
+      await Promise.race(Array.from({ length: n }, (_, i) => holderGone(lockEndpoint(`${name}-${i}`), ac.signal).catch(() => {})));
+    } finally {
+      signal?.removeEventListener("abort", stop);
+      ac.abort();
+    }
+  }
+}

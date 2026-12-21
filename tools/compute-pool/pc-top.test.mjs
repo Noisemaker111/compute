@@ -153,3 +153,19 @@ premise("os=windows", import.meta.url).gate(test)("pc-probe cpu on this PC: its 
     probe.stdin.end();
   }
 });
+
+test("the saturation check fails on the real 2026-12-21 01:35-01:48 minutes, and only when remote cores sat idle", async () => {
+  const { saturationVerdict } = await import("./pc-top.mjs");
+  // [UTC minute, PC CPU %, agent work %] from the PC meter while six workers started gates at once.
+  const real = [["01:35", 71, 16], ["01:36", 91, 32], ["01:37", 92, 32], ["01:38", 100, 47], ["01:39", 100, 44], ["01:40", 83, 27], ["01:41", 92, 38], ["01:42", 88, 27], ["01:43", 74, 16], ["01:44", 87, 32], ["01:45", 78, 26], ["01:46", 85, 26], ["01:47", 72, 17], ["01:48", 61, 2]];
+  const r = { minutes: real.map(([t, pct, agentPct]) => ({ t: Date.parse(`2026-12-21T${t}:00Z`), pct, agentPct })) };
+  const fail = saturationVerdict(r, { remoteIdleCores: 15.8, ceilingPct: 35 });
+  assert.equal(fail.ok, false);
+  assert.deepEqual(fail.bad.map((m) => new Date(m.t).toISOString().slice(11, 16)), ["01:38", "01:39", "01:41"]);
+  // Nowhere else to go: not a placement failure.
+  assert.equal(saturationVerdict(r, { remoteIdleCores: 2, ceilingPct: 35 }).ok, true);
+  // A busy PC whose agent work stayed under the ceiling (a game, Defender): not one either.
+  const capped = { minutes: r.minutes.map((m) => ({ ...m, agentPct: Math.min(m.agentPct, 35) })) };
+  assert.equal(saturationVerdict(capped, { remoteIdleCores: 15.8, ceilingPct: 35 }).ok, true);
+  assert.equal(saturationVerdict({ minutes: [] }, { remoteIdleCores: 15.8, ceilingPct: 35 }), null);
+});
