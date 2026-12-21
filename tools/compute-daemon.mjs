@@ -29,6 +29,7 @@ import { daemonServer, ownerRoute } from "./compute-pool/owner-watch.mjs";
 import { runJobs } from "./compute-pool/run-jobs.mjs";
 import { meterRuntimeFile, PC_DAEMON_PORT, PcMeter, startProbe } from "./compute-pool/pc-top.mjs";
 import { HISTORY_EVERY_TICKS, historySample, pushHistory, snapshot } from "./compute-pool/top.mjs";
+import { timer } from "./compute-pool/daemon-timers.mjs";
 import { cpuStatusBetween, GAME_SERVICE_ARGS, parseGameServices, readCgroupStatus, readLinuxCpuSample, reapAbandonedZombies } from "./compute-pool/vps-guard.mjs";
 import { HOST_SHARE_STATE, hostShareState, passwdLogins, readHostUsage, rollingSplit } from "./compute-pool/host-share.mjs";
 import { collectGuardMetrics, writeGuardPolicy, writeHostLoad } from "./compute-pool/host-guard.mjs";
@@ -229,16 +230,8 @@ async function statusAnswer(base) {
  *   GET /health       { ok, pid, port, startedAt }
  *   POST /own         held open by a compute run for its remote job's life (compute-pool/owner-watch.mjs)
  */
-/** One line per reaper pass that ended or failed to end a ghost, in <state dir>/ghosts.jsonl. */
-function appendGhostLog(entry) {
-  try {
-    mkdirSync(statePath(), { recursive: true });
-    appendFileSync(statePath("ghosts.jsonl"), `${JSON.stringify(entry)}\n`);
-  } catch {}
-}
-
-export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
-  const meter = new PcMeter();
+export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").everyS * 1000 } = {}) {
+  const meter = new PcMeter({ minuteTicks: Math.max(1, Math.round(60_000 / tickMs)) }); // one bucket a minute at any tick
   const probe = startProbe(meter);
   const runs = runJobs(probe, T3_DB);
   let lastLoad = null;
@@ -280,29 +273,15 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
       postGuardMetrics(hubCfg, m, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     } catch {}
   };
-  // Once a minute, end agent processes that outlived their T3 thread (compute-pool/ghosts.mjs): a parked, settled or
-  // archived thread's session and anything it left running from its worktree. COMPUTE_GHOST_REAPER=0 turns it off.
-  let reaping = false;
-  let lastReap = null;
-  const reapGhosts = () => {
-    if (reaping || process.env.COMPUTE_GHOST_REAPER === "0") return;
-    reaping = true;
-    import("./compute-pool/ghosts.mjs")
-      .then((g) => g.reap({ kill: true }))
-      .then((r) => {
-        lastReap = { at: new Date().toISOString(), killed: r.killed.map((x) => ({ pid: x.pid, kind: x.kind, state: x.state, title: x.title, wsMb: x.wsMb, names: x.names })), failed: r.failed.length, error: r.error ?? null };
-        if (r.killed.length || r.failed.length) appendGhostLog(lastReap);
-      })
-      .catch(() => {})
-      .finally(() => (reaping = false));
-  };
+  // Agent processes that outlive their thread are stopped at the source (the kill-on-close session job); the ghosts check
+  // (compute-pool/ghosts.mjs) runs in gates and Ops' sweep, never on a timer here.
   let winTicks = 0;
+  const pushEvery = Math.max(1, Math.round((timer("guard metrics push").everyS * 1000) / tickMs));
   setInterval(() => {
     runs.reconcile();
     probe.ask();
     saveWinLoad();
-    if (++winTicks === 5 || winTicks % 60 === 0) pushMetrics();
-    if (winTicks % 60 === 30) reapGhosts();
+    if (++winTicks === 1 || winTicks % pushEvery === 0) pushMetrics();
   }, tickMs).unref();
   const startedAt = new Date().toISOString();
   const server = daemonServer((req, res) => {
@@ -320,7 +299,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
       return;
     }
     if (req.method === "GET" && url.pathname === "/health") {
-      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status(), lastReap }));
+      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status() }));
       return;
     }
     res.statusCode = 404;
