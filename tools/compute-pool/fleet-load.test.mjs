@@ -42,6 +42,19 @@ test("a runner's busy % is CPU really used, split door vs after-land cores: a fu
   assert.equal(l.busyPct, 38);
 });
 
+test("a runner's cores are its /proc/stat cpus, not the guard-pinned shell's nproc", () => {
+  // 2026-12-21: the runner guard pins an untagged ssh shell to cpu0-2, so `nproc` said 3 on a 12-core runner: load read
+  // 878% and "door busy" measured the after-land fence. Here the door's cpu3-11 are full and the fence is idle.
+  const row = (n, user, idle) => `cpu${n} ${user} 0 0 ${idle} 0 0 0 0 0 0`;
+  const before = Array.from({ length: 12 }, (_, n) => row(n, 0, 0));
+  const after = Array.from({ length: 12 }, (_, n) => (n < 3 ? row(n, 0, 100) : row(n, 100, 0)));
+  const l = parseLoad(["3", "26.33 23.42 21.00 70/900 1", ...before, "--", ...after].join("\n"));
+  assert.equal(l.cores, 12);
+  assert.equal(l.doorBusyPct, 100);
+  assert.equal(l.afterBusyPct, 0);
+  assert.equal(parseLoad("12\n1.0 1.0 1.0 1/2 3\n").cores, 12, "no /proc/stat lines: nproc's count");
+});
+
 test("a stopped Boat runner reads stopped, not missing: the listing asks for stopped boxes too", async () => {
   const seen = [];
   const run = async (bin, args) => {

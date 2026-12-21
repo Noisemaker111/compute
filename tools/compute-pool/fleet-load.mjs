@@ -100,12 +100,15 @@ const busyOf = (a, b, cpus) => {
 /** `LOAD_CMD` output -> { cores, load1, load5, busyPct, doorBusyPct, afterBusyPct } (busy fields null without /proc/stat). */
 export function parseLoad(text) {
   const lines = String(text).trim().split(/\r?\n/);
-  const cores = Number(lines[0]);
   const [load1, load5] = String(lines[1] ?? "").split(/\s+/).map(Number);
-  if (!Number.isFinite(cores) || cores <= 0 || !Number.isFinite(load1)) return null;
   const split = lines.indexOf("--");
   const a = cpuLines(split > 0 ? lines.slice(2, split) : []);
   const b = cpuLines(split > 0 ? lines.slice(split + 1) : []);
+  // The box's cores are its /proc/stat cpuN lines when there are any: `nproc` counts only this shell's affinity, and the
+  // door's runner guard pins an untagged ssh shell to the after-land cores (2026-12-21: a 12-core runner read 3 cores,
+  // 878% load, and its "door" busy % was the after-land fence's).
+  const cores = a.size || Number(lines[0]);
+  if (!Number.isFinite(cores) || cores <= 0 || !Number.isFinite(load1)) return null;
   const plan = corePlan(cores);
   const all = Array.from({ length: cores }, (_, i) => i);
   return {
@@ -134,7 +137,7 @@ const runOut = (bin, args, timeoutMs, spawnImpl = spawn) =>
     });
   });
 
-const LOAD_CMD = "nproc; cat /proc/loadavg; grep '^cpu[0-9]' /proc/stat; echo --; sleep 1; grep '^cpu[0-9]' /proc/stat";
+const LOAD_CMD = "nproc --all; cat /proc/loadavg; grep '^cpu[0-9]' /proc/stat; echo --; sleep 1; grep '^cpu[0-9]' /proc/stat";
 export const boatBin = () => process.env.DOOR_BOAT || [path.join(os.homedir(), ".ascii", "bin", process.platform === "win32" ? "boat.exe" : "boat")].find((p) => existsSync(p)) || "boat";
 
 /** One runner's load. ssh alias: one ssh. "boat:<name>": one `boat list`; one `boat ssh` only when the box is running. */
