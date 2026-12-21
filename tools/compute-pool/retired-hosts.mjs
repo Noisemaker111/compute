@@ -11,7 +11,7 @@
 //
 // `holds` (hosts.json): "door-runner" (~/.door/config.json's first runner), "door-runner-role" and "pool-box"
 // (machines.json roles),
-// "openark-offbox" (~/.openark/hosts.json offbox). A box's names: its hosts.json alias, sshHost, IP, host id, instance
+// "openark-offbox" (~/.openark/hosts.json offbox), "openark-ingame" (its ingame, else offbox). A box's names: its hosts.json alias, sshHost, IP, host id, instance
 // name and fleet node id, every ~/.ssh/config alias whose HostName is its IP, and its fleet node's label. Pointers are
 // where placement and doors read a machine from: ~/.door/config.json and warm.json, machines.json roles,
 // ~/.openark/hosts.json, every ~/Projects/*/door.json, and the fleet hub's online nodes. hosts.json is the inventory and
@@ -107,6 +107,8 @@ export const HOLDS = {
   "door-runner-role": { file: [".compute-fleet", "machines.json"], at: "roles.door-runner", value: (j) => j?.roles?.["door-runner"] },
   "pool-box": { file: [".compute-fleet", "machines.json"], at: "roles.pool-box", value: (j) => j?.roles?.["pool-box"] },
   "openark-offbox": { file: [".openark", "hosts.json"], at: "offbox", value: (j) => j?.offbox },
+  // OpenARK's in-game proof host: `ingame`, else `offbox` (tools/ingame/proof.ts testHost), so dropping `offbox` moves it too.
+  "openark-ingame": { file: [".openark", "hosts.json"], at: "ingame (else offbox)", value: (j) => j?.ingame ?? j?.offbox },
 };
 
 /** Jobs the box should still hold but no longer points at: [{ host, why }]. `read(file)` -> parsed JSON (throws when missing). */
@@ -163,7 +165,7 @@ export function judge(hosts, pointers, now = Date.now(), early = []) {
   return { failing: rows.some((r) => r.failing), rows };
 }
 
-async function hubNodes() {
+export async function hubNodes() {
   try {
     const { hubFetch, loadHubConfig } = await import("./hub.mjs");
     const cfg = loadHubConfig();

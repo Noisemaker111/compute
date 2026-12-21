@@ -11,8 +11,9 @@
 //                             the snapshot (~24 GB, ~$0.04/day)
 //   compute gcp door status   its state, IP and $/day
 // It stands by while the old runner is still paid for (retired-hosts.mjs fails a running one before the exit window).
-// Measured 2026-12-21: c3d-standard-8 Spot $2.09/day + 100 GB pd-balanced $0.33 + the IP on a Spot VM $0.06 = ~$2.48/day
-// (the old runner's ~/door alone was ~45 GB: clones, slots and build caches).
+// Measured 2026-12-21: c3d-standard-8 Spot $2.09/day + 150 GB pd-balanced $0.49 + the IP on a Spot VM $0.06 = ~$2.64/day
+// (the old runner's ~/door alone was ~45 GB: clones, slots and build caches). 150 GB, not 100: after the cutover it also
+// holds OpenARK's test host (~41 GB of /srv/ark, cutover-roles.mjs), and a door runner keeps 40 GB free.
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,7 +23,7 @@ export const DOOR_VM_DEFAULTS = {
   name: "door-runner",
   zone: "us-central1-a",
   machine: "c3d-standard-8",
-  diskGb: 100,
+  diskGb: 150,
   address: "door-runner-ip",
   user: "ubuntu", // the old runner's login: a copied runner home keeps every absolute path in its build caches valid
   sshAlias: "gcp-door",

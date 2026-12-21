@@ -111,6 +111,15 @@ test("from 24 h before the end, anything still pointing at the box fails; a fini
   assert.equal(verdict(GONE, at("2026-12-28T00:00:01Z")).failing, true, "its fleet node still online");
 });
 
+test("the in-game proof host is a hold: ingame, else offbox; moving it early fails, its fallback to offbox does not", () => {
+  const h = retiringHosts({ hosts: [{ ...HOSTS.hosts[1], holds: ["openark-ingame"] }] }, SSH, FLEET)[0];
+  const moved = (hosts) => movedHolds(h, home({ ".openark/hosts.json": hosts }));
+  assert.deepEqual(moved({ offbox: "ark-old" }), [], "no ingame key: OpenARK reads offbox");
+  assert.deepEqual(moved({ ingame: "ark-old" }), []);
+  assert.match(moved({ offbox: "ark-old", ingame: "ark-test" })[0].why, /openark-ingame moved off it: .*ingame \(else offbox\) = ark-test/);
+  assert.match(moved({})[0].why, /openark-ingame moved off it/, "the old cutover's end state: no test host at all");
+});
+
 test("the self-stop probe: timers and the marker are signs, an unreachable box is unknown", () => {
   assert.deepEqual(parseSelfStop("compute-worker-retire.timer\nprobe-ok\n"), ["compute-worker-retire.timer"]);
   assert.deepEqual(parseSelfStop("marker:/home/u/.compute-worker/retired\nprobe-ok"), ["marker:/home/u/.compute-worker/retired"]);
