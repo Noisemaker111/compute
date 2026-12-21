@@ -246,7 +246,7 @@ if (failed.length) {
   for (const f of failed) {
     console.log(`  - ${f.what}: ${f.why}`);
     const t = f.tests ?? [];
-    for (const name of t.slice(0, 12)) console.log(`      failed: ${name}`);
+    for (const { name, why } of t.slice(0, 12)) console.log(`      failed: ${name}${why ? `\n        why: ${why}` : ""}`);
     if (t.length > 12) console.log(`      ... and ${t.length - 12} more`);
   }
   if (notRun.length) for (const n of notRun) console.log(`  - not run: ${n.what}: ${n.why}`);
