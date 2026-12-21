@@ -61,7 +61,19 @@ export function loadRepoProfile(cwd) {
     // Repo-wide declared needs (needs.mjs schema; a task's own `needs` add to these).
     if (needs !== undefined) profile.needs = [...profile.needs, ...manifestNeedTokens(needs, `${path.join(root, source)} needs`)];
   }
+  // package.json engines.node is a need too, unless the repo names a node itself: t3code-custom declares 26.14.0 and its
+  // tests call node:sqlite's StatementSync#stat, which 24.24.0 (compute's default pin) lacks, so a run on a box with the
+  // default failed "statement.stat is not a function" (2026-12-21, a warm Boat VM).
+  const engine = enginesNodeMin(pkg?.engines?.node);
+  if (engine && !profile.needs.some((t) => /^tool=node(?:@|$)/.test(t))) profile.needs = [...profile.needs, `tool=node@${engine}`];
   return profile;
+}
+
+/** The lowest version a package.json engines.node range allows ("26.14.0", ">=26.14", "^26", "26.x"), or null. */
+export function enginesNodeMin(range) {
+  if (typeof range !== "string") return null;
+  const m = /^\s*(?:>=|\^|~|=|v)?\s*(\d+(?:\.\d+){0,2})(?:\.[x*])?\s*(?:$|\s|<|\|\|)/.exec(range);
+  return m ? m[1] : null;
 }
 
 export function profileNeedTokens(profile) {

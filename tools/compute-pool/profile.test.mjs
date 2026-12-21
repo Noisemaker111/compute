@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { parseRunArgs, withRepoProfile } from "../compute.mjs";
 import { buildCandidates, parseNeed } from "./place.mjs";
-import { loadRepoProfile } from "./profile.mjs";
+import { enginesNodeMin, loadRepoProfile } from "./profile.mjs";
 import { vpsFiles } from "./vps.mjs";
 
 function makeWorkspace(t) {
@@ -28,6 +28,16 @@ test("loads a worktree's target profile from a nested cwd and merges artifacts i
   const opts = withRepoProfile(parseRunArgs(["--cwd", nested, "--out", "out/report.json", "--out", "custom.txt", "--need", "gpu:4g", "true"]));
   assert.deepEqual(opts.outs, ["out/report.json", "custom.txt", "out/*.zip"]);
   assert.deepEqual([opts.need.os, opts.need.gpuApi, opts.need.vramGb, opts.need.envVerified, opts.need.crossTarget], ["windows", "vulkan", 8, true, "win64-SDK"]);
+});
+
+test("package.json engines.node becomes a node need unless the repo names one; ranges give their lowest version", (t) => {
+  for (const [range, min] of [["26.14.0", "26.14.0"], [">=26.14", "26.14"], ["^26", "26"], ["26.x", "26"], [">= 20 <27", "20"], ["latest", null], [undefined, null]]) assert.equal(enginesNodeMin(range), min, String(range));
+  const root = makeWorkspace(t);
+  writeFileSync(path.join(root, ".git"), "gitdir: /example/worktrees/engines\n");
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ engines: { node: "26.14.0" } }));
+  assert.deepEqual(loadRepoProfile(root).needs, ["tool=node@26.14.0"]);
+  writeFileSync(path.join(root, "compute.json"), JSON.stringify({ needs: { tools: { node: "24" } } }));
+  assert.deepEqual(loadRepoProfile(root).needs.filter((n) => n.startsWith("tool=node")), ["tool=node@24"], "the repo's own node need wins");
 });
 
 test("rejects invalid profiles and installs the profile loader in the VPS bundle", (t) => {
