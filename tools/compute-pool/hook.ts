@@ -187,7 +187,7 @@ export const HEAVY_MIN_RUNS = 2;
  */
 export const HEAVY_STREAK = 2;
 export const HEAVY_STREAK_PROCS = 150;
-const leadWord = /^(?:cd|export|set|source|pushd|popd|\.)(?:\s|$)/;
+const leadWord = /^(?:cd|export|set|source|pushd|popd|\.|do|then|else|elif|fi|done|for|while|until|if|case|esac)(?:\s|$)/;
 /** The one real command in a shell line (not a cd/export, a light tool or a host-only one), else null: whose cost the line is. */
 function soleCommand(line: string): string | null {
   let found: string | null = null;

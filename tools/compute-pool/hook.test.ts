@@ -32,7 +32,9 @@ writeFileSync(histFile, row("python bench/sweep.py all", 30, 4) + row("python be
   // 10,733 processes): 2 heavy runs in a row move it; one, or heavy then light, does not.
   row("git add -A && node scan.mjs . summary | head -1 > final.log", 365, 10733) + row("git status && node scan.mjs . lines | sort > /tmp/x", 8, 477) +
   row("git add -A && node once.mjs", 50, 900) +
-  row("git add -A && node flip.mjs", 50, 900) + row("git add -A && node flip.mjs", 0.3, 12));
+  row("git add -A && node flip.mjs", 50, 900) + row("git add -A && node flip.mjs", 0.3, 12) +
+  // A loop or an if block is control flow, not one command: its cost teaches nothing (a door loop read as `do out=$(door`).
+  row("for i in 1 2; do node loop.mjs $i; done", 60, 900) + row("for i in 1 2; do node loop.mjs $i; done", 60, 900));
 const seams = { proven, agg: historyAgg(histFile) };
 const ev = (command: string, extra = {}) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command, description: "d" }, cwd: repo, ...extra });
 const moved = (c: string, cwd = repo) => rewrite(c, cwd, seams);
@@ -108,6 +110,8 @@ test("a proven command and a command heavy in this repo's history move too; ligh
   expect(whyMove("node scan.mjs . summary", repo, seams)).toMatch(/its last 2 runs here were heavy/);
   expect(moved("node once.mjs")).toBeNull(); // one heavy run is not a pattern
   expect(moved("node flip.mjs")).toBeNull(); // its latest run was light
+  expect(moved("node loop.mjs 1")).toBeNull();
+  expect(moved("do node loop.mjs 1")).toBeNull();
   expect(rewrite("make all", path.join(tmp), seams)).toBeNull(); // outside any git repo: nothing to ship
 });
 
