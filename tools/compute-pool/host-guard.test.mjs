@@ -14,8 +14,6 @@ import {
   linuxCpuQuotaPct,
   linuxSliceCeiling,
   logGuardEvent,
-  parallelismEnv,
-  parallelismJobs,
   readHostLoad,
   SPILL_CPU_PCT,
   SPILL_RAM_PCT,
@@ -34,29 +32,19 @@ import { premise } from "../premise.mjs";
 
 const onWindows = premise("os=windows", import.meta.url);
 
-test("parallelismEnv caps Rust/Rayon/OMP/ORT/CMake/Make workers to <= 60% of host cores and respects lower overrides", () => {
-  assert.equal(parallelismJobs(24), 14);
-  assert.equal(parallelismJobs(12), 7);
-  assert.equal(parallelismJobs(8), 4);
-  assert.equal(parallelismJobs(1), 1);
-
-  const env = parallelismEnv(24, { CARGO_BUILD_JOBS: "32", RAYON_NUM_THREADS: "4", MAKEFLAGS: "--silent" });
-  assert.equal(env.CARGO_BUILD_JOBS, "14", "higher explicit value gets clamped to 60% cap");
-  assert.equal(env.RAYON_NUM_THREADS, undefined, "lower caller override is preserved");
-  assert.equal(env.OMP_NUM_THREADS, "14");
-  assert.equal(env.ORT_NUM_THREADS, "14");
-  assert.equal(env.CMAKE_BUILD_PARALLEL_LEVEL, "14");
-  assert.equal(env.MAKEFLAGS, "--silent -j14");
-
-  assert.deepEqual(parallelismEnv(24, { COMPUTE_UNCAP_THREADS: "1" }), {});
+test("a job on Jon's PC gets no thread caps: compute sets no CARGO_BUILD_JOBS, RAYON_NUM_THREADS or -j (asks 11/40)", async () => {
+  const hg = await import("./host-guard.mjs");
+  assert.equal(hg.parallelismEnv, undefined, "the PC's thread cap is gone");
+  const job = readFileSync(new URL("./job.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(job, /parallelismEnv|CARGO_BUILD_JOBS/);
 });
 
 test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   const wl = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: {} });
-  // Work runs at Normal priority and I/O unless a run opts in (one system, no self-throttling: 2026-12-21).
-  assert.deepEqual(wl, { cpuPct: WIN_CPU_CAP_PCT, ramMb: winRamCapMb(64 * 1024 ** 3, WIN_RAM_CAP_PCT), belowNormal: false, bgIo: false });
-  const optIn = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: { COMPUTE_WIN_BELOW_NORMAL: "1", COMPUTE_WIN_BG_IO: "1" } });
-  assert.equal(optIn.belowNormal && optIn.bgIo, true);
+  // A RAM ceiling and nothing else: no CPU cap, Normal priority and I/O, and no opt-back-in (one system: 2026-12-21).
+  assert.deepEqual(wl, { ramMb: winRamCapMb(64 * 1024 ** 3, WIN_RAM_CAP_PCT) });
+  const old = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: { COMPUTE_WIN_BELOW_NORMAL: "1", COMPUTE_WIN_BG_IO: "1", COMPUTE_WIN_CPU_CAP_PCT: "35" } });
+  assert.deepEqual(old, wl, "the old opt-ins do nothing");
   assert.equal(wl.ramMb, Math.floor(64 * 1024 * 0.6));
   assert.equal(winJobLimits({ env: { COMPUTE_WIN_UNCAP: "1" } }), null);
 
@@ -153,34 +141,21 @@ test("logGuardEvent appends os-clamp/spillover rows to cmd-history.jsonl without
   assert.equal(readCmdHistory(hist).length, 0);
 });
 
-onWindows.gate(test)("Windows Job Object enforces hard CPU rate cap, RAM cap, BELOW_NORMAL priority, and low I/O under real multi-core burn", async (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "win-cap-proof-"));
+onWindows.gate(test)("a job on Jon's PC runs in a kill-on-close Job Object at Normal priority and I/O with no CPU cap (kernel read-back)", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "win-nocap-proof-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cores = os.cpus().length;
-  const workers = Math.min(cores, 8);
-  const capPct = 35; // strict cap well below 100% so kernel throttling is unmistakable even on many-core hosts
-  const burnMs = 1500;
-  // Spawn `workers` Node children spinning tight CPU loops for burnMs wall time inside one Job Object capped at capPct%.
-  const childCode = `const end=Date.now()+${burnMs};let x=0;while(Date.now()<end){x=(x+1)|0}process.stdout.write(String(x));`;
-  const parentCode = `const cp=require('child_process');const ps=[];for(let i=0;i<${workers};i++)ps.push(new Promise(r=>{const c=cp.spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:'ignore'});c.on('exit',r)}));Promise.all(ps).then(()=>console.log('BURN_DONE'));`;
   const events = [];
   const r = await supervise({
-    cmdline: `"${process.execPath}" -e ${JSON.stringify(parentCode)}`,
+    cmdline: `"${process.execPath}" -e "process.stdout.write('ok')"`,
     cwd: dir,
-    winLimits: { cpuPct: capPct, ramMb: 4096, belowNormal: true, bgIo: true },
+    winLimits: winJobLimits({ env: {} }),
     onEvent: (ev) => events.push(ev),
   });
   assert.equal(r.code, 0);
   const started = events.find((e) => e.t === "started");
   assert.ok(started, "started event received");
-  assert.equal(started.cpuPct, capPct, "kernel read-back confirms hard CPU cap");
-  assert.equal(started.ramMb, 4096, "kernel read-back confirms hard RAM cap");
-  assert.equal(started.priority, 0x4000, "kernel read-back confirms BELOW_NORMAL_PRIORITY_CLASS");
-  assert.equal(started.ioPrio, 1, "kernel read-back confirms IoPriorityLow");
-  assert.ok(r.acct, "Job Object accounting returned");
-  const totalCpuS = r.acct.userS + r.acct.kernelS;
-  const wallS = r.ms / 1000;
-  const hostPct = (totalCpuS / (wallS * cores)) * 100;
-  // Under a 35% hard cap, aggregate CPU across all cores cannot exceed ~capPct + scheduler quantum slack.
-  assert.ok(hostPct <= capPct + 12, `expected job CPU <= ${capPct + 12}% of host under ${capPct}% hard cap, got ${hostPct.toFixed(1)}% (${totalCpuS.toFixed(2)}s CPU over ${wallS.toFixed(2)}s on ${cores} cores)`);
+  assert.equal(started.cpuPct, 100, "kernel read-back: no CPU rate cap on the job");
+  assert.equal(started.priority, 0x20, "kernel read-back: NORMAL_PRIORITY_CLASS");
+  assert.notEqual(started.ioPrio, 1, "kernel read-back: not IoPriorityLow");
+  assert.ok(started.ramMb > 0, "the RAM ceiling stays");
 });

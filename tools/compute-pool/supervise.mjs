@@ -88,13 +88,9 @@ export function startLines({ cmdline, cwd, env, baseEnv, winLimits = null }) {
   const b64 = (s) => Buffer.from(String(s), "utf8").toString("base64");
   const lines = [];
   for (const [k, v] of Object.entries(env ?? {})) if (v != null && baseEnv?.[k] !== v) lines.push(`env ${b64(`${k}=${v}`)}`);
-  if (winLimits) {
-    const cpu = Number(winLimits.cpuPct) > 0 && Number(winLimits.cpuPct) < 100 ? Math.round(Number(winLimits.cpuPct)) : 0;
-    const ram = Number(winLimits.ramMb) > 0 ? Math.round(Number(winLimits.ramMb)) : 0;
-    const bn = winLimits.belowNormal ? 1 : 0;
-    const io = winLimits.bgIo ? 1 : 0;
-    if (cpu || ram || bn || io) lines.push(`limits ${cpu} ${ram} ${bn} ${io}`);
-  }
+  // RAM only: no CPU cap, priority or I/O class is ever passed (host-guard.mjs winJobLimits, self-throttle.mjs).
+  const ram = Number(winLimits?.ramMb) > 0 ? Math.round(Number(winLimits.ramMb)) : 0;
+  if (ram) lines.push(`limits 0 ${ram} 0 0`);
   if (cwd) lines.push(`cwd ${b64(cwd)}`);
   lines.push(`start ${b64(cmdline)}`);
   return lines.join("\n") + "\n";
@@ -976,10 +972,7 @@ export function supervise(opts) {
         child.stdin.write(startLines({ cmdline, cwd: opts.cwd ?? process.cwd(), env: childEnv, baseEnv: opts.prestart.env, winLimits: wl }));
       } else {
         const winArgs = ["--stat-ms", String(opts.statMs ?? STAT_MS), "--cwd", opts.cwd ?? process.cwd()];
-        if (wl?.cpuPct > 0 && wl.cpuPct < 100) winArgs.push("--cpu-pct", String(Math.round(wl.cpuPct)));
         if (wl?.ramMb > 0) winArgs.push("--ram-mb", String(Math.round(wl.ramMb)));
-        if (wl?.belowNormal) winArgs.push("--below-normal");
-        if (wl?.bgIo) winArgs.push("--bg-io");
         winArgs.push("--cmdline", cmdline);
         child = spawn(WIN_SUPERVISE, winArgs, { cwd: opts.cwd, env: childEnv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: Boolean(opts.detach) });
       }

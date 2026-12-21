@@ -35,6 +35,7 @@ import { applyNeedToken, hasDeclaredNeeds, needsMissing } from "./needs.mjs";
 import { needsProvision } from "./provision.mjs";
 import { GPU_APIS } from "./profile.mjs";
 import { hostShareVerdict } from "./host-share.mjs";
+import { pcOverTarget } from "./pc-budget.mjs";
 import { dialsForHost, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
 import { readClosedPlaces } from "./game-host.mjs";
@@ -54,7 +55,6 @@ export const DEFAULT_DISK_GB = 10;
 // The local PC takes CPU jobs only with this much RAM to spare beyond the job, its CPU under this busy, and one
 // job per PC_CORES_PER_JOB cores at once; more parallel jobs overflow to the next places.
 export const PC_HEADROOM_GB = 8;
-export const PC_BUSY_CPU_PCT = 50;
 export const PC_CORES_PER_JOB = 6;
 export const VPS_HEADROOM_GB = 2;
 /** The ssh host a vps candidate runs over (and the box hop's mux connection, compute.mjs startBoxHop). */
@@ -92,23 +92,25 @@ export function vpsLimits(vps, slider, guardPolicy = null) {
   };
 }
 // What the owner feels (smooth.cs sample): a 2 ms timer waking 4 ms late at p99, 2+ dropped 60 Hz frames, or a compositor
-// drop while he's looking at the screen. With that sample, CPU% only counts past PC_BUSY_CPU_PCT_SMOOTH.
+// drop while he's looking at the screen. CPU% is judged by the whole-PC target (pc-budget.mjs), with or without it.
 export const PC_WAKE_P99_MS = 4;
 export const PC_FRAMES_DROPPED = 2;
-export const PC_BUSY_CPU_PCT_SMOOTH = 70;
 // Cores always left idle for the owner when a job's measured cores are reserved on the PC.
 export const PC_CORES_KEPT = 4;
 
 /** Why another job on the local PC would be felt right now, or null. `pc.smooth` is pc-probe's sample; without it, CPU% decides. */
-export function pcPressure(pc, guardPolicy = null) {
+export function pcPressure(pc, guardPolicy = null, cores = 1) {
   const s = pc?.smooth;
   if (s?.wake?.p99 != null && s.wake.p99 >= PC_WAKE_P99_MS) return `timers wake ${s.wake.p99} ms late at p99 (>= ${PC_WAKE_P99_MS} ms), desktop would feel it`;
   if (s?.frames?.ok && s.frames.dropped >= PC_FRAMES_DROPPED) return `${s.frames.dropped} frames dropped in a ${s.ms ?? "?"} ms sample`;
   if (s?.dwm?.live && s.dwm.dropped > 0) return `the desktop dropped ${s.dwm.dropped} frames`;
   const dials = dialsForHost("pc", guardPolicy);
-  const smoothLimit = dials.spillCpuPct < 100 ? dials.spillCpuPct : PC_BUSY_CPU_PCT_SMOOTH;
-  const limit = s ? smoothLimit : Math.min(PC_BUSY_CPU_PCT, smoothLimit);
-  if (pc?.cpuPct != null && pc.cpuPct >= limit) return `CPU ${pc.cpuPct}% busy (>= ${limit}%), PC is in use`;
+  // The one CPU rule for the PC (pc-budget.mjs): the job must fit under the ~70% whole-PC target, a game counted at its
+  // floor. Without a CPU reading the PC is not judged busy here (callers that need room ask pcOverTarget themselves).
+  if (pc?.cpuPct != null) {
+    const over = pcOverTarget(pc, cores);
+    if (over) return over;
+  }
   if (dials.spillRamPct < 100 && pc?.ramTotalGb > 0 && pc?.ramFreeGb != null) {
     const usedPct = Math.round(((pc.ramTotalGb - pc.ramFreeGb) / pc.ramTotalGb) * 100);
     if (usedPct >= dials.spillRamPct) return `RAM ${usedPct}% used (>= ${dials.spillRamPct}%), PC is in use`;
@@ -563,7 +565,7 @@ function buildRaw(need, snap) {
   if (!need.gpu) {
     if (pc?.local && !pcDeferred) {
       const ramFree = Number(pc.ramFreeGb ?? 0);
-      const pressure = pcPressure(pc);
+      const pressure = pcPressure(pc, null, need.cores || 1);
       // Cores the job used before, against cores idle now minus what other pool jobs here already hold.
       const idleCores = pc.cores != null ? pc.cores * (1 - (pc.cpuPct ?? 0) / 100) - leasedPcCores(snap.leases) - PC_CORES_KEPT : null;
       if (pcSkip) notes.push(`pc: ${pcSkip}`);

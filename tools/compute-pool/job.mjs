@@ -53,9 +53,11 @@ import { hubOnlyVpsUse, localHolder, muxHolder, takeBoxLease } from "./box-lease
 import { appendLedger, repoOf } from "./ledger.mjs";
 import { acquireGpu, releaseGpu, repointGpu } from "./gpu-broker-client.mjs";
 import { buildCandidates, nodeOs, PC_CORES_PER_JOB, pcPressure, quietMissing } from "./place.mjs";
+import { PC_TARGET_PCT, pcOverTarget } from "./pc-budget.mjs";
+import { readFleetPc } from "./fleet-load.mjs";
 import { localSlot, tryLocalSlot } from "./local-lock.mjs";
 import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
-import { logGuardEvent, normalizerMode, parallelismEnv, readHostLoad, winJobLimits } from "./host-guard.mjs";
+import { logGuardEvent, normalizerMode, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
 import { recordRunAsync } from "./issue-log.mjs";
 import { applyOutputs, commandLine, normalizeRemoteShellCmd, remoteScript, runLocal, runOverSsh, shQuote, windowsBash } from "./remote.mjs";
@@ -126,8 +128,30 @@ export const PC_SLOT_LOCK = "pc-slot";
  * Object ceiling allows, against the PC_CORES_PER_JOB a build takes, at least one. 24 cores at a 35% ceiling: one.
  * Two at 35% each plus a game and Defender is the 100% the owner saw; one is not.
  */
-export function pcHeavySlots(cores = os.cpus().length, capPct = winJobLimits()?.cpuPct ?? 100) {
-  return Math.max(1, Math.floor((cores * capPct) / 100 / PC_CORES_PER_JOB));
+export function pcHeavySlots(cores = os.cpus().length, targetPct = PC_TARGET_PCT) {
+  return Math.max(1, Math.floor((cores * targetPct) / 100 / PC_CORES_PER_JOB));
+}
+
+/**
+ * Waits until a job of `cores` cores fits under the whole-PC target (pcOverTarget), re-reading the daemon's PC reading
+ * every `sleepMs`. Resolves null once it fits, or a note when there is no fresh reading (a broken measurement: the job
+ * goes ahead and says so, it is never failed for it). Rejects when `signal` aborts.
+ */
+export async function waitPcRoom({ cores = PC_CORES_PER_JOB, signal, read = readFleetPc, sleepMs = 5_000, onWait = () => {} } = {}) {
+  let told = false;
+  for (;;) {
+    if (signal?.aborted) throw new Error("aborted");
+    const pc = read();
+    if (!pc) return `no live whole-PC reading (is compute-daemon running?), started without the ${PC_TARGET_PCT}% check`;
+    const why = pcOverTarget(pc, cores);
+    if (!why) return null;
+    if (!told) onWait(why);
+    told = true;
+    await new Promise((res, rej) => {
+      const t = setTimeout(res, sleepMs);
+      signal?.addEventListener?.("abort", () => (clearTimeout(t), rej(new Error("aborted"))), { once: true });
+    });
+  }
 }
 
 /**
@@ -449,6 +473,16 @@ async function runJobLive(opts, snap, id, live) {
     } catch (e) {
       box?.release();
       return degraded(`stopped while queued for a PC slot (${e.message})`, null, false);
+    }
+    // Holding a slot, it also waits for room under the whole-PC target (pc-budget.mjs; the game first). The daemon
+    // rewrites the reading every 5 s; with no fresh reading the job starts and says the measurement is missing.
+    try {
+      const over = await waitPcRoom({ cores: opts.need?.cores || PC_CORES_PER_JOB, signal: opts.signal, read: opts.readPcLoad, sleepMs: opts.pcRoomPollMs, onWait: (why) => p.info(`queued: ${why}; starts when the PC is back under target`, true) });
+      if (over) p.info(`pc room: ${over}`, true);
+    } catch (e) {
+      pcSlot.release?.();
+      box?.release();
+      return degraded(`stopped while queued for room on the PC (${e.message})`, null, false);
     }
     const waited = Math.round(performance.now() - waitFrom);
     decision.pcSlot = { slot: pcSlot.slot, of: slots, waitedMs: waited };
@@ -809,14 +843,13 @@ async function runJobLive(opts, snap, id, live) {
       try {
         if (gpu?.state !== "refused") {
           const onSpawn = gpu?.state === "granted" ? (pid) => (repointed = repointGpu({ jobId: id, pid }, { url: opts.gpuBrokerUrl })) : undefined;
-          const parEnv = parallelismEnv(os.cpus().length, process.env);
-          const env = { ...process.env, ...parEnv, COMPUTE_JOB_ID: id, COMPUTE_PLACE: chosen.place };
+          const env = { ...process.env, COMPUTE_JOB_ID: id, COMPUTE_PLACE: chosen.place };
           const winLimits = process.platform === "win32" ? winJobLimits({ env }) : null;
           const built = opts.supervise === false ? { ok: false, error: "supervise: false" } : process.platform === "win32" ? ensureWinSupervise() : { ok: true };
           if (!built.ok && (events.stall || events.spin)) return degraded(`cannot enforce ${events.stall ? "--stall" : "--spin"} without a supervisor (${built.error})`, chosen.place, false);
           if (!built.ok && opts.supervise !== false) p.info(`supervisor unavailable (${built.error}); running unsupervised`);
           if (built.ok) {
-            if (winLimits) p.info(`os-clamp: Job Object ceiling CPU ${winLimits.cpuPct}%, RAM ${winLimits.ramMb} MB, ${winLimits.belowNormal ? "below-normal" : "normal"} prio, ${winLimits.bgIo ? "low" : "normal"} I/O, jobs=${parEnv.CARGO_BUILD_JOBS ?? "default"}`);
+            if (winLimits) p.info(`os-clamp: Job Object kill-on-close, RAM ${winLimits.ramMb} MB; normal priority, no CPU cap`);
             const onEvent = (ev) => ev.t === "stat" && live?.stat(ev);
             // Direct-exec fast path for local jobs with no declared needs/setup: skip bash preflight wrapping so simple
             // commands launch straight via CreateProcess/execvp (0 ms pwsh/bash boot).

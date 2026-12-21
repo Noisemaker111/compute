@@ -382,7 +382,9 @@ test("local PC is passed over when desktop would feel it: late timers, dropped f
   assert.match(pcPressure(pc({ cpuPct: 10, smooth: smooth(6) })), /late at p99/);
   assert.match(pcPressure(pc({ cpuPct: 10, smooth: smooth(1, 3) })), /frames dropped/);
   assert.match(pcPressure(pc({ cpuPct: 75, smooth: smooth(1) })), /CPU 75%/);
-  assert.match(pcPressure(pc({ cpuPct: 55 })), /CPU 55%/); // no smoothness data: the old, stricter CPU bar
+  // One CPU rule with or without a smoothness sample: the job must fit under the ~70% whole-PC target (pc-budget.mjs).
+  assert.equal(pcPressure(pc({ cpuPct: 55 })), null);
+  assert.match(pcPressure(pc({ cpuPct: 55, cores: 24 }), null, 6), /CPU 55%.*70% whole-PC target/, "6 more cores of 24 would pass 70%");
   assert.equal(leasedPcCores([{ place: "pc", need: "cpu cores=6 ram=4g" }, { place: "vps", need: "cores=8" }]), 6);
 });
 

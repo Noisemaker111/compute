@@ -5,7 +5,7 @@
 // with fallback defaults used only before any policy has been dialed.
 //
 // Shared by:
-//   - supervise.mjs + win-supervise.exe (Windows Job Object hard CPU/RAM/priority/I/O ceiling)
+//   - supervise.mjs + win-supervise.exe (Windows Job Object: kill-on-close and a RAM ceiling; no CPU cap or priority)
 //   - vps-guard.mjs + remote.mjs + compute-worker.mjs (Linux systemd cgroup v2 CPUQuota / MemoryHigh / IOWeight)
 //   - compute-daemon.mjs (writes host-load.json every 1 s, syncs guard-policy.json over WS, pushes live measurements)
 //   - hook.ts + compute/tools/cloud-route.ts + place.mjs (spills OS-agnostic work when host crosses dialed thresholds)
@@ -157,34 +157,6 @@ export function parallelismJobs(cores = os.cpus().length, ratio = PARALLELISM_CO
   return Math.max(1, Math.floor(n * ratio));
 }
 
-/**
- * Env overrides capping Rust, Rayon, OpenMP, ONNX Runtime, CMake, and Make to the dialed threadCapPct of host cores.
- * Respects any caller-supplied lower limit; threadCapPct === 100 or COMPUTE_UNCAP_THREADS=1 leaves threads uncapped.
- */
-export function parallelismEnv(cores = os.cpus().length, baseEnv = process.env, { hostKey = localHostKey(), policy = null } = {}) {
-  if (baseEnv?.COMPUTE_UNCAP_THREADS === "1") return {};
-  const dials = dialsForHost(hostKey, policy);
-  if (dials.threadCapPct >= 100) return {};
-  const cap = parallelismJobs(cores, dials.threadCapPct / 100);
-  const s = String(cap);
-  const out = {};
-  for (const key of [
-    "CARGO_BUILD_JOBS",
-    "RAYON_NUM_THREADS",
-    "OMP_NUM_THREADS",
-    "ORT_NUM_THREADS",
-    "CMAKE_BUILD_PARALLEL_LEVEL",
-  ]) {
-    const cur = Number(baseEnv?.[key]);
-    if (!Number.isFinite(cur) || cur <= 0 || cur > cap) out[key] = s;
-  }
-  const mf = String(baseEnv?.MAKEFLAGS ?? "").trim();
-  const m = /(?:^|\s)-j\s*(\d+)\b/.exec(mf);
-  if (!m) out.MAKEFLAGS = mf ? `${mf} -j${cap}` : `-j${cap}`;
-  else if (Number(m[1]) > cap) out.MAKEFLAGS = mf.replace(/(^|\s)-j\s*\d+\b/, `$1-j${cap}`);
-  return out;
-}
-
 /** Windows Job Object hard RAM cap in MB (from dialed ramCapPct; 100 = uncapped -> 0). */
 export function winRamCapMb(totalBytes = os.totalmem(), pct = WIN_RAM_CAP_PCT) {
   if (pct >= 100) return 0;
@@ -194,23 +166,17 @@ export function winRamCapMb(totalBytes = os.totalmem(), pct = WIN_RAM_CAP_PCT) {
 }
 
 /**
- * Resolved Windows Job Object ceiling for local compute jobs on the local Windows PC.
- * Reads dialed values from guard-policy.json (env COMPUTE_WIN_CPU_CAP_PCT / COMPUTE_WIN_RAM_CAP_PCT override).
- * Returns null only when COMPUTE_WIN_UNCAP=1 or both dials are at 100% with normal prio/IO (the default).
+ * The Windows Job Object a local compute job on Jon's PC runs in: kill-on-close plus a RAM ceiling, nothing else.
+ * No CPU cap, no lowered priority, no background I/O and no thread caps: work that runs gets Normal priority and the
+ * whole machine, and pc-budget.mjs (a ~70% whole-PC target, the game first) decides whether it starts on the PC at all.
+ * 2026-12-21 (asks 11, 40): a 35% CPU cap, a 25% thread cap and BELOW_NORMAL by default starved gates on a busy PC, and
+ * their failures were rerun. Returns null only when COMPUTE_WIN_UNCAP=1 (no RAM ceiling either).
  */
 export function winJobLimits({ totalBytes = os.totalmem(), env = process.env, policy = null } = {}) {
   if (env?.COMPUTE_WIN_UNCAP === "1") return null;
   const dials = dialsForHost("pc", policy);
-  const cpuPct = envPct(env, "COMPUTE_WIN_CPU_CAP_PCT", dials.cpuCapPct, 10, 100);
   const ramPct = envPct(env, "COMPUTE_WIN_RAM_CAP_PCT", dials.ramCapPct, 20, 100);
-  return {
-    cpuPct,
-    ramMb: winRamCapMb(totalBytes, ramPct),
-    // Work that runs gets Normal priority and I/O so it finishes instead of crawling; the cap and placement are the one
-    // budget (2026-12-21: BELOW_NORMAL by default starved gates on a busy PC, and they were rerun). Opt back in per run.
-    belowNormal: env?.COMPUTE_WIN_BELOW_NORMAL === "1",
-    bgIo: env?.COMPUTE_WIN_BG_IO === "1",
-  };
+  return { ramMb: winRamCapMb(totalBytes, ramPct) };
 }
 
 /** systemd CPUQuota percentage for a Linux host with `cores` CPUs (per-core percentage: 70% of 8c = 560%). */
@@ -254,7 +220,7 @@ export function writeHostLoad(sample, file = statePath(HOST_LOAD_STATE), policy 
     ramTotalGb: sample?.ramTotalGb ?? null,
     wakeP99Ms: sample?.wakeP99Ms ?? null,
     droppedFrames: sample?.droppedFrames ?? null,
-    enforcedCpuCapPct: dials.cpuCapPct,
+    enforcedCpuCapPct: (sample?.platform ?? process.platform) === "win32" ? null : dials.cpuCapPct, // the PC caps no job's CPU
     enforcedRamCapMb: (sample?.platform ?? process.platform) === "win32" ? winRamCapMb(os.totalmem(), dials.ramCapPct) : null,
     overloaded: reasons.length > 0,
     reason: reasons.length ? reasons.join("; ") : null,
