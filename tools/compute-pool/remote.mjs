@@ -43,6 +43,11 @@ function isLoopbackSshTarget(sshArgs) {
 /** The largest run bundle the Fleet Hub keeps (compute-fleet/worker/runs.ts RUN_MAX_BYTES; a test holds them equal). */
 export const RUN_BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
 
+/** Shared cargo target dirs on a pool box (cargo_prune): idle this many days they go; below this much free disk (GB, or a
+ *  quarter of the disk if that is less) the least recently used go first. */
+export const CARGO_TARGET_IDLE_DAYS = 3;
+export const CARGO_KEEP_FREE_GB = 80;
+
 export function shQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
@@ -150,6 +155,12 @@ cargo_target() {
   local d=$PWD
   until [ -f "$d/Cargo.toml" ]; do { [ "$d" = "$D" ] || [ "$d" = / ]; } && return 0; up "$d"; d=$UP; done
   export CARGO_TARGET_DIR="$C/cargo-target/$KEY"
+  # Held shared for as long as the command runs (it inherits the fd), so cargo_prune never removes a dir in use. The lock
+  # file is never removed (a lock on an unlinked file guards nothing); the dir is made, or touched, once the lock is held.
+  mkdir -p "$C/cargo-target"
+  [ $FLOCK = 0 ] || { exec 12>"$CARGO_TARGET_DIR.lock" && flock -s 12; }
+  mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR"
+  cargo_prune
   echo "compute: cargo: shared target dir $CARGO_TARGET_DIR" >&2
 }`.replace("%PNPM_PROVISION%", PNPM_PROVISION_SH);
 
@@ -421,6 +432,27 @@ prune() {
   while IFS= read -r -d "" d; do
     (exec 7>>"$d/run.lock"; flock -n 7 && wipe "$d")
   done < <(find "$C/runs" "$C/kept" -mindepth 1 -maxdepth 1 -type d -mtime +14 -print0 2>/dev/null)
+  cargo_prune
+}
+# Shared cargo target dirs (cargo_target) are a cache: a dir unused for ${CARGO_TARGET_IDLE_DAYS} days goes, and while the disk
+# has less than ${CARGO_KEEP_FREE_GB} GB (or a quarter of it) free, the least recently used go first. A job holds its dir's lock
+# shared while its command runs, so a dir in use is never one. 2026-12-20: 138 GB of them on a fleet build box (63 GB
+# untouched for three days) put it at its disk floor, and its builds went back to the owner's PC.
+cargo_prune() {
+  local d f keep
+  [ -d "$C/cargo-target" ] || return 0
+  while IFS= read -r -d "" d; do
+    (exec 7>"$d.lock"; { [ $FLOCK = 0 ] || flock -n -x 7; } && wipe "$d")
+  done < <(find "$C/cargo-target" -mindepth 1 -maxdepth 1 -type d -mtime +${CARGO_TARGET_IDLE_DAYS - 1} -print0 2>/dev/null)
+  # Without flock a dir in use can't be told apart, so only the idle rule above applies there.
+  [ $FLOCK = 1 ] || return 0
+  read -r f keep < <(df -Pk "$C" 2>/dev/null | awk -v cap=${CARGO_KEEP_FREE_GB} 'NR==2 { q = int($2 / 4194304); print int($4 / 1048576), (q < cap ? q : cap) }')
+  [ -n "$f" ] && [ "$f" -lt "$keep" ] || return 0
+  while IFS= read -r d; do
+    (exec 7>"$d.lock"; flock -n -x 7 && wipe "$d" && echo "compute: cargo: removed unused target dir $d ($f GB free, keeping $keep)" >&2)
+    read -r f < <(df -Pk "$C" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }')
+    [ -n "$f" ] && [ "$f" -lt "$keep" ] || break
+  done < <(find "$C/cargo-target" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\\n' 2>/dev/null | sort -n | cut -d' ' -f2-)
 }
 wipe() { rm -rf "$1" 2>/dev/null || { chmod -R u+w "$1" 2>/dev/null; rm -rf "$1"; }; }
 # The slot's .git back to just HEAD at $1, its config and the shared objects; the tree and index back to $1, nothing else.
