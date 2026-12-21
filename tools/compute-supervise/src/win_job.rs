@@ -2366,7 +2366,7 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
     // on this job leaves the server and the agent CLIs uncapped while builds stay capped.
     if let Some(limits) = opts.limits_file.clone() {
         let tele = opts.telemetry_path.clone();
-        thread::spawn(move || run_work_cap(root_pid, Some(limits), 250, tele));
+        thread::spawn(move || run_work_cap(root_pid, Some(limits), WORK_CAP_EVERY_MS, tele));
     }
     let mut sink = GuardSink {
         stdout_enabled: !(opts.passthrough_stdio && opts.telemetry_path.is_some()),
@@ -2867,6 +2867,11 @@ impl WorkGroups {
     }
 }
 
+/// How often the work cap sweeps for shells to place and re-splits the budget. Shims join their session's work job
+/// themselves as they start (git-bash-shim), so the sweep only catches shells started some other way; at 250 ms it cost
+/// ~9% of a core (2.7 s CPU every 30 s on Jon's PC, 2026-12-21).
+pub const WORK_CAP_EVERY_MS: u64 = 5_000;
+
 /// Runs the work cap for `root` until it exits: sweeps every `interval_ms`, re-reads `workCpuPct` (% of the machine) from
 /// the limits file and re-splits it every second, and appends a {"type":"work"} line to the telemetry file every 5 s.
 pub fn run_work_cap(root: u32, limits_file: Option<std::path::PathBuf>, interval_ms: u64, telemetry: Option<std::path::PathBuf>) -> i32 {
@@ -2882,7 +2887,7 @@ pub fn run_work_cap(root: u32, limits_file: Option<std::path::PathBuf>, interval
     let mut budget: Option<f64> = None;
     loop {
         wg.sweep();
-        if last_split.elapsed() >= Duration::from_secs(1) {
+        if last_split.elapsed() >= Duration::from_millis(interval_ms.max(1_000)) {
             budget = limits_file
                 .as_ref()
                 .and_then(|p| std::fs::read_to_string(p).ok())
@@ -2891,7 +2896,7 @@ pub fn run_work_cap(root: u32, limits_file: Option<std::path::PathBuf>, interval
             wg.rebalance(budget);
             last_split = Instant::now();
         }
-        if last_emit.elapsed() >= Duration::from_secs(5) {
+        if last_emit.elapsed() >= Duration::from_secs(60) {
             let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
             let r1 = |x: f64| (x * 10.0).round() / 10.0;
             let groups: Vec<serde_json::Value> = wg

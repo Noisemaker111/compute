@@ -125,14 +125,14 @@ fn main() {
     if args[0] == "work-cap" {
         #[cfg(windows)]
         {
-            let (mut root, mut limits, mut tele, mut interval) = (0u32, None, None, 250u64);
+            let (mut root, mut limits, mut tele, mut interval) = (0u32, None, None, win_job::WORK_CAP_EVERY_MS);
             let mut i = 1usize;
             while i + 1 < args.len() {
                 match args[i].as_str() {
                     "--root-pid" => root = args[i + 1].parse().unwrap_or(0),
                     "--limits-file" => limits = Some(PathBuf::from(&args[i + 1])),
                     "--telemetry-file" => tele = Some(PathBuf::from(&args[i + 1])),
-                    "--interval-ms" => interval = args[i + 1].parse().unwrap_or(250),
+                    "--interval-ms" => interval = args[i + 1].parse().unwrap_or(win_job::WORK_CAP_EVERY_MS),
                     other => {
                         eprintln!("compute-supervise work-cap: unknown flag `{other}`");
                         process::exit(2);

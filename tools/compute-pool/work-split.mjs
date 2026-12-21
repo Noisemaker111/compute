@@ -4,8 +4,8 @@
 //
 // Reads ~/.compute-fleet/main-t3-guard: limits.json must hold cpuPct 100 (T3's guard job uncapped) and a workCpuPct
 // budget, and the work cap (compute-supervise work-cap, run by the guard itself or by the standalone helper) must have
-// reported within the last 30 s with refused placements (Win32 error 5, a process stuck in a job outside its session's work
-// job) under 10% of the processes it handled over its last minute of reports. 2026-12-21: with one shared work job, 151
+// reported within the last 150 s (it reports once a minute) with refused placements (Win32 error 5, a process stuck in a job outside its session's work
+// job) under 10% of the processes it handled over its last 5 reports. 2026-12-21: with one shared work job, 151
 // of 151 placements were refused, so every agent build counted against the same 40% cap as T3's server and chats.
 import { readFileSync } from "node:fs";
 import os from "node:os";
@@ -13,7 +13,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { lastLine } from "./t3-lag.mjs";
 
-export const STALE_MS = 30_000;
+export const STALE_MS = 150_000; // the work cap reports once a minute
 
 
 /** Verdict from the limits file and the work cap's recent reports (oldest first). */
@@ -39,7 +39,7 @@ export function readWorkSplit(dir = path.join(os.homedir(), ".compute-fleet", "m
     limits = JSON.parse(readFileSync(path.join(dir, "limits.json"), "utf8"));
   } catch {}
   const reports = [path.join(dir, "work-cap.jsonl"), path.join(dir, "telemetry.jsonl")]
-    .map((f) => lastLine(f, "work", { all: true, max: 12 }) ?? [])
+    .map((f) => lastLine(f, "work", { all: true, max: 5 }) ?? [])
     .sort((a, b) => (b.at(-1)?.t ?? 0) - (a.at(-1)?.t ?? 0))[0];
   return judgeWorkSplit(limits, reports, now);
 }
@@ -47,7 +47,7 @@ export function readWorkSplit(dir = path.join(os.homedir(), ".compute-fleet", "m
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const v = readWorkSplit();
   if (process.argv.includes("--json")) console.log(JSON.stringify(v));
-  else if (v.ok) console.log(`work split ok: T3 uncapped, agent work ${v.workPct}% of a ${v.budgetPct}% budget across ${v.groups} sessions; ${v.placed} placed, ${v.failed} refused in the last minute`);
+  else if (v.ok) console.log(`work split ok: T3 uncapped, agent work ${v.workPct}% of a ${v.budgetPct}% budget across ${v.groups} sessions; ${v.placed} placed, ${v.failed} refused in the last 5 minutes`);
   else console.log(`work split FAILING:\n  - ${v.problems.join("\n  - ")}`);
   process.exitCode = v.ok ? 0 : 1;
 }
