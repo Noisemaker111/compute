@@ -1,0 +1,68 @@
+# Independent of short-lived launchers. Only reap the exact game bound to an expired lease.
+param([switch]$Install, [switch]$SelfTest)
+$ErrorActionPreference = 'Stop'
+if ($Install) {
+    # PowerShell processes -WindowStyle after Windows has already allocated a console.
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument (
+        '--headless "' + $PSHOME + '\pwsh.exe" -NoProfile -NonInteractive -File "' + $PSCommandPath + '"')
+    if (Get-ScheduledTask -TaskName ComputeExpiredArkRigs -TaskPath '\' -ErrorAction SilentlyContinue) {
+        Set-ScheduledTask -TaskName ComputeExpiredArkRigs -TaskPath '\' -Action $action
+        return
+    }
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName ComputeExpiredArkRigs -Action $action -Trigger $trigger -Settings $settings -Force
+    return
+}
+
+function Test-ExpiredRig($game, $lease, $state, $slot, $root) {
+    $expected = Join-Path $root 'ARK (Stream)\ShooterGame\Binaries\Win64\ShooterGame.exe'
+    return ($game.Path -eq $expected -and $state.slot -eq $slot -and $lease.slot -eq $slot -and
+        $game.Id -eq $state.pid -and $game.Id -eq $lease.pid -and
+        $lease.expires -and [datetimeoffset]$lease.expires -lt [datetimeoffset]::Now -and
+        $state.startedAt -and [math]::Abs((([datetimeoffset]$game.StartTime) - ([datetimeoffset]$state.startedAt)).TotalSeconds) -lt 30)
+}
+
+if ($SelfTest) {
+    $root = "$env:LOCALAPPDATA\OpenARK-accept\rig-2"
+    $game = @{Id=42; StartTime=Get-Date; Path="$root\ARK (Stream)\ShooterGame\Binaries\Win64\ShooterGame.exe"}
+    $state = @{pid=42; slot='rig-2'; startedAt=$game.StartTime}
+    $lease = @{pid=42; slot='rig-2'; expires=(Get-Date).AddMinutes(-1)}
+    function Assert-Decision($expected) {
+        if ((Test-ExpiredRig $game $lease $state 'rig-2' $root) -ne $expected) { throw 'Unexpected cleanup decision' }
+    }
+    Assert-Decision $true
+    $lease.expires = (Get-Date).AddMinutes(10)
+    Assert-Decision $false
+    $lease.expires = (Get-Date).AddMinutes(-1)
+    $lease.pid = 43
+    Assert-Decision $false
+    $lease.pid = 42
+    $game.StartTime = (Get-Date).AddHours(1)
+    Assert-Decision $false
+    $game.StartTime = $state.startedAt
+    $game.Path = 'C:\Games\ShooterGame.exe'
+    Assert-Decision $false
+    'Five cleanup decisions passed'
+    return
+}
+
+foreach ($game in [Diagnostics.Process]::GetProcessesByName('ShooterGame')) {
+    foreach ($slot in 'rig-1','rig-2') {
+        $root = "$env:LOCALAPPDATA\OpenARK-accept\$slot"
+        if ($game.Path -ne "$root\ARK (Stream)\ShooterGame\Binaries\Win64\ShooterGame.exe") { continue }
+        try {
+            # Pin the process and prevent lease replacement during the decision.
+            $null = $game.Handle
+            $file = [IO.File]::Open("$root\lease.json",'Open','Read','Read')
+            try {
+                $lease = Get-Content -LiteralPath "$root\lease.json" -Raw | ConvertFrom-Json
+                $state = Get-Content -LiteralPath "$root\rig.json" -Raw | ConvertFrom-Json
+                if (Test-ExpiredRig $game $lease $state $slot $root) {
+                    $game.Kill()
+                    Add-Content "$env:LOCALAPPDATA\OpenARK-accept\cleanup.log" "$(Get-Date -Format o) expired $slot pid=$($game.Id)"
+                }
+            } finally { $file.Dispose() }
+        } catch { Write-Warning $_ }
+    }
+}
