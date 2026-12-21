@@ -1690,6 +1690,27 @@ test("the spend guard refuses a job that could take the free credit below the fl
   assert.ok(!moved.calls.some((c) => c[2] === "create"));
 });
 
+test("the GCP daily ceiling refuses a job once today's billed jobs, running VMs and its worst case pass it", async () => {
+  const { openGcp, DEFAULT_GCP, dailyGuard, gcpSpentToday } = await import("./compute-pool/gcp.mjs");
+  assert.equal(DEFAULT_GCP.dailyUsd, 3);
+  assert.equal(dailyGuard({ todayUsd: 1, reservedUsd: 0.5, worstUsd: 1, dailyUsd: 3 }).ok, true);
+  assert.match(dailyGuard({ todayUsd: 2.5, reservedUsd: 0, worstUsd: 1, dailyUsd: 3 }).reason, /daily ceiling \$3: \$2\.50 billed today/);
+  // Today's spend is read from the usage ledger's GCP rows since local midnight; yesterday's and other places' don't count.
+  const dir = mkdtempSync(path.join(os.tmpdir(), "gcp-day-"));
+  const f = path.join(dir, "usage.jsonl");
+  const now = new Date(2026, 11, 21, 15, 0);
+  const row = (t, place, usd) => JSON.stringify({ t: t.toISOString(), place, tier: "e2-standard-2", billedMs: 6e5, usd });
+  writeFileSync(f, [row(new Date(2026, 11, 21, 1), "gcp:pool-a (e2-standard-2)", 0.4), row(new Date(2026, 11, 20, 23), "gcp:pool-b (e2-standard-2)", 9), row(new Date(2026, 11, 21, 2), "boat:bx", 5)].join("\n") + "\n");
+  assert.equal(gcpSpentToday(f, now), 0.4);
+  const cfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: "2026-12-07T10:00:00Z" };
+  const g = fakeGcloud();
+  const r = await openGcp({ need: parseNeed("cpu"), id: "cj-day", hours: 2, liveJobIds: null, pubKey: "k", run: g.run, cfg, todaySpent: () => 2.99 });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /GCP daily ceiling \$3/);
+  assert.ok(!g.calls.some((c) => c[2] === "create"), "no VM is created past the daily ceiling");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("two GCP launches at once never both pass the $5 floor: the second reads the spend after the first VM exists (tla-scratch gcp-credit.tla.ts)", async () => {
   const { openGcp, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
   // Room above the floor for one e2-standard-2 at its 2 h cap (~$0.09), not two.

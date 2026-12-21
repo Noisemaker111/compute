@@ -43,6 +43,10 @@ export const DEFAULT_GCP = {
   creditUsd: 0,
   creditAsOf: "",
   floorUsd: 5,
+  // Most pool VMs may cost in one local day, counting what today's jobs billed, what running pool VMs may still bill and
+  // this job's worst case (gcp.json "dailyUsd"). 2026-12-21: the owner OK'd GCP as overflow for heavy work off his PC;
+  // $3 a day keeps ~$90 of credit for about a month even if every day hits it.
+  dailyUsd: 3,
   maxHours: 2,
   region: "us-central1",
   zones: [
@@ -362,6 +366,33 @@ export function creditGuard({ creditUsd, spentUsd, floorUsd, worstUsd }) {
       worstUsd,
     };
   return { ok: true, reason: `$${remainingUsd.toFixed(2)} free credit left, job capped at $${worstUsd.toFixed(2)}`, remainingUsd, worstUsd };
+}
+
+/** What GCP pool jobs billed since local midnight, from usage.jsonl (each row has its machine type and billed time). */
+export function gcpSpentToday(file = usageFileDefault(), now = new Date()) {
+  const since = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  let text = "";
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return 0;
+  }
+  let usd = 0;
+  for (const line of text.split("\n")) {
+    if (!line.includes('"gcp:')) continue;
+    try {
+      const r = JSON.parse(line);
+      if (String(r.place).startsWith("gcp:") && Date.parse(r.t) >= since && Number.isFinite(r.usd)) usd += r.usd;
+    } catch {}
+  }
+  return usd;
+}
+
+/** The per-day ceiling: { ok, reason }. */
+export function dailyGuard({ todayUsd, reservedUsd = 0, worstUsd, dailyUsd }) {
+  if (dailyUsd > 0 && todayUsd + reservedUsd + worstUsd > dailyUsd)
+    return { ok: false, reason: `GCP daily ceiling $${dailyUsd}: $${todayUsd.toFixed(2)} billed today, $${reservedUsd.toFixed(2)} held for running pool VMs, this job up to $${worstUsd.toFixed(2)}` };
+  return { ok: true, reason: `$${todayUsd.toFixed(2)} of the $${dailyUsd} daily GCP ceiling used today` };
 }
 
 /** VMs in the project: [{ name, zone, status, machine, created, labels, ip }]. */
@@ -795,7 +826,7 @@ export function gcpBudgetLock({ hubCfg = null, jobId = "", open, hubDown = () =>
  * budgetLock: ({ signal, onWait }) => Promise<{ release() }> (gcpBudgetLock; default: this machine's lock only).
  * Returns { ok, vm?, usdH?, spec?, reason }.
  */
-export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [], budgetLock = gcpBudgetLock() }) {
+export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [], budgetLock = gcpBudgetLock(), todaySpent = () => gcpSpentToday() }) {
   if (!cfg.project) return { ok: false, reason: "GCP project is not configured (run `compute init --gcp-project <id>` or set COMPUTE_GCP_PROJECT)" };
   const spec = machineFor(need);
   if (!spec) return { ok: false, reason: need.gpu ? `no GCP GPU we have quota for matches "${need.text}" (T4, L4, A100 80GB)` : `no e2 machine has ${need.ramGb} GB RAM` };
@@ -830,6 +861,9 @@ export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(
     const guard = creditGuard({ creditUsd: cfg.creditUsd, spentUsd: spend.usd + reserved, floorUsd: cfg.floorUsd, worstUsd: usdH * hours });
     log(`gcp: ${guard.ok ? "" : "refused: "}${guard.reason} (spent ~$${spend.usd.toFixed(2)} since ${cfg.creditAsOf.slice(0, 10)}${reserved ? `, $${reserved.toFixed(2)} held for running pool VMs` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
     if (!guard.ok) return { ok: false, reason: guard.reason };
+    const day = dailyGuard({ todayUsd: todaySpent(), reservedUsd: reserved, worstUsd: usdH * hours, dailyUsd: cfg.dailyUsd });
+    log(`gcp: ${day.ok ? "" : "refused: "}${day.reason}`);
+    if (!day.ok) return { ok: false, reason: day.reason };
     const name = `pool-${id.replace(/^cj-/, "")}`;
     const c = await createVm({ name, spec, cfg: avoidZones.length ? { ...cfg, zones: zonesAvoiding(cfg.zones, avoidZones) } : cfg, hours, pubKey, image, run, signal, log, prices, labels: { "compute-pool": "1", job: id, host } });
     if (!c.ok) return { ok: false, reason: `no zone had a Spot ${spec.machine}${spec.tier ? ` + ${spec.tier}` : ""} (${c.tried.map((t) => `${t.zone}: ${t.message.slice(0, 50)}`).join("; ")})`, tried: c.tried };
