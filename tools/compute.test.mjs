@@ -2581,7 +2581,11 @@ premise("bash", import.meta.url).gate(test)("an already executed command returni
 
 on_bash.gate(test)("a missing ignored input reruns only the entrypoint that declares safe retries", async (t) => {
   const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-input-retry-"));
+  // The fake remote keeps its runs in its own home: inside the workspace, the first attempt's run files vanished while
+  // the retry snapshotted them (ENOENT, door run 2026-12-21).
+  const home = mkdtempSync(path.join(os.tmpdir(), "compute-input-retry-home-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(path.join(cwd, ".runs"));
   writeFileSync(path.join(cwd, ".gitignore"), ".runs/\n");
   writeFileSync(path.join(cwd, ".runs", "late.txt"), "arrived on retry");
@@ -2600,7 +2604,7 @@ on_bash.gate(test)("a missing ignored input reruns only the entrypoint that decl
     const out = [];
     const err = [];
     const r = await runWithRetry(parseRunArgs(["--cwd", cwd, "--no-wait", "--", "node", script]), {
-      history: false, boat: { run: fakeBoat().run, transport: fakeSsh(cwd) },
+      history: false, boat: { run: fakeBoat().run, transport: fakeSsh(home) },
       sink: { out: (line) => out.push(line), err: (line) => err.push(line) },
     }, () => {
       snapshots++;

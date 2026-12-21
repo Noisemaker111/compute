@@ -198,14 +198,25 @@ export function tarEntries(entries) {
 function packFiles(root, files, prefix = "", supplemental = []) {
   const entries = [...supplemental];
   let bytes = supplemental.reduce((n, entry) => n + entry.data.length, 0);
+  const vanished = [];
   for (const f of files) {
     const abs = path.join(root, f.path);
-    let data = readFileSync(abs);
+    let data;
+    let mtime;
+    try {
+      data = readFileSync(abs);
+      mtime = statSync(abs).mtimeMs / 1000;
+    } catch (e) {
+      // Listed, then deleted before it was read (a build's temp file): it is not in the tree any more, so not in the snapshot.
+      if (e?.code !== "ENOENT") throw e;
+      vanished.push(f.path);
+      continue;
+    }
     if (f.crlfToLf && data.includes(13)) data = Buffer.from(data.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
     bytes += data.length;
-    entries.push({ path: prefix + f.path, data, exec: f.exec, mtime: statSync(abs).mtimeMs / 1000 });
+    entries.push({ path: prefix + f.path, data, exec: f.exec, mtime });
   }
-  return { files: entries.length, bytes, tgz: gzipSync(tarEntries(entries), { level: 6 }) };
+  return { files: entries.length, bytes, vanished, tgz: gzipSync(tarEntries(entries), { level: 6 }) };
 }
 
 /** Snapshot the caller's whole tree: { root, rel, files, bytes (raw), tgz (Buffer) }. */
@@ -363,6 +374,8 @@ export async function gitSnapshot(cwd) {
       else if (st.isFile()) changed.push({ path: p, crlfToLf: info.get(p)?.crlfToLf ?? false, exec: info.get(p)?.exec ?? false });
     }
   }
+  const { vanished, ...pack } = packFiles(root, changed);
+  deleted.push(...vanished);
   const packs = new Map();
   return {
     root,
@@ -374,7 +387,7 @@ export async function gitSnapshot(cwd) {
     key: repoKey(root, origin, commonDir),
     user: { name: cfg.get("user.name") ?? "", email: cfg.get("user.email") ?? "" },
     deleted,
-    ...packFiles(root, changed),
+    ...pack,
     packFor(tips = []) {
       const known = [...new Set(tips.filter((t) => /^[0-9a-f]{40,64}$/.test(t)))].sort();
       const cacheKey = known.join(",");
