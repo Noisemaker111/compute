@@ -25,7 +25,7 @@ import { FILTER_RE, guardCommand, type Quote } from "../command-guards.ts";
 // @ts-ignore plain .mjs module
 import { HOST_SHARE_STATE, readHostShareFull } from "./host-share.mjs";
 // @ts-ignore plain .mjs module
-import { hostOverloaded, isPinnedLocal, normalizerMode, readHostLoad } from "./host-guard.mjs";
+import { hostOverloaded, isPinnedLocal, normalizerMode } from "./host-guard.mjs";
 import { repoOf } from "./ledger.mjs";
 // @ts-ignore plain .mjs module
 import { classifyOsCapability, normalizeForLinux, translatePsEnvPrefix } from "./os-abstraction.mjs";
@@ -279,14 +279,9 @@ function heavyWhy(body: string, repo: string, seams: Seams): string | null {
   if (UNSAFE.test(body)) return null;
   const sig = signature(body);
   if (sig && provenEntry(seams.proven ?? readProven(), repo, sig)) return "proven remote";
-  // Fluid 70% spillover: when local host CPU >= 70% or RAM >= 75%, spill any non-trivial OS-agnostic command off-host.
-  if (seams.hostLoad !== false && !infoOnly(prog)) {
-    const first = prog.split(/\s/)[0];
-    if (first && !LIGHT.has(first)) {
-      const over = seams.hostLoad ? hostOverloaded(seams.hostLoad) : hostOverloaded(readHostLoad());
-      if (over) return `host overloaded (${over}): fluid spillover`;
-    }
-  }
+  // Only heavy work moves; a busy PC is no reason to move anything else. The old "fluid spillover" sent any command off a
+  // PC over 70% CPU (Jon's game keeps it there), so `stat` printed a synced copy's mtimes and `ps` a Linux process table
+  // (Dec 21). Unknown work that is heavy moves once its history in this repo says so (heavyByHistory).
   // One-liners (`bun -e '...'`, `python - <<EOF`) share one signature whatever they do, so their history says nothing.
   if (!sig || /<inline>|<stdin-script>/.test(sig)) return null;
   return heavyByHistory(seams.agg ?? historyAgg(), repo, body);

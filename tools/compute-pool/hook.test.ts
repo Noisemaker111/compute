@@ -113,10 +113,31 @@ test("door stays on the PC: it lands this checkout and ships the checking to its
   expect(hostOnly("bun test tools/compute-pool/door.test.ts")).toBeNull();
 });
 
+test("looking at this PC never leaves it, however busy it is: only heavy work moves (Dec 21: a spilled stat printed a synced copy's mtimes, a spilled ps a Linux process table)", () => {
+  const busy = { ...seams, platform: "win32", hostLoad: { cpuPct: 95, ramUsedPct: 80, at: Date.now() } };
+  for (const c of [
+    "stat ~/Projects/tokens-and-context/AGENTS.md",
+    "stat -c '%y %n' tools/door/door.mjs",
+    "ps aux",
+    "ps -ef",
+    "tasklist",
+    "du -sh node_modules",
+    "wc -l tools/compute.mjs",
+    "md5sum package.json",
+    "realpath ../x",
+    "netstat -ano",
+    "uptime",
+    "python local_tool.py", // unknown work: it moves once its history says it is heavy, not because the PC is busy
+  ]) expect([c, whyMove(c, repo, busy, repo)]).toEqual([c, null]);
+  // Heavy work still moves off the busy PC.
+  expect(whyMove("bun test", repo, busy, repo)).toBe("known heavy build/test");
+  expect(whyMove("python bench/sweep.py all", repo, busy, repo)).toContain("averaged");
+});
+
 test("whyMove never moves a host-only command, even on an overloaded PC (Dec 20: `portmap status` spilled and hung)", () => {
   const busy = { ...seams, platform: "win32", hostLoad: { cpuPct: 95, ramUsedPct: 40, at: Date.now() } };
-  // The fluid spillover alone would move these: prove it is live in this setup, then that host-only wins.
-  expect(whyMove("python local_tool.py", repo, busy, repo)).toContain("fluid spillover");
+  // Heavy work moves in this setup; host-only lines never do.
+  expect(whyMove("bun test", repo, busy, repo)).toBe("known heavy build/test");
   for (const c of ["portmap status", 'portmap note UWorld::Tick "swims"', "portmap show APrimalCharacter::Swim"]) expect([c, whyMove(c, repo, busy, repo)]).toEqual([c, null]);
 });
 
@@ -345,6 +366,7 @@ test("a script marked `compute: here` never moves, even when a busy PC spills ev
     expect(run("bun tools/install.ts --global", platform)).toBeNull();
     expect(run("timeout 60 bun tools/install.ts", platform)).toBeNull();
   }
-  // The spillover still moves an unmarked script off the busy PC.
-  expect(run("bun tools/other.ts", "win32")).toBe("compute -- 'bun tools/other.ts'");
+  // An unmarked script with no heavy history stays too (only heavy work moves); a heavy one still moves.
+  expect(run("bun tools/other.ts", "win32")).toBeNull();
+  expect(run("bun test", "win32")).toBe("compute -- 'bun test'");
 });
