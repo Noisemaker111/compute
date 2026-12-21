@@ -241,38 +241,7 @@ describe("the job's real cost is the kernel's whole-tree accounting", () => {
 });
 
 describe("--stall is deadlock detection only", () => {
-  test("a silent CPU burn (0 bytes out for 3 s) with --stall 1.5 runs to completion", async () => {
-    const r = await run({ cmd: js("const t=Date.now();while(Date.now()-t<3000){}"), stall: 1.5 });
-    expect(r.reason).toBe("exit");
-    expect(r.code).toBe(0);
-    expect(r.out).toBe(0);
-    expect(r.ms).toBeGreaterThan(3000);
-    console.log(`quiet CPU burn: exit 0 after ${r.ms.toFixed(0)} ms, tree CPU ${r.cpuMs.toFixed(0)} ms, 0 B output`);
-  });
-
-  test("silent disk I/O with little CPU (0 bytes out for 3 s) with --stall 1.5 runs to completion", async () => {
-    const f = path.join(tmp, "io.bin").replace(/\\/g, "/");
-    const r = await run({ cmd: js(`const fs=require('fs');const b=Buffer.alloc(65536,1);const fd=fs.openSync('${f}','w');const t=Date.now();const i=setInterval(()=>{fs.writeSync(fd,b);fs.fsyncSync(fd);if(Date.now()-t>3000){clearInterval(i);fs.closeSync(fd)}},40)`), stall: 1.5 });
-    expect(r.reason).toBe("exit");
-    expect(r.code).toBe(0);
-    expect(r.out).toBe(0);
-    expect(r.io).toBeGreaterThan(3e6);
-    console.log(`quiet disk writer: exit 0 after ${r.ms.toFixed(0)} ms, tree CPU ${r.cpuMs.toFixed(0)} ms, I/O ${(r.io / 1e6).toFixed(1)} MB`);
-  });
-
-  test("a true deadlock (0 CPU, 0 I/O, 0 output) with --stall 1.5 is torn down with exit 124 and the numbers", async () => {
-    const r = await run({ cmd: js("setTimeout(()=>{},30000)"), stall: 1.5 });
-    expect(r.code).toBe(EXIT.stall);
-    expect(r.reason).toBe("stall");
-    expect(r.detail).toMatch(/no progress for 1\.\d s \(--stall 1\.5\): CPU, I\/O and output all flat/);
-    // Events, not a budget: it fired only after 1.5 s flat, and long before the job's own 30 s sleep would have ended.
-    expect(r.firedMs).toBeGreaterThanOrEqual(1500);
-    expect(r.ms).toBeLessThan(30_000);
-    expect(r.survivors).toBe(0);
-    for (const p of r.procs.filter((p: any) => /node|bun/i.test(p.name))) expect(alive(p.pid)).toBe(false);
-    console.log(`deadlock: exit 124 at ${r.firedMs.toFixed(0)} ms (stall 1.5 s), ${r.detail}`);
-  });
-
+  // The three wall-clock cases (a quiet CPU burn, a quiet disk writer, a true deadlock) are in supervise-stall.perf.test.ts.
   test("the stall clock: any one of CPU, I/O or output moving resets it", () => {
     const l = new Liveness(1000, 0);
     expect(l.sample({ cpuMs: 0, io: 0 }, 0)).toBeNull();
