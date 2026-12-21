@@ -2286,6 +2286,14 @@ async function main() {
     return 2;
   }
   const cmd = route.sub;
+  // fleet-telemetry: record CLI use in the local fleet store (best-effort, never fails the command).
+  if (cmd) {
+    try {
+      const store = process.env.FLEET_TELEMETRY_STORE || path.join(os.homedir(), ".local", "share", "fleet-telemetry", "events.jsonl");
+      mkdirSync(path.dirname(store), { recursive: true });
+      appendFileSync(store, JSON.stringify({ v: 1, ts: new Date().toISOString(), project: "Compute", event: "cli.command", note: String(cmd).slice(0, 80) }) + "\n");
+    } catch {}
+  }
 
   if (cmd === "help") return printHelp(argv[0] === "help" ? argv[1] : undefined);
   // Typed operations (tools/compute-api): parsed, validated and run from their spec; `mcp` serves them over stdio.

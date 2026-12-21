@@ -40,6 +40,15 @@ import { unsupervisedFromAgent } from "./compute-pool/pc-meter-supervisor.mjs";
 import { doorVmKeeper } from "./compute-pool/gcp-door.mjs";
 
 const T3_DB = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
+
+// fleet-telemetry: append one event to the local fleet store; never throws into the daemon.
+function fleetEmit(event, note = "") {
+  try {
+    const store = process.env.FLEET_TELEMETRY_STORE || path.join(os.homedir(), ".local", "share", "fleet-telemetry", "events.jsonl");
+    mkdirSync(path.dirname(store), { recursive: true });
+    appendFileSync(store, JSON.stringify({ v: 1, ts: new Date().toISOString(), project: "Compute", event, note: String(note).slice(0, 200) }) + "\n");
+  } catch {}
+}
 export const WORKER_CONFIG = () => process.env.COMPUTE_WORKER_CONFIG || path.join(os.homedir(), ".compute-worker", "config.json");
 const ROUTING_RETRY_MAX_MS = 30_000;
 
@@ -306,6 +315,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
   // The supervisor's pid when pc-meter-supervisor.mjs started this meter (the compute-pc-meter scheduled task), else null.
   const supervisor = Number(process.env.COMPUTE_PC_METER_SUPERVISED) || null;
   const server = daemonServer((req, res) => {
+    fleetEmit("http.request", `${req.method} ${(req.url || "/").split("?")[0]} (pc-meter)`);
     if (runs.route(req, res)) return;
     if (ownerRoute(req, res)) return;
     res.setHeader("Content-Type", "application/json");
@@ -332,6 +342,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
   });
   server.listen(port, "127.0.0.1", () => {
     console.log(`compute-daemon (PC meter) listening on 127.0.0.1:${port}`);
+    fleetEmit("daemon.start", `pc-meter port=${port}`);
     try {
       mkdirSync(path.dirname(meterRuntimeFile()), { recursive: true });
       writeFileSync(meterRuntimeFile(), JSON.stringify({ pid: process.pid, port, startedAt, supervisor }));
@@ -411,6 +422,7 @@ function main() {
   const routingState = watchRouting();
 
   const server = daemonServer(async (req, res) => {
+    fleetEmit("http.request", `${req.method} ${(req.url || "/").split("?")[0]} (linux)`);
     if (ownerRoute(req, res)) return;
     res.setHeader("Content-Type", "application/json");
     try {
@@ -438,7 +450,10 @@ function main() {
       res.end(JSON.stringify({ error: err.message }));
     }
   });
-  server.listen(PORT, "127.0.0.1", () => console.log(`compute-daemon listening on 127.0.0.1:${PORT}`));
+  server.listen(PORT, "127.0.0.1", () => {
+    console.log(`compute-daemon listening on 127.0.0.1:${PORT}`);
+    fleetEmit("daemon.start", `linux port=${PORT}`);
+  });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main();
