@@ -5,6 +5,7 @@ import "./test-env.mjs";
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { issueFor, issueLogWarm, issuesLedgerPath, mayResolve, programOf, recordRun, recordRunAsync, whereCommand } from "./issue-log.mjs";
@@ -111,7 +112,9 @@ onLinux.gate(test)("a matching line delivered after stop cannot change the local
     const ac = new AbortController();
     const lines: string[] = [];
     const r = await run({
-      cmd: "printf 'stop here\\nmatching line\\n'",
+      // One write, so the matching line is already in the pipe when stop kills the job. bash's printf writes per line,
+      // and under load the kill landed between its two writes: the line was never sent, not delivered late.
+      cmd: js("process.stdout.write('stop here\\nmatching line\\n')"),
       signal: ac.signal,
       [flag]: "matching line",
       out: (line: string) => {
@@ -288,6 +291,21 @@ describe("--until-* and --fail-on fire on the event", () => {
   // budget did not, and a poll or a wait for exit would still print LATER. The lag is logged as the speed.
   const later = (ms: number) => `setTimeout(()=>console.log('LATER '+Date.now()),${ms});`;
   const tornDownFirst = (r: any) => expect(r.lines.some((l: string) => l.startsWith("LATER"))).toBe(false);
+  /** A free port below the kernel's ephemeral range, so no connect() anywhere on the box takes it as its source port.
+   * Random ports in 47000-48999 sat inside that range, and on a busy box 11% of them were held by TIME_WAIT
+   * connections (Cloud-box: 28k TIME_WAIT, the whole range), so the job's server died on EADDRINUSE before its event. */
+  const quietPort = async () => {
+    const low = process.platform === "linux" ? Number(readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8").trim().split(/\s+/)[0]) : 49152;
+    const top = Math.min(32000, low);
+    for (;;) {
+      const port = top - 12000 + Math.floor(Math.random() * 12000);
+      const free = await new Promise<boolean>((resolve) => {
+        const srv = net.createServer().once("error", () => resolve(false));
+        srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)));
+      });
+      if (free) return port;
+    }
+  };
   test("--until-log returns exit 0 on the line and tears the server down before its next line", async () => {
     const r = await run({ cmd: js(`setTimeout(()=>console.log('READY '+Date.now()),300);${later(3300)}setTimeout(()=>{},30000)`), untilLog: /^READY/ });
     expect(r.code).toBe(0);
@@ -300,7 +318,7 @@ describe("--until-* and --fail-on fire on the event", () => {
   });
 
   test("--until-port returns exit 0 on the listen, before the server's next line", async () => {
-    const port = 47000 + Math.floor(Math.random() * 1000);
+    const port = await quietPort();
     const r = await run({ cmd: js(`setTimeout(()=>require('net').createServer().listen(${port},'127.0.0.1',()=>{console.log('LISTEN '+Date.now());${later(3000)}}),400)`), untilPort: port });
     expect(r.code).toBe(0);
     expect(r.reason).toBe("until-port");
@@ -310,7 +328,7 @@ describe("--until-* and --fail-on fire on the event", () => {
   });
 
   test("--until-http waits through 503s and returns exit 0 on the first 200, before the server's next line", async () => {
-    const port = 48000 + Math.floor(Math.random() * 1000);
+    const port = await quietPort();
     const server = `const t0=Date.now();let ok=0;require('http').createServer((q,s)=>{if(Date.now()-t0<900){s.statusCode=503;return s.end('warming')}if(!ok){ok=Date.now();console.log('OK '+ok);${later(3000)}}s.end('up')}).listen(${port},'127.0.0.1')`;
     const r = await run({ cmd: js(server), untilHttp: `http://127.0.0.1:${port}/health` });
     expect(r.code).toBe(0);
