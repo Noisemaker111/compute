@@ -7,6 +7,7 @@ mod linux_sup;
 mod sieve;
 mod stack;
 mod symbol;
+mod rotating_log;
 mod work_cap;
 #[cfg(windows)]
 mod win_job;

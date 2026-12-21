@@ -2014,9 +2014,18 @@ enum GuardCtrl {
     RootExit,
 }
 
+/// Ticks go to the telemetry file at most this often (events always go): every process every second made the file
+/// 1.2 GB. The process list rides on one file tick a minute.
+const TELE_TICK_EVERY: Duration = Duration::from_secs(15);
+const TELE_PROCS_EVERY: Duration = Duration::from_secs(60);
+
 struct GuardSink {
-    tele: Option<File>,
+    tele: Option<std::path::PathBuf>,
     stdout_enabled: bool,
+    /// When the last tick went to the file, the job CPU (100 ns) at that moment, and when the last process list did.
+    file_tick_at: Option<Instant>,
+    file_tick_cpu: i64,
+    file_procs_at: Option<Instant>,
 }
 
 impl GuardSink {
@@ -2027,10 +2036,12 @@ impl GuardSink {
             let _ = o.write_all(b"\n");
             let _ = o.flush();
         }
-        if let Some(f) = self.tele.as_mut() {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.write_all(b"\n");
-            let _ = f.flush();
+        self.to_file(line);
+    }
+
+    fn to_file(&self, line: &str) {
+        if let Some(p) = self.tele.as_ref() {
+            let _ = crate::rotating_log::append_line(p, line, crate::rotating_log::DEFAULT_MAX_BYTES, crate::rotating_log::DEFAULT_KEEP);
         }
     }
 }
@@ -2357,12 +2368,12 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
         let tele = opts.telemetry_path.clone();
         thread::spawn(move || run_work_cap(root_pid, Some(limits), 250, tele));
     }
-    let tele_file = opts.telemetry_path.as_ref().and_then(|p| {
-        OpenOptions::new().create(true).append(true).open(p).ok()
-    });
     let mut sink = GuardSink {
         stdout_enabled: !(opts.passthrough_stdio && opts.telemetry_path.is_some()),
-        tele: tele_file,
+        tele: opts.telemetry_path.clone(),
+        file_tick_at: None,
+        file_tick_cpu: 0,
+        file_procs_at: None,
     };
 
     let (tx, rx) = std::sync::mpsc::channel::<GuardCtrl>();
@@ -2437,8 +2448,14 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
         let wall_s = since.elapsed().as_secs_f64().max(0.001);
         let cpu_pct = ((cpu_100ns - *last_cpu_100ns) as f64 / 10_000_000.0) / wall_s * 100.0;
         *last_cpu_100ns = cpu_100ns;
-        let snapshot = guard_proc_snapshot();
-        let pids = list_job_pids(job);
+        let file_due = sink.tele.is_some() && sink.file_tick_at.map_or(true, |t| t.elapsed() >= TELE_TICK_EVERY);
+        let procs_due = file_due && sink.file_procs_at.map_or(true, |t| t.elapsed() >= TELE_PROCS_EVERY);
+        if !sink.stdout_enabled && !file_due {
+            return;
+        }
+        let want_procs = sink.stdout_enabled || procs_due;
+        let snapshot = if want_procs { guard_proc_snapshot() } else { HashMap::new() };
+        let pids = if want_procs { list_job_pids(job) } else { Vec::new() };
         let mut commit = 0.0f64;
         let mut ws_sum = 0.0f64;
         let mut procs = Vec::new();
@@ -2463,17 +2480,38 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let line = serde_json::json!({
-            "type": "tick", "t": now_ms,
-            "active": acct.active_processes, "total": acct.total_processes,
-            "cpuPct": cpu_pct, "commitMb": commit, "wsMb": ws_sum,
-            "peakMb": *peak_commit,
-            "limits": {"cpuPct": cur_cpu, "ramMb": cur_ram},
-            "suspended": suspended,
-            "procs": procs,
-        })
-        .to_string();
-        sink.emit(&line);
+        let line = |cpu: f64, with_procs: bool| {
+            let mut v = serde_json::json!({
+                "type": "tick", "t": now_ms,
+                "active": acct.active_processes, "total": acct.total_processes,
+                "cpuPct": cpu, "limits": {"cpuPct": cur_cpu, "ramMb": cur_ram},
+                "suspended": suspended,
+            });
+            if with_procs {
+                v["commitMb"] = commit.into();
+                v["wsMb"] = ws_sum.into();
+                v["peakMb"] = (*peak_commit).into();
+                v["procs"] = serde_json::Value::Array(procs.clone());
+            }
+            v.to_string()
+        };
+        if sink.stdout_enabled {
+            let mut o = io::stdout().lock();
+            let _ = o.write_all(line(cpu_pct, true).as_bytes());
+            let _ = o.write_all(b"\n");
+            let _ = o.flush();
+        }
+        if file_due {
+            // CPU over the whole file interval, in % of one core like the per-tick figure.
+            let window_s = sink.file_tick_at.map_or(wall_s, |t| t.elapsed().as_secs_f64().max(0.001));
+            let window_cpu = if sink.file_tick_at.is_some() { ((cpu_100ns - sink.file_tick_cpu) as f64 / 10_000_000.0) / window_s * 100.0 } else { cpu_pct };
+            sink.to_file(&line(window_cpu, procs_due));
+            sink.file_tick_at = Some(Instant::now());
+            sink.file_tick_cpu = cpu_100ns;
+            if procs_due {
+                sink.file_procs_at = Some(Instant::now());
+            }
+        }
     }
 
     sink.emit(
@@ -2838,7 +2876,7 @@ pub fn run_work_cap(root: u32, limits_file: Option<std::path::PathBuf>, interval
         return 3;
     }
     let mut wg = WorkGroups::new(root);
-    let mut tele = telemetry.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+    let tele = telemetry;
     let mut last_split = Instant::now();
     let mut last_emit = Instant::now();
     let mut budget: Option<f64> = None;
@@ -2872,9 +2910,9 @@ pub fn run_work_cap(root: u32, limits_file: Option<std::path::PathBuf>, interval
                 "failedNames": wg.failed_names,
             })
             .to_string();
-            match tele.as_mut() {
-                Some(f) => {
-                    let _ = writeln!(f, "{line}");
+            match tele.as_ref() {
+                Some(p) => {
+                    let _ = crate::rotating_log::append_line(p, &line, crate::rotating_log::DEFAULT_MAX_BYTES, crate::rotating_log::DEFAULT_KEEP);
                 }
                 None => println!("{line}"),
             }
