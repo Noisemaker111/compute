@@ -220,9 +220,10 @@ run("compute-api: docs/cli.md matches the command spec", process.execPath, ["too
 
 
 run("Public open-source leak audit", process.execPath, ["scripts/public-audit.mjs"]);
-// Nothing this PC runs may point at a rented box once it is 2 days from its end (hosts.json cancelDate): door runners,
-// machine roles, OpenARK's offbox host, fleet nodes. Those live in this PC's config, so the stage runs only here.
-if (IS_WIN) run("Retired hosts: no door runner, role, offbox host or fleet node on a box that is going away", process.execPath, ["tools/compute-pool/retired-hosts.mjs"]);
+// A rented box that is not renewed is left inside its exit window (hosts.json cancelDate; 48 h to 24 h before its term
+// ends): not earlier (its paid compute is free until then), and nothing may point at it later. Its jobs live in this
+// PC's config, so the stage runs only here.
+if (IS_WIN) run("Retired hosts: a box going away is left inside its exit window, not early and not late", process.execPath, ["tools/compute-pool/retired-hosts.mjs"]);
 
 
 

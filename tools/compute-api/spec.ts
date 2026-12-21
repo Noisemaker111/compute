@@ -398,7 +398,7 @@ export const LEGACY: LegacySpec[] = [
     "                                    Lease a remote machine's GPU for a service port tunneled to localhost:<port> (preempts cleanly on owner games)",
   ]),
   legacy("gcp", "inspect", [
-    "compute gcp [status | ps [--fast] | sync [--no-push] | credit <usd> [--as-of <ISO>] | prices | sweep | door [up|status]] [--json]   Every rented GCP VM, disk, IP and bucket with $/h and accrued $, free credit, prices, orphan sweep, the Spot door runner",
+    "compute gcp [status | ps [--fast] | sync [--no-push] | credit <usd> [--as-of <ISO>] | prices | sweep | door [up|down|status]] [--json]   Every rented GCP VM, disk, IP and bucket with $/h and accrued $, free credit, prices, orphan sweep, the Spot door runner",
     "compute gcp record --event up|down --name <vm> [--zone z --machine m --disk-gb N --gpu L4[:N] --spot|--on-demand --egress-gb N --project-tag repo] [--no-push|--dry-run] [--json]",
     "                                    A script that made or deleted a VM itself reports it: usage row, fresh gcp-status.json, hub push",
   ]),

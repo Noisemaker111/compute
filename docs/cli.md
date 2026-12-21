@@ -47,7 +47,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute ps [--json]` | Running pool jobs (hub leases) on every machine; under each job started here, its last output line and age, CPU and RSS | `ps` |
 | `compute cost [--fast] [--json]` | Prices and balances of every provider, Cloudflare rows-read alarm, what pool jobs used (ledger ~/.compute-fleet/usage.jsonl) | |
 | `compute usage` | The same as compute cost | |
-| `compute gcp [status \| ps [--fast] \| sync [--no-push] \| credit <usd> [--as-of <ISO>] \| prices \| sweep \| door [up\|status]] [--json]` | Every rented GCP VM, disk, IP and bucket with $/h and accrued $, free credit, prices, orphan sweep, the Spot door runner | |
+| `compute gcp [status \| ps [--fast] \| sync [--no-push] \| credit <usd> [--as-of <ISO>] \| prices \| sweep \| door [up\|down\|status]] [--json]` | Every rented GCP VM, disk, IP and bucket with $/h and accrued $, free credit, prices, orphan sweep, the Spot door runner | |
 | `compute gcp record --event up\|down --name <vm> [--zone z --machine m --disk-gb N --gpu L4[:N] --spot\|--on-demand --egress-gb N --project-tag repo] [--no-push\|--dry-run] [--json]` | A script that made or deleted a VM itself reports it: usage row, fresh gcp-status.json, hub push | |
 | `compute pick env [--cwd <dir>] [--json]` | Pick a T3 environment using the repo target profile and live pool | |
 

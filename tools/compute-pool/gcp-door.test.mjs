@@ -13,6 +13,9 @@ test("the door VM is Spot, stops (never deletes) on preemption, keeps its disk, 
   assert.ok(!args.some((a) => a.startsWith("--max-run-duration")), "no max run: it is a standing runner");
   assert.ok(!args.some((a) => /compute-pool/.test(a)), "a compute-pool label would let the orphan sweep delete it");
   assert.equal(doorVmConfig({}), null);
+  const warm = createArgs(doorVmConfig(cfg), cfg, { ip: "1.2.3.4", keysFile: "k", fromSnapshot: true });
+  assert.ok(warm.includes("--source-snapshot=door-runner-warm"), "a cutover restores the warm disk");
+  assert.ok(!warm.some((a) => a.startsWith("--image")));
 });
 
 test("it costs under GCP's $3/day cap at the recorded prices", () => {

@@ -3,9 +3,14 @@
 // It is not a pool VM: no compute-pool label, so sweepOrphans and the warm reaper never touch it, and no max-run
 // duration. Spend still counts against the free credit through the audit log like every VM in the project.
 //
-// Config: gcp.json `doorRunner` { name, zone, machine, diskGb, address, user, sshAlias } (DOOR_VM_DEFAULTS fill the rest).
-//   compute gcp door up       reserve the IP, create the VM (idempotent), start it when stopped, print the ssh block
+// Config: gcp.json `doorRunner` { name, zone, machine, diskGb, address, user, sshAlias, snapshot } (DOOR_VM_DEFAULTS fill
+// the rest).
+//   compute gcp door up       reserve the IP, create the VM (from the warm snapshot when there is one; idempotent), start
+//                             it when stopped, print the ssh block
+//   compute gcp door down     stop it, keep its disk as the warm snapshot, delete the VM, disk and IP: idle costs only
+//                             the snapshot (~24 GB, ~$0.04/day)
 //   compute gcp door status   its state, IP and $/day
+// It stands by while the old runner is still paid for (retired-hosts.mjs fails a running one before the exit window).
 // Measured 2026-12-21: c3d-standard-8 Spot $2.09/day + 100 GB pd-balanced $0.33 + the IP on a Spot VM $0.06 = ~$2.48/day
 // (the old runner's ~/door alone was ~45 GB: clones, slots and build caches).
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -22,6 +27,7 @@ export const DOOR_VM_DEFAULTS = {
   user: "ubuntu", // the old runner's login: a copied runner home keeps every absolute path in its build caches valid
   sshAlias: "gcp-door",
   key: "~/.ssh/gcp_door",
+  snapshot: "door-runner-warm",
 };
 /** States from which `instances start` brings a VM back (a preempted Spot VM with action STOP reads TERMINATED). */
 export const DOOR_VM_STOPPED = new Set(["TERMINATED", "STOPPED", "SUSPENDED"]);
@@ -39,13 +45,13 @@ export function doorVmUsdDay(d, prices = loadPrices()) {
   return (vmH + diskH + ipH) * 24;
 }
 
-/** gcloud argv that creates the door VM (Spot, STOP on preemption, the reserved IP, the golden image). */
-export function createArgs(d, cfg, { ip, keysFile }) {
+/** gcloud argv that creates the door VM (Spot, STOP on preemption, the reserved IP, the warm snapshot or the golden image). */
+export function createArgs(d, cfg, { ip, keysFile, fromSnapshot = false }) {
   return [
     "compute", "instances", "create", d.name, `--project=${cfg.project}`, `--zone=${d.zone}`, `--machine-type=${d.machine}`,
     "--provisioning-model=SPOT", "--instance-termination-action=STOP", "--maintenance-policy=TERMINATE",
     `--boot-disk-size=${d.diskGb}GB`, "--boot-disk-type=pd-balanced", "--no-boot-disk-auto-delete",
-    ...cpuImageArgs(cfg),
+    ...(fromSnapshot ? [`--source-snapshot=${d.snapshot}`] : cpuImageArgs(cfg)),
     `--address=${ip}`, "--labels=door-runner=1",
     `--metadata-from-file=ssh-keys=${keysFile}`, "--format=json",
   ];
@@ -76,15 +82,42 @@ export async function doorVmUp({ cfg = loadGcpConfig(), run = gcloudRun, log = c
     const pub = readFileSync(home(d.key) + ".pub", "utf8").trim();
     const keysFile = path.join(os.tmpdir(), `door-vm-keys-${process.pid}`);
     writeFileSync(keysFile, `${d.user}:${pub}\n`);
-    const c = await run(createArgs(d, cfg, { ip, keysFile }));
+    const fromSnapshot = Boolean(d.snapshot) && (await run(["compute", "snapshots", "describe", d.snapshot, `--project=${cfg.project}`, "--format=value(status)"])).out.trim() === "READY";
+    const c = await run(createArgs(d, cfg, { ip, keysFile, fromSnapshot }));
     rmSync(keysFile, { force: true });
     if (!c.ok) throw new Error(`create ${d.name}: ${c.err.split(/\r?\n/).pop()}`);
-    log(`created ${d.name} in ${d.zone} (${d.machine} Spot, stops on preemption)`);
+    log(`created ${d.name} in ${d.zone} (${d.machine} Spot, stops on preemption) from ${fromSnapshot ? `the warm snapshot ${d.snapshot}` : "the golden image (cold: copy the old runner's ~/door, then door seed)"}`);
   } else if (DOOR_VM_STOPPED.has(s.status)) {
     await startDoorVm({ d, cfg, run, log });
   }
   s = await doorVmState({ d, cfg, run });
   return { ...s, ip, d };
+}
+
+/** Stop the VM, replace the warm snapshot with its disk, then delete the VM, the disk and the IP. Idempotent. */
+export async function doorVmDown({ cfg = loadGcpConfig(), run = gcloudRun, log = console.log } = {}) {
+  const d = doorVmConfig(cfg);
+  if (!d) throw new Error("gcp.json has no doorRunner");
+  const p = `--project=${cfg.project}`;
+  const must = async (args, what) => {
+    const r = await run(args);
+    if (!r.ok && !/not found|was not found/i.test(r.err)) throw new Error(`${what}: ${r.err.split(/\r?\n/).pop()}`);
+    return r;
+  };
+  if ((await doorVmState({ d, cfg, run })).status !== "MISSING") {
+    await must(["compute", "instances", "stop", d.name, `--zone=${d.zone}`, p, "--quiet"], `stop ${d.name}`);
+    if (d.snapshot) {
+      // The disk outlives a failed snapshot (it is deleted only after), so dropping the old snapshot first loses nothing.
+      await must(["compute", "snapshots", "delete", d.snapshot, p, "--quiet"], "drop the old snapshot");
+      await must(["compute", "snapshots", "create", d.snapshot, `--source-disk=${d.name}`, `--source-disk-zone=${d.zone}`, `--storage-location=${region(d.zone)}`, "--labels=door-runner=1", p, "--quiet"], "snapshot");
+      log(`kept ${d.name}'s disk as the warm snapshot ${d.snapshot}`);
+    }
+    await must(["compute", "instances", "delete", d.name, `--zone=${d.zone}`, p, "--quiet"], `delete ${d.name}`);
+  }
+  await must(["compute", "disks", "delete", d.name, `--zone=${d.zone}`, p, "--quiet"], `delete disk ${d.name}`);
+  await must(["compute", "addresses", "delete", d.address, `--region=${region(d.zone)}`, p, "--quiet"], `release ${d.address}`);
+  log(`${d.name}: VM, disk and IP gone${d.snapshot ? `; ${d.snapshot} kept` : ""}`);
+  return { status: "MISSING", d };
 }
 
 export async function startDoorVm({ d, cfg, run = gcloudRun, log = console.log }) {

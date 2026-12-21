@@ -3,15 +3,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { findPointers, judge, namesHost, pointerSources, retiringHosts, sshAliasesByIp } from "./retired-hosts.mjs";
+import { findPointers, judge, movedHolds, namesHost, parseSelfStop, pointerSources, retiringHosts, sshAliasesByIp } from "./retired-hosts.mjs";
 
+const HOLDS = ["door-runner", "door-runner-role", "pool-box", "openark-offbox"];
 const HOSTS = {
   hosts: [
     { alias: "game-host", status: "active", ip: "10.0.0.1" },
-    { alias: "old-box", status: "cancelled", cancelDate: "2026-12-29", ip: "10.0.0.9", sshHost: "old-box", hostId: "4242", fleetNodeId: "node-ab12" },
+    { alias: "old-box", status: "cancelled", cancelDate: "2026-12-29", ip: "10.0.0.9", sshHost: "old-box", hostId: "4242", fleetNodeId: "node-ab12", holds: HOLDS },
   ],
 };
 const SSH = "Host old-box\n  HostName 10.0.0.9\nHost ark-old\n  HostName 10.0.0.9\nHost game-host\n  HostName 10.0.0.1\nHost *\n  ServerAliveInterval 5\n";
+const FLEET = [{ id: "node-ab12", label: "oldlabel", online: true }];
+const at = (iso) => Date.parse(iso);
 
 function home(files) {
   const h = mkdtempSync(path.join(os.tmpdir(), "retired-hosts-"));
@@ -21,13 +24,46 @@ function home(files) {
   }
   return h;
 }
+/** The box still doing its jobs: what the PC held before the early move, and after its revert (2026-12-21). */
+const STAYING = {
+  ".door/config.json": { runner: "old-box", runners: ["old-box", "boat:door-runner"] },
+  ".compute-fleet/machines.json": { roles: { "game-host": "build-box", "pool-box": "oldlabel", "door-runner": "old-box" }, providers: { "api-vps": { id: "old-box" } } },
+  ".openark/hosts.json": { offbox: "ark-old" },
+};
+/** The early move: roles off the box 8 days before its term ends. */
+const MOVED = {
+  ".door/config.json": { runner: "old-box", runners: ["old-box", "boat:door-runner"] },
+  ".compute-fleet/machines.json": { roles: { "game-host": "build-box", "door-runner": "gcp-door" }, providers: { "api-vps": { id: "old-box" } } },
+  ".openark/hosts.json": {},
+};
+/** After the cutover inside the window. */
+const GONE = {
+  ".door/config.json": { runner: "gcp-door", runners: ["gcp-door", "boat:door-runner"] },
+  ".compute-fleet/machines.json": { roles: { "game-host": "build-box", "door-runner": "gcp-door" }, providers: { "api-vps": { id: "old-box" } } },
+  ".openark/hosts.json": {},
+};
 
-test("a retiring host's names come from hosts.json, ssh aliases on its IP and its fleet node's label", () => {
-  const [h] = retiringHosts(HOSTS, SSH, [{ id: "node-ab12", label: "oldlabel" }]);
-  assert.equal(h.alias, "old-box");
-  assert.equal(new Date(h.deadline).toISOString(), "2026-12-27T00:00:00.000Z");
+function verdict(files, now, { vmRunning = false, selfStop = [], fleet = FLEET } = {}) {
+  const h = home(files);
+  try {
+    const hosts = retiringHosts(HOSTS, SSH, fleet);
+    const early = hosts.flatMap((x) => [
+      ...movedHolds(x, h),
+      ...(vmRunning ? [{ host: x.alias, why: "the paid replacement door-runner is RUNNING on GCP" }] : []),
+      ...selfStop.map((s) => ({ host: x.alias, why: `a self-stop is armed on it: ${s}` })),
+    ]);
+    return judge(hosts, findPointers(hosts, pointerSources(h), { fleetNodes: fleet }), now, early);
+  } finally {
+    rmSync(h, { recursive: true, force: true });
+  }
+}
+
+test("a retiring host's names, and its window: from 48 h to 24 h before the paid term ends", () => {
+  const [h] = retiringHosts(HOSTS, SSH, FLEET);
   for (const n of ["old-box", "10.0.0.9", "4242", "node-ab12", "ark-old", "oldlabel"]) assert.ok(h.names.has(n), n);
   assert.ok(!h.names.has("game-host"));
+  assert.equal(new Date(h.exitOpens).toISOString(), "2026-12-27T00:00:00.000Z");
+  assert.equal(new Date(h.deadline).toISOString(), "2026-12-28T00:00:00.000Z");
   assert.deepEqual(sshAliasesByIp(SSH).get("10.0.0.1"), ["game-host"]);
 });
 
@@ -41,36 +77,43 @@ test("a name counts as a whole token only", () => {
   assert.ok(!namesHost("gold-box", names));
 });
 
-test("a planted door runner fails the check after the deadline and only lists it before", () => {
-  const h = home({
-    ".door/config.json": { runners: ["gcp-door", "old-box", "boat:door-runner"] },
-    ".compute-fleet/machines.json": { roles: { "door-runner": "gcp-door" }, providers: { "api-vps": { id: "old-box" } } },
-    ".openark/hosts.json": { offbox: "ark-old" },
-    "Projects/some-repo/door.json": { after: ["bun test"] },
-  });
-  try {
-    const hosts = retiringHosts(HOSTS, SSH);
-    const pointers = findPointers(hosts, pointerSources(h), { fleetNodes: [{ id: "node-ab12", online: true }, { id: "other", online: true }] });
-    const where = pointers.map((p) => p.where.replace(h, "~").replaceAll("\\", "/"));
-    assert.deepEqual(where, ["~/.door/config.json runners[1]", "~/.openark/hosts.json offbox", "fleet hub: online node node-ab12 ()"]);
-    assert.equal(judge(hosts, pointers, Date.parse("2026-12-21T12:00:00Z")).failing, false, "9 days out: listed, no failure");
-    assert.equal(judge(hosts, pointers, Date.parse("2026-12-27T00:00:01Z")).failing, true);
-  } finally {
-    rmSync(h, { recursive: true, force: true });
-  }
+test("leaving 8 days early fails on each sign: moved roles, a running paid VM, an armed self-stop", () => {
+  const v = verdict(MOVED, at("2026-12-21T17:00:00Z"), { vmRunning: true, selfStop: ["compute-worker-retire.timer"] });
+  assert.equal(v.failing, true);
+  assert.equal(v.rows[0].tooEarly, true);
+  assert.deepEqual(v.rows[0].early.map((e) => e.why.replace(/ = .*$|: \/.*$/, "").replace(/: .*machines\.json.*$|: .*hosts\.json.*$/, "")), [
+    "door-runner-role moved off it",
+    "pool-box moved off it",
+    "openark-offbox moved off it",
+    "the paid replacement door-runner is RUNNING on GCP",
+    "a self-stop is armed on it: compute-worker-retire.timer",
+  ]);
+  for (const one of [{ vmRunning: true }, { selfStop: ["compute-worker-retire.timer"] }]) assert.equal(verdict(STAYING, at("2026-12-21T17:00:00Z"), one).failing, true, JSON.stringify(one));
 });
 
-test("nothing pointing at the box passes after the deadline; an offline node and the provider API do not count", () => {
-  const h = home({
-    ".door/config.json": { runners: ["gcp-door", "boat:door-runner"] },
-    ".compute-fleet/machines.json": { roles: { "door-runner": "gcp-door" }, providers: { "api-vps": { id: "old-box" } } },
-  });
-  try {
-    const hosts = retiringHosts(HOSTS, SSH);
-    const pointers = findPointers(hosts, pointerSources(h), { fleetNodes: [{ id: "node-ab12", online: false }] });
-    assert.deepEqual(pointers, []);
-    assert.equal(judge(hosts, pointers, Date.parse("2026-12-28T00:00:00Z")).failing, false);
-  } finally {
-    rmSync(h, { recursive: true, force: true });
-  }
+test("after the revert the same day passes: the box holds every job and nothing replaces it", () => {
+  const v = verdict(STAYING, at("2026-12-21T17:30:00Z"));
+  assert.equal(v.failing, false);
+  assert.deepEqual(v.rows[0].early, []);
+  assert.ok(v.rows[0].pointers.length >= 5, "its pointers are listed, not failed");
+});
+
+test("inside the window the cutover may run: moved roles, the paid VM and the self-stop all pass", () => {
+  assert.equal(verdict(MOVED, at("2026-12-27T12:00:00Z"), { vmRunning: true, selfStop: ["marker:/home/u/.compute-worker/retired"] }).failing, false);
+  assert.equal(verdict(GONE, at("2026-12-27T12:00:00Z"), { vmRunning: true }).failing, false);
+});
+
+test("from 24 h before the end, anything still pointing at the box fails; a finished cutover passes", () => {
+  const late = verdict(STAYING, at("2026-12-28T00:00:01Z"));
+  assert.equal(late.failing, true);
+  assert.equal(late.rows[0].tooLate, true);
+  assert.equal(verdict(GONE, at("2026-12-28T00:00:01Z"), { fleet: [{ ...FLEET[0], online: false }] }).failing, false);
+  assert.equal(verdict(GONE, at("2026-12-28T00:00:01Z")).failing, true, "its fleet node still online");
+});
+
+test("the self-stop probe: timers and the marker are signs, an unreachable box is unknown", () => {
+  assert.deepEqual(parseSelfStop("compute-worker-retire.timer\nprobe-ok\n"), ["compute-worker-retire.timer"]);
+  assert.deepEqual(parseSelfStop("marker:/home/u/.compute-worker/retired\nprobe-ok"), ["marker:/home/u/.compute-worker/retired"]);
+  assert.deepEqual(parseSelfStop("probe-ok\n"), []);
+  assert.equal(parseSelfStop(""), null);
 });
