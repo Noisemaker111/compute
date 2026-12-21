@@ -27,8 +27,8 @@ export function pcRoomPct(pc, { targetPct = PC_TARGET_PCT, gameFloorPct = GAME_F
   return Math.round(targetPct - used);
 }
 
-/** A job's share of the PC, %: `cores` of the PC's cores (default one core). */
-export const jobPct = (cores, pcCores) => (pcCores > 0 ? (Math.max(1, Number(cores) || 1) / pcCores) * 100 : 100);
+/** A job's share of the PC, %: `cores` of the PC's cores (default one core). Unknown PC cores: 0, so only the PC's own CPU decides. */
+export const jobPct = (cores, pcCores) => (pcCores > 0 ? (Math.max(1, Number(cores) || 1) / pcCores) * 100 : 0);
 
 /**
  * Why a job of `cores` cores may not start on the PC now, else null. Over the target it never starts here: it queues or
@@ -42,5 +42,5 @@ export function pcOverTarget(pc, cores = 1, opts = {}) {
   if (need <= room) return null;
   const gaming = Boolean(pc?.game) || Boolean(pc?.activeGames?.length);
   const gameNote = gaming ? `, the game counted at >= ${opts.gameFloorPct ?? GAME_FLOOR_PCT}%` : "";
-  return `PC CPU ${pc.cpuPct}%${gameNote}: ${Math.max(0, room)}% left under the ${target}% whole-PC target, the job needs ~${Math.round(need)}%`;
+  return `CPU ${pc.cpuPct}%${gameNote}: ${Math.max(0, room)}% left under the ${target}% whole-PC target, the job needs ~${Math.round(need)}%`;
 }

@@ -438,9 +438,10 @@ test("stock Colab and GCP reject missing toolchains before placement, leaving Py
   const active = buildCandidates(need, { ...snap, cmd: "cd app && bun test", pc: pc({ activeGames: [{ name: "Game" }] }) });
   assert.deepEqual(active.candidates, []);
   assert.ok(active.notes.includes("pc: a game is active (Game)"));
-  const busy = buildCandidates(need, { ...snap, cmd: "bun test", pc: pc({ cpuPct: 55 }) });
+  // Over the ~70% whole-PC target (pc-budget.mjs) the PC takes nothing.
+  const busy = buildCandidates(need, { ...snap, cmd: "bun test", pc: pc({ cpuPct: 75 }) });
   assert.deepEqual(busy.candidates, []);
-  assert.ok(busy.notes.some((note) => note.startsWith("pc: CPU 55%")));
+  assert.ok(busy.notes.some((note) => note.startsWith("pc: CPU 75%")), busy.notes.join("; "));
 });
 
 test("history: RAM and cores from past runs, a p50 per place, and a place that never starts is dropped", () => {
