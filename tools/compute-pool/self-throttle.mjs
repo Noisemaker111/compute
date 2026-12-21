@@ -29,7 +29,7 @@ export const PATTERNS = [
 export const ALLOWED = [
   /^tools\/compute-supervise\//, // Job Objects for compute run, the guard and the work cap
   /^tools\/pc-sandbox\//, // the contained side T3 server
-  /^tools\/compute-pool\/(?:host-guard|vps-guard|supervise|door|self-throttle)\./, // host guard, build-box guard, build door, this check
+  /^tools\/compute-pool\/(?:host-guard|vps-guard|supervise|door|self-throttle)\./, // host guard, the game host's guard, build door, this check
   /^tools\/compute-pool\/[\w-]+\.test\.(?:mjs|ts)$/, // tests that assert caps and priorities
   /^tools\/compute\/(?:sandbox-bench|smoothness-bench|smooth)\./, // benches that measure priority effects
   /^compute-fleet\/worker-agent\//, // the fleet worker's own job supervisor
