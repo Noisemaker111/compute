@@ -77,8 +77,11 @@ const alive = (pid: number) => {
 };
 
 onLinux.gate(test)("a zombie waiting on its reaper is not alive, though signal 0 still answers for it", async () => {
-  // `true &` exits at once and its parent execs into sleep, which never waits: a zombie for as long as the sleep runs.
-  const p = Bun.spawn(["sh", "-c", "true & echo $!; exec sleep 5"], { stdout: "pipe" });
+  // The child exits 0.3 s after its parent execs into sleep, which never waits: a zombie for as long as the sleep runs.
+  // A child that exited at once (`true &`) was reaped by dash before the exec in 30 of 300 runs on the door runner, and
+  // the poll for its zombie spun until bun killed it at 50 s (2026-12-21: the after-land Bun stage's failures, and a
+  // landing). The child alone holds stderr (the exec'd sleep closes its own), so stderr's end is the child's exit.
+  const p = Bun.spawn(["sh", "-c", "sleep 0.3 & echo $!; exec sleep 30 2>&-"], { stdout: "pipe", stderr: "pipe" });
   try {
     const reader = p.stdout.getReader();
     const pid = Number(new TextDecoder().decode((await reader.read()).value).trim());
@@ -88,10 +91,14 @@ onLinux.gate(test)("a zombie waiting on its reaper is not alive, though signal 0
         const s = readFileSync(`/proc/${pid}/stat`, "utf8");
         return s.slice(s.lastIndexOf(")") + 2, s.lastIndexOf(")") + 3);
       } catch {
-        return "";
+        return "gone";
       }
     };
-    while (state() !== "Z") await new Promise((r) => setTimeout(r, 5));
+    await new Response(p.stderr).text();
+    // The kernel closes an exiting process's files a moment before it marks it a zombie: read again across that gap.
+    let seen = state();
+    for (let i = 0; seen !== "Z" && seen !== "gone" && i < 10_000; i++) seen = state();
+    expect(seen).toBe("Z");
     expect(() => process.kill(pid, 0)).not.toThrow();
     expect(alive(pid)).toBe(false);
   } finally {
