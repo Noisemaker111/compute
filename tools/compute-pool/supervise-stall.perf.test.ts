@@ -1,13 +1,14 @@
 // Wall-clock proof that --stall is deadlock detection only: a quiet CPU burn and a quiet disk writer run to completion
 // under --stall 1.5, and a true deadlock is torn down. Each case races a 1.5 s stall clock against the box, so it runs
-// alone: the door skips *.perf.test.ts and the after-land suite (scripts/check.mjs) runs it. In the door, beside the
-// other test files and every repo's after suite, one slow fsync on the shared disk held the writer flat for 1.5 s and
-// fired the stall (compute door, 2026-12-21, twice in about six runs). The pure stall-clock rules stay in supervise.tests.ts.
+// alone: the door skips *.perf.test.ts and the after-land suite (scripts/check.mjs) runs it. Its disk case failed in the
+// door and after landing on 2026-12-21, and was read as one slow fsync firing the stall; every failure that left its
+// message (11 of 12 runs beside a `dd conv=fsync` writer on a door runner) was the old 3 MB I/O floor instead, and in 36 runs
+// there the stall never fired. The pure stall-clock rules stay in supervise.tests.ts.
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EXIT, supervise } from "./supervise.mjs";
@@ -49,13 +50,43 @@ describe("--stall is deadlock detection only", () => {
   });
 
   test("silent disk I/O with little CPU (0 bytes out for 3 s) with --stall 1.5 runs to completion", async () => {
+    // The writer counts its own 64 KiB blocks, and the test asserts the supervisor saw every byte of them: its I/O signal
+    // is the writer's own bytes, not the disk's speed. The old floor (3 MB in the 3 s) was the disk's speed, and failed
+    // 11 of 12 runs beside one `dd conv=fsync` writer on a 12-core door runner (load ~30), where each fsync took 250-800 ms.
+    // No fsync per block: a thread blocked in fsync uses no CPU and moves no byte counter, so to --stall it is a tree
+    // with no progress (as it should be: the detector sees bytes written, not the device). With an fsync per block, the
+    // longest flat stretch beside that dd reached 1.0 s of the 1.5 s window: the test raced the shared disk's fsync
+    // tail against the clock instead of testing the I/O signal. Page-cache writes still go to the file every 40 ms.
+    // After its last block the writer writes the count and waits for `go`, which the test writes once a supervisor
+    // sample holds that many bytes; it exits anyway after 1.2 s, so a supervisor that never counts them fails here.
     const f = path.join(tmp, "io.bin").replace(/\\/g, "/");
-    const r = await run({ cmd: js(`const fs=require('fs');const b=Buffer.alloc(65536,1);const fd=fs.openSync('${f}','w');const t=Date.now();const i=setInterval(()=>{fs.writeSync(fd,b);fs.fsyncSync(fd);if(Date.now()-t>3000){clearInterval(i);fs.closeSync(fd)}},40)`), stall: 1.5 });
+    const [countFile, goFile] = [`${f}.blocks`, `${f}.go`];
+    const writer = `const fs=require('fs');const b=Buffer.alloc(65536,1);const fd=fs.openSync('${f}','w');const t=Date.now();let n=0;const i=setInterval(()=>{fs.writeSync(fd,b);n++;if(Date.now()-t>3000){clearInterval(i);fs.closeSync(fd);fs.writeFileSync('${countFile}',String(n));const w=Date.now();const g=setInterval(()=>{if(fs.existsSync('${goFile}')||Date.now()-w>1200)clearInterval(g)},20)}},40)`;
+    let blocks = 0;
+    let longestFlat = 0;
+    let moved = 0; // when a sample last saw CPU or I/O move
+    let prev: { cpuMs: number; io: number } | null = null;
+    const r = await run({
+      cmd: js(writer),
+      stall: 1.5,
+      onEvent: (e: any) => {
+        if (e.t !== "stat") return;
+        // The longest stretch the stall clock saw CPU and I/O both flat (output is 0 throughout): the margin under 1.5 s.
+        const now = performance.now();
+        if (prev && e.cpuMs === prev.cpuMs && e.io === prev.io) longestFlat = Math.max(longestFlat, now - moved);
+        else moved = now;
+        prev = { cpuMs: e.cpuMs, io: e.io };
+        if (!blocks && existsSync(countFile)) blocks = Number(readFileSync(countFile, "utf8"));
+        if (blocks && e.io >= blocks * 65536 && !existsSync(goFile)) writeFileSync(goFile, "");
+      },
+    });
     expect(r.reason).toBe("exit");
     expect(r.code).toBe(0);
     expect(r.out).toBe(0);
-    expect(r.io).toBeGreaterThan(3e6);
-    console.log(`quiet disk writer: exit 0 after ${r.ms.toFixed(0)} ms, tree CPU ${r.cpuMs.toFixed(0)} ms, I/O ${(r.io / 1e6).toFixed(1)} MB`);
+    expect(r.ms).toBeGreaterThan(3000);
+    expect(blocks).toBeGreaterThan(0);
+    expect(r.io).toBeGreaterThanOrEqual(blocks * 65536);
+    console.log(`quiet disk writer: exit 0 after ${r.ms.toFixed(0)} ms, ${blocks} blocks written, tree CPU ${r.cpuMs.toFixed(0)} ms, I/O ${(r.io / 1e6).toFixed(1)} MB, longest flat ${longestFlat.toFixed(0)} ms of the 1500 ms stall`);
   });
 
   test("a true deadlock (0 CPU, 0 I/O, 0 output) with --stall 1.5 is torn down with exit 124 and the numbers", async () => {
