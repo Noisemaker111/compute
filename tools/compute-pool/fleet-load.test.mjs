@@ -22,7 +22,7 @@ test("runner load: ssh runners by nproc + loadavg, an idle Boat box by its listi
     if (bin === "ssh") return { code: 0, out: "12\n24.0 1 1 1/1 1\n", err: "" };
     return { code: 0, out: JSON.stringify({ sandboxes: [{ name: "door-runner", id: "bx_1", state: "idle", vcpu: 4 }] }), err: "" };
   };
-  const a = await sampleRunner("old-server", { run });
+  const a = await sampleRunner("door-linux", { run });
   assert.equal(a.loadPct, 200);
   const b = await sampleRunner("boat:door-runner", { run });
   assert.deepEqual([b.state, b.cores, b.load1], ["idle", 4, 0]);
@@ -35,7 +35,7 @@ test("the writer writes the PC on every call and samples runners at most once pe
     const file = path.join(dir, "fleet-load.json");
     let t = 1_000_000;
     let samples = 0;
-    const w = fleetLoadWriter({ file, runners: () => ["old-server"], sample: async (n) => (samples++, { name: n, cores: 12, load1: 6, loadPct: 50, state: "up" }), runnerEveryMs: 600_000, now: () => t });
+    const w = fleetLoadWriter({ file, runners: () => ["door-linux"], sample: async (n) => (samples++, { name: n, cores: 12, load1: 6, loadPct: 50, state: "up" }), runnerEveryMs: 600_000, now: () => t });
     w.pc({ cpuPct: 33, cores: 24, game: null, gameCpuPct: null, targetPct: 70 });
     await w.sampleRunners();
     t += 5_000;
