@@ -88,8 +88,17 @@ test("one line per closed minute: whole-PC CPU, agent share and Jon's game, writ
     const meter = { cores: 24, ring: [], procs: new Map([[1, { name: "ROB RUN.exe", agent: false }]]) };
     const log = pcMinuteLogger(meter, { file });
     assert.equal(log(), null, "no closed minute yet");
-    meter.ring.push({ t0: 0, t1: 60_000, secs: 60, busyS: 720, agentS: 144, fam: { "rob run": [0, 360, 0] } });
-    assert.deepEqual(log(), { t: new Date(60_000).toISOString(), cpuPct: 50, agentPct: 10, game: "ROB RUN.exe", gamePct: 25 });
+    meter.ring.push({ t0: 0, t1: 60_000, secs: 60, busyS: 720, agentS: 144, fam: { "rob run": [0, 360, 0], msmpeng: [0, 72, 0], bash: [30, 0, 0], node: [14.4, 0, 0], a: [1, 0, 0], b: [0.5, 0, 0] } });
+    assert.deepEqual(log(), {
+      t: new Date(60_000).toISOString(),
+      cpuPct: 50,
+      agentPct: 10,
+      game: "ROB RUN.exe",
+      gamePct: 25,
+      defenderPct: 5,
+      // The 5 busiest families (CPU-s this minute), so an hour of who used the PC survives a meter restart.
+      top: { "rob run": 360, msmpeng: 72, bash: 30, node: 14.4, a: 1 },
+    });
     assert.equal(log(), null, "the same minute is not written twice");
     assert.equal(readFileSync(file, "utf8").trim().split("\n").length, 1);
   } finally {

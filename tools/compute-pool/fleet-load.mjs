@@ -216,9 +216,11 @@ export const PC_MINUTES_LOG = "pc-minutes.jsonl";
 export const PC_MINUTES_MAX_BYTES = 8 << 20; // ~40 days at ~150 bytes a minute; one old file kept
 
 /**
- * One line per closed PC-meter minute: { t, cpuPct, agentPct, game, gamePct }, so a window with Jon's game running is
- * on record whenever it happens (the meter's own ring forgets after an hour). Returns a function the daemon calls on
- * each tick; it writes only when a new minute has closed.
+ * One line per closed PC-meter minute: { t, cpuPct, agentPct, game, gamePct, defenderPct, top }, so a window with Jon's game running is
+ * on record whenever it happens (the meter's own ring forgets after an hour). defenderPct is Defender (MsMpEng) as a share of
+ * the whole PC, and top the 5 busiest process families in CPU-s: an hour of Defender and of who used the PC survives a
+ * meter restart, which the ring does not. Returns a function the daemon calls on each tick; it writes only when a new
+ * minute has closed.
  */
 export function pcMinuteLogger(meter, { file = statePath(PC_MINUTES_LOG), maxBytes = PC_MINUTES_MAX_BYTES, gameOf = ownerGame } = {}) {
   let lastT0 = meter?.ring?.at?.(-1)?.t0 ?? null;
@@ -229,7 +231,10 @@ export function pcMinuteLogger(meter, { file = statePath(PC_MINUTES_LOG), maxByt
     const pct = (s) => Math.round((s / (b.secs * meter.cores)) * 1000) / 10;
     const game = gameOf(meter);
     const g = game ? b.fam?.[String(game).toLowerCase().replace(/\.exe$/, "")] : null;
-    const row = { t: new Date(b.t1).toISOString(), cpuPct: pct(b.busyS), agentPct: pct(b.agentS), game, gamePct: g ? pct(g[0] + g[1]) : null };
+    const famS = Object.entries(b.fam ?? {}).map(([k, f]) => [k, Math.round((f[0] + f[1]) * 10) / 10]);
+    const def = famS.find(([k]) => k === "msmpeng");
+    const top = Object.fromEntries(famS.sort((x, y) => y[1] - x[1]).slice(0, 5));
+    const row = { t: new Date(b.t1).toISOString(), cpuPct: pct(b.busyS), agentPct: pct(b.agentS), game, gamePct: g ? pct(g[0] + g[1]) : null, defenderPct: def ? pct(def[1]) : 0, top };
     try {
       mkdirSync(path.dirname(file), { recursive: true });
       try {
