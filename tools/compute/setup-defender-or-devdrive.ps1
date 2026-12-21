@@ -1,4 +1,5 @@
-# Defender coverage stays on. Default: preview legacy cleanup. -Apply -Undo removes matching exclusions.
+# Defender coverage stays on outside agent worktrees (tools/compute-pool/defender-worktrees.mjs owns those exclusions; this
+# script never touches them). Default: preview legacy cleanup. -Apply -Undo removes matching exclusions.
 # -Mode devdrive previews the asynchronous scanning option. -Apply there only opens Settings.
 [CmdletBinding()]
 param(
@@ -13,7 +14,7 @@ $home_ = $env:USERPROFILE
 
 # Include legacy entries even if a directory no longer exists.
 $paths = @(
-    "$home_\.t3", "$home_\AppData\Local\pnpm", "$home_\AppData\Local\uv", "$home_\.t3\worktrees", "$home_\.t3\scratch", "$home_\Projects",
+    "$home_\.t3", "$home_\AppData\Local\pnpm", "$home_\AppData\Local\uv", "$home_\.t3\scratch", "$home_\Projects",
     "$home_\.cargo", "$home_\.rustup", "$home_\AppData\Local\Mozilla\sccache", "$home_\.cache",
     "$home_\.bun\install\cache", "$home_\AppData\Local\npm-cache", "$home_\.gradle", "$home_\.m2"
 ) + $ExtraPath
