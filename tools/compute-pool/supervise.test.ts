@@ -54,7 +54,7 @@ test("Linux supervisor launches inside the fluid pool slice and applies explicit
 });
 /** Whether `pid` still runs. A zombie does not: a killed grandchild is reparented to init (PID 1), which reaps it on its
  * own time, and until then signal 0 still answers. Under load init lagged past supervise's return and the ghost tests
- * failed on dead processes (Cloud-box, load 25 on 12 cores: `Z`, ppid 1). */
+ * failed on dead processes (a VPS, load 25 on 12 cores: `Z`, ppid 1). */
 const alive = (pid: number) => {
   if (IS_WIN) return !/No tasks/i.test(spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/NH"], { encoding: "utf8" }).stdout);
   try {
@@ -293,7 +293,7 @@ describe("--until-* and --fail-on fire on the event", () => {
   const tornDownFirst = (r: any) => expect(r.lines.some((l: string) => l.startsWith("LATER"))).toBe(false);
   /** A free port below the kernel's ephemeral range, so no connect() anywhere on the box takes it as its source port.
    * Random ports in 47000-48999 sat inside that range, and on a busy box 11% of them were held by TIME_WAIT
-   * connections (Cloud-box: 28k TIME_WAIT, the whole range), so the job's server died on EADDRINUSE before its event. */
+   * connections (a VPS: 28k TIME_WAIT, the whole range), so the job's server died on EADDRINUSE before its event. */
   const quietPort = async () => {
     const low = process.platform === "linux" ? Number(readFileSync("/proc/sys/net/ipv4/ip_local_port_range", "utf8").trim().split(/\s+/)[0]) : 49152;
     const top = Math.min(32000, low);
