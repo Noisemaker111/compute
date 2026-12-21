@@ -51,15 +51,47 @@ test("Linux supervisor launches inside the fluid pool slice and applies explicit
   expect(plain.argv).toEqual([...r.argv.slice(0, 6), "--slice=app.slice", "--", ...cmd]);
   expect(plain.cgroup.replace(/\\/g, "/")).toEndWith("/app.slice/compute-sup-test.scope");
 });
+/** Whether `pid` still runs. A zombie does not: a killed grandchild is reparented to init (PID 1), which reaps it on its
+ * own time, and until then signal 0 still answers. Under load init lagged past supervise's return and the ghost tests
+ * failed on dead processes (Cloud-box, load 25 on 12 cores: `Z`, ppid 1). */
 const alive = (pid: number) => {
   if (IS_WIN) return !/No tasks/i.test(spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/NH"], { encoding: "utf8" }).stdout);
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  if (process.platform !== "linux") return true;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return !/^[ZX]/.test(stat.slice(stat.lastIndexOf(")") + 2));
+  } catch {
+    return false; // reaped between the signal and the read
+  }
 };
+
+onLinux.gate(test)("a zombie waiting on its reaper is not alive, though signal 0 still answers for it", async () => {
+  // `true &` exits at once and its parent execs into sleep, which never waits: a zombie for as long as the sleep runs.
+  const p = Bun.spawn(["sh", "-c", "true & echo $!; exec sleep 5"], { stdout: "pipe" });
+  try {
+    const reader = p.stdout.getReader();
+    const pid = Number(new TextDecoder().decode((await reader.read()).value).trim());
+    reader.releaseLock();
+    const state = () => {
+      try {
+        const s = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return s.slice(s.lastIndexOf(")") + 2, s.lastIndexOf(")") + 3);
+      } catch {
+        return "";
+      }
+    };
+    while (state() !== "Z") await new Promise((r) => setTimeout(r, 5));
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    expect(alive(pid)).toBe(false);
+  } finally {
+    p.kill();
+  }
+});
 /** Runs supervise and keeps the stamped line each child prints (`<TAG> <Date.now()>`), so latency is event -> return. */
 async function run(opts: Record<string, unknown>) {
   const stamps: Record<string, number> = {};
