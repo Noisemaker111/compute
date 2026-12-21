@@ -33,6 +33,7 @@ import { nativeExe } from "./native.mjs";
 import { hostOverloaded, isPinnedLocal, readHostLoad } from "./compute-pool/host-guard.mjs";
 import { canRepairCommand, recoverableInputs } from "./compute-pool/workspace-inputs.mjs";
 import { isAllowedTool } from "./compute-pool/provision.mjs";
+import { GAME_HOST, machineName } from "./compute-pool/machines.mjs";
 
 // Every run loads ~30 modules and strips command-family.ts's types; Node's on-disk compile cache (os.tmpdir()/node-compile-cache,
 // keyed by each file's contents, NODE_DISABLE_COMPILE_CACHE=1 turns it off) makes that ~45 ms cheaper. It only covers modules
@@ -556,15 +557,18 @@ async function probeT3Link(vps) {
   return { vpsLabel: VPS_HOSTNAME, vpsEnvironmentId: t3EnvironmentId, vpsWorkspaceProjectId: t3WorkspaceProjectId, tunnelPort: VPS_T3_TUNNEL_PORT, tunnelUp: Boolean(t3EnvironmentId) && tunnelUp };
 }
 
-/** Why build-box must be kept clear for live game servers right now, or null when it has room. */
+/** The game host's name as the owner knows it (machines.json), else the role name "game-host". */
+const gameHostName = () => machineName(GAME_HOST);
+
+/** Why the game host must be kept clear for live game servers right now, or null when it has room. */
 function vpsGameProtected(vps) {
   const share = hostShareVerdict(vps?.hostSplit, 1);
   if (share?.full) return share.reason;
-  if (vps?.cpuPct != null && vps.cpuPct >= 85) return `build-box busy (CPU ${vps.cpuPct}% >= 85%)`;
+  if (vps?.cpuPct != null && vps.cpuPct >= 85) return `${gameHostName()} busy (CPU ${vps.cpuPct}% >= 85%)`;
   return null;
 }
 
-/** Where a T3 sub-thread should run: idle Linux pool/fleet when build-box is protected, else build-box, else PC. */
+/** Where a T3 sub-thread should run: idle Linux pool/fleet when the game host is protected, else the game host, else PC. */
 export function pickThread(snap) {
   const { pc, vps, t3 } = snap;
   const pcGaming = Boolean(pc.activeGames?.length);
@@ -577,7 +581,7 @@ export function pickThread(snap) {
       kind: "thread",
       target: "linux-pool",
       ready: true,
-      reason: `build-box protected for live games (${vpsBusy}); Linux fleet node ${linuxFleet.label} (${linuxFleet.hardware?.cores ?? "?"}c, ${linuxFleet.telemetry?.ramFreeGb ?? "?"} GB RAM free) is idle.`,
+      reason: `${gameHostName()} protected for live games (${vpsBusy}); Linux fleet node ${linuxFleet.label} (${linuxFleet.hardware?.cores ?? "?"}c, ${linuxFleet.telemetry?.ramFreeGb ?? "?"} GB RAM free) is idle.`,
       how: `Select the linked Linux environment (${linuxFleet.label}) or run via compute on fleet:${linuxFleet.id}`,
     };
   }
@@ -594,7 +598,7 @@ export function pickThread(snap) {
     kind: "thread",
     target: "pc-t3",
     ready: pc.local && !pcGaming,
-    reason: vpsBusy ? `build-box protected for live games (${vpsBusy}); local T3 is fallback.` : "VPS T3 host or tunnel is down; local T3 is fallback.",
+    reason: vpsBusy ? `${gameHostName()} protected for live games (${vpsBusy}); local T3 is fallback.` : "VPS T3 host or tunnel is down; local T3 is fallback.",
     how: 'Start scheduled task "vps T3 tunnel" or delegate locally when not gaming.',
   };
 }
@@ -623,8 +627,8 @@ export function pickEnv(profile, snap) {
     snap.vps?.reachable && snap.vps.t3Active && snap.t3?.tunnelUp && devBox?.limits?.enabled !== false && !mismatch && !vpsBusy &&
     (!need.gpu || (devBox?.hardware?.gpuName && devBox.hardware.vramTotalGb >= (need.vramGb || 1))),
   );
-  // Respect owner routing priority (e.g. boat > cloud-box > colab > gcp > vps): keep build-box reserved for live games when
-  // a higher-priority Linux pool/fleet machine (Cloud-box 12c/42G, Boat, GCP) is ready, or when build-box is protected/busy.
+  // Respect owner routing priority (e.g. boat > pool-box > colab > gcp > vps): keep the game host reserved for live games
+  // when a higher-priority Linux pool/fleet machine (the pool box 12c/42G, Boat, GCP) is ready, or when it is protected/busy.
   const order = snap.routing?.cpuOrder ?? [];
   const vpsRank = order.indexOf("vps");
   const poolKey = firstPool ? routingKeyOf(firstPool.place) : null;
@@ -632,14 +636,15 @@ export function pickEnv(profile, snap) {
   const poolPreferred = Boolean(firstPool && poolRank >= 0 && (vpsRank < 0 || poolRank < vpsRank));
   if (firstPool && (!devBoxReady || poolPreferred)) {
     return { target: "linux-pool", ...fields, ready: true,
-      reason: `${firstPool.place}: ${firstPool.why}${vpsBusy ? ` (build-box protected: ${vpsBusy})` : ""}`,
+      reason: `${firstPool.place}: ${firstPool.why}${vpsBusy ? ` (${gameHostName()} protected: ${vpsBusy})` : ""}`,
       how: "Select a matching linked Linux T3 environment" };
   }
   if (devBoxReady) {
-    return { target: "build-box", ...fields, ready: true, reason: "Linked build-box T3 environment matches the repo profile",
-      how: "Select the linked build-box T3 environment" };
+    const name = gameHostName();
+    return { target: name, ...fields, ready: true, reason: `Linked ${name} T3 environment matches the repo profile`,
+      how: `Select the linked ${name} T3 environment` };
   }
-  const allNotes = [...(vpsBusy ? [`build-box protected (${vpsBusy})`] : []), ...notes];
+  const allNotes = [...(vpsBusy ? [`${gameHostName()} protected (${vpsBusy})`] : []), ...notes];
   return { target: "linux-pool", ...fields, ready: false,
     reason: `No matching Linux pool place is ready${allNotes.length ? ` (${allNotes.join("; ")})` : ""}`,
     how: "Select a matching linked Linux T3 environment" };
@@ -679,7 +684,7 @@ export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
   if (vps && vps.reachable) {
     const games = `ASE ${vps.arkMapsRunning || "off"} | ASA ${vps.asaServersRunning || "off"}`;
     const cpu = vps.cpuPct == null ? "" : `CPU ${vps.cpuPct}% | `;
-    const t3Str = vps.t3Active ? (t3.tunnelUp ? "T3 linked (build-box UP)" : "T3 up (PC tunnel down)") : "T3 off";
+    const t3Str = vps.t3Active ? (t3.tunnelUp ? `T3 linked (${gameHostName()} UP)` : "T3 up (PC tunnel down)") : "T3 off";
     const idle = Math.max(0, vps.cores - vps.load1).toFixed(1);
     const slider = snap.vpsNode?.limits;
     const limits = vpsLimits(vps, slider);
@@ -945,7 +950,7 @@ export async function placementSnapshot(need, opts = {}) {
   }
   const hubCfg = loadHubConfig();
   const fleetFacts = trustedBoxFleet(view, { hubOn: Boolean(hubCfg && queueHubAllowed(hubCfg)), hubDown: hubDownRecently() != null });
-  // build-box's local jobs share the same aggregate limits as jobs arriving over SSH.
+  // The game host's local jobs share the same aggregate limits as jobs arriving over SSH.
   if (here && IS_VPS) {
     const [vps, fleet] = await Promise.all([view ?? P.vps(), fleetFacts ? null : P.fleet()]);
     if (fleetFacts) return { vps, vpsNode: fleetFacts.vpsNode, leases: [], onVps: true, boxHop: hop };
@@ -1767,7 +1772,7 @@ export async function probeFacts(cls) {
 
 /**
  * First contact: a job that declares a JDK, systemd, tool or data need is placed only where facts cover it, so this
- * machine and the build-box are probed once if nothing has probed them yet (about 2 s each, then never again until
+ * machine and the game host are probed once if nothing has probed them yet (about 2 s each, then never again until
  * `compute caps`).
  */
 async function ensureFacts(need) {

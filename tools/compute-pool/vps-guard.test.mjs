@@ -1,4 +1,4 @@
-// Proof for the build-box guard: kernel counters, live game detection and durable systemd units.
+// Proof for the game-host guard: kernel counters, live game detection and durable systemd units.
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -31,7 +31,7 @@ test("systemd service rows distinguish running ASE instances and ASA server serv
   assert.deepEqual(parseGameServices(""), { arkMapsRunning: 0, asaServersRunning: 0, gameServersRunning: 0 });
 });
 
-test("kernel readings report pressure, idle mode and aggregate limits from build-box cgroup paths", (t) => {
+test("kernel readings report pressure, idle mode and aggregate limits from game-host cgroup paths", (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "compute-cgroup-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const user = path.join(root, "user.slice", "user-993.slice");

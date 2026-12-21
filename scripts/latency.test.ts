@@ -85,11 +85,11 @@ describe("parseJobStderr", () => {
 
   test("parses the worker variant and reusing warm", () => {
     const text = [
-      "[+   0.1s] compute: reusing warm vps:build-box",
-      "[+   2.0s] compute: exit 0 on vps:build-box in 1.9 s, worker 1.2 s",
+      "[+   0.1s] compute: reusing warm vps:game-host",
+      "[+   2.0s] compute: exit 0 on vps:game-host in 1.9 s, worker 1.2 s",
     ].join("\n");
     const p = parseJobStderr(text);
-    expect(p.place).toBe("vps:build-box");
+    expect(p.place).toBe("vps:game-host");
     expect(p.commandSeconds).toBe(1.2);
     expect(p.commandLabel).toBe("worker");
     expect(p.reusedWarm).toBe(true);

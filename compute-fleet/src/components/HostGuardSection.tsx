@@ -1,3 +1,4 @@
+import { POOL_BOX } from "../../shared/machine-roles";
 import { useEffect, useState } from "react";
 import {
   defaultGuardHostDials,
@@ -10,8 +11,8 @@ import {
 
 const HOST_LABELS: Record<string, string> = {
   pc: "PC (Windows)",
-  vps: "build-box",
-  cloud-box: "Cloud-box",
+  vps: "Game host",
+  [POOL_BOX]: "Pool box",
   cloud: "Cloud (Boat / GCP)",
 };
 
@@ -50,7 +51,7 @@ interface Props {
 
 export function HostGuardSection({ policy, metrics, saving, onSave }: Props) {
   const effective = policy ?? defaultGuardPolicy();
-  const hostKeys = Object.keys(effective.hosts).length ? Object.keys(effective.hosts) : ["pc", "vps", "cloud-box", "cloud"];
+  const hostKeys = Object.keys(effective.hosts).length ? Object.keys(effective.hosts) : ["pc", "vps", POOL_BOX, "cloud"];
   const [selectedHost, setSelectedHost] = useState<string>(hostKeys[0] ?? "pc");
   const [draft, setDraft] = useState<GuardHostDials>(() => effective.hosts[selectedHost] ?? defaultGuardHostDials(selectedHost));
   const [dirty, setDirty] = useState(false);
@@ -62,7 +63,7 @@ export function HostGuardSection({ policy, metrics, saving, onSave }: Props) {
   }, [selectedHost, policy?.updatedAt]);
 
   const load = metrics?.hostLoads?.[selectedHost];
-  const cores = load?.cores ?? (selectedHost === "pc" ? 24 : selectedHost === "cloud-box" ? 12 : 8);
+  const cores = load?.cores ?? (selectedHost === "pc" ? 24 : selectedHost === POOL_BOX ? 12 : 8);
 
   const commitHost = (nextHostDials: GuardHostDials) => {
     onSave({

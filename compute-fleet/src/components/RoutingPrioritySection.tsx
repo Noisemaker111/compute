@@ -1,6 +1,7 @@
 // Routing priority (admin only): flat hairline-divided order of places for CPU and GPU pool jobs,
 // with sharp industrial toggle switches, Signal Orange active tab, and inline plain-text status (no fake green pills).
 
+import { GAME_HOST, mentionsRole } from "../../shared/machine-roles";
 import { useState } from "react";
 import {
   defaultRoutingKeys,
@@ -33,7 +34,8 @@ const FIXED: Record<string, { label: string; detail: string }> = {
 const PROFILE_LABEL: Record<string, string> = { gaming: "Gaming / Off", work: "Light Work", away: "Away / Max" };
 
 function isVpsNode(n: FleetNode): boolean {
-  return `${n.id} ${n.label} ${n.hardware.hostname}`.toLowerCase().includes("build-box");
+  if (n.role) return n.role === GAME_HOST;
+  return mentionsRole(`${n.id} ${n.label} ${n.hardware.hostname}`, GAME_HOST);
 }
 
 /** Fleet machines the router can use: not the VPS's own node, not the PC's T3 sandbox (same filter as place.mjs). */

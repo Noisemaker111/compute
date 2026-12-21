@@ -1,6 +1,7 @@
 // Live WebSocket binary telemetry & process-event stream subscriber for the Compute Pool Dashboard.
 // Decodes shared/telemetry-wire.ts frames directly into frame-coalesced React state with clean exponential backoff reconnect.
 
+import { GAME_HOST, mentionsRole } from "../shared/machine-roles";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   applyCoreUtilFrame,
@@ -76,9 +77,10 @@ export const INITIAL_STREAM_STATE: TelemetryStreamState = {
   lastFrameAt: null,
 };
 
+/** Fallback when no place carries the node's id: a node labelled "vps" or by the game host's role name. */
 function isVpsNodeId(id: string, label: string): boolean {
   const hay = `${id} ${label}`.toLowerCase();
-  return hay.includes("build-box") || hay === "vps";
+  return mentionsRole(hay, GAME_HOST) || hay === "vps";
 }
 
 function isPcNodeId(id: string, label: string): boolean {

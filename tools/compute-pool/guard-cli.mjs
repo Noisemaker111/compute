@@ -16,6 +16,7 @@ import {
   writeGuardPolicy,
 } from "./host-guard.mjs";
 import { getGuardPolicy, loadHubConfig, postGuardMetrics, putGuardPolicy } from "./hub.mjs";
+import { canonicalHostKey } from "./machines.mjs";
 import { isRealCloudBlocked, statePath } from "./state-dir.mjs";
 import { supervise } from "./supervise.mjs";
 import { nativeExe } from "../native.mjs";
@@ -23,7 +24,7 @@ import { nativeExe } from "../native.mjs";
 const USAGE = [
   "Usage: compute guard [status|set|reset|sync|calibrate] [flags]",
   "  compute guard [status] [--json]               Show active dials, live host load, and 48 h measured latencies",
-  "  compute guard set [--host pc|vps|cloud-box|cloud] [--cpu-cap N] [--ram-cap N] [--spill-cpu N] [--spill-ram N] [--threads N] [--normalizer off|log-only|active] [--pin-local <cmd>] [--unpin-local <cmd>]",
+  "  compute guard set [--host pc|vps|pool-box|cloud] [--cpu-cap N] [--ram-cap N] [--spill-cpu N] [--spill-ram N] [--threads N] [--normalizer off|log-only|active] [--pin-local <cmd>] [--unpin-local <cmd>]",
   "  compute guard reset                           Reset dials to defaults (normalizerMode=active)",
   "  compute guard sync                            Pull dials from hub and push real 48 h measurements to hub",
   "  compute guard calibrate [--caps 50,65,75,85,100] [--ms 2000] [--json]  Sweep real multi-core burn vs desktop smoothness",
@@ -175,7 +176,7 @@ export async function guardCommand(args) {
 
     if (sub === "set") {
       const cur = readGuardPolicy();
-      const host = parseStrFlag(rest, "--host") || localHostKey();
+      const host = canonicalHostKey(parseStrFlag(rest, "--host") || localHostKey());
       const next = {
         normalizerMode: cur.normalizerMode,
         hosts: { ...cur.hosts },

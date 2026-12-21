@@ -113,7 +113,7 @@ test("placement enforces 70% CPU / 75% RAM spillover across PC, VPS, and fleet n
       mkNode("warm-node", "warm-node", 40, 30),
       mkNode("cool-node", "cool-node", 8, 40),
     ],
-    hostSshByNode: { "cool-node": "old-server" },
+    hostSshByNode: { "cool-node": "pool-box" },
     boat: { available: false, error: "off" },
     colab: { available: false, error: "off" },
     gcp: { available: false, error: "off" },
@@ -121,7 +121,7 @@ test("placement enforces 70% CPU / 75% RAM spillover across PC, VPS, and fleet n
   };
   const { candidates, notes } = buildCandidates(parseNeed("cpu"), snap);
   assert.deepEqual(candidates.map((c) => c.place), ["fleet:cool-node", "fleet:warm-node"]);
-  assert.equal(candidates[0].ssh, "old-server", "SSH-reachable Linux fleet node carries direct ssh-mux alias");
+  assert.equal(candidates[0].ssh, "pool-box", "SSH-reachable Linux fleet node carries direct ssh-mux alias");
   assert.ok(notes.some((n) => /vps: busy \(CPU 72% >= 70%\)/.test(n)));
   assert.ok(notes.some((n) => /fleet hot-cpu: busy \(CPU 75% >= 70%/.test(n)));
   assert.ok(notes.some((n) => /fleet hot-ram: busy \(RAM 79% >= 75%/.test(n)));

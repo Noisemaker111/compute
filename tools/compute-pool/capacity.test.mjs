@@ -78,22 +78,22 @@ test("GCP: two console reads measure what the inventory never meters; spend come
 test("hosts: a cancelled host paid into the future lapses unless the pool can reach it; an active one renews", () => {
   const hosts = [
     { alias: "vps", provider: "ovh", status: "active", ip: "203.0.113.5", monthlyUsd: 30, startedAt: "2026-12-09", name: "OVH" },
-    { alias: "old-server", provider: "cloud-box", status: "cancelled", ip: "203.0.113.9", monthlyUsd: 30, cancelDate: "2026-12-29", name: "Cloud-box" },
-    { alias: "gone", provider: "cloud-box", status: "cancelled", monthlyUsd: 30, cancelDate: "2026-12-01", name: "Old" },
+    { alias: "pool-box", provider: "api-vps", status: "cancelled", ip: "203.0.113.9", monthlyUsd: 30, cancelDate: "2026-12-29", name: "Pool box" },
+    { alias: "gone", provider: "api-vps", status: "cancelled", monthlyUsd: 30, cancelDate: "2026-12-01", name: "Old" },
   ];
   const rows = hostRows(hosts, { now: NOW, nextRenewal: () => "2027-01-09" });
-  assert.deepEqual(rows.map((r) => r.id), ["host-vps", "host-old-server"], "a host past its end date is not capacity");
-  const old = rows.find((r) => r.alias === "old-server");
+  assert.deepEqual(rows.map((r) => r.id), ["host-vps", "host-pool-box"], "a host past its end date is not capacity");
+  const old = rows.find((r) => r.alias === "pool-box");
   assert.equal(old.idlePaid, true);
   assert.equal(forecastLapse(old, NOW), 15);
-  assert.match(warnings({ rows }, NOW).join("\n"), /old-server.*paid until Dec 29 and idle: not enrolled/);
+  assert.match(warnings({ rows }, NOW).join("\n"), /pool-box.*paid until Dec 29 and idle: not enrolled/);
   const vps = rows.find((r) => r.alias === "vps");
   assert.equal(vps.renewsAt, "2027-01-09");
   assert.equal(forecastLapse(vps, NOW), 0);
   // Enrolled: the hub shows it as an online fleet node at its IP.
   const enrolled = enrolledHostsFrom(rows, [{ id: "n9", online: true, telemetry: { ip: "203.0.113.9" } }]);
-  assert.deepEqual(enrolled, [{ alias: "old-server", key: "fleet:n9" }]);
-  const inPool = hostRows(hosts, { now: NOW, enrolled: (h) => h.alias === "old-server" }).find((r) => r.alias === "old-server");
+  assert.deepEqual(enrolled, [{ alias: "pool-box", key: "fleet:n9" }]);
+  const inPool = hostRows(hosts, { now: NOW, enrolled: (h) => h.alias === "pool-box" }).find((r) => r.alias === "pool-box");
   assert.equal(forecastLapse(inPool, NOW), 0);
 });
 
@@ -170,19 +170,19 @@ const LAPSING = { updatedAt: new Date(NOW).toISOString(), rows: [
   { id: "gcp-credit-100", provider: "gcp", kind: "usd", remaining: 100, expiresAt: "2027-12-07T00:00:00Z", accountBurnPerDay: 9.1 },
 ] };
 
-test("cost order from the ledger: lapsing Boat hours first, the flat build-box, Colab, GCP's scarce credit, the PC last", () => {
+test("cost order from the ledger: lapsing Boat hours first, the flat game-host, Colab, GCP's scarce credit, the PC last", () => {
   const order = costOrder(LAPSING, { now: NOW });
   const cpu = rankKeys(["vps", "boat", "colab", "pc", "gcp"], order.cpu);
   assert.deepEqual(cpu.keys, ["boat", "vps", "colab", "gcp", "pc"]);
   assert.match(cpu.why.boat, /Boat plan h forecast to lapse Jan 7 2027/);
   assert.match(cpu.why.gcp, /nothing lapses/);
   assert.deepEqual(rankKeys(["colab", "gcp", "pc"], order.gpu).keys, ["colab", "pc", "gcp"]);
-  // Boat on pace: its hours are worth their price, so the flat build-box goes first.
+  // Boat on pace: its hours are worth their price, so the flat game-host goes first.
   const onPace = { ...LAPSING, rows: LAPSING.rows.map((r) => (r.id === "boat-plan" ? { ...r, accountBurnPerDay: 25 } : r)) };
   assert.deepEqual(rankKeys(["vps", "boat", "colab", "pc", "gcp"], placeFacts(onPace, { now: NOW })).keys, ["vps", "colab", "boat", "gcp", "pc"]);
   // A cancelled host still paid until Dec 29 goes first, but only once it is a fleet node the pool reaches.
-  const withOld = { ...LAPSING, rows: [...LAPSING.rows, { id: "host-old-server", kind: "flat", alias: "old-server", cancelAt: "2026-12-29", remaining: 15, idlePaid: false }] };
-  const facts = placeFacts(withOld, { now: NOW, enrolledHosts: [{ alias: "old-server", key: "fleet:n9" }] });
+  const withOld = { ...LAPSING, rows: [...LAPSING.rows, { id: "host-pool-box", kind: "flat", alias: "pool-box", cancelAt: "2026-12-29", remaining: 15, idlePaid: false }] };
+  const facts = placeFacts(withOld, { now: NOW, enrolledHosts: [{ alias: "pool-box", key: "fleet:n9" }] });
   assert.deepEqual(rankKeys(["vps", "boat", "fleet:n9", "colab", "pc", "gcp"], facts).keys.slice(0, 3), ["fleet:n9", "boat", "vps"]);
   assert.equal(placeFacts(withOld, { now: NOW })["fleet:n9"], undefined, "not enrolled: never ranked");
   assert.equal(costOrder({ rows: [] }), null, "no ledger: the built-in order stands");

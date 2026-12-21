@@ -56,7 +56,7 @@ const o = (id: string, p: Partial<ServerOffer>): ServerOffer => ({
   ...p,
 });
 
-const current = o("vps", { provider: "Cloud-box", plan: "VPS 12", kind: "shared-vps", pingMs: 131, cores: 12, threads: 12, boostGhz: null, ramGb: 48, storage: "250 GB NVMe", monthlyUsd: 30, stock: "current", isCurrent: true });
+const current = o("vps", { provider: "Example", plan: "VPS 12", kind: "shared-vps", pingMs: 131, cores: 12, threads: 12, boostGhz: null, ramGb: 48, storage: "250 GB NVMe", monthlyUsd: 30, stock: "current", isCurrent: true });
 const near = o("near", { pingMs: 22, monthlyUsd: 44, setupUsd: 30, tags: ["ark"] });
 const hdd = o("hdd", { provider: "OVH", pingMs: 28, nvme: false, storage: "2x 2 TB HDD", monthlyUsd: 35, stock: "hdd-only", boostGhz: 4.5 });
 const dedicated = o("ded", { kind: "dedicated-vcpu", pingMs: 60, monthlyUsd: 55, stock: "out-of-stock", cpu: "EPYC Genoa", boostGhz: 3.7, ramGb: 32 });

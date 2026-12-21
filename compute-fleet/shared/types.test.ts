@@ -27,7 +27,7 @@ const winGpu: NodeHardware = {
 };
 
 const linuxCpu: NodeHardware = {
-  hostname: "build-box",
+  hostname: "game-host",
   platform: "linux",
   arch: "x64",
   cores: 12,

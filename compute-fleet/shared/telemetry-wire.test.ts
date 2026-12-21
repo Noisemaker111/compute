@@ -236,7 +236,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
   it("round-trips NODE_INDEX frames cleanly", () => {
     const buf = encodeNodeIndex(1765238400, [
       { nodeSlot: 1, nodeId: "owner-pc-a1b2c3", label: "Owner's PC" },
-      { nodeSlot: 2, nodeId: "worker-west", label: "build-box" },
+      { nodeSlot: 2, nodeId: "worker-west", label: "game-host" },
     ]);
     const dec = decodeWireFrame(buf);
     expect(dec?.tag).toBe(FRAME_NODE_INDEX);
@@ -245,7 +245,7 @@ describe("ultra-compact binary telemetry wire codec", () => {
       baseEpochSec: 1765238400,
       entries: [
         { nodeSlot: 1, nodeId: "owner-pc-a1b2c3", label: "Owner's PC" },
-        { nodeSlot: 2, nodeId: "worker-west", label: "build-box" },
+        { nodeSlot: 2, nodeId: "worker-west", label: "game-host" },
       ],
     });
   });

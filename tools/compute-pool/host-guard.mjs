@@ -13,6 +13,7 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { canonicalHostKey, machineName, POOL_BOX } from "./machines.mjs";
 import { computeStateDir, statePath } from "./state-dir.mjs";
 
 export const WIN_CPU_CAP_PCT = 70;
@@ -52,7 +53,7 @@ export function defaultGuardPolicy() {
     hosts: {
       pc: defaultHostDials("pc"),
       vps: defaultHostDials("vps"),
-      cloud-box: defaultHostDials("cloud-box"),
+      [POOL_BOX]: defaultHostDials(POOL_BOX),
       cloud: defaultHostDials("cloud"),
     },
     pinnedLocal: [],
@@ -70,8 +71,10 @@ export function readGuardPolicy(file = process.env.COMPUTE_GUARD_POLICY_FILE || 
     const mode = GUARD_NORMALIZER_MODES.includes(raw.normalizerMode) ? raw.normalizerMode : base.normalizerMode;
     const hosts = { ...base.hosts };
     if (raw.hosts && typeof raw.hosts === "object") {
-      for (const [k, v] of Object.entries(raw.hosts)) {
+      for (const [rawKey, v] of Object.entries(raw.hosts)) {
         if (!v || typeof v !== "object") continue;
+        // A key the hub or an older file spells with the machine's real name reads as its role (machines.json).
+        const k = canonicalHostKey(rawKey);
         const fb = hosts[k] ?? defaultHostDials(k);
         hosts[k] = {
           cpuCapPct: clamp(Math.round(Number(v.cpuCapPct ?? fb.cpuCapPct)), 30, 100),
@@ -96,7 +99,7 @@ export function writeGuardPolicy(policy, file = process.env.COMPUTE_GUARD_POLICY
   const merged = {
     ...defaultGuardPolicy(),
     ...policy,
-    hosts: { ...defaultGuardPolicy().hosts, ...(policy?.hosts ?? {}) },
+    hosts: { ...defaultGuardPolicy().hosts, ...Object.fromEntries(Object.entries(policy?.hosts ?? {}).map(([k, v]) => [canonicalHostKey(k), v])) },
     pinnedLocal: Array.isArray(policy?.pinnedLocal) ? [...new Set(policy.pinnedLocal.map((x) => String(x ?? "").trim()).filter(Boolean))] : [],
     updatedAt: policy?.updatedAt || new Date().toISOString(),
   };
@@ -109,23 +112,24 @@ export function writeGuardPolicy(policy, file = process.env.COMPUTE_GUARD_POLICY
   return merged;
 }
 
-/** Host key for the local machine: "pc" on Windows, "vps" on build-box, else hostname lowercase. */
+/** Host key for the local machine: "pc" on Windows, "pool-box" on the pool box (its hostname from machines.json), else "vps". */
 export function localHostKey(platform = process.platform, hostname = os.hostname()) {
   if (platform === "win32") return "pc";
   const h = String(hostname || "").toLowerCase();
-  if (h.includes("cloud-box")) return "cloud-box";
+  const pool = machineName(POOL_BOX).toLowerCase();
+  if (h.includes(pool)) return POOL_BOX;
   return "vps";
 }
 
-/** Resolved hand dials for `hostKey` (e.g. "pc", "vps", "cloud-box", "fleet:worker-east", "cloud"). */
+/** Resolved hand dials for `hostKey` (e.g. "pc", "vps", "pool-box", "fleet:worker-east", "cloud"). */
 export function dialsForHost(hostKey = localHostKey(), policy = null) {
   const p = policy ?? readGuardPolicy();
-  const k = String(hostKey || "pc").toLowerCase();
+  const k = canonicalHostKey(hostKey || "pc");
   if (p.hosts?.[k]) return p.hosts[k];
   if (k.startsWith("fleet:")) {
-    const bare = k.slice(6);
+    const bare = canonicalHostKey(k.slice(6));
     if (p.hosts?.[bare]) return p.hosts[bare];
-    if (p.hosts?.cloud-box) return p.hosts.cloud-box;
+    if (p.hosts?.[POOL_BOX]) return p.hosts[POOL_BOX];
   }
   return defaultHostDials(k);
 }

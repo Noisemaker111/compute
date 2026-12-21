@@ -205,7 +205,7 @@ test("COMPUTE_ALLOW_REAL_CLOUD=0 blocks gcloudRun, boatRun, colabRun, unmocked S
 
   assert.throws(() => deleteVmDetached({ name: "pool-x", zone: "us-central1-a", project: "example-compute-proj" }), RealCloudBlockedError);
   assert.throws(() => deleteSandboxDetached("sbx-123"), RealCloudBlockedError);
-  assert.throws(() => defaultSpawnRelay("build-box"), RealCloudBlockedError);
+  assert.throws(() => defaultSpawnRelay("game-host"), RealCloudBlockedError);
 
   const script = remoteScript({ id: "t1", nonce: "deadbeef", tarBytes: 0, cmd: "echo hi" });
   await assertBlockedFast(

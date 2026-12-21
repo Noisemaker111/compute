@@ -14,7 +14,7 @@ const node = (id: string, label: string, extra: Partial<FleetNode> = {}, limits:
   limits: { enabled: true, maxCores: 8, maxRamGb: 16, maxDiskGb: 20, minFreeDiskGb: 10, gpuMode: "always", maxVramGb: 12, maxGpuTempC: 75, maxCpuPct: 90, maxGpuPct: 100, autoPauseOnGame: true, ...limits },
   ...extra,
 });
-const vps = node("worker-west", "build-box", { hardware: { hostname: "build-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 400, gpuName: null, vramTotalGb: 0 } });
+const vps = node("worker-west", "game-host", { hardware: { hostname: "game-host", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 400, gpuName: null, vramTotalGb: 0 } });
 const sandbox = node("pc-sandbox", "Owner's PC (Sandbox)", { caps: ["pc-sandbox"] });
 const at = "2026-12-09T00:00:00Z";
 const places = [

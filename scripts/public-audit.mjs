@@ -1,15 +1,14 @@
 // Audit Git objects, including staged content that differs from the working tree.
 // Diagnostics never echo the matching text.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import os from "node:os";
+import { localRules } from "../tools/local-rules.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const git = (args, input) => execFileSync("git", args, { cwd: root, input, maxBuffer: 128 * 1024 * 1024 });
 const publicRoot = "47aa996700f41732819fd0fb70ede002ca5ed877";
-const localFile = process.env.COMPUTE_PRIVACY_RULES || path.join(os.homedir(), ".compute-fleet", "privacy-rules.json");
 const privateNames = /(^|\/)(?:\.env(?:\..*)?|\.dev\.vars.*|\.npmrc|\.agents|\.compute-fleet|AGENTS\.md|COMMANDS\.md|STATE\.md|PERF\.md|HISTORY\.md|potholes\.json|compute\.json|hosts\.json|hub\.json|credentials\.json|privacy-rules\.json|.*\.private\.json|id_(?:rsa|ed25519)|.*\.(?:key|p12|pfx|pem|exe|dll|pdb|sqlite|log))(?:\/|$)/i;
 
 // Blocks only what identifies Jon's machines or grants access (HQ, 2026-12-21): hostnames, IPs and tailnet names,
@@ -25,15 +24,35 @@ export const GENERIC_LEAK_RULES = [
   { id: "secret-hex-assignment", re: /(TOKEN|SECRET|API_KEY)["']?\s*[:=]\s*["'][A-Fa-f0-9]{32,}["']/ },
 
   { id: "cloud-key", re: /\b(?:AIza[\w-]{35}|xox[baprs]-[\w-]{18,}|eyJhbG[\w-]+\.[\w-]{8,}\.[\w-]{12,})\b/ },
-  { id: "worker-id", re: /\bbuild-box-[a-f0-9]{6}\b/i },
   { id: "credential-url", re: /https?:\/\/[^/\s:@]+:[^/\s@]+@(?!example\.com\b)/i },
 ];
-function localRules() {
-  if (!existsSync(localFile) && !process.env.COMPUTE_PRIVACY_RULES) return [];
-  const { rules } = JSON.parse(readFileSync(localFile, "utf8"));
-  return rules.filter(({ kind }) => kind !== "personal").map(({ id, source, flags }) => ({ id, re: new RegExp(source, flags) }));
-}
+// Plus the owner's own patterns (tools/local-rules.mjs: privacy-rules.json and public-leak's rules.json, as the door reads them).
 export const LEAK_RULES = [...GENERIC_LEAK_RULES, ...localRules()];
+
+/**
+ * Every tracked file name and text line a local machine rule matches, as { where, rule } (never the text). Machines are
+ * named by role in code (tools/compute-pool/machines.mjs); the real names live only in the untracked machines.json.
+ */
+export function trackedMachineFindings(rules = localRules()) {
+  const hit = (text) => rules.find((r) => ((r.re.lastIndex = 0), r.re.test(text.replaceAll("Noisemaker111/compute", ""))))?.id;
+  const out = [];
+  for (const file of git(["ls-files", "-z"]).toString().split("\0").filter(Boolean)) {
+    const named = hit(file);
+    if (named) out.push({ where: `file name ${file}`, rule: named });
+    let data;
+    try {
+      data = readFileSync(path.join(root, file));
+    } catch {
+      continue;
+    }
+    if (data.includes(0)) continue;
+    data.toString("utf8").split("\n").forEach((line, i) => {
+      const rule = hit(line);
+      if (rule) out.push({ where: `${file}:${i + 1}`, rule });
+    });
+  }
+  return out;
+}
 export function inspect(file, data, rules = LEAK_RULES) {
   if (privateNames.test(file)) return "private-file";
   if (data.includes(0)) {

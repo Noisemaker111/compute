@@ -249,7 +249,7 @@ describe("a device token", () => {
 
     const sock = await connect(dev.deviceToken);
     expect(sock.status).toBe(101);
-    sock.webSocket.send(JSON.stringify({ type: "hello", label: "build-box", hardware: HW, ownerToken: "owner-token-0123456789", telemetry: null, caps: ["workspace"] }));
+    sock.webSocket.send(JSON.stringify({ type: "hello", label: "game-host", hardware: HW, ownerToken: "owner-token-0123456789", telemetry: null, caps: ["workspace"] }));
     await tick();
     const fleet = (await (await asAdmin("/api/fleet")).json()) as { nodes: Array<{ id: string; label: string; pairedFriend?: boolean }> };
     expect(fleet.nodes).toEqual([expect.objectContaining({ id: dev.deviceId, label: "Sam PC", pairedFriend: true })]);

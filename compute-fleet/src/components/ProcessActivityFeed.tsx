@@ -1,6 +1,7 @@
 // Live process activity feed showing real-time START / RUNNING / STOP / EXIT transitions
 // with local 12-hour timestamps and machine thermal/health readouts.
 
+import { GAME_HOST, mentionsRole } from "../../shared/machine-roles";
 import type { PoolPlaceSummary, PoolRunningJob, ProcessEventRecord } from "../../shared/types";
 import { formatLocalTimeSeconds, formatDurationMs, isLiveMachineKind, placeClassOf } from "../format";
 import { jobProject, projectColor, summarizeCommand } from "../liveTypes";
@@ -22,7 +23,7 @@ function findPlaceHealth(
     (p) =>
       p.fleetNodeId === nodeId ||
       p.id === nodeId ||
-      (p.kind === "vps" && (hay.includes("build-box") || hay === "vps")) ||
+      (p.kind === "vps" && (mentionsRole(hay, GAME_HOST) || hay === "vps")) ||
       (p.kind === "pc" && (hay.includes("owner-pc") || hay === "pc")),
   );
   if (!match || !isLiveMachineKind(match.kind)) return null;

@@ -236,7 +236,7 @@ describe("connect-time machine facts probe", () => {
         ok: true,
         stdout: [
           `os ${cmd === "powershell.exe" ? "windows" : "linux"}`,
-          "host cloud-box",
+          "host pool-box",
           "threads 12",
           "ramGb 47.0",
           "diskFreeGb 180",
@@ -253,7 +253,7 @@ describe("connect-time machine facts probe", () => {
     expect(calls[0]).toEqual({ cmd: "bash", args: ["-s"], hasInput: true });
     expect(linuxFacts).toMatchObject({
       os: "linux",
-      host: "cloud-box",
+      host: "pool-box",
       systemdUser: true,
       jdks: [{ major: 17, path: "/home/user/.cache/compute/jdk/17/bin/java" }],
       rustToolchains: ["1.99.1-x86_64-unknown-linux-gnu"],
@@ -266,9 +266,9 @@ describe("connect-time machine facts probe", () => {
     expect(calls[1].hasInput).toBe(false);
     expect(winFacts?.os).toBe("windows");
 
-    const hello = W.buildHelloMessage({ nodeId: "cloud-box", facts: linuxFacts });
+    const hello = W.buildHelloMessage({ nodeId: "pool-box", facts: linuxFacts });
     expect(hello.facts).toEqual(linuxFacts);
-    const without = W.buildHelloMessage({ nodeId: "cloud-box" });
+    const without = W.buildHelloMessage({ nodeId: "pool-box" });
     expect("facts" in without).toBe(false);
   });
 });

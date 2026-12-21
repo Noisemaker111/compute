@@ -31,7 +31,7 @@ function sandbox({ systemd = true } = {}) {
   mkdirSync(bin);
   mkdirSync(path.join(home, ".config", "systemd", "user"), { recursive: true });
   // The "worker": saves a config like the real one, says it connected, then stays up like a service.
-  const worker = `import fs from "node:fs";import p from "node:path";const d=process.env.COMPUTE_WORKER_DIR;fs.writeFileSync(p.join(d,"config.json"),JSON.stringify({nodeId:"old-server-abc123",label:process.argv[process.argv.indexOf("--name")+1]}));console.log("Connected to "+process.argv[process.argv.indexOf("--hub")+1]+" as x");console.log("token "+(process.env.COMPUTE_TOKEN?"from env":"MISSING")+" args "+process.argv.slice(2).join(" "));if(process.env.FAKE_EXIT)process.exit(0);setInterval(()=>{},1e6);`;
+  const worker = `import fs from "node:fs";import p from "node:path";const d=process.env.COMPUTE_WORKER_DIR;fs.writeFileSync(p.join(d,"config.json"),JSON.stringify({nodeId:"pool-box-abc123",label:process.argv[process.argv.indexOf("--name")+1]}));console.log("Connected to "+process.argv[process.argv.indexOf("--hub")+1]+" as x");console.log("token "+(process.env.COMPUTE_TOKEN?"from env":"MISSING")+" args "+process.argv.slice(2).join(" "));if(process.env.FAKE_EXIT)process.exit(0);setInterval(()=>{},1e6);`;
   exe(bin, "curl", `out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done; printf '%s' '${worker.replace(/'/g, "'\\''")}' > "$out"`);
   exe(bin, "loginctl", `echo "loginctl $*" >> ${calls}; [ "$1" = show-user ] && echo no; exit 0`);
   exe(bin, "pkill", `echo "pkill $*" >> ${calls}; exit 1`);
@@ -60,21 +60,21 @@ const run = (s: ReturnType<typeof sandbox>, env: Record<string, string>) =>
 premise("os=linux", import.meta.url).gate(describe)("install.sh on Linux", () => {
   it("installs a user service with linger, token only in a 0600 env file, and prints NODE_ID", () => {
     const s = sandbox();
-    // A hand-made unit from before (Dec 14 Cloud-box) must not keep a second worker on the same saved id.
-    writeFileSync(path.join(s.home, ".config/systemd/user/cloud-box-worker.service"), "[Service]\nExecStart=/usr/bin/node /root/.compute-worker/compute-worker.mjs --hub x\n");
-    const r = run(s, { COMPUTE_TOKEN: "join-secret-123", COMPUTE_NODE_NAME: "old-server", COMPUTE_DEDICATED: "1" });
+    // A hand-made unit from before (Dec 14, the pool box) must not keep a second worker on the same saved id.
+    writeFileSync(path.join(s.home, ".config/systemd/user/pool-box-worker.service"), "[Service]\nExecStart=/usr/bin/node /root/.compute-worker/compute-worker.mjs --hub x\n");
+    const r = run(s, { COMPUTE_TOKEN: "join-secret-123", COMPUTE_NODE_NAME: "pool-box", COMPUTE_DEDICATED: "1" });
     expect(r.status, r.stderr + r.stdout).toBe(0);
-    expect(r.stdout).toMatch(/^NODE_ID=old-server-abc123$/m);
-    expect(r.stdout).toContain("Replaced older unit cloud-box-worker.service");
+    expect(r.stdout).toMatch(/^NODE_ID=pool-box-abc123$/m);
+    expect(r.stdout).toContain("Replaced older unit pool-box-worker.service");
     const unit = readFileSync(path.join(s.home, ".config/systemd/user/compute-worker.service"), "utf8");
     expect(unit).toContain("Restart=always");
     expect(unit).toContain("WantedBy=default.target");
-    expect(unit).toMatch(/ExecStart=.*--hub https:\/\/hub\.example '--name' 'old-server' '--dedicated'/);
+    expect(unit).toMatch(/ExecStart=.*--hub https:\/\/hub\.example '--name' 'pool-box' '--dedicated'/);
     expect(unit).not.toContain("join-secret-123");
     const envFile = path.join(s.home, ".compute-worker", "worker.env");
     expect(readFileSync(envFile, "utf8")).toContain("COMPUTE_TOKEN=join-secret-123");
     expect(statSync(envFile).mode & 0o777).toBe(0o600);
-    expect(existsSync(path.join(s.home, ".config/systemd/user/cloud-box-worker.service"))).toBe(false);
+    expect(existsSync(path.join(s.home, ".config/systemd/user/pool-box-worker.service"))).toBe(false);
     const calls = readFileSync(s.calls, "utf8");
     expect(calls).toMatch(/loginctl enable-linger \S+/);
     expect(calls).toContain("systemctl --user enable --now compute-worker.service");

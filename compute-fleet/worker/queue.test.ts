@@ -395,8 +395,8 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
 
       // Connect a 4-allowed-core (8-core default 50%) CPU node with 100 GB disk (minFreeDiskGb=10) and 15 GB free (below 25 GB disk job).
       const cpuWs = await connectWorker(hub, {
-        id: "build-box",
-        label: "build-box",
+        id: "game-host",
+        label: "game-host",
         cores: 8,
         diskTotalGb: 100,
         diskFreeGb: 15,
@@ -415,7 +415,7 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
       const j1 = (await r1.json()) as { job: QueueJob; dispatched: boolean };
       expect(j1.dispatched).toBe(true);
       expect(j1.job.status).toBe("running");
-      expect(j1.job.assignedNodeId).toBe("build-box");
+      expect(j1.job.assignedNodeId).toBe("game-host");
       const firstRun = queueRunId(cpuWs, j1.job.id);
 
       // Enqueue a normal job and a low job while CPU is full -> both queue.
@@ -625,7 +625,7 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
           method: "POST",
           headers: ADMIN_JSON,
           body: JSON.stringify({
-            lesseeHost: "build-box",
+            lesseeHost: "game-host",
             serviceCmd: "ollama serve",
             localPort: 11434,
             vramGb: 4,
@@ -744,7 +744,7 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
         new Request(`${ORIGIN}/api/gpu-leases`, {
           method: "POST",
           headers: ADMIN_JSON,
-          body: JSON.stringify({ lesseeHost: "build-box", serviceCmd: "ollama serve", localPort: 11434 }),
+          body: JSON.stringify({ lesseeHost: "game-host", serviceCmd: "ollama serve", localPort: 11434 }),
         }),
       );
 

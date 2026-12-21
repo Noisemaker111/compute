@@ -23,14 +23,14 @@ import {
 
 const nowMs = Date.parse("2026-12-08T22:00:00Z");
 
-const devBoxNode: FleetNode = {
+const gameHostNode: FleetNode = {
   id: "worker-west",
-  label: "build-box",
+  label: "game-host",
   online: true,
   connectedAt: "2026-12-08T10:00:00Z",
   lastSeenAt: "2026-12-08T21:59:55Z",
   hardware: {
-    hostname: "build-box",
+    hostname: "game-host",
     platform: "linux",
     arch: "x64",
     cores: 12,
@@ -51,13 +51,13 @@ const devBoxNode: FleetNode = {
     activeJobs: [],
     updatedAt: "2026-12-08T21:59:55Z",
   },
-  limits: { ...defaultLimits({ hostname: "build-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 386, gpuName: null, vramTotalGb: 0 }), maxCores: 8, maxRamGb: 20 },
+  limits: { ...defaultLimits({ hostname: "game-host", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 386, gpuName: null, vramTotalGb: 0 }), maxCores: 8, maxRamGb: 20 },
   loadHistory: [18, 22, 25],
   ownerUrl: "https://compute.example.com/node/worker-west?token=abc",
 };
 
 it("retains the fleet capability contract and the snapshot's benchmark metrics on a place", () => {
-  const node: FleetNode = { ...devBoxNode, capabilities: {
+  const node: FleetNode = { ...gameHostNode, capabilities: {
     os: "linux", gpuApis: ["vulkan"], gpuSoftware: true, crossTargets: ["x86_64-pc-windows-gnu"],
   } };
   const snapshot: StoredPoolSnapshot = {
@@ -177,11 +177,11 @@ describe("live GCP inventory on the GCP row", () => {
 });
 
 describe("unified pool summary & trends", () => {
-  it("merges build-box fleet node into the VPS row without duplicating and accounts for held cores", () => {
+  it("merges game-host fleet node into the VPS row without duplicating and accounts for held cores", () => {
     const summary = buildPoolSummary({
       hubUrl: "https://compute.example.com",
       joinToken: "join-token",
-      fleetNodes: [devBoxNode],
+      fleetNodes: [gameHostNode],
       leases: [
         {
           id: "cj-1",
@@ -400,9 +400,9 @@ describe("pc-sandbox running jobs", () => {
 
   it("real fleet worker jobs keep core counts capped by the node's maxCores", () => {
     const node: FleetNode = {
-      ...devBoxNode,
+      ...gameHostNode,
       telemetry: {
-        ...devBoxNode.telemetry!,
+        ...gameHostNode.telemetry!,
         activeJobs: [
           { jobId: "w-1", name: "renderer", kind: "cpu", cmd: "cargo build --release", startedAt: "2026-12-08T21:58:00Z", cores: 16 },
           { jobId: "w-2", name: "w-2", kind: "cpu", cmd: "make", startedAt: "2026-12-08T21:59:00Z" },
@@ -417,7 +417,7 @@ describe("pc-sandbox running jobs", () => {
   it("the VPS baseline is generic and neutral without hardcoded personal provider names", () => {
     const vps = buildPoolSummary({ hubUrl: "h", joinToken: "j", fleetNodes: [], leases: [], snapshot: null, history: emptyHistory(), nowMs }).places.find((p) => p.id === "vps")!;
     expect(vps).toMatchObject({ statusDetail: "Remote Linux · flat monthly", cpuCoresTotal: 8, ramTotalGb: 64, missingToolchains: [] });
-    expect(JSON.stringify(vps)).not.toContain("Cloud-box");
+    expect(JSON.stringify(vps)).not.toMatch(/game-host|pool-box/);
   });
 
   it("keeps telemetryHistory on fleetNodes ONLY without duplicating 180-point arrays onto places", () => {
@@ -430,7 +430,7 @@ describe("pc-sandbox running jobs", () => {
       gpuTempC: null,
       vramUsedGb: null,
     }));
-    const nodeWithHist: FleetNode = { ...devBoxNode, telemetryHistory: history180 };
+    const nodeWithHist: FleetNode = { ...gameHostNode, telemetryHistory: history180 };
     const summary = buildPoolSummary({
       hubUrl: "h",
       joinToken: "j",
@@ -441,7 +441,7 @@ describe("pc-sandbox running jobs", () => {
       nowMs,
     });
     expect(summary.fleetNodes[0].telemetryHistory).toHaveLength(180);
-    const vpsPlace = summary.places.find((p) => p.fleetNodeId === devBoxNode.id)!;
+    const vpsPlace = summary.places.find((p) => p.fleetNodeId === gameHostNode.id)!;
     expect(vpsPlace.telemetryHistory).toBeUndefined();
     // Optional null fields on GPU-less place are omitted for leaner JSON
     expect("gpuTempC" in vpsPlace).toBe(false);

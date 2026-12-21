@@ -227,6 +227,7 @@ The CLI uses `~/.compute-fleet/` by default. Set `COMPUTE_STATE_DIR` to change t
 | `hub.json` | Fleet Hub URL, `adminToken`, and `joinToken` (mode `0600`). |
 | `gcp.json` / `gcp-status.json` / `gcp-prices.json` | GCP project budget/credit floor, cached live inventory, and Cloud Billing Catalog rates. |
 | `hosts.json` | Rented-server registry used by `compute host` and `compute migrate`. |
+| `machines.json` | Your machines' real names behind the role names code uses (see below). Never commit it. |
 | `caps.json` | Cached hardware and toolchain capability probes (`compute caps`). |
 | `usage.jsonl` | Append-only job cost and duration ledger (`compute cost`). |
 | `capacity.json` | Capacity ledger: one row per plan or grant, refreshed on reads and debited at each job's end (`compute credits`). |
@@ -235,6 +236,28 @@ The CLI uses `~/.compute-fleet/` by default. Set `COMPUTE_STATE_DIR` to change t
 | `pc-sandbox.json` | Local Windows sandbox daemon state, limits, and loopback control token. |
 | `boat-warm.json` | Last-used timestamps for warm Boat.dev VMs. |
 | `migrations/` | Migration plans, state checkpoints, and `perf.jsonl` stage timings. |
+
+### Machine roles (`machines.json`)
+
+Code, tests, the dashboard and these docs name a machine by what it does, never by which machine it is:
+
+| Role | The machine |
+|---|---|
+| `game-host` | The Linux box that hosts the live game servers: the `vps` place, its T3 environment, host-guard key `vps`. |
+| `pool-box` | A dedicated multi-core Linux pool box: a fleet node with host-guard key `pool-box`. |
+| `door-runner` | The ssh alias the door runs its checks on. |
+| `api-vps` | A rented-server provider whose cancel goes through its own API (`compute host cancel --apply`). |
+
+Your real names stay in the untracked `machines.json`. A role with no entry resolves to its own name, so a fresh install works without the file:
+
+```json
+{
+  "roles": { "game-host": "<its hostname>", "pool-box": "<its hostname>", "door-runner": "<its ssh alias>" },
+  "providers": { "api-vps": { "id": "<provider value in hosts.json>", "name": "<display name>", "api": "https://api.example.com", "signIn": "https://my.example.com/" } }
+}
+```
+
+Older local files keep working: a guard-policy key or a `hosts.json` provider written with a real name reads as its role. `bun run deploy` passes `roles` to the hub so it can tell which fleet node is the game host. `scripts/privacy.test.mjs` fails when any tracked file matches your local machine rules.
 
 ## Environment Variables
 
@@ -246,7 +269,8 @@ The CLI uses `~/.compute-fleet/` by default. Set `COMPUTE_STATE_DIR` to change t
 | `COMPUTE_VPS_JOB_ALIAS` | Separate SSH profile for job execution. Overrides the combined user and host. |
 | `COMPUTE_VPS_HOSTNAME` | Hostname reported by the server when it differs from the SSH alias. |
 | `COMPUTE_ENV_DIR` | Directory containing a pinned `mise.toml` and its `verify.ts` verifier. |
-| `COMPUTE_PRIVACY_RULES` | Path to local Git audit rules. Defaults to `~/.compute-fleet/privacy-rules.json`. |
+| `COMPUTE_PRIVACY_RULES` | Local Git audit rule files (a path list). Defaults to `~/.compute-fleet/privacy-rules.json` and `~/.config/public-leak/rules.json`. |
+| `COMPUTE_MACHINES_FILE` | Path to `machines.json`. Defaults to `$COMPUTE_STATE_DIR/machines.json`. |
 | `COMPUTE_HUB_URL` | Override the Fleet Hub URL for CLI calls and `compute-give.exe`. |
 | `COMPUTE_HUB_TOKEN` | Override the Fleet Hub admin bearer token (paired with `COMPUTE_HUB_URL`). |
 | `COMPUTE_HUB_CONFIG` | Override the path to `hub.json`. |

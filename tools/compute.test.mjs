@@ -96,7 +96,7 @@ test("needs parse from words, never host names", () => {
   assert.equal(parseNeed("vram=24").vramGb, 24);
   assert.equal(parseNeed("gpu:h100").card, "H100");
   assert.deepEqual([parseNeed("rtx3070").gpu, parseNeed("rtx3070").local], [true, true]);
-  assert.throws(() => parseNeed("build-box"), /unknown need/);
+  assert.throws(() => parseNeed("game-host"), /unknown need/);
   assert.deepEqual(gpuCascade(parseNeed("gpu")), ["L4", "T4", "A100", "H100", "G4"]);
   assert.deepEqual(gpuCascade(parseNeed("gpu:40g")), ["A100", "H100", "G4"]);
 });
@@ -220,8 +220,8 @@ test("run flags: need, outs, sync; removed flags exit with one line naming what 
   }
   assert.deepEqual(Object.keys(REMOVED_RUN_FLAGS).sort(), ["--cpu", "--gcp-hours", "--gpu-type", "--keep-warm", "--local-gpu", "--name", "--priority", "--project", "--queue", "--script", "--sync"]);
   // Debug overrides stay out of help but keep working.
-  const dbg = parseRunArgs(["--node", "build-box", "--cwd", ".", "--no-warm", "--no-wait", "x"]);
-  assert.deepEqual([dbg.node, dbg.noWarm, dbg.noWait, path.isAbsolute(dbg.cwd)], ["build-box", true, true, true]);
+  const dbg = parseRunArgs(["--node", "game-host", "--cwd", ".", "--no-warm", "--no-wait", "x"]);
+  assert.deepEqual([dbg.node, dbg.noWarm, dbg.noWait, path.isAbsolute(dbg.cwd)], ["game-host", true, true, true]);
   assert.equal(parseRunArgs(["--no-paid", "x"]).noPaid, true, "--no-paid stays: turning GCP off pool-wide is the owner's money call");
   assert.equal(commandLine(["echo", "a b", "$HOME"]), "echo 'a b' '$HOME'");
   assert.equal(commandLine(["echo $HOME && ls"]), "echo $HOME && ls");
@@ -1102,7 +1102,7 @@ test("GPU holders: only processes with VRAM (Windows lists every desktop app as 
   assert.deepEqual(parseGpuApps("1804, [Insufficient Permissions], [N/A]\n4242, C:\\bin\\sample-model.exe, 6800\n"), [{ pid: 4242, name: "sample-model.exe", usedMb: 6800 }]);
 });
 
-test("threads go to the linked VPS T3 host when it is up, and spill to Linux fleet when build-box is protected", () => {
+test("threads go to the linked VPS T3 host when it is up, and spill to Linux fleet when the game host is protected", () => {
   const d = pickThread({
     pc: pc(),
     vps: vps({ t3Active: true, ramAvailGb: 9.8 }),
@@ -1110,24 +1110,24 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   });
   assert.equal(d.target, "vps-t3");
   assert.match(d.how, /env-test-1234/);
-  const cloud-box = {
-    id: "worker-east", label: "cloud-box", online: true, caps: ["workspace"],
+  const poolBox = {
+    id: "worker-east", label: "pool-box", online: true, caps: ["workspace"],
     hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 386 },
     limits: { enabled: true, maxCores: 12, maxRamGb: 42 }, telemetry: { cpuPct: 1, ramFreeGb: 44, diskFreeGb: 238 },
   };
   const dBusy = pickThread({
     pc: pc(),
     vps: vps({ t3Active: true, cpuPct: 95, ramAvailGb: 16 }),
-    fleetNodes: [cloud-box],
+    fleetNodes: [poolBox],
     t3: { tunnelUp: true, vpsEnvironmentId: "env-test-1234", vpsWorkspaceProjectId: "p" },
   });
   assert.equal(dBusy.target, "linux-pool");
-  assert.match(dBusy.reason, /build-box protected.*cloud-box/i);
-  // pickEnv also respects routing priority (boat > cloud-box > vps) and build-box game-host protection.
+  assert.match(dBusy.reason, /game-host protected.*pool-box/i);
+  // pickEnv also respects routing priority (boat > pool-box > vps) and the game host's protection.
   const e = pickEnv({ os: "linux", gpu: null, envVerified: false, needs: [] }, {
     vps: vps({ t3Active: true, cpuPct: 25, ramAvailGb: 40 }),
     t3: { tunnelUp: true, vpsEnvironmentId: "env-test-1234", vpsWorkspaceProjectId: "p" },
-    fleetNodes: [cloud-box],
+    fleetNodes: [poolBox],
     routing: { cpuOrder: ["boat", "fleet:worker-east", "colab", "gcp", "vps", "pc"], gpuOrder: [], disabled: [] },
   });
   assert.equal(e.target, "linux-pool");
@@ -1136,7 +1136,7 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   // Explicit Windows-only commands skip Linux places before running.
   const winOnly = buildCandidates(parseNeed("cpu"), {
     vps: vps({ ramAvailGb: 40 }),
-    fleetNodes: [cloud-box],
+    fleetNodes: [poolBox],
     pc: pc(),
     cmd: "ShooterGame.exe -nullrhi",
   });
@@ -3684,7 +3684,7 @@ const offerRow = (id, p = {}) => ({
   url: "https://example.com/", notes: "", tags: [], checkedAt: "2026-12-09", ...p,
 });
 const catalogFixture = [
-  offerRow("vps", { provider: "Cloud-box", plan: "VPS 12", kind: "shared-vps", pingMs: 131, cores: 12, threads: 12, boostGhz: null, ramGb: 48, monthlyUsd: 30, stock: "current", isCurrent: true }),
+  offerRow("vps", { provider: "Example", plan: "VPS 12", kind: "shared-vps", pingMs: 131, cores: 12, threads: 12, boostGhz: null, ramGb: 48, monthlyUsd: 30, stock: "current", isCurrent: true }),
   offerRow("near", { pingMs: 22, monthlyUsd: 44, setupUsd: 30 }),
   offerRow("hdd", { provider: "OVH", pingMs: 28, nvme: false, storage: "2x 2 TB HDD", monthlyUsd: 35, stock: "hdd-only", boostGhz: 4.5 }),
   offerRow("ded", { kind: "dedicated-vcpu", pingMs: 60, monthlyUsd: 55, stock: "out-of-stock", ramGb: 32, boostGhz: 3.7 }),
@@ -3733,11 +3733,11 @@ test("compute catalog: the table lines up, marks the current server, deltas, est
   const lines = catalogLines(sortCatalogOffers(catalogFixture), 7);
   assert.equal(lines.length, 7);
   assert.match(lines[0], /^ {2}Provider & plan\s+Kind\s+City\s+Ping/);
-  assert.match(lines[1], /^\* Cloud-box VPS 12\s+shared .*\$30\/mo\s+\$0\s+CURRENT$/);
+  assert.match(lines[1], /^\* Example VPS 12\s+shared .*\$30\/mo\s+\$0\s+CURRENT$/);
   assert.match(lines[2], /2x 2 TB HDD !.*\$35\/mo\s+\$0\s+\+\$5\s+HDD only$/);
   assert.match(lines[3], /22 ms.*\$44\/mo\s+\+\$30\s+\+\$14\s+in stock$/);
   assert.match(lines[4], /\s-\s.*5\.7 GHz\s+128 GB.*\$50\.50\/mo/);
-  assert.equal(lines[6], "5 of 7 offers; * = current server (Cloud-box VPS 12, $30/mo); ! = no NVMe");
+  assert.equal(lines[6], "5 of 7 offers; * = current server (Example VPS 12, $30/mo); ! = no NVMe");
   const widths = new Set(lines.slice(0, 6).map((l) => l.indexOf("/mo") >= 0 ? l.lastIndexOf("/mo") : null).filter(Boolean));
   assert.equal(widths.size, 1, "the Monthly column lines up");
   assert.match(catalogLines([], 0)[0], /catalog is empty/);
@@ -3765,7 +3765,7 @@ test("compute catalog: deltas still compare against the current server when a fi
   const shown = filterCatalog(catalogFixture, { kinds: ["bare-metal"], maxPing: 30 });
   const lines = catalogLines(shown, 5, catalogFixture[0]);
   assert.match(lines[2], /\$35\/mo\s+\$0\s+\+\$5\s+HDD only$/);
-  assert.equal(lines.at(-1), "2 of 5 offers; * = current server (Cloud-box VPS 12, $30/mo); ! = no NVMe");
+  assert.equal(lines.at(-1), "2 of 5 offers; * = current server (Example VPS 12, $30/mo); ! = no NVMe");
 });
 
 test("rtx3070 placement: counts VRAM held by a yieldable Tier-2 gpu-broker tenant (Qwen4) as available, and refuses when a Tier-1 holder or the owner's game holds the card", () => {

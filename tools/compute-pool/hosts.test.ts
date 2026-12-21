@@ -1,5 +1,5 @@
 // Tests for the host registry (hosts.ts): RFC 6238 TOTP vectors, seed records, CRUD + atomic JSON persistence, migration cutover,
-// the CLI (list/show/add/set/mark-cancelled/init/cancel) and the Cloud-box --apply flow against a fake sign-in seam, asserting no
+// the CLI (list/show/add/set/mark-cancelled/init/cancel) and the api-vps --apply flow against a fake sign-in seam, asserting no
 // password, TOTP secret, OTP code, login or Bearer token ever reaches stdout/stderr. Temp files only; never the live hosts.json.
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
@@ -9,8 +9,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import os from "node:os";
 import path from "node:path";
 import {
-  type Cloud-boxSignIn,
   type HostRecord,
+  type ProviderSignIn,
   computeTotp,
   findHost,
   initialSeedHosts,
@@ -33,6 +33,17 @@ let n = 0;
 const tmpFile = () => path.join(ROOT, `case-${++n}`, "hosts.json");
 const NOW = Date.parse("2026-12-10T03:00:00Z");
 
+// The provider's real id, name and URLs live in machines.json (never in code); these are example values.
+const ENDPOINTS = { api: "https://api.example.com", signIn: "https://my.example.com/servers/vps", name: "Example Cloud" };
+const MACHINES = path.join(ROOT, "machines.json");
+writeFileSync(MACHINES, JSON.stringify({ providers: { "api-vps": { id: "example-cloud", ...ENDPOINTS } } }));
+const priorMachines = process.env.COMPUTE_MACHINES_FILE;
+process.env.COMPUTE_MACHINES_FILE = MACHINES;
+afterAll(() => {
+  if (priorMachines === undefined) delete process.env.COMPUTE_MACHINES_FILE;
+  else process.env.COMPUTE_MACHINES_FILE = priorMachines;
+});
+
 // Synthetic credentials (RFC 6238 test secret, fake login): sentinels that must never be printed.
 const FAKE = {
   login: "tester@example.com",
@@ -42,8 +53,8 @@ const FAKE = {
   bearer: "eyJhbGciOiJSUzI1NiJ9.fake-bearer-token.sig",
 };
 function writeCreds(dir: string): string {
-  const p = path.join(dir, "cloud-box-login.txt");
-  writeFileSync(p, `site: https://my.cloud-box.com\nemail: ${FAKE.login}\npassword: ${FAKE.password}\ntotp_secret: ${FAKE.totpSecret}\nrecovery_codes: ${FAKE.recovery}\n`);
+  const p = path.join(dir, "cloud-login.txt");
+  writeFileSync(p, `site: https://my.example.com\nemail: ${FAKE.login}\npassword: ${FAKE.password}\ntotp_secret: ${FAKE.totpSecret}\nrecovery_codes: ${FAKE.recovery}\n`);
   return p;
 }
 
@@ -66,12 +77,12 @@ function sampleFixtures(nowMs = NOW): HostRecord[] {
       updatedAt,
     },
     {
-      alias: "old-server", name: "Example Cloud-box VPS (EU)", provider: "cloud-box", status: "cancelled", ip: "198.51.100.20",
+      alias: "box-old", name: "Example Cloud VPS (EU)", provider: "api-vps", status: "cancelled", ip: "198.51.100.20",
       hostId: "900001234", instanceName: "vmi900001234", orderId: "ORD-10002", // public-leak: ok
       plan: "Cloud VPS 12 vCPU / 48 GB RAM / 400 GB SSD", region: "EU", monthlyUsd: 30,
-      billedCardLast4: "4242", startedAt: "2026-11-30", cancelDate: "2026-12-29", sshHost: "old-server",
-      credsPath: "~/.compute-fleet/example-cloud-box-login.txt", consoleUrl: "https://my.cloud-box.com/servers/vps",
-      cancelHint: "POST https://api.cloud-box.com/v1/compute/instances/900001234/cancel with body '{}' (Bearer from my.cloud-box.com + TOTP in credsPath)",
+      billedCardLast4: "4242", startedAt: "2026-11-30", cancelDate: "2026-12-29", sshHost: "box-old",
+      credsPath: "~/.compute-fleet/example-cloud-login.txt", consoleUrl: "https://my.example.com/servers/vps",
+      cancelHint: "POST https://api.example.com/v1/compute/instances/900001234/cancel with body '{}' (Bearer from my.example.com + TOTP in credsPath)",
       updatedAt,
     },
   ];
@@ -160,9 +171,9 @@ describe("persistence and CRUD", () => {
     expect(findHost(loadHosts(f), "vps")!.monthlyUsd).toBe(31);
     upsertHost({ alias: "renamed", ip: "203.0.113.10", notes: "by ip" }, f, NOW);
     expect(findHost(loadHosts(f), "renamed")!.notes).toBe("by ip");
-    upsertHost({ alias: "cloud-box", hostId: "900001234", region: "EU" }, f, NOW);
+    upsertHost({ alias: "cloud", hostId: "900001234", region: "EU" }, f, NOW);
     const c = findHost(loadHosts(f), "900001234")!;
-    expect([c.alias, c.region, c.cancelDate]).toEqual(["cloud-box", "EU", "2026-12-29"]);
+    expect([c.alias, c.region, c.cancelDate]).toEqual(["cloud", "EU", "2026-12-29"]);
     expect(loadHosts(f)).toHaveLength(2);
     expect(() => upsertHost({ alias: "half", ip: "192.0.2.9" }, f, NOW)).toThrow(/missing required field/);
   });
@@ -184,36 +195,36 @@ describe("persistence and CRUD", () => {
 });
 
 describe("recordMigrationCutover", () => {
-  const cloud-boxActive = (): HostRecord => ({ ...sampleFixtures(NOW)[1], alias: "vps", sshHost: "vps", status: "active", cancelDate: undefined });
-  test("old box -> old-server pending-cancel, new box -> vps active, summary says what to cancel", () => {
+  const apiActive = (): HostRecord => ({ ...sampleFixtures(NOW)[1], alias: "box", sshHost: "box", status: "active", cancelDate: undefined });
+  test("old box -> box-old pending-cancel, new box -> box active, summary says what to cancel", () => {
     const f = tmpFile();
     const creds = writeCreds(path.dirname(path.dirname(f)));
-    saveHosts([{ ...cloud-boxActive(), credsPath: creds }], f);
-    const s = recordMigrationCutover({ fromIp: "198.51.100.20", toIp: "203.0.113.10", fromAlias: "vps", provider: "ovh", plan: "Bare Metal", region: "US-East", monthlyUsd: 30 }, f, NOW);
-    expect([s.old.alias, s.old.status, s.old.sshHost]).toEqual(["old-server", "pending-cancel", "old-server"]);
-    expect([s.new.alias, s.new.status, s.new.provider, s.new.ip, s.new.startedAt]).toEqual(["vps", "active", "ovh", "203.0.113.10", localDate(NOW)]);
+    saveHosts([{ ...apiActive(), credsPath: creds }], f);
+    const s = recordMigrationCutover({ fromIp: "198.51.100.20", toIp: "203.0.113.10", fromAlias: "box", provider: "ovh", plan: "Bare Metal", region: "US-East", monthlyUsd: 30 }, f, NOW);
+    expect([s.old.alias, s.old.status, s.old.sshHost]).toEqual(["box-old", "pending-cancel", "box-old"]);
+    expect([s.new.alias, s.new.status, s.new.provider, s.new.ip, s.new.startedAt]).toEqual(["box", "active", "ovh", "203.0.113.10", localDate(NOW)]);
     expect(s.oldNeedsCancel).toBe(true);
-    expect(s.text).toContain("compute host cancel old-server");
+    expect(s.text).toContain("compute host cancel box-old");
     expect(s.text).toContain("/v1/compute/instances/900001234/cancel");
     expect(s.text).toContain(`${creds} [exists]`);
     expect(s.text).not.toContain(FAKE.password);
-    expect(loadHosts(f).map((h) => `${h.alias}:${h.status}`).sort()).toEqual(["old-server:pending-cancel", "vps:active"]);
+    expect(loadHosts(f).map((h) => `${h.alias}:${h.status}`).sort()).toEqual(["box-old:pending-cancel", "box:active"]);
   });
   test("never overwrites an already-cancelled old host or its date", () => {
     const f = tmpFile();
-    saveHosts([{ ...cloud-boxActive(), status: "cancelled", cancelDate: "2026-12-29" }], f);
-    const s = recordMigrationCutover({ fromIp: "198.51.100.20", toIp: "203.0.113.10", fromAlias: "vps" }, f, NOW);
+    saveHosts([{ ...apiActive(), status: "cancelled", cancelDate: "2026-12-29" }], f);
+    const s = recordMigrationCutover({ fromIp: "198.51.100.20", toIp: "203.0.113.10", fromAlias: "box" }, f, NOW);
     expect([s.old.status, s.old.cancelDate, s.oldNeedsCancel]).toEqual(["cancelled", "2026-12-29", false]);
     expect(s.text).not.toContain("Still billing");
   });
-  test("unknown old box gets a stub; an earlier old-server is renamed, not lost; existing new record is promoted", () => {
+  test("unknown old box gets a stub; an earlier box-old is renamed, not lost; existing new record is promoted", () => {
     const f = seeded();
-    const s = recordMigrationCutover({ fromIp: "203.0.113.10", toIp: "198.51.100.7", fromAlias: "vps", provider: "hetzner", plan: "AX52", monthlyUsd: 60 }, f, NOW);
+    const s = recordMigrationCutover({ fromIp: "203.0.113.10", toIp: "198.51.100.7", fromAlias: "box", provider: "hetzner", plan: "AX52", monthlyUsd: 60 }, f, NOW);
     const hosts = loadHosts(f);
     expect(hosts).toHaveLength(3);
-    expect(findHost(hosts, "old-server")!.ip).toBe("203.0.113.10");
-    expect(findHost(hosts, "old-server@198.51.100.20")!.cancelDate).toBe("2026-12-29");
-    expect([s.new.alias, s.new.provider, s.new.monthlyUsd, s.new.status]).toEqual(["vps", "hetzner", 60, "active"]);
+    expect(findHost(hosts, "box-old")!.ip).toBe("203.0.113.10");
+    expect(findHost(hosts, "box-old@198.51.100.20")!.cancelDate).toBe("2026-12-29");
+    expect([s.new.alias, s.new.provider, s.new.monthlyUsd, s.new.status]).toEqual(["box", "hetzner", 60, "active"]);
     const f2 = tmpFile();
     const s2 = recordMigrationCutover({ fromIp: "192.0.2.1", toIp: "192.0.2.2", fromAlias: "box" }, f2, NOW);
     expect([s2.old.alias, s2.old.status, s2.old.provider]).toEqual(["box-old", "pending-cancel", "other"]);
@@ -253,28 +264,28 @@ describe("CLI", () => {
 
   test("list warns about pending-cancel hosts", async () => {
     const f = seeded();
-    await cli(["set", "old-server", "--status", "pending-cancel", "--cancel-date", "", "--file", f]).catch(() => {});
+    await cli(["set", "box-old", "--status", "pending-cancel", "--cancel-date", "", "--file", f]).catch(() => {});
     const hosts = loadHosts(f);
-    const old = findHost(hosts, "old-server")!;
+    const old = findHost(hosts, "box-old")!;
     old.status = "pending-cancel";
     delete old.cancelDate;
     saveHosts(hosts, f);
     const r = await cli(["list", "--file", f]);
     expect(r.stdout).toContain("Monthly burn: $60/mo");
-    expect(r.stdout).toMatch(/WARNING old-server .*still billing \$30\/mo.*compute host cancel old-server/);
+    expect(r.stdout).toMatch(/WARNING box-old .*still billing \$30\/mo.*compute host cancel box-old/);
     expect(monthlyBurn(loadHosts(f))).toBe(60);
   });
 
   test("show prints details and a creds [exists]/[missing] pointer without reading it", async () => {
     const f = seeded();
     const creds = writeCreds(path.dirname(f));
-    await cli(["set", "old-server", "--creds", creds, "--file", f]);
-    const r = await cli(["show", "old-server", "--file", f]);
+    await cli(["set", "box-old", "--creds", creds, "--file", f]);
+    const r = await cli(["show", "box-old", "--file", f]);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain(`${creds} [exists]`);
-    expect(r.stdout).toContain("https://my.cloud-box.com/servers/vps");
+    expect(r.stdout).toContain("https://my.example.com/servers/vps");
     for (const s of [FAKE.password, FAKE.totpSecret, FAKE.login]) expect(r.all).not.toContain(s);
-    await cli(["set", "old-server", "--creds", path.join(ROOT, "nope.txt"), "--file", f]);
+    await cli(["set", "box-old", "--creds", path.join(ROOT, "nope.txt"), "--file", f]);
     expect((await cli(["show", "198.51.100.20", "--file", f])).stdout).toContain("[missing]");
     const ovh = await cli(["show", "srv-example-1.example.invalid", "--file", f]);
     expect(ovh.stdout).toContain("To cancel:");
@@ -308,18 +319,19 @@ describe("CLI", () => {
     const script = path.join(import.meta.dir, "hosts.ts");
     const r = spawnSync(process.execPath, [script, "list", "--all"], { env: { ...process.env, COMPUTE_HOSTS_FILE: f }, encoding: "utf8" });
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain("old-server");
+    expect(r.stdout).toContain("box-old");
     const r2 = spawnSync(process.execPath, [script, "show", "vps", "--file", f], { encoding: "utf8" });
     expect(r2.stdout).toContain("srv-example-1.example.invalid");
   });
 });
 
 describe("cancel", () => {
-  function fakeCloud-box(opts: { cancelDate?: string; cancelThrows?: boolean; verify?: string; signInThrows?: boolean } = {}) {
+  function fakeApi(opts: { cancelDate?: string; cancelThrows?: boolean; verify?: string; signInThrows?: boolean } = {}) {
     const calls: string[] = [];
     let otpSeen = "";
-    const signIn: Cloud-boxSignIn = async ({ login, password, otp, log }) => {
+    const signIn: ProviderSignIn = async ({ endpoints, login, password, otp, log }) => {
       calls.push("signIn");
+      expect(endpoints).toEqual(ENDPOINTS);
       expect([login, password]).toEqual([FAKE.login, FAKE.password]);
       otpSeen = otp();
       expect(otpSeen).toBe(computeTotp(FAKE.totpSecret));
@@ -342,11 +354,11 @@ describe("cancel", () => {
     };
     return { signIn, calls, otp: () => otpSeen };
   }
-  function pendingCloud-box(): { f: string } {
+  function pendingApi(): { f: string } {
     const f = seeded();
     const creds = writeCreds(path.dirname(f));
     const hosts = loadHosts(f);
-    const old = findHost(hosts, "old-server")!;
+    const old = findHost(hosts, "box-old")!;
     Object.assign(old, { status: "pending-cancel", credsPath: creds });
     delete old.cancelDate;
     saveHosts(hosts, f);
@@ -371,15 +383,15 @@ describe("cancel", () => {
   test("--apply refuses an active host without --force", async () => {
     const f = seeded();
     const before = readFileSync(f, "utf8");
-    const fake = fakeCloud-box();
-    const r = await cli(["cancel", "vps", "--apply", "--file", f], { cloud-boxSignIn: fake.signIn });
+    const fake = fakeApi();
+    const r = await cli(["cancel", "vps", "--apply", "--file", f], { signIn: fake.signIn });
     expect(r.code).toBe(2);
     expect(r.stderr).toContain("Refusing --apply");
     expect(fake.calls).toEqual([]);
     expect(readFileSync(f, "utf8")).toBe(before);
   });
 
-  test("--apply --force on a non-Cloud-box host prints console steps and changes nothing", async () => {
+  test("--apply --force on a host with no provider API prints console steps and changes nothing", async () => {
     const f = seeded();
     const before = readFileSync(f, "utf8");
     const r = await cli(["cancel", "vps", "--apply", "--force", "--file", f]);
@@ -392,54 +404,54 @@ describe("cancel", () => {
   test("already-cancelled host is idempotent and prints its cancelDate", async () => {
     const f = seeded();
     const before = readFileSync(f, "utf8");
-    const fake = fakeCloud-box();
-    const r = await cli(["cancel", "old-server", "--apply", "--file", f], { cloud-boxSignIn: fake.signIn });
+    const fake = fakeApi();
+    const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("already cancelled; service ends 2026-12-29");
     expect(fake.calls).toEqual([]);
     expect(readFileSync(f, "utf8")).toBe(before);
   });
 
-  test("dry run on a pending Cloud-box host never signs in", async () => {
-    const { f } = pendingCloud-box();
-    const fake = fakeCloud-box();
-    const r = await cli(["cancel", "old-server", "--file", f], { cloud-boxSignIn: fake.signIn });
+  test("dry run on a pending api-vps host never signs in", async () => {
+    const { f } = pendingApi();
+    const fake = fakeApi();
+    const r = await cli(["cancel", "box-old", "--file", f], { signIn: fake.signIn });
     expect(r.stdout).toContain("[exists]");
-    expect(r.stdout).toContain("Run with --apply");
+    expect(r.stdout).toContain("Run with --apply to cancel through the Example Cloud API");
     expect(fake.calls).toEqual([]);
     assertNoSecrets(r.all, "");
   });
 
-  test("Cloud-box --apply: signs in with TOTP, cancels, verifies, records cancelled, prints zero secrets", async () => {
-    const { f } = pendingCloud-box();
-    const fake = fakeCloud-box({ cancelDate: "2026-12-29", verify: "2026-12-29" });
-    const r = await cli(["cancel", "old-server", "--apply", "--file", f], { cloud-boxSignIn: fake.signIn });
+  test("api-vps --apply: signs in with TOTP, cancels, verifies, records cancelled, prints zero secrets", async () => {
+    const { f } = pendingApi();
+    const fake = fakeApi({ cancelDate: "2026-12-29", verify: "2026-12-29" });
+    const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
     expect(r.code).toBe(0);
     expect(fake.calls).toEqual(["signIn", "cancel:900001234", "get:900001234", "close"]);
-    expect(r.stdout).toContain("Cloud-box cancelDate 2026-12-29");
+    expect(r.stdout).toContain("Example Cloud cancelDate 2026-12-29");
     expect(r.stdout).toContain("card *4242 will not renew");
     expect(r.stdout).toContain("Bearer <redacted>");
-    const h = findHost(loadHosts(f), "old-server")!;
+    const h = findHost(loadHosts(f), "box-old")!;
     expect([h.status, h.cancelDate]).toEqual(["cancelled", "2026-12-29"]);
-    expect(h.notes).toContain("Cancelled via Cloud-box API");
+    expect(h.notes).toContain("Cancelled via Example Cloud API");
     assertNoSecrets(r.all + readFileSync(f, "utf8"), fake.otp());
   });
 
-  test("Cloud-box --apply when the cancel call fails but the instance already shows a cancelDate", async () => {
-    const { f } = pendingCloud-box();
-    const fake = fakeCloud-box({ cancelThrows: true, verify: "2026-12-29T00:00:00Z" });
-    const r = await cli(["cancel", "old-server", "--apply", "--file", f], { cloud-boxSignIn: fake.signIn });
+  test("api-vps --apply when the cancel call fails but the instance already shows a cancelDate", async () => {
+    const { f } = pendingApi();
+    const fake = fakeApi({ cancelThrows: true, verify: "2026-12-29T00:00:00Z" });
+    const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
     expect(r.code).toBe(0);
-    expect(findHost(loadHosts(f), "old-server")!.cancelDate).toBe("2026-12-29");
+    expect(findHost(loadHosts(f), "box-old")!.cancelDate).toBe("2026-12-29");
     assertNoSecrets(r.all, fake.otp());
   });
 
-  test("Cloud-box --apply leaves the registry alone when no cancelDate is verified or sign-in fails, and redacts the error", async () => {
+  test("api-vps --apply leaves the registry alone when no cancelDate is verified or sign-in fails, and redacts the error", async () => {
     for (const opts of [{ verify: undefined }, { signInThrows: true }]) {
-      const { f } = pendingCloud-box();
+      const { f } = pendingApi();
       const before = readFileSync(f, "utf8");
-      const fake = fakeCloud-box(opts);
-      const r = await cli(["cancel", "old-server", "--apply", "--file", f], { cloud-boxSignIn: fake.signIn });
+      const fake = fakeApi(opts);
+      const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
       expect(r.code).toBe(1);
       expect(r.stderr).toMatch(/NOT cancelled|cancel failed/);
       expect(readFileSync(f, "utf8")).toBe(before);
@@ -447,13 +459,40 @@ describe("cancel", () => {
     }
   });
 
-  test("Cloud-box --apply with a missing credential file fails before any sign-in", async () => {
-    const { f } = pendingCloud-box();
-    await cli(["set", "old-server", "--creds", path.join(ROOT, "missing-creds.txt"), "--file", f]);
-    const fake = fakeCloud-box();
-    const r = await cli(["cancel", "old-server", "--apply", "--file", f], { cloud-boxSignIn: fake.signIn });
+  test("api-vps --apply with a missing credential file fails before any sign-in", async () => {
+    const { f } = pendingApi();
+    await cli(["set", "box-old", "--creds", path.join(ROOT, "missing-creds.txt"), "--file", f]);
+    const fake = fakeApi();
+    const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
     expect([r.code, fake.calls.length]).toEqual([1, 0]);
     expect(r.stderr).toContain("missing");
+  });
+
+  test("a provider id the owner's hosts.json spells for real reads as api-vps through machines.json", async () => {
+    const { f } = pendingApi();
+    const hosts = loadHosts(f);
+    findHost(hosts, "box-old")!.provider = "example-cloud" as never;
+    saveHosts(hosts, f);
+    expect(JSON.parse(readFileSync(f, "utf8")).hosts[1].provider).toBe("example-cloud");
+    const fake = fakeApi({ cancelDate: "2026-12-29", verify: "2026-12-29" });
+    const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
+    expect(r.code).toBe(0);
+    expect(fake.calls[0]).toBe("signIn");
+    expect(() => validateHost({ ...hosts[1], provider: "unmapped-cloud" as never })).toThrow(/provider/);
+  });
+
+  test("api-vps --apply with no provider API in machines.json fails before any sign-in", async () => {
+    const { f } = pendingApi();
+    const empty = path.join(ROOT, "no-machines.json");
+    process.env.COMPUTE_MACHINES_FILE = empty;
+    try {
+      const fake = fakeApi();
+      const r = await cli(["cancel", "box-old", "--apply", "--file", f], { signIn: fake.signIn });
+      expect([r.code, fake.calls.length]).toEqual([1, 0]);
+      expect(r.stderr).toContain("no API set up for api-vps");
+    } finally {
+      process.env.COMPUTE_MACHINES_FILE = MACHINES;
+    }
   });
 
   test("parseCredsFile reads key: value lines", () => {

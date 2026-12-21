@@ -57,9 +57,9 @@ test("command lines resolve to the longest matching path, old verbs included", (
 test("argv parses into the typed input: positionals, lists, numbers, --no-, JSON, old spellings", () => {
   assert.deepEqual(parse("routing.set", ["cpu", "boat", "vps"]), { kind: "cpu", places: ["boat", "vps"] });
   assert.deepEqual(parse("routing.move", ["gpu", "fleet:x", "1", "--json"]), { kind: "gpu", place: "fleet:x", position: 1, json: true });
-  assert.deepEqual(parse("node.limits.set", ["cloud-box", "--dedicated", "--max-cpu-pct=90"]), { node: "cloud-box", dedicated: true, maxCpuPct: 90 });
-  assert.deepEqual(parse("node.add", ["old-server", "--no-bake"]), { host: "old-server", bake: false });
-  assert.deepEqual(parse("node.add", ["old-server"]), { host: "old-server", bake: true });
+  assert.deepEqual(parse("node.limits.set", ["pool-box", "--dedicated", "--max-cpu-pct=90"]), { node: "pool-box", dedicated: true, maxCpuPct: 90 });
+  assert.deepEqual(parse("node.add", ["pool-box", "--no-bake"]), { host: "pool-box", bake: false });
+  assert.deepEqual(parse("node.add", ["pool-box"]), { host: "pool-box", bake: true });
   assert.deepEqual(parse("node.run", ["friend-1", "--host-access", "--", "ipconfig", "/all"]), { node: "friend-1", hostAccess: true, timeoutSec: 120, cmd: ["ipconfig", "/all"] });
   assert.deepEqual(parse("pair.revoke", ["friend-1"]), { device: "friend-1" });
   assert.deepEqual(parse("credits.set", ["boat-plan", "--json", '{"remaining":10}']), { id: "boat-plan", row: { remaining: 10 } });
@@ -137,7 +137,7 @@ async function fakeHub(nodes) {
 }
 
 test("node add: probe, bake, the hub's install.sh with secrets on stdin, the whole machine, idempotent", async (t) => {
-  const node = { id: "worker-east", label: "old-server", online: true, hardware: { hostname: "cloud-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 386, gpuName: null, vramTotalGb: 0 }, limits: { enabled: true, maxCores: 6, maxRamGb: 18, maxDiskGb: 38, minFreeDiskGb: 30, gpuMode: "off", maxVramGb: 0, maxGpuTempC: 75, maxCpuPct: 50 } };
+  const node = { id: "worker-east", label: "pool-box", online: true, hardware: { hostname: "pool-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 386, gpuName: null, vramTotalGb: 0 }, limits: { enabled: true, maxCores: 6, maxRamGb: 18, maxDiskGb: 38, minFreeDiskGb: 30, gpuMode: "off", maxVramGb: 0, maxGpuTempC: 75, maxCpuPct: 50 } };
   const hub = await fakeHub([node]);
   t.after(hub.close);
   const dir = mkdtempSync(path.join(os.tmpdir(), "enrol-"));
@@ -147,30 +147,30 @@ test("node add: probe, bake, the hub's install.sh with secrets on stdin, the who
   const sent = [];
   const exec = async (host, script, env = {}) => {
     sent.push({ host, script, env });
-    if (script === PROBE) return { code: 0, out: "user=root\nhostname=cloud-box\nthreads=12\nnode=v24.1.0\nsystemd_user=yes\nlinger=yes\nworker_id=worker-east\nservice=active\n", err: "" };
+    if (script === PROBE) return { code: 0, out: "user=root\nhostname=pool-box\nthreads=12\nnode=v24.1.0\nsystemd_user=yes\nlinger=yes\nworker_id=worker-east\nservice=active\n", err: "" };
     if (script.includes("install.sh")) return { code: 0, out: "Connected to x\nNODE_ID=worker-east\n", err: "" };
     return { code: 0, out: "", err: "" };
   };
   const bakes = [];
   const bake = async (host, o) => (bakes.push([host, o.apply]), { ok: true, detail: "bake vps: done, 0 missing" });
   const ctx = { say: () => {} };
-  const out = await enrol({ host: "old-server", dedicated: true, bake: true }, ctx, { exec, bake });
+  const out = await enrol({ host: "pool-box", dedicated: true, bake: true }, ctx, { exec, bake });
   assert.deepEqual(out.steps.filter((s) => !s.ok), [], JSON.stringify(out.steps));
-  assert.deepEqual(bakes, [["old-server", true]]);
+  assert.deepEqual(bakes, [["pool-box", true]]);
   const install = sent.find((s) => s.script.includes("install.sh"));
   assert.equal(install.env.COMPUTE_TOKEN, "join-secret");
-  assert.equal(install.env.COMPUTE_NODE_NAME, "old-server");
+  assert.equal(install.env.COMPUTE_NODE_NAME, "pool-box");
   assert.equal(install.env.COMPUTE_DEDICATED, "1");
   assert.ok(!install.script.includes("join-secret"), "the token rides in the env exports, never the command");
   assert.ok(hub.seen.some((s) => s === 'PATCH /api/nodes/worker-east/limits {"dedicated":true}'));
   assert.equal(out.node.limits.maxCores, 12);
   // Again: the same node, the same limits.
-  const again = await enrol({ host: "old-server", dedicated: true, bake: true }, ctx, { exec, bake });
+  const again = await enrol({ host: "pool-box", dedicated: true, bake: true }, ctx, { exec, bake });
   assert.equal(again.node.id, "worker-east");
   assert.equal(again.node.limits.maxCores, 12);
   // A dry run changes nothing: no install, no PATCH, the bake only says what it would do.
   const before = hub.seen.length;
-  const dry = await enrol({ host: "old-server", dedicated: true, bake: true, dryRun: true }, ctx, { exec, bake });
+  const dry = await enrol({ host: "pool-box", dedicated: true, bake: true, dryRun: true }, ctx, { exec, bake });
   assert.equal(sent.filter((s) => s.script.includes("install.sh")).length, 2);
   assert.ok(hub.seen.slice(before).every((s) => s.startsWith("GET")));
   assert.equal(bakes.at(-1)[1], false);

@@ -23,8 +23,8 @@ import { premise } from "../premise.mjs";
 const onLinux = premise("os=linux", import.meta.url);
 const onWindows = premise("os=windows", import.meta.url);
 
-const DEV_BOX = parseProbe(
-  ["os linux", "host build-box", "threads 8", "ramGb 62.5", "diskFreeGb 387", "systemdUser 1",
+const GAME_HOST_FACTS = parseProbe(
+  ["os linux", "host game-host", "threads 8", "ramGb 62.5", "diskFreeGb 387", "systemdUser 1",
     "jdk 8 /srv/t3/.mmt/jdks/temurin-8-linux-x64/bin/java", "jdk 17 /srv/t3/.mmt/jdks/temurin-17-linux-x64/bin/java",
     "jdk 21 /usr/lib/jvm/java-21-openjdk-amd64/bin/java", "jdk 25 /srv/t3/.mmt/jdks/temurin-25-linux-x64/bin/java",
     "tool bun 1.4.5", "tool cargo 1.99.1", "tool gradle -"].join("\n"),
@@ -51,13 +51,13 @@ test("one schema: --need tokens and compute.json needs parse to the same need; u
 });
 
 test("probe parsing: JDK majors and paths, systemd, tools present and missing, persistence", () => {
-  assert.deepEqual(DEV_BOX.jdks.map((j) => j.major), [8, 17, 21, 25]);
-  assert.equal(DEV_BOX.systemdUser, true);
-  assert.equal(DEV_BOX.tools.bun, "1.4.5");
-  assert.equal(DEV_BOX.tools.gradle, null);
-  assert.equal(DEV_BOX.threads, 8);
-  assert.equal(DEV_BOX.diskPersists, true);
-  assert.match(describeFacts(DEV_BOX), /java 8, 17, 21, 25; systemd user yes; 8 threads, 62.5 GB RAM, 387 GB free \(persists\)/);
+  assert.deepEqual(GAME_HOST_FACTS.jdks.map((j) => j.major), [8, 17, 21, 25]);
+  assert.equal(GAME_HOST_FACTS.systemdUser, true);
+  assert.equal(GAME_HOST_FACTS.tools.bun, "1.4.5");
+  assert.equal(GAME_HOST_FACTS.tools.gradle, null);
+  assert.equal(GAME_HOST_FACTS.threads, 8);
+  assert.equal(GAME_HOST_FACTS.diskPersists, true);
+  assert.match(describeFacts(GAME_HOST_FACTS), /java 8, 17, 21, 25; systemd user yes; 8 threads, 62.5 GB RAM, 387 GB free \(persists\)/);
   const win = parseProbe("os windows\nthreads 24\nsystemdUser 0\njdk 21 C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\java.exe\ntool cargo 1.99.1\n");
   assert.deepEqual(win.jdks, [{ major: 21, path: "C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\java.exe" }]);
   assert.equal(win.systemdUser, false);
@@ -96,8 +96,8 @@ test("facts: seeds stand in only until a probe or bake measures the key; a faile
   assert.equal(factsKey("boat", { boatSnapshot: "compute-base-v2" }), "boat-snapshot:compute-base-v2");
   assert.deepEqual(factsFor("boat", { boatSnapshot: "compute-base-v2", dir }).jdks.map((j) => j.major), [25], "a named snapshot nothing probed reads the snapshot seed");
   assert.deepEqual(factsFor("gcp", { gcpImage: "compute-dev-v1", dir }).jdks.map((j) => j.major), [25]);
-  assert.equal(factsFor("vps", { dir }), null, "the build-box is probed, never seeded");
-  saveProbe("gcp-image:compute-dev-v2", { ...DEV_BOX, jdks: [{ major: 8, path: "/usr/lib/jvm/java-8/bin/java" }, { major: 17, path: "/usr/lib/jvm/java-17/bin/java" }] }, dir);
+  assert.equal(factsFor("vps", { dir }), null, "the game-host is probed, never seeded");
+  saveProbe("gcp-image:compute-dev-v2", { ...GAME_HOST_FACTS, jdks: [{ major: 8, path: "/usr/lib/jvm/java-8/bin/java" }, { major: 17, path: "/usr/lib/jvm/java-17/bin/java" }] }, dir);
   assert.deepEqual(factsFor("gcp", { gcpImage: "compute-dev-v2", dir }).jdks.map((j) => j.major), [8, 17], "a bake's probe is keyed by image id");
   recordPreflight("colab", ["tool bun"], { dir });
   assert.deepEqual(factsFor("colab", { dir }).lacks, ["tool bun"]);
@@ -121,8 +121,8 @@ onWindows.gate(test)("the Windows PowerShell probe runs on Windows and finds rea
 
 test("needsMissing and needsProvision: non-installable constraints refuse; allowed tools fit with a provision cost", () => {
   const need = parseNeed("java=17,systemd=user");
-  assert.deepEqual(needsMissing(need, DEV_BOX), []);
-  assert.deepEqual(needsProvision(need, DEV_BOX).items, []);
+  assert.deepEqual(needsMissing(need, GAME_HOST_FACTS), []);
+  assert.deepEqual(needsProvision(need, GAME_HOST_FACTS).items, []);
 
   // Allowed JDK 17 is provisionable; systemd=user is non-installable and always refuses.
   const colab = readSeeds().colab;
@@ -137,13 +137,13 @@ test("needsMissing and needsProvision: non-installable constraints refuse; allow
   assert.match(needsMissing(need, null).join("; "), /^systemd user \(no probed facts/);
 
   // Allowed tool upgrade (bun >= 1.5) is provisionable; disallowed tool (gradle) or disallowed JDK (java=7) refuses.
-  assert.deepEqual(needsMissing(parseNeed("tool=bun@1.5"), DEV_BOX), []);
-  assert.equal(needsProvision(parseNeed("tool=bun@1.5"), DEV_BOX).items[0].key, "tool=bun@1.5");
-  assert.deepEqual(needsMissing(parseNeed("tool=gradle"), DEV_BOX), ["tool gradle"]);
-  assert.deepEqual(needsMissing(parseNeed("java=7"), DEV_BOX), ["java 7 (has 8, 17, 21, 25)"]);
-  assert.deepEqual(needsMissing(parseNeed("tool=unprobed-thing"), DEV_BOX), [], "a tool the probe never looked for is the preflight's to check");
+  assert.deepEqual(needsMissing(parseNeed("tool=bun@1.5"), GAME_HOST_FACTS), []);
+  assert.equal(needsProvision(parseNeed("tool=bun@1.5"), GAME_HOST_FACTS).items[0].key, "tool=bun@1.5");
+  assert.deepEqual(needsMissing(parseNeed("tool=gradle"), GAME_HOST_FACTS), ["tool gradle"]);
+  assert.deepEqual(needsMissing(parseNeed("java=7"), GAME_HOST_FACTS), ["java 7 (has 8, 17, 21, 25)"]);
+  assert.deepEqual(needsMissing(parseNeed("tool=unprobed-thing"), GAME_HOST_FACTS), [], "a tool the probe never looked for is the preflight's to check");
   // A failed preflight recorded in facts.lacks still refuses the place so retries move elsewhere.
-  assert.deepEqual(needsMissing(parseNeed("java=17"), { ...DEV_BOX, lacks: ["java 17"] }), ["java 17 (has 8, 17, 21, 25)"]);
+  assert.deepEqual(needsMissing(parseNeed("java=17"), { ...GAME_HOST_FACTS, lacks: ["java 17"] }), ["java 17 (has 8, 17, 21, 25)"]);
   assert.deepEqual(needsMissing(parseNeed("cpu"), null), [], "a job that declares nothing is never refused for missing facts");
 
   // Single allowed-tool catalog checks.
@@ -160,24 +160,24 @@ const colabUp = { available: true, sessions: [] };
 const BOAT_BILLING = { plan: "box_20", planEnd: "2030-06-01T14:30:00.000Z", planHoursLeft: 550, planHours: 555, cancelsAtEnd: true, walletUsd: 5, keepGoing: false, nextStartUsd: 0, canStart: true, blocked: null, startsLeftToday: 200, types: { small: true, default: true, large: true, xlarge: false } };
 const BASH = (process.platform === "win32" ? windowsBash() : null) || spawnSync("bash", ["-c", "command -v bash"], { encoding: "utf8" }).stdout?.trim() || "bash";
 
-test("placement: allowed tools provision instead of refusing; systemd=user still narrows to build-box/fleet with user systemd", () => {
+test("placement: allowed tools provision instead of refusing; systemd=user still narrows to game-host/fleet with user systemd", () => {
   const seeds = readSeeds();
   const javaOnly = parseNeed("java=17");
   const javaAndSystemd = parseNeed("java=17,systemd=user");
-  const cloud-boxNode = {
-    id: "worker-east", label: "cloud-box", online: true,
+  const poolBoxNode = {
+    id: "worker-east", label: "pool-box", online: true,
     hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 200 },
     telemetry: { ramFreeGb: 40, diskFreeGb: 180 },
     limits: { enabled: true, maxCores: 12, maxRamGb: 42, maxCpuPct: 100 },
     caps: ["workspace", "outs"],
-    facts: parseProbe("os linux\nhost cloud-box\nthreads 12\nramGb 47\ndiskFreeGb 180\nsystemdUser 1\ntool git 2.43.0\n"),
+    facts: parseProbe("os linux\nhost pool-box\nthreads 12\nramGb 47\ndiskFreeGb 180\nsystemdUser 1\ntool git 2.43.0\n"),
   };
 
-  // --need java=17 places on Boat, GCP, Colab, and cloud-box (even with cmd "java -version" on Colab lacking java).
+  // --need java=17 places on Boat, GCP, Colab, and pool-box (even with cmd "java -version" on Colab lacking java).
   const fluid = buildCandidates(javaOnly, {
     vps: { reachable: false }, colab: colabUp, pc: null, cmd: "java -version",
     boat: { available: true, billing: BOAT_BILLING, sandboxes: [] }, now: Date.parse("2026-12-14T12:00:00Z"), gcp: { available: true },
-    fleetNodes: [cloud-boxNode],
+    fleetNodes: [poolBoxNode],
     facts: { boat: seeds["boat-snapshot:*"], gcp: seeds["gcp-image:compute-dev-v1"], colab: seeds.colab },
   });
   assert.deepEqual(fluid.candidates.map((c) => c.place), ["boat:new", "fleet:worker-east", "colab:new", "gcp:new"]);
@@ -187,16 +187,16 @@ test("placement: allowed tools provision instead of refusing; systemd=user still
     assert.match(c.why, /will provision java 17/, c.place);
   }
 
-  // --need java=17,systemd=user STILL narrows strictly to build-box and cloud-box (both have systemdUser: true).
+  // --need java=17,systemd=user STILL narrows strictly to game-host and pool-box (both have systemdUser: true).
   const narrowed = buildCandidates(javaAndSystemd, {
     vps: vps(), colab: colabUp, pc: null,
     boat: { available: true, billing: BOAT_BILLING, sandboxes: [] }, now: Date.parse("2026-12-14T12:00:00Z"), gcp: { available: true },
-    fleetNodes: [cloud-boxNode],
-    facts: { vps: DEV_BOX, boat: seeds["boat-snapshot:*"], gcp: seeds["gcp-image:compute-dev-v1"], colab: seeds.colab },
+    fleetNodes: [poolBoxNode],
+    facts: { vps: GAME_HOST_FACTS, boat: seeds["boat-snapshot:*"], gcp: seeds["gcp-image:compute-dev-v1"], colab: seeds.colab },
   });
   assert.deepEqual(narrowed.candidates.map((c) => c.place), ["vps", "fleet:worker-east"]);
-  assert.equal(narrowed.candidates[0].provision, undefined, "build-box already has java 17");
-  assert.equal(narrowed.candidates[1].provision?.[0]?.key, "java=17", "cloud-box has systemd=user and will provision java 17");
+  assert.equal(narrowed.candidates[0].provision, undefined, "game-host already has java 17");
+  assert.equal(narrowed.candidates[1].provision?.[0]?.key, "java=17", "pool-box has systemd=user and will provision java 17");
   assert.ok(narrowed.notes.some((n) => /^boat:new: lacks systemd user$/.test(n)), narrowed.notes.join("\n"));
   assert.ok(narrowed.notes.some((n) => /^gcp:new: lacks systemd user \(never probed\)$/.test(n)), narrowed.notes.join("\n"));
   assert.ok(narrowed.notes.some((n) => /^colab:new: lacks systemd user$/.test(n)), narrowed.notes.join("\n"));

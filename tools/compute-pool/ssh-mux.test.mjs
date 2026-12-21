@@ -142,7 +142,7 @@ test("frame codec: header layout, split TCP chunks (1-byte & uneven), coalesced 
 
 test("extractPlainSshHost allows plain SSH hosts (t3) and rejects Colab, GCP, and custom-flag invocations", () => {
   assert.equal(extractPlainSshHost(["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", "t3"]), "t3");
-  assert.equal(extractPlainSshHost(["build-box"]), "build-box");
+  assert.equal(extractPlainSshHost(["game-host"]), "game-host");
   assert.equal(extractPlainSshHost(["-oBatchMode=yes", "ubuntu@1.2.3.4"]), "ubuntu@1.2.3.4");
   assert.equal(extractPlainSshHost([]), null);
   assert.equal(extractPlainSshHost(["-o", "UserKnownHostsFile=/tmp/kh", "t3"]), null);
@@ -187,7 +187,7 @@ test("real loopback daemon + local relay: 5 concurrent jobs share ONE relay with
     const results = await Promise.all(
       exitCodes.map((code, idx) =>
         muxExec({
-          host: "build-box",
+          host: "game-host",
           argv: [process.execPath, "-e", workerCode, String(idx), String(code)],
           stdinChunks: [payloads[idx].subarray(0, 10_000), payloads[idx].subarray(10_000)],
           daemonInfo: daemon.info,
@@ -229,7 +229,7 @@ test("CANCEL kills a long-running child and its grandchild with 0 survivors whil
 
     const ac = new AbortController();
     const child = spawnViaMux({
-      host: "build-box",
+      host: "game-host",
       argv: [process.execPath, "-e", sleeperCode],
       signal: ac.signal,
       daemonInfo: daemon.info,
@@ -261,7 +261,7 @@ test("CANCEL kills a long-running child and its grandchild with 0 survivors whil
 
     // The same relay must remain alive and serve the next job without redialing
     const next = await muxExec({
-      host: "build-box",
+      host: "game-host",
       argv: [process.execPath, "-e", "process.stdout.write('still-alive')"],
       daemonInfo: daemon.info,
     });
@@ -306,7 +306,7 @@ test("daemon auto-redials cleanly after the relay dies or hangs past keepalive p
   try {
     // 1. Initial job succeeds on relay #1
     const r1 = await muxExec({
-      host: "build-box",
+      host: "game-host",
       argv: [process.execPath, "-e", "process.stdout.write('one')"],
       daemonInfo: daemon.info,
     });
@@ -323,7 +323,7 @@ test("daemon auto-redials cleanly after the relay dies or hangs past keepalive p
     const r2Closed = new Promise((resolve) => {
       // Trigger dial of relay #2 with a job that won't receive EXIT before ping timeout kills the link
       muxExec({
-        host: "build-box",
+        host: "game-host",
         argv: [process.execPath, "-e", "process.stdout.write('never')"],
         daemonInfo: daemon.info,
       }).then((res) => resolve(res));
@@ -336,7 +336,7 @@ test("daemon auto-redials cleanly after the relay dies or hangs past keepalive p
 
     // 4. Subsequent job automatically dials fresh relay #3 and succeeds
     const r3 = await muxExec({
-      host: "build-box",
+      host: "game-host",
       argv: [process.execPath, "-e", "process.stdout.write('three')"],
       daemonInfo: daemon.info,
     });
@@ -372,7 +372,7 @@ test("daemon rejects wrong auth tokens and unauthenticated frames without spawni
     // Wrong token is rejected
     await assert.rejects(
       muxExec({
-        host: "build-box",
+        host: "game-host",
         argv: [process.execPath, "-e", "process.stdout.write('nope')"],
         daemonInfo: { port: daemon.port, token: "0".repeat(64) },
       }),
@@ -385,7 +385,7 @@ test("daemon rejects wrong auth tokens and unauthenticated frames without spawni
       const frames = [];
       const dec = new FrameDecoder((f) => frames.push(f));
       sock.on("connect", () => {
-        writeFrames(sock, FRAME.START, 1, { host: "build-box", argv: ["echo", "hi"] });
+        writeFrames(sock, FRAME.START, 1, { host: "game-host", argv: ["echo", "hi"] });
       });
       sock.on("data", (c) => dec.push(c));
       sock.on("close", () => resolve(frames));
@@ -441,7 +441,7 @@ test("relay exits cleanly on dead-caller idle timeout and daemon closes idle lin
   });
   try {
     const r = await muxExec({
-      host: "build-box",
+      host: "game-host",
       argv: [process.execPath, "-e", "process.stdout.write('ok')"],
       daemonInfo: daemon.info,
     });
@@ -560,7 +560,7 @@ test("remote.mjs runOverSsh runs end-to-end through ssh-mux and falls back silen
       err: (l) => errLines.push(l),
       onSynced: (ms) => (syncedMs = ms),
       transport: [bash, "-c"],
-      mux: { host: "build-box", daemonInfo: daemon.info, bash },
+      mux: { host: "game-host", daemonInfo: daemon.info, bash },
     });
     assert.equal(res.code, 0);
     assert.ok(syncedMs !== null && syncedMs >= 0, "onSynced must fire");
@@ -601,7 +601,7 @@ test("remote.mjs runOverSsh runs end-to-end through ssh-mux and falls back silen
       out: (l) => outLines.push(l),
       err: (l) => errLines.push(l),
       transport: [bash, "-c"],
-      mux: { host: "build-box", daemonInfo: { port: closedPort, token: "dead" }, bash },
+      mux: { host: "game-host", daemonInfo: { port: closedPort, token: "dead" }, bash },
     });
     assert.equal(res.code, 0);
     assert.ok(outLines.includes("fallback-ok-1"));
@@ -635,7 +635,7 @@ test("remote.mjs runOverSsh runs end-to-end through ssh-mux and falls back silen
       out: (l) => outLines.push(l),
       err: (l) => errLines.push(l),
       transport: [bash, "-c"],
-      mux: { host: "build-box", daemonInfo: brokenRelayDaemon.info, bash },
+      mux: { host: "game-host", daemonInfo: brokenRelayDaemon.info, bash },
     });
     assert.equal(res.code, 0);
     assert.ok(outLines.includes("fallback-ok-2"));
@@ -672,7 +672,7 @@ test("remote.mjs runOverSsh runs end-to-end through ssh-mux and falls back silen
       out: (l) => outLines.push(l),
       err: (l) => errLines.push(l),
       transport: [bash, "-c"],
-      mux: { host: "build-box", daemonInfo: unusedDaemon.info, bash },
+      mux: { host: "game-host", daemonInfo: unusedDaemon.info, bash },
     });
     assert.equal(res.code, 0);
     assert.ok(outLines.includes("direct-only"));
@@ -761,7 +761,7 @@ test("the daemon pings on schedule while a job prints steadily, and a busy relay
     spawnRelay: () => spawn(process.execPath, [fake], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
   });
   try {
-    const r = await muxExec({ host: "build-box", argv: ["talk"], daemonInfo: daemon.info });
+    const r = await muxExec({ host: "game-host", argv: ["talk"], daemonInfo: daemon.info });
     assert.equal(r.code, 0, `the link survived pings the busy relay never ponged: ${r.error ?? ""} ${r.stderr?.toString() ?? ""}`);
     const pings = Number(/PINGS (\d+)/.exec(r.stdout.toString())?.[1]);
     assert.ok(pings >= 4, `expected a ping about every 100 ms over ~1.5 s of steady output, saw ${pings}`);

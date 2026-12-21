@@ -419,8 +419,8 @@ async function main() {
         startSimulatedWorker({
           hubUrl,
           joinToken,
-          nodeId: "build-box-bench",
-          label: "build-box",
+          nodeId: "game-host-bench",
+          label: "game-host",
           cores: 8,
           physicalCores: 4,
           cpuModel: "Intel Xeon E-2388G",

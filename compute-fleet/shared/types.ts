@@ -1,3 +1,4 @@
+import { canonicalHostKey, POOL_BOX, type MachineRole, type MachineRoles } from "./machine-roles.ts";
 import type { GpuServiceLease, QueueJob, QueueNeed, QueueSummary } from "./queue";
 export type {
   GpuLeaseStatus,
@@ -337,6 +338,8 @@ export interface FleetNode {
   pairedFriend?: boolean;
   /** Time-boxed unsandboxed host access explicitly granted on the PC by its owner (strictly bounded, never indefinite). */
   hostAccess?: HostAccessGrant | null;
+  /** The role this machine plays for the owner ("game-host", "pool-box"), set by the hub from its deploy-time MACHINE_ROLES. */
+  role?: MachineRole | null;
 }
 
 export type NodeRecord = FleetNode;
@@ -1066,7 +1069,7 @@ export function defaultGuardPolicy(): GuardPolicy {
     hosts: {
       pc: defaultGuardHostDials("pc"),
       vps: defaultGuardHostDials("vps"),
-      cloud-box: defaultGuardHostDials("cloud-box"),
+      [POOL_BOX]: defaultGuardHostDials(POOL_BOX),
       cloud: defaultGuardHostDials("cloud"),
     },
     pinnedLocal: [],
@@ -1074,8 +1077,8 @@ export function defaultGuardPolicy(): GuardPolicy {
   };
 }
 
-/** Validates a PUT /api/guard-policy body; merges missing hosts cleanly with defaults. */
-export function normalizeGuardPolicy(raw: unknown, nowIso = new Date().toISOString()): { policy: GuardPolicy } | { error: string } {
+/** Validates a PUT /api/guard-policy body; merges missing hosts cleanly with defaults. A host key spelled with a machine's real name (`roles`) becomes its role. */
+export function normalizeGuardPolicy(raw: unknown, nowIso = new Date().toISOString(), roles: MachineRoles = {}): { policy: GuardPolicy } | { error: string } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "Send a JSON object" };
   const r = raw as Record<string, unknown>;
   for (const k of Object.keys(r)) {
@@ -1097,8 +1100,9 @@ export function normalizeGuardPolicy(raw: unknown, nowIso = new Date().toISOStri
       if (!Number.isFinite(n)) return `${name} must be a number`;
       return Math.max(lo, Math.min(hi, Math.round(n)));
     };
-    for (const [hk, hv] of entries) {
-      if (!GUARD_HOST_KEY_RE.test(hk)) return { error: `Invalid host key "${hk.slice(0, 40)}"` };
+    for (const [rawKey, hv] of entries) {
+      if (!GUARD_HOST_KEY_RE.test(rawKey)) return { error: `Invalid host key "${rawKey.slice(0, 40)}"` };
+      const hk = canonicalHostKey(rawKey, roles);
       if (!hv || typeof hv !== "object" || Array.isArray(hv)) return { error: `hosts.${hk} must be an object` };
       const d = hv as Record<string, unknown>;
       const fb = hosts[hk] ?? defaultGuardHostDials(hk);

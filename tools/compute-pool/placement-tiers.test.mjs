@@ -10,7 +10,7 @@ import { placementSnapshot, parseRunArgs, runWithRetry, trustedBoxFleet } from "
 import { runJob } from "./job.mjs";
 import { buildCandidates, cpuRoutingOrder, parseNeed, routingKeyOf } from "./place.mjs";
 
-const vpsNode = { id: "build-box-1", label: "build-box", online: true, hardware: { hostname: "build-box", platform: "linux", cores: 16, ramTotalGb: 64 }, limits: { enabled: true, maxCores: 16, maxRamGb: 48 } };
+const vpsNode = { id: "game-host-1", label: "game-host", online: true, hardware: { hostname: "game-host", platform: "linux", cores: 16, ramTotalGb: 64 }, limits: { enabled: true, maxCores: 16, maxRamGb: 48 } };
 const friendNode = {
   id: "friend-1", label: "Friend PC", online: true, caps: ["workspace", "outs"],
   hardware: { hostname: "friend-pc", platform: "linux", cores: 16, ramTotalGb: 32, diskTotalGb: 500 },
@@ -118,14 +118,14 @@ test("(e) tiered placement: GPU, local and here needs keep their old probes", as
     assert.equal(calls.boat, 0);
     assert.equal(snap.deferredPlaces, undefined);
   }
-  // Here: boat never probed (on the PC, the pc probe; on build-box, vps+fleet), exactly as before.
+  // Here: boat never probed (on the PC, the pc probe; on game-host, vps+fleet), exactly as before.
   {
     const { calls, probes } = fakeProbes();
     const snap = await placementSnapshot(parseNeed("cpu"), { here: true, probes });
     assert.equal(calls.boat, 0);
     assert.equal(snap.deferredPlaces, undefined);
     assert.ok("onVps" in snap || "pc" in snap);
-    if (process.platform === "win32" && os.hostname().toLowerCase() !== "build-box") assert.equal(calls.pc, 1);
+    if (process.platform === "win32" && os.hostname().toLowerCase() !== "game-host") assert.equal(calls.pc, 1);
   }
 });
 

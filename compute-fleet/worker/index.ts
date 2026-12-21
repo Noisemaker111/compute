@@ -115,6 +115,7 @@ import {
   type TelemetryRing,
 } from "./pool";
 import { loadCfAuth, verifyAccessJwt } from "../shared/cf-auth";
+import { nodeRole, parseMachineRoles, type MachineRoles } from "../shared/machine-roles";
 import {
   CLOSE_REVOKED,
   cleanDeviceLabel,
@@ -163,6 +164,8 @@ export interface Env {
   CF_ACCESS_ALLOWED_EMAILS?: string;
   CF_ACCESS_AUTOMATION_CLIENT_ID?: string;
   CF_ACCESS_DISABLE?: string;
+  /** Role -> the owner's real machine name, JSON (alchemy.run.ts reads it from the untracked machines.json at deploy). */
+  MACHINE_ROLES?: string;
 }
 
 interface StoredNode {
@@ -418,7 +421,7 @@ export class FleetHub {
         for (const d of pairedMap.values()) this.pair.devices.set(d.deviceId, d);
         if (routing) this.routing = { ...defaultRoutingPolicy(), ...routing };
         if (guardPolicy) {
-          const norm = normalizeGuardPolicy(guardPolicy, guardPolicy.updatedAt || new Date().toISOString());
+          const norm = normalizeGuardPolicy(guardPolicy, guardPolicy.updatedAt || new Date().toISOString(), this.machineRoles());
           if ("policy" in norm) this.guardPolicy = norm.policy;
         }
         for (const o of catalogMap.values()) this.catalog.set(o.id, o);
@@ -1214,6 +1217,12 @@ export class FleetHub {
     }
   }
 
+  private roles: MachineRoles | null = null;
+  /** Role -> real machine name from MACHINE_ROLES (empty when the hub was deployed without machines.json). */
+  private machineRoles(): MachineRoles {
+    return (this.roles ??= parseMachineRoles(this.env.MACHINE_ROLES ?? ""));
+  }
+
   private toPublicNode(n: StoredNode, includeOwnerUrl: boolean, origin: string): FleetNode {
     const socket = this.sockets.get(n.id);
     const online = Boolean(socket && this.registeredWorkers.has(socket));
@@ -1241,6 +1250,7 @@ export class FleetHub {
           : n.telemetry
         : null;
     const history = telemetryHistoryOf(this.telemetryRings.get(n.id));
+    const role = nodeRole(n, this.machineRoles());
     return {
       id: n.id,
       label: n.label,
@@ -1258,6 +1268,7 @@ export class FleetHub {
       ...(history.length > 0 ? { telemetryHistory: history } : {}),
       ...(n.pairedFriend ? { pairedFriend: true } : {}),
       ...(hostAccess ? { hostAccess } : {}),
+      ...(role ? { role } : {}),
       ...(includeOwnerUrl
         ? { ownerUrl: `${origin}/node/${encodeURIComponent(n.id)}?token=${encodeURIComponent(n.ownerToken)}` }
         : {}),
@@ -2810,7 +2821,7 @@ export class FleetHub {
       } catch {
         return jsonResponse({ error: "Send a JSON object" }, 400);
       }
-      const r = normalizeGuardPolicy(body);
+      const r = normalizeGuardPolicy(body, undefined, this.machineRoles());
       if ("error" in r) return jsonResponse({ error: r.error }, 400);
       this.guardPolicy = r.policy;
       await this.state.storage.put("guard:policy", this.guardPolicy);

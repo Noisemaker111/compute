@@ -79,7 +79,7 @@ on_os_windows.gate(test)("probePc --fast: no 300 ms CPU sample and no broker rea
   assert.ok(pc.ramTotalGb > 0);
 });
 
-const vpsNode = { id: "build-box-1", label: "build-box", online: true, hardware: { hostname: "build-box", platform: "linux", cores: 16, ramTotalGb: 64 }, limits: { enabled: true } };
+const vpsNode = { id: "game-host-1", label: "game-host", online: true, hardware: { hostname: "game-host", platform: "linux", cores: 16, ramTotalGb: 64 }, limits: { enabled: true } };
 test("placementSnapshot tier-1 still carries colab and gcp after the prep/probe overlap", async () => {
   const reachableVps = { reachable: true, cores: 16, load1: 1, ramAvailGb: 40, ramTotalGb: 64, diskFreeGb: 200, diskTotalGb: 400 };
   const probes = {

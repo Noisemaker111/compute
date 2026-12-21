@@ -10,14 +10,16 @@
 //     init [--force]                             write initialSeedHosts() when the file is new; --force re-merges the seed over it
 //     cancel <alias|ip|hostId> [--apply] [--force]
 //          dry run by default (record, provider steps, credsPath check). --apply refuses an "active" host without --force and
-//          a "cancelled" one always. Cloud-box --apply signs into my.cloud-box.com (playwright-core + Chrome, TOTP from credsPath),
-//          POSTs /v1/compute/instances/<hostId>/cancel, verifies cancelDate, records it. Other providers print console + hint.
+//          a "cancelled" one always. For the api-vps provider --apply signs into its console (playwright-core + Chrome, TOTP
+//          from credsPath; the console and API URLs come from machines.json providers.api-vps), POSTs
+//          /v1/compute/instances/<hostId>/cancel, verifies cancelDate, records it. Other providers print console + hint.
 //
 // File: ~/.compute-fleet/hosts.json (override: --file or COMPUTE_HOSTS_FILE), written atomically (temp + rename).
 // Never stores or prints a secret: only card last4 and a credsPath pointer are kept; every line printed after the credential
 // file is read passes through a redactor holding the password, TOTP secret, OTP codes, login and recovery codes.
 // Exported API (used by compute migrate / compute.mjs): loadHosts, saveHosts, upsertHost, markHostCancelled,
-// recordMigrationCutover, initialSeedHosts, computeTotp, runHostsCli. Tests: hosts.test.ts (no live Cloud-box, temp files only).
+// recordMigrationCutover, initialSeedHosts, computeTotp, runHostsCli. Tests: hosts.test.ts (no live provider, temp files only).
+// Provider values in hosts.json stay as the owner wrote them; a real provider id mapped in machines.json reads as its neutral id.
 import { createHmac, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -25,8 +27,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 // @ts-ignore plain .mjs module
 import { statePath } from "./state-dir.mjs";
+// @ts-ignore plain .mjs module
+import { API_PROVIDER, canonicalProvider, providerApi, providerName } from "./machines.mjs";
 
-export const PROVIDERS = ["ovh", "cloud-box", "hetzner", "gthost", "other"] as const;
+export const PROVIDERS = ["ovh", "api-vps", "hetzner", "gthost", "other"] as const;
 export const STATUSES = ["active", "pending-cancel", "cancelled", "retired"] as const;
 export type Provider = (typeof PROVIDERS)[number];
 export type HostStatus = (typeof STATUSES)[number];
@@ -87,6 +91,11 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+/** A provider value from hosts.json or a flag as its neutral id: the owner's real id (machines.json) reads as "api-vps". */
+export function neutralProvider(provider: string): Provider {
+  return canonicalProvider(provider) as Provider;
+}
+
 /** Throws on a record that is malformed or could carry a secret (unknown keys, full card numbers). */
 export function validateHost(rec: HostRecord): HostRecord {
   const where = `host ${JSON.stringify(rec?.alias ?? "?")}`;
@@ -97,7 +106,7 @@ export function validateHost(rec: HostRecord): HostRecord {
   for (const k of REQUIRED_KEYS) {
     if (rec[k] === undefined || rec[k] === "") throw new Error(`${where}: missing required field "${k}"`);
   }
-  if (!PROVIDERS.includes(rec.provider)) throw new Error(`${where}: provider must be one of ${PROVIDERS.join("|")}`);
+  if (!PROVIDERS.includes(neutralProvider(rec.provider))) throw new Error(`${where}: provider must be one of ${PROVIDERS.join("|")}`);
   if (!STATUSES.includes(rec.status)) throw new Error(`${where}: status must be one of ${STATUSES.join("|")}`);
   if (typeof rec.monthlyUsd !== "number" || !Number.isFinite(rec.monthlyUsd) || rec.monthlyUsd < 0) {
     throw new Error(`${where}: monthlyUsd must be a number >= 0`);
@@ -328,7 +337,7 @@ export function nextRenewal(h: HostRecord, today: string): string | undefined {
 
 // ---------- secrets & credential file ----------
 
-export interface Cloud-boxCreds {
+export interface ConsoleCreds {
   login: string;
   password: string;
   totpSecret: string;
@@ -336,7 +345,7 @@ export interface Cloud-boxCreds {
 }
 
 /** Parses `key: value` lines (site/email/password/totp_secret/recovery_codes). Values never leave this process. */
-export function parseCredsFile(text: string): Cloud-boxCreds {
+export function parseCredsFile(text: string): ConsoleCreds {
   const kv = new Map<string, string>();
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*([A-Za-z_ -]+?)\s*[:=]\s*(.*?)\s*$/.exec(line);
@@ -364,9 +373,9 @@ export class Redactor {
   }
 }
 
-// ---------- Cloud-box cancel (injectable seams) ----------
+// ---------- API cancel (injectable seams) ----------
 
-export interface Cloud-boxApi {
+export interface ProviderApi {
   /** POST /v1/compute/instances/<id>/cancel with body "{}"; returns cancelDate when the response carries one. */
   cancel(instanceId: string): Promise<{ cancelDate?: string }>;
   /** GET /v1/compute/instances/<id>; returns its cancelDate ("" / undefined when not cancelled). */
@@ -374,7 +383,15 @@ export interface Cloud-boxApi {
   close(): Promise<void>;
 }
 
-export interface Cloud-boxSignInInput {
+/** Where the provider signs in and serves its API (machines.json providers.api-vps). */
+export interface ProviderEndpoints {
+  api: string;
+  signIn: string;
+  name: string;
+}
+
+export interface SignInInput {
+  endpoints: ProviderEndpoints;
   login: string;
   password: string;
   /** Fresh 6-digit code at the moment it is typed. */
@@ -382,9 +399,8 @@ export interface Cloud-boxSignInInput {
   log: (line: string) => void;
 }
 
-export type Cloud-boxSignIn = (input: Cloud-boxSignInInput) => Promise<Cloud-boxApi>;
+export type ProviderSignIn = (input: SignInInput) => Promise<ProviderApi>;
 
-const CONTABO_API = "https://api.cloud-box.com";
 const KC = { username: "#username", password: "#password", submit: "#kc-login", otp: "#otp" };
 
 /** playwright-core from this project, PLAYWRIGHT_CORE_PATH, the newest copy in Bun's cache, or the global npm root. */
@@ -413,7 +429,7 @@ export async function loadPlaywrightCore(): Promise<any> {
   throw new Error("playwright-core not found (bun add -g playwright-core, or set PLAYWRIGHT_CORE_PATH)");
 }
 
-async function cloud-boxFetch(bearer: string, method: string, url: string, body?: string): Promise<any> {
+async function apiFetch(bearer: string, method: string, url: string, body?: string): Promise<any> {
   const headers: Record<string, string> = { Authorization: `Bearer ${bearer}`, "x-request-id": randomUUID() };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(url, { method, headers, body });
@@ -422,14 +438,20 @@ async function cloud-boxFetch(bearer: string, method: string, url: string, body?
   return text ? JSON.parse(text) : {};
 }
 
-/** Real sign-in: headless Chrome through my.cloud-box.com's Keycloak (login, password, TOTP), keeps the SPA's Bearer in memory only. */
-export const playwrightCloud-boxSignIn: Cloud-boxSignIn = async ({ login, password, otp, log }) => {
+/** The registrable domain an API host belongs to ("api.example.com" -> "example.com"): the console's Bearer goes there. */
+export function apiDomain(apiUrl: string): string {
+  return new URL(apiUrl).hostname.split(".").slice(-2).join(".");
+}
+
+/** Real sign-in: headless Chrome through the provider console's Keycloak (login, password, TOTP), keeps the SPA's Bearer in memory only. */
+export const playwrightSignIn: ProviderSignIn = async ({ endpoints, login, password, otp, log }) => {
+  const domain = apiDomain(endpoints.api);
   const pw = await loadPlaywrightCore();
   const browser = await pw.chromium.launch({ channel: "chrome", headless: true }).catch(() => pw.chromium.launch({ channel: "msedge", headless: true }));
   try {
     const page = await (await browser.newContext()).newPage();
-    log("Opening my.cloud-box.com sign-in");
-    await page.goto("https://my.cloud-box.com/servers/vps", { waitUntil: "domcontentloaded" });
+    log(`Opening ${new URL(endpoints.signIn).hostname} sign-in`);
+    await page.goto(endpoints.signIn, { waitUntil: "domcontentloaded" });
     const userBox = page.locator(`${KC.username}, input[name="username"], input[type="email"]`).first();
     await userBox.waitFor({ state: "visible" });
     await userBox.fill(login);
@@ -437,10 +459,10 @@ export const playwrightCloud-boxSignIn: Cloud-boxSignIn = async ({ login, passwo
     if (!(await pwBox.isVisible())) await userBox.press("Enter");
     await pwBox.waitFor({ state: "visible" });
     await pwBox.fill(password);
-    // Cloud-box's Keycloak theme hides #kc-login; Enter submits cleanly on both themes.
+    // The console's Keycloak theme hides #kc-login; Enter submits cleanly on both themes.
     await pwBox.press("Enter");
     log("Entering the 2FA code");
-    // Cloud-box renders 6 split inputs (#otp-1..#otp-6) with a hidden #otp backing field; support both split and single visible #otp.
+    // The console renders 6 split inputs (#otp-1..#otp-6) with a hidden #otp backing field; support both split and single visible #otp.
     const splitLast = page.locator("#otp-6");
     const singleOtp = page.locator(`${KC.otp}:not([type="hidden"])`);
     await Promise.race([splitLast.waitFor({ state: "visible" }), singleOtp.waitFor({ state: "visible" })]);
@@ -454,7 +476,8 @@ export const playwrightCloud-boxSignIn: Cloud-boxSignIn = async ({ login, passwo
     const [req] = await Promise.all([
       page.waitForRequest((r: any) => {
         const auth = r.headers()["authorization"] ?? "";
-        return auth.startsWith("Bearer ") && /(^|\.)cloud-box\.com$/.test(new URL(r.url()).hostname);
+        const host = new URL(r.url()).hostname;
+        return auth.startsWith("Bearer ") && (host === domain || host.endsWith(`.${domain}`));
       }),
       (await verifyBtn.isVisible().catch(() => false)) ? verifyBtn.click() : page.keyboard.press("Enter"),
     ]);
@@ -462,11 +485,11 @@ export const playwrightCloud-boxSignIn: Cloud-boxSignIn = async ({ login, passwo
     log("Signed in");
     return {
       async cancel(id) {
-        const j = await cloud-boxFetch(bearer, "POST", `${CONTABO_API}/v1/compute/instances/${encodeURIComponent(id)}/cancel`, "{}");
+        const j = await apiFetch(bearer, "POST", `${endpoints.api}/v1/compute/instances/${encodeURIComponent(id)}/cancel`, "{}");
         return { cancelDate: j?.data?.[0]?.cancelDate || undefined };
       },
       async instanceCancelDate(id) {
-        const j = await cloud-boxFetch(bearer, "GET", `${CONTABO_API}/v1/compute/instances/${encodeURIComponent(id)}`);
+        const j = await apiFetch(bearer, "GET", `${endpoints.api}/v1/compute/instances/${encodeURIComponent(id)}`);
         return j?.data?.[0]?.cancelDate || undefined;
       },
       async close() {
@@ -485,7 +508,7 @@ export interface CliDeps {
   out?: (s: string) => void;
   err?: (s: string) => void;
   nowMs?: number;
-  cloud-boxSignIn?: Cloud-boxSignIn;
+  signIn?: ProviderSignIn;
 }
 
 interface Parsed {
@@ -590,7 +613,7 @@ const USAGE = `compute host — rented-server registry and safe cancellation
 
   list [--all] [--json]
   show <alias|ip|hostId> [--json]
-  add  --alias .. --provider ovh|cloud-box|hetzner|gthost|other --ip .. --plan .. --monthly .. [--name --region --host-id ...]
+  add  --alias .. --provider ovh|api-vps|hetzner|gthost|other --ip .. --plan .. --monthly .. [--name --region --host-id ...]
   set  [<alias|ip|hostId>] [--field value ...]
   mark-cancelled <alias|ip|hostId> --date YYYY-MM-DD [--note ..]
   init [--force]
@@ -675,7 +698,7 @@ export async function runHostsCli(argv: string[], deps: CliDeps = {}): Promise<n
         if (h.status !== "cancelled" && h.status !== "retired") {
           out("\nTo cancel:");
           cancelSteps(h).forEach((l) => out(l));
-          out(`  run:      compute host cancel ${h.alias}${h.provider === "cloud-box" ? " --apply" : ""}`);
+          out(`  run:      compute host cancel ${h.alias}${neutralProvider(h.provider) === API_PROVIDER ? " --apply" : ""}`);
         }
         return 0;
       }
@@ -729,7 +752,7 @@ export async function runHostsCli(argv: string[], deps: CliDeps = {}): Promise<n
       }
 
       case "cancel":
-        return await cancelHost(need("cancel"), { apply: flags.has("apply"), force: flags.has("force"), file, nowMs, out, err, redactor, signIn: deps.cloud-boxSignIn ?? playwrightCloud-boxSignIn });
+        return await cancelHost(need("cancel"), { apply: flags.has("apply"), force: flags.has("force"), file, nowMs, out, err, redactor, signIn: deps.signIn ?? playwrightSignIn });
 
       default:
         err(`unknown subcommand "${cmd}"\n\n${USAGE}`);
@@ -749,7 +772,7 @@ interface CancelCtx {
   out: (s: string) => void;
   err: (s: string) => void;
   redactor: Redactor;
-  signIn: Cloud-boxSignIn;
+  signIn: ProviderSignIn;
 }
 
 async function cancelHost(h: HostRecord, c: CancelCtx): Promise<number> {
@@ -766,31 +789,35 @@ async function cancelHost(h: HostRecord, c: CancelCtx): Promise<number> {
   cancelSteps(h).forEach((l) => out(l));
 
   if (!c.apply) {
-    out(`\nDry run: nothing changed. ${h.provider === "cloud-box" ? `Run with --apply to cancel through the Cloud-box API${h.status === "active" ? " (--force needed: host is active)" : ""}.` : `Cancel in the console above, then: compute host mark-cancelled ${h.alias} --date YYYY-MM-DD`}`);
+    out(`\nDry run: nothing changed. ${neutralProvider(h.provider) === API_PROVIDER ? `Run with --apply to cancel through the ${providerName(API_PROVIDER)} API${h.status === "active" ? " (--force needed: host is active)" : ""}.` : `Cancel in the console above, then: compute host mark-cancelled ${h.alias} --date YYYY-MM-DD`}`);
     return 0;
   }
   if (h.status === "active" && !c.force) {
     err(`Refusing --apply: ${h.alias} is active. Mark it pending-cancel first (compute host set ${h.alias} --status pending-cancel) or pass --force.`);
     return 2;
   }
-  if (h.provider !== "cloud-box") {
+  if (neutralProvider(h.provider) !== API_PROVIDER) {
     out(`\n${h.provider} has no automated cancel here. Open ${h.consoleUrl ?? "the provider console"} and follow the steps above,`);
     out(`then record the provider's date: compute host mark-cancelled ${h.alias} --date YYYY-MM-DD`);
     return 0;
   }
-  return await cloud-boxCancel(h, c);
+  return await apiCancel(h, c);
 }
 
-async function cloud-boxCancel(h: HostRecord, c: CancelCtx): Promise<number> {
+async function apiCancel(h: HostRecord, c: CancelCtx): Promise<number> {
   const { out, err, redactor } = c;
+  const endpoints = providerApi(API_PROVIDER) as ProviderEndpoints | null;
+  if (!endpoints) throw new Error(`no API set up for ${API_PROVIDER}: add providers.${API_PROVIDER} { id, name, api, signIn } to machines.json`);
+  const name = endpoints.name;
   if (!h.credsPath) throw new Error(`${h.alias} has no credsPath; set one: compute host set ${h.alias} --creds <file>`);
   const credsFile = expandHome(h.credsPath);
   if (!existsSync(credsFile)) throw new Error(`credential file ${h.credsPath} is missing`);
   const creds = parseCredsFile(readFileSync(credsFile, "utf8"));
   redactor.add(creds.login, creds.password, creds.totpSecret, ...creds.extraSecrets);
-  let api: Cloud-boxApi | undefined;
+  let api: ProviderApi | undefined;
   try {
     api = await c.signIn({
+      endpoints,
       login: creds.login,
       password: creds.password,
       otp: () => {
@@ -809,16 +836,16 @@ async function cloud-boxCancel(h: HostRecord, c: CancelCtx): Promise<number> {
     }
     const verified = await api.instanceCancelDate(h.hostId);
     if (!verified || !DATE_RE.test(verified.slice(0, 10))) {
-      err(`Cloud-box does not show a cancelDate for instance ${h.hostId}; ${h.alias} is NOT cancelled. Registry unchanged.`);
+      err(`${name} does not show a cancelDate for instance ${h.hostId}; ${h.alias} is NOT cancelled. Registry unchanged.`);
       return 1;
     }
     const date = verified.slice(0, 10);
     if (cancelDate && cancelDate.slice(0, 10) !== date) out(`  note: cancel response said ${cancelDate}, instance shows ${date}; recording ${date}`);
-    const saved = markHostCancelled(h.alias, date, `Cancelled via Cloud-box API (compute host cancel) on ${localDate(c.nowMs)}.`, c.file, c.nowMs);
-    out(`Cancelled ${saved.alias} (${saved.name}): Cloud-box cancelDate ${date}${saved.billedCardLast4 ? `; card *${saved.billedCardLast4} will not renew` : ""}.`);
+    const saved = markHostCancelled(h.alias, date, `Cancelled via ${name} API (compute host cancel) on ${localDate(c.nowMs)}.`, c.file, c.nowMs);
+    out(`Cancelled ${saved.alias} (${saved.name}): ${name} cancelDate ${date}${saved.billedCardLast4 ? `; card *${saved.billedCardLast4} will not renew` : ""}.`);
     return 0;
   } catch (e) {
-    err(`Cloud-box cancel failed: ${(e as Error).message}. Registry unchanged.`);
+    err(`${name} cancel failed: ${(e as Error).message}. Registry unchanged.`);
     return 1;
   } finally {
     await api?.close().catch(() => {});

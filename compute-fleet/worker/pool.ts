@@ -1,6 +1,7 @@
 // Pure pool aggregation for FleetHub: computes unified CPU/RAM/VRAM bars, expiring balance burn pace,
 // running/recent jobs, uniform place rows, and 30-day project/command trends from in-memory DO state (0 storage reads).
 
+import { GAME_HOST, mentionsRole } from "../shared/machine-roles";
 import type { Lease } from "../shared/lease";
 import { nodeCapabilitiesOf } from "../shared/types";
 import type {
@@ -444,9 +445,11 @@ function percentile(sortedAsc: number[], p: number): number {
   return Math.round(sortedAsc[idx]);
 }
 
+/** The game host's own fleet node: tagged by the hub (MACHINE_ROLES), else labelled "vps" or by the role name. */
 function isVpsNode(node: FleetNode): boolean {
+  if (node.role) return node.role === GAME_HOST;
   const hay = `${node.id} ${node.label} ${node.hardware.hostname}`.toLowerCase();
-  return hay.includes("build-box") || hay === "vps";
+  return mentionsRole(hay, GAME_HOST) || hay === "vps";
 }
 
 function isOwnerPcNode(node: FleetNode): boolean {
@@ -1270,7 +1273,7 @@ export function buildPoolSummary(args: {
     places.push(mergeStaticPlace("pc"));
   }
 
-  // 2. VPS build-box (fleet-backed if joined, else snapshot/baseline)
+  // 2. VPS: the game host (fleet-backed if joined, else snapshot/baseline)
   if (vpsFleet) {
     places.push(fleetNodeToPlace(vpsFleet, "vps", baseById.get("vps"), args.snapshot?.places?.vps));
   } else {

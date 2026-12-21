@@ -269,7 +269,7 @@ test("runJob takes the vps lease on the snapshot's hop with the candidate's own 
       drop: () => drops++,
     });
     const vps = { reachable: true, cores: 8, load1: 0, cpuPct: 0, ramAvailGb: 40, diskFreeGb: 200, psi: { cpu10: 0, mem10: 0, io10: 0 } };
-    const snap = (extra) => ({ onVps: true, vps, vpsNode: { id: "build-box-1", limits: VIEW.fleet.limits }, leases: [], colab: { available: false }, gcp: { available: false }, boat: { available: false, deferred: true }, pc: null, fleetNodes: [], deferredPlaces: ["boat", "pc", "fleet"], ...extra });
+    const snap = (extra) => ({ onVps: true, vps, vpsNode: { id: "game-host-1", limits: VIEW.fleet.limits }, leases: [], colab: { available: false }, gcp: { available: false }, boat: { available: false, deferred: true }, pc: null, fleetNodes: [], deferredPlaces: ["boat", "pc", "fleet"], ...extra });
     const reports = [];
     const job = (s, cmd = "echo hi") =>
       runJob(
@@ -397,12 +397,12 @@ test("compute-daemon reads the box's sliders from the fleet worker the hub pushe
     const file = path.join(dir, "config.json");
     assert.equal((await workerLimits({ file })).live, false, "no worker installed");
     const { writeFileSync } = await import("node:fs");
-    writeFileSync(file, JSON.stringify({ controlPort: 4242, controlToken: "tok", nodeId: "build-box-1" }));
+    writeFileSync(file, JSON.stringify({ controlPort: 4242, controlToken: "tok", nodeId: "game-host-1" }));
     const limits = { enabled: true, explicitCores: true, maxCores: 7 };
     const seen = [];
-    const fetchImpl = (connected) => async (url, init) => (seen.push([url, init.headers.Authorization]), { ok: true, status: 200, json: async () => ({ connected, limits, nodeId: "build-box-1" }) });
+    const fetchImpl = (connected) => async (url, init) => (seen.push([url, init.headers.Authorization]), { ok: true, status: 200, json: async () => ({ connected, limits, nodeId: "game-host-1" }) });
     const live = await workerLimits({ file, fetchImpl: fetchImpl(true) });
-    assert.deepEqual(live, { limits, live: true, nodeId: "build-box-1", why: null });
+    assert.deepEqual(live, { limits, live: true, nodeId: "game-host-1", why: null });
     assert.deepEqual(seen[0], ["http://127.0.0.1:4242/status", "Bearer tok"]);
     const stale = await workerLimits({ file, fetchImpl: fetchImpl(false) });
     assert.equal(stale.live, false);
@@ -411,7 +411,7 @@ test("compute-daemon reads the box's sliders from the fleet worker the hub pushe
     assert.equal(down.live, false);
     const answer = await boxAnswer({ routingState: { policy: null, live: false, why: "hub socket closed" }, limitsRead: async () => live });
     assert.equal(answer.reachable, true);
-    assert.deepEqual(answer.fleet, { limits, limitsLive: true, nodeId: "build-box-1", routing: null, routingLive: false, why: "routing: hub socket closed" });
+    assert.deepEqual(answer.fleet, { limits, limitsLive: true, nodeId: "game-host-1", routing: null, routingLive: false, why: "routing: hub socket closed" });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -441,7 +441,7 @@ const fakeHub = (asked, pick = null) => async () => ({
 async function placeJob(snapExtra, optsExtra = {}) {
   const state = tmpDir();
   try {
-    const snap = { onVps: true, vps: BOX, vpsNode: { id: "build-box-1", limits: VIEW.fleet.limits }, leases: [], colab: { available: false }, gcp: { available: false }, boat: { available: false }, pc: IDLE_PC, fleetNodes: [], ...snapExtra };
+    const snap = { onVps: true, vps: BOX, vpsNode: { id: "game-host-1", limits: VIEW.fleet.limits }, leases: [], colab: { available: false }, gcp: { available: false }, boat: { available: false }, pc: IDLE_PC, fleetNodes: [], ...snapExtra };
     return await runJob(
       {
         need: parseNeed("cpu"), cmdParts: ["echo hi"], outs: [], sync: false, cwd: state, history: false, supervise: false,

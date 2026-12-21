@@ -34,7 +34,7 @@
 //              unit files + enable links, linger, everything that ran on the source started on the dest, migration key removed.
 //              --keep-source-running skips every stop on the source (rehearsals). Nothing on --from is ever deleted or disabled.
 //   routing    Cloudflare A records equal to the old IP -> new IP in every zone named by the Caddyfile (rollback JSON saved),
-//              ~/.ssh/config HostName old -> new (backup, `Host old-server`) + `vps.mjs --install`, Fleet Hub catalog: the offer
+//              ~/.ssh/config HostName old -> new (backup, `Host <from>-old`) + `vps.mjs --install`, Fleet Hub catalog: the offer
 //              naming the new IP (or --catalog-offer) marked current with its measured ping. Each part best-effort when automatic.
 //   verify     every unit, container and port that ran on the source is up on the dest, HTTP answers where it answered, ping from
 //              here; ports of units still starting are re-checked every 3 s up to --verify-wait. Then the deferred cold subtrees.
@@ -1277,6 +1277,11 @@ export function rewriteIpInText(text: string, fromIp: string, toIp: string): { t
     .replace(dotted, () => (count++, toIp))
     .replace(dashed, () => (count++, toIp.replace(/\./g, "-")));
   return { text: out, count };
+}
+
+/** The ssh alias the old server keeps after cutover: `<from>-old` (as hosts.ts records it), "old-server" when --from is not an alias. */
+export function oldServerAlias(from: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(from) && !/^\d+(?:-\d+){3}$/.test(from) ? `${from}-old` : "old-server";
 }
 
 /**
@@ -2809,15 +2814,16 @@ function routingActions(ctx: Ctx, result: MigrationResult, deps: Deps, io: { rea
     a.push({
       stage: "routing",
       where: "local",
-      title: `~/.ssh/config HostName ${ctx.fromIp} -> ${ctx.toIp} (+ Host old-server)`,
+      title: `~/.ssh/config HostName ${ctx.fromIp} -> ${ctx.toIp} (+ Host ${oldServerAlias(opts.from)})`,
       mutating: false,
       run: async (rt) => {
         const cur = io.read(file) ?? "";
-        const up = updateSshConfig(cur, ctx.fromIp, ctx.toIp, { user: ctx.src.host.adminUser, date: (deps.now?.() ?? new Date()).toISOString().slice(0, 10) });
+        const oldAlias = oldServerAlias(opts.from);
+        const up = updateSshConfig(cur, ctx.fromIp, ctx.toIp, { alias: oldAlias, user: ctx.src.host.adminUser, date: (deps.now?.() ?? new Date()).toISOString().slice(0, 10) });
         result.sshConfig = { changed: up.changed, aliasAdded: up.aliasAdded };
-        rt.log(`  ssh config: ${up.changed} HostName line(s) to change, old-server ${up.aliasAdded ? "to add" : "already there"}`);
+        rt.log(`  ssh config: ${up.changed} HostName line(s) to change, ${oldAlias} ${up.aliasAdded ? "to add" : "already there"}`);
         if (opts.dryRun || (!up.changed && !up.aliasAdded)) {
-          if (opts.dryRun) rt.plan.push(`# [routing] (local) rewrite ${file}: ${up.changed} HostName line(s), old-server ${up.aliasAdded ? "added" : "kept"}`);
+          if (opts.dryRun) rt.plan.push(`# [routing] (local) rewrite ${file}: ${up.changed} HostName line(s), ${oldAlias} ${up.aliasAdded ? "added" : "kept"}`);
           return;
         }
         const bak = `${file}.bak.${(deps.now?.() ?? new Date()).toISOString().replace(/[:.]/g, "-").slice(0, 19)}`;

@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import { join, resolve } from "node:path";
 import { hasAccessAppsConfig, loadCfAuth, ownerAuth, publicBypassApp, type CfAuthConfig } from "./shared/cf-auth";
+import { parseMachineRoles } from "./shared/machine-roles";
 
 function stateDir(): string {
   const raw = process.env.COMPUTE_STATE_DIR?.trim();
@@ -25,6 +26,20 @@ function readUserConfig(): { hubDomain?: string; cloudflare?: Partial<CfAuthConf
 }
 
 const USER_CONFIG = readUserConfig();
+
+// The owner's real machine names stay in the untracked machines.json; the hub gets only its `roles` (role -> name) so it
+// can tag the game host's fleet node and read guard-policy keys written with a real name. Absent file: role names only.
+function readMachineRoles(): string | null {
+  const file = process.env.COMPUTE_MACHINES_FILE?.trim() || join(stateDir(), "machines.json");
+  if (!existsSync(file)) return null;
+  try {
+    const roles = parseMachineRoles((JSON.parse(readFileSync(file, "utf8")) as { roles?: unknown }).roles);
+    return Object.keys(roles).length ? JSON.stringify(roles) : null;
+  } catch {
+    return null;
+  }
+}
+const MACHINE_ROLES = readMachineRoles();
 const HUB_DOMAIN = (process.env.COMPUTE_HUB_DOMAIN || USER_CONFIG.hubDomain || "")
   .trim()
   .replace(/^https?:\/\//i, "")
@@ -137,6 +152,7 @@ export default Alchemy.Stack(
         FLEET_HUB: Cloudflare.DurableObject("FleetHub", { className: "FleetHub" }),
         ADMIN_TOKEN: yield* hubToken("COMPUTE_FLEET_ADMIN_TOKEN", "adminToken"),
         JOIN_TOKEN: yield* hubToken("COMPUTE_FLEET_JOIN_TOKEN", "joinToken"),
+        ...(MACHINE_ROLES ? { MACHINE_ROLES } : {}),
         ...(hubAccess
           ? {
               CF_ACCESS_AUD: hubAccess.aud,

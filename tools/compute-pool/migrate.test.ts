@@ -72,6 +72,7 @@ import {
   stopTiers,
   streamsFor,
   ufwCommands,
+  oldServerAlias,
   updateSshConfig,
 } from "./migrate.ts";
 import { premise } from "../premise.mjs";
@@ -136,12 +137,15 @@ describe("rewriteIpInText / updateSshConfig / planDnsUpdates", () => {
     expect(rewriteIpInText(OLD, OLD, OLD).count).toBe(0);
   });
   const cfg = `# box\nHost vps ark t3\n    HostName ${OLD}\n    IdentityFile ~/.ssh/vps\n    IdentitiesOnly yes\n\nHost vps\n    User ubuntu\n\nHost other\n    HostName 192.0.2.7\n\nHost *\n    ConnectTimeout 15\n`;
-  test("ssh config: HostName rewritten, Host old-server appended once, CRLF kept, idempotent", () => {
-    const r = updateSshConfig(cfg, OLD, NEW, { date: "2026-12-09" });
+  test("ssh config: HostName rewritten, Host <from>-old appended once, CRLF kept, idempotent", () => {
+    const alias = oldServerAlias("box");
+    expect([alias, oldServerAlias("ubuntu@192.0.2.7"), oldServerAlias("192.0.2.7")]).toEqual(["box-old", "old-server", "old-server"]);
+    const r = updateSshConfig(cfg, OLD, NEW, { alias, date: "2026-12-09" });
     expect(r).toMatchObject({ changed: 1, aliasAdded: true });
-    expect(r.text).toMatch(new RegExp(`Host old-server\\n    HostName ${OLD.replace(/\./g, "\\.")}\\n    User ubuntu\\n    IdentityFile ~/.ssh/vps`));
-    expect(updateSshConfig(r.text, OLD, NEW)).toEqual({ text: r.text, changed: 0, aliasAdded: false });
-    expect(updateSshConfig(cfg.replace(/\n/g, "\r\n"), OLD, NEW).text).toContain("\r\nHost old-server\r\n");
+    expect(r.text).toMatch(new RegExp(`Host box-old\\n    HostName ${OLD.replace(/\./g, "\\.")}\\n    User ubuntu\\n    IdentityFile ~/.ssh/vps`));
+    expect(updateSshConfig(r.text, OLD, NEW, { alias })).toEqual({ text: r.text, changed: 0, aliasAdded: false });
+    expect(updateSshConfig(cfg.replace(/\n/g, "\r\n"), OLD, NEW, { alias }).text).toContain("\r\nHost box-old\r\n");
+    expect(updateSshConfig(cfg, OLD, NEW).text).toContain("\nHost old-server\n");
   });
   test("sshAliasHostName: the alias's HostName (first block that sets one), null for unknown aliases", () => {
     expect(sshAliasHostName(cfg, "vps")).toBe(OLD);

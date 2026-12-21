@@ -207,7 +207,7 @@ describe("live FRAME_CORE_UTIL, queue_state, and frame-coalesced batching", () =
     proc.handleMessage(
       encodeNodeIndex(baseSec, [
         { nodeSlot: 1, nodeId: "pc-sandbox", label: "Owner's PC (Sandbox)" },
-        { nodeSlot: 2, nodeId: "build-box", label: "build-box" },
+        { nodeSlot: 2, nodeId: "game-host", label: "game-host" },
       ]),
       baseMs,
     );

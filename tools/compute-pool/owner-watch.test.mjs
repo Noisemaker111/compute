@@ -92,7 +92,7 @@ function tarNames(tgz) {
 test("a registration names a job and a place, never a command: the daemon builds the connection itself", () => {
   const ok = { id: "cj-1a2b3c", nonce: "0123abcd", cache: "$HOME/.cache/compute-pool" };
   assert.deepEqual(checkRegistration({ ...ok, place: { kind: "gcp", ip: "34.1.2.3" } }).place, { kind: "gcp", ip: "34.1.2.3" });
-  assert.equal(checkRegistration({ ...ok, place: { kind: "vps", host: "build-box" } }).place.host, "build-box");
+  assert.equal(checkRegistration({ ...ok, place: { kind: "vps", host: "game-host" } }).place.host, "game-host");
   for (const bad of [
     { ...ok, place: { kind: "vps", host: "-oProxyCommand=touch /tmp/x" } },
     { ...ok, place: { kind: "gcp", ip: "1.2.3.4; reboot" } },

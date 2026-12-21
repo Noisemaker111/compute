@@ -293,7 +293,7 @@ describe("Grouped-by-component hardware layout & engraved physical shells", () =
     });
     const vps = place({
       id: "vps",
-      label: "build-box",
+      label: "game-host",
       kind: "vps",
       fleetNodeId: "vps-1",
       cpuPct: 48,
@@ -317,7 +317,7 @@ describe("Grouped-by-component hardware layout & engraved physical shells", () =
     const html = renderToStaticMarkup(
       <LiveMachinesSection
         places={[pc, vps]}
-        fleetNodes={[node({ id: "pc-sandbox", label: "Gaming PC" }), node({ id: "vps-1", label: "build-box" })]}
+        fleetNodes={[node({ id: "pc-sandbox", label: "Gaming PC" }), node({ id: "vps-1", label: "game-host" })]}
         runningJobs={[
           job({ id: "j1", nodeId: "vps-1", place: "vps", repo: "compute", cores: 6, ramGb: 12 }),
           job({ id: "j2", nodeId: "pc-sandbox", place: "pc", repo: "compute", cores: 4, ramGb: 6 }),
@@ -355,14 +355,14 @@ describe("Grouped-by-component hardware layout & engraved physical shells", () =
     const diskIdx = html.indexOf('data-testid="hardware-group-disk"');
     const ramSection = html.slice(ramIdx, diskIdx);
     expect(ramSection).toContain("Gaming PC · 64 GB DDR5-5600");
-    expect(ramSection).toContain("build-box · 64 GB DDR4-3200 ECC");
+    expect(ramSection).toContain("game-host · 64 GB DDR4-3200 ECC");
     expect(ramSection).toContain("DDR5 · 5600 MT/s · 64 GB · 288-PIN DIMM");
     expect(ramSection).toContain("DDR4 ECC · 3200 MT/s · 64 GB · RDIMM");
 
     // NVMe sits next to NVMe inside hardware-group-disk with 1:1 GB <canvas>
     const diskSection = html.slice(diskIdx);
     expect(diskSection).toContain("Gaming PC · Samsung 990 PRO 2TB");
-    expect(diskSection).toContain("build-box · Micron 7450 PRO 960GB NVMe");
+    expect(diskSection).toContain("game-host · Micron 7450 PRO 960GB NVMe");
     expect(diskSection).toContain('data-gb-count="1863"');
     expect(diskSection).toContain('data-gb-count="960"');
     expect(diskSection).toContain("M.2 2280 · NVMe PCIe 4.0 x4 · 1,863 GB");
@@ -376,7 +376,7 @@ describe("Grouped-by-component hardware layout & engraved physical shells", () =
     // Fleet-wide entangled summary aggregates across both machines (6 + 4 = 10 threads, 12 + 6 = 18 GB RAM)
     expect(html).toContain("10 threads");
     expect(html).toContain("18 GB RAM");
-    expect(html).toContain("on Gaming PC + build-box");
+    expect(html).toContain("on Gaming PC + game-host");
   });
 
   it("renders standalone ServerSquareGrid with 64 RAM boxes, 12 VRAM boxes, 1:1 GB canvas storage, engraved shells, and plain-text temps", () => {

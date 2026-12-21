@@ -124,7 +124,7 @@ describe("compute-fleet worker Access JWT guard", () => {
     expect(await ps1.text()).toContain("https://compute.example.com");
 
     const wsWorker = await worker.fetch(
-      new Request("https://compute.example.com/ws/worker?id=build-box&token=join-secret"),
+      new Request("https://compute.example.com/ws/worker?id=game-host&token=join-secret"),
       makeEnv(),
     );
     expect(wsWorker.status).toBe(200);
@@ -264,7 +264,7 @@ describe("FleetHub Unified Pool API and minimal DO storage reads", () => {
 
       // Connect worker socket + send hello
       const workerRes = (await hub.fetch(
-        new Request("https://compute.example.com/ws/worker?id=build-box-1&token=join-secret", {
+        new Request("https://compute.example.com/ws/worker?id=game-host-1&token=join-secret", {
           headers: { Upgrade: "websocket" },
         }),
       )) as unknown as { status: number; webSocket: MockSocket };
@@ -274,9 +274,9 @@ describe("FleetHub Unified Pool API and minimal DO storage reads", () => {
       workerClient.send(
         JSON.stringify({
           type: "hello",
-          label: "build-box",
+          label: "game-host",
           hardware: {
-            hostname: "build-box",
+            hostname: "game-host",
             platform: "linux",
             arch: "x64",
             cores: 12,
@@ -934,20 +934,20 @@ describe("FleetHub routing priority (/api/routing)", () => {
       const hub = new FleetHub(state, makeEnv());
       const auth = { Authorization: "Bearer admin-secret" };
       const wsRes = (await hub.fetch(
-        new Request("https://compute.example.com/ws/worker?id=cloud-box-1&token=join-secret", { headers: { Upgrade: "websocket" } }),
+        new Request("https://compute.example.com/ws/worker?id=pool-box-1&token=join-secret", { headers: { Upgrade: "websocket" } }),
       )) as unknown as { status: number; webSocket: { sendFromClient: (m: string) => void; closeFromClient: () => void } };
       expect(wsRes.status).toBe(101);
       const sock = wsRes.webSocket as unknown as { send: (m: string) => void; close: () => void };
       sock.send(
         JSON.stringify({
           type: "hello",
-          label: "cloud-box",
-          hardware: { hostname: "cloud-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 200, gpuName: null, vramTotalGb: 0 },
+          label: "pool-box",
+          hardware: { hostname: "pool-box", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 200, gpuName: null, vramTotalGb: 0 },
           caps: ["workspace", "outs"],
           facts: {
             schema: 1,
             os: "linux",
-            host: "cloud-box",
+            host: "pool-box",
             threads: 12,
             ramGb: 47,
             diskFreeGb: 180,
@@ -963,7 +963,7 @@ describe("FleetHub routing priority (/api/routing)", () => {
       const fleet1 = (await (await hub.fetch(new Request("https://compute.example.com/api/fleet", { headers: auth }))).json()) as {
         nodes: Array<{ id: string; facts?: { os: string; systemdUser: boolean; jdks: Array<{ major: number }> } }>;
       };
-      const node1 = fleet1.nodes.find((n) => n.id === "cloud-box-1");
+      const node1 = fleet1.nodes.find((n) => n.id === "pool-box-1");
       expect(node1?.facts).toMatchObject({ os: "linux", systemdUser: true, jdks: [{ major: 17 }] });
 
       // Live facts update incurs 0 DO storage writes.
@@ -979,14 +979,14 @@ describe("FleetHub routing priority (/api/routing)", () => {
       const fleet2 = (await (await hub.fetch(new Request("https://compute.example.com/api/fleet", { headers: auth }))).json()) as {
         nodes: Array<{ id: string; facts?: { jdks: Array<{ major: number }> } }>;
       };
-      expect(fleet2.nodes.find((n) => n.id === "cloud-box-1")?.facts?.jdks.map((j) => j.major)).toEqual([17, 21]);
+      expect(fleet2.nodes.find((n) => n.id === "pool-box-1")?.facts?.jdks.map((j) => j.major)).toEqual([17, 21]);
 
       sock.close();
       await new Promise((r) => setTimeout(r, 15));
       const fleet3 = (await (await hub.fetch(new Request("https://compute.example.com/api/fleet", { headers: auth }))).json()) as {
         nodes: Array<{ id: string; facts?: unknown }>;
       };
-      expect(fleet3.nodes.find((n) => n.id === "cloud-box-1")?.facts).toBeUndefined();
+      expect(fleet3.nodes.find((n) => n.id === "pool-box-1")?.facts).toBeUndefined();
     });
   });
 });

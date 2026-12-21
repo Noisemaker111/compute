@@ -474,7 +474,7 @@ export const day = (ms, now = Date.now()) => {
 };
 const usd = (n) => (n == null ? "?" : `$${Number(n).toFixed(2)}`);
 const num = (n, d = 1) => (n == null ? "?" : Number(n).toFixed(Math.abs(n) >= 100 ? 0 : d));
-const PROVIDER_NAMES = { boat: "Boat", colab: "Colab", gcp: "GCP", cloudflare: "Cloudflare", ovh: "OVH", cloud-box: "Cloud-box" };
+const PROVIDER_NAMES = { boat: "Boat", colab: "Colab", gcp: "GCP", cloudflare: "Cloudflare", ovh: "OVH" };
 export const rowName = (r) => (r.id.startsWith("host-") ? `${r.alias} (${r.label ?? r.provider})` : r.id.startsWith("ai-") ? r.provider : r.id);
 
 /** "Use it or lose it" lines: what lapses at the current pace, plus bills running over. */
