@@ -1002,7 +1002,7 @@ export function supervise(opts) {
           procs.set(ev.pid, ev.name);
           opts.onEvent?.(ev);
           if (crashNames.has(String(ev.name).toLowerCase())) {
-            // A nested compute job (its own win-supervise.exe in this tree) judges its own crashes: supervise.test.ts
+            // A nested compute job (its own win-supervise.exe in this tree) judges its own crashes: supervise.tests.ts
             // starts a stand-in CrashReportClient.exe on purpose, and it tore down a whole `compute --here -- check`.
             const nested = [...procs.values()].some((n) => ["win-supervise.exe", "compute-supervise.exe"].includes(String(n).toLowerCase()));
             if (nested) info(`supervise: ${ev.name} (pid ${ev.pid}) started under a nested compute job; that job handles it`);

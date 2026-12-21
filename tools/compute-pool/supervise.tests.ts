@@ -2,7 +2,8 @@
 // Each test measures the event latency it claims; Windows-only cases (Job Object, crash reporter, --detach) skip elsewhere.
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect } from "bun:test";
+import { partTest } from "./fixtures/part-bun-test.ts";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -20,6 +21,9 @@ const onSystemd = premise("os=linux,systemd-user", import.meta.url);
 // A detached grandchild is caught by a Job Object on Windows and only by a systemd user scope on Linux: where neither
 // exists, the ghost tests could not show what they claim (they used to return early and pass).
 const catchesGrandchildren = premise(process.platform === "win32" ? "os=windows" : "os=linux,systemd-user", import.meta.url);
+
+// Split in two (supervise-1of2.test.ts, supervise-2of2.test.ts) so the door runs the halves side by side.
+const test = partTest(import.meta.url);
 
 const IS_WIN = process.platform === "win32";
 const NODE = (Bun.which("node") ?? "node").replace(/\\/g, "/"); // child workloads run on real Node (its idle loop is truly flat)

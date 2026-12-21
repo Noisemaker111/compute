@@ -2,7 +2,7 @@
 // under --stall 1.5, and a true deadlock is torn down. Each case races a 1.5 s stall clock against the box, so it runs
 // alone: the door skips *.perf.test.ts and the after-land suite (scripts/check.mjs) runs it. In the door, beside the
 // other test files and every repo's after suite, one slow fsync on the shared disk held the writer flat for 1.5 s and
-// fired the stall (compute door, 2026-12-21, twice in about six runs). The pure stall-clock rules stay in supervise.test.ts.
+// fired the stall (compute door, 2026-12-21, twice in about six runs). The pure stall-clock rules stay in supervise.tests.ts.
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
 import { afterAll, describe, expect, test } from "bun:test";

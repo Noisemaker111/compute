@@ -119,7 +119,7 @@ async function placeNotRun(records, nodeTests) {
       ? [["node", "--test", `--test-name-pattern=${pattern}`, g.file], ""]
       : fleetFile
         ? [["bun", "run", "test", fleetFile, "-t", pattern], "compute-fleet"]
-        : [["bun", "test", "--timeout", "60000", g.file, "-t", pattern], ""];
+        : [["bun", "test", "--timeout", "60000", `./${g.file}`, "-t", pattern], ""];
     handoff.push({ file: g.file, premise: g.premise, missing: g.missing, names: [...g.names], argv, cwd });
   };
   const compute = HERE_ONLY ? null : whichCmd("compute");
@@ -144,7 +144,8 @@ async function placeNotRun(records, nodeTests) {
       : g.file.startsWith("compute-fleet/")
         ? // The placed checkout installs only the root's dependencies; the fleet's own (vitest) come from its lockfile.
           ["bash", "-c", `cd compute-fleet && bun install --frozen-lockfile >/dev/null && bun run test '${g.file.slice("compute-fleet/".length)}' -t '${pattern}'`]
-        : ["bun", "test", g.file, "-t", pattern];
+        : // A ./ path: bun runs a file not named *.test.ts (a split body, <name>.tests.ts) only when given as a path.
+          ["bun", "test", `./${g.file}`, "-t", pattern];
     // The placed run gets its own state dir in the job's checkout, never the machine's real compute state.
     const args = ["run", "--need", need, "--", "env", "COMPUTE_ALLOW_REAL_CLOUD=0", "COMPUTE_STATE_DIR=.compute-check-state", ...runner];
     console.log(`==> Placing ${what} (missing ${g.missing.join(", ")} here): compute run --need ${need} -- ${runner.slice(0, 2).join(" ")} ${g.file}`);
@@ -190,7 +191,9 @@ const testStateDir = mkdtempSync(path.join(os.tmpdir(), "compute-check-state-"))
 const notRunFile = path.join(testStateDir, "not-run.jsonl");
 const testEnv = { ...process.env, COMPUTE_STATE_DIR: testStateDir, COMPUTE_ALLOW_REAL_CLOUD: "0", COMPUTE_CHECK_NOT_RUN: notRunFile };
 // pc-sandbox's tests are listed on every OS: off Windows its gated tests report not run instead of vanishing.
-const bunTests = ["tools/compute/smoothness-bench.test.ts", "tools/compute/sandbox-bench.test.ts", "tools/compute-pool/hook.test.ts", "tools/compute-pool/hook.perf.test.ts", "tools/compute-pool/disk-hygiene.test.ts", "tools/compute-pool/migrate.test.ts", "tools/compute-pool/hosts.test.ts", "tools/compute-pool/toolchains.test.ts", "tools/compute-pool/supervise.test.ts", "tools/compute-pool/supervise-stall.perf.test.ts", "tools/compute-pool/door.test.ts", "tools/gpu-broker/gpu-broker.test.ts", "tools/pc-sandbox/pc-sandbox.test.ts"];
+// Every tracked Bun test file, so a new or split one can never sit unrun (the node list drifted that way). A split file's
+// body (<name>.tests.ts, fixtures/part-bun-test.ts) runs through its <name>-<k>of<n>.test.ts stubs.
+const bunTests = execFileSync("git", ["ls-files", "tools/*.test.ts"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean);
 try {
   // One list of Node tests: the `test` script in package.json. A second copy here drifted (six files missing) and
   // conflicted on every merge.

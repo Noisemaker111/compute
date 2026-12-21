@@ -72,7 +72,7 @@
         "COMPUTE_STATE_DIR": "{tmp}/bun-state",
         "COMPUTE_ALLOW_REAL_CLOUD": "0"
       },
-      "run": "bun test --timeout 50000 {tests}",
+      "run": "bun test --parallel=4 --timeout 50000 {tests}",
       "skip": "**/*.perf.test.ts"
     },
     {
