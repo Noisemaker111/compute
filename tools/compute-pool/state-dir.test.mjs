@@ -348,3 +348,38 @@ test("test-env.mjs cleans up its own temp COMPUTE_STATE_DIR on process exit", ()
   assert.ok(dir && !dir.startsWith(HOME_FLEET));
   assert.equal(existsSync(dir), false, `expected temp state dir ${dir} to be deleted on process exit`);
 });
+
+test("test-env.mjs keeps a spawned bash from sourcing startup files, as it would under the door's ssh with SHLVL=0", () => {
+  const modUrl = pathToFileURL(path.join(import.meta.dirname, "test-env.mjs")).href;
+  const r = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `await import(${JSON.stringify(modUrl)}); console.log(JSON.stringify(["SSH_CLIENT", "SSH2_CLIENT", "BASH_ENV"].filter((k) => k in process.env)));`,
+    ],
+    { env: { ...process.env, SSH_CLIENT: "10.0.0.1 50000 22", SSH2_CLIENT: "10.0.0.1 50000 22", BASH_ENV: "/nonexistent/rc", SHLVL: "0" }, encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout.trim()), [], "bash reads /etc/bash.bashrc and ~/.bashrc when SSH_CLIENT is set and SHLVL < 2, and BASH_ENV always");
+});
+
+test("test-env.mjs gives each test process its own state dir inside a shared COMPUTE_STATE_DIR, as the door passes one to every file", () => {
+  const shared = mkdtempSync(path.join(os.tmpdir(), "shared-state-"));
+  try {
+    const modUrl = pathToFileURL(path.join(import.meta.dirname, "test-env.mjs")).href;
+    const dirOf = () => {
+      const r = spawnSync(process.execPath, ["--input-type=module", "-e", `const { TEST_STATE_DIR } = await import(${JSON.stringify(modUrl)}); console.log(TEST_STATE_DIR);`], {
+        env: { ...process.env, COMPUTE_STATE_DIR: shared },
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    const [a, b] = [dirOf(), dirOf()];
+    assert.notEqual(a, b, "two test files running at once share no state, so no lock or file in it meets the other's");
+    for (const d of [a, b]) assert.equal(path.dirname(d), shared, `${d} stays inside the caller's dir`);
+  } finally {
+    rmSync(shared, { recursive: true, force: true });
+  }
+});
