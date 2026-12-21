@@ -295,6 +295,7 @@ export function machineFor(need) {
 export function spendFromAudit(entries, listed, { since, now = Date.now(), prices = FALLBACK_PRICES } = {}) {
   const ops = new Map();
   const ends = new Map();
+  const starts = new Map();
   for (const e of entries || []) {
     const p = e.protoPayload || {};
     const name = String(p.resourceName || "").split("/").pop();
@@ -322,6 +323,11 @@ export function spendFromAudit(entries, listed, { since, now = Date.now(), price
       const prev = ends.get(name) ?? [];
       prev.push(t);
       ends.set(name, prev);
+    } else if (/instances\.start$/.test(p.methodName || "") && e.operation?.last && e.severity !== "ERROR") {
+      // A stopped VM started again (the Spot door runner after a preemption) bills again from here.
+      const prev = starts.get(name) ?? [];
+      prev.push(t);
+      starts.set(name, prev);
     }
   }
   const sinceMs = Date.parse(since);
@@ -330,12 +336,23 @@ export function spendFromAudit(entries, listed, { since, now = Date.now(), price
   for (const op of ops.values()) {
     if (!op.done || op.failed) continue;
     const running = (listed || []).some((v) => v.name === op.name);
-    const endT = (ends.get(op.name) || []).filter((t) => t >= op.done).sort((a, b) => a - b)[0];
-    const end = endT ?? (running ? now : Math.min(now, op.maxRunS ? op.done + op.maxRunS * 1000 : now));
+    // Billed spans: from the insert (and each later start) to the next stop, preempt or delete; the last open span
+    // runs to now while the VM is listed, else to its max-run-duration cap.
+    const stops = (ends.get(op.name) || []).filter((t) => t >= op.done).sort((a, b) => a - b);
+    const begins = [op.done, ...(starts.get(op.name) || []).filter((t) => t > op.done)].sort((a, b) => a - b);
+    const open = running ? now : Math.min(now, op.maxRunS ? op.done + op.maxRunS * 1000 : now);
+    const evs = [...begins.map((t) => [t, 1]), ...stops.map((t) => [t, 0])].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let ms = 0;
+    let from = null;
+    for (const [t, up] of evs) {
+      if (up && from == null) from = t;
+      else if (!up && from != null) (ms += Math.max(0, t - Math.max(from, sinceMs))), (from = null);
+    }
+    if (from != null) ms += Math.max(0, open - Math.max(from, sinceMs));
     // A VM still listed bills at its live rate; one that is gone at the rate its create request implies.
     const live = (listed || []).find((v) => v.name === op.name && v.usdH);
     const rate = live && running ? live.usdH.total : vmUsdH({ machine: op.machine, spot: op.spot, accels: op.accels, disks: op.disks, externalIp: op.externalIp }, prices).total;
-    const hours = Math.max(0, end - Math.max(op.done, sinceMs)) / 3.6e6;
+    const hours = ms / 3.6e6;
     vms.push({ name: op.name, machine: op.machine, hours, usd: hours * rate, running });
     seen.add(op.name);
   }
@@ -362,6 +379,20 @@ export function creditGuard({ creditUsd, spentUsd, floorUsd, worstUsd }) {
       worstUsd,
     };
   return { ok: true, reason: `$${remainingUsd.toFixed(2)} free credit left, job capped at $${worstUsd.toFixed(2)}`, remainingUsd, worstUsd };
+}
+
+/**
+ * The owner's GCP day cap (gcp.json `dailyCapUsd`; unset or 0 = none): standing VMs (running, no compute-pool label: the
+ * door runner) at a full day of their live rate, plus pool VMs' spend over the last 24 h, the running ones' holds and
+ * this job's worst case. Returns { ok, reason }. 2026-12-21: the Spot door runner took ~$2.48 of a $3/day cap, and
+ * nothing in code stopped pool jobs from spending past it.
+ */
+export function dailyCapGuard({ capUsd, vms = [], poolDayUsd = 0, reservedUsd = 0, worstUsd = 0 }) {
+  if (!(capUsd > 0)) return { ok: true, reason: "no GCP day cap set" };
+  const standing = vms.filter((v) => v.labels?.["compute-pool"] !== "1" && BILLING_STATES.has(v.status) && v.usdH).reduce((s, v) => s + v.usdH.total * 24, 0);
+  const day = standing + poolDayUsd + reservedUsd + worstUsd;
+  const parts = `$${standing.toFixed(2)}/day standing VMs, $${poolDayUsd.toFixed(2)} pool spend in the last 24 h, $${reservedUsd.toFixed(2)} held, this job up to $${worstUsd.toFixed(2)}`;
+  return day > capUsd ? { ok: false, reason: `over GCP's $${capUsd}/day cap: ${parts}` } : { ok: true, reason: `within GCP's $${capUsd}/day cap (${parts})` };
 }
 
 /** VMs in the project: [{ name, zone, status, machine, created, labels, ip }]. */
@@ -822,14 +853,18 @@ export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(
   try {
     // Read under the lock: every VM an earlier launch made is listed now, held back at its own cap.
     const vms = await listVms({ run, project: cfg.project, signal });
-    const spend = await readSpend({ run, cfg, prices, listed: vms, signal });
+    const dayAgo = new Date(Date.now() - 864e5).toISOString();
+    const entries = await readAudit({ run, cfg: { ...cfg, creditAsOf: cfg.creditAsOf && cfg.creditAsOf < dayAgo ? cfg.creditAsOf : dayAgo }, signal });
+    const spend = spendFromAudit(entries, vms, { since: cfg.creditAsOf, prices });
     const diskGb = spec.tier ? 150 : 20;
     const usdH = hourlyUsd(spec, prices, diskGb);
     // Pool VMs still running may bill up to their own cap: hold that back too.
     const reserved = vms.filter((v) => v.labels?.["compute-pool"] === "1").reduce((s, v) => s + (specOfMachine(v.machine) ? hourlyUsd(specOfMachine(v.machine), prices, 20) : 5) * cfg.maxHours, 0);
     const guard = creditGuard({ creditUsd: cfg.creditUsd, spentUsd: spend.usd + reserved, floorUsd: cfg.floorUsd, worstUsd: usdH * hours });
-    log(`gcp: ${guard.ok ? "" : "refused: "}${guard.reason} (spent ~$${spend.usd.toFixed(2)} since ${cfg.creditAsOf.slice(0, 10)}${reserved ? `, $${reserved.toFixed(2)} held for running pool VMs` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
-    if (!guard.ok) return { ok: false, reason: guard.reason };
+    const poolDayUsd = spendFromAudit(entries, vms, { since: dayAgo, prices }).vms.filter((v) => v.name.startsWith("pool-")).reduce((s, v) => s + v.usd, 0);
+    const day = guard.ok ? dailyCapGuard({ capUsd: cfg.dailyCapUsd, vms, poolDayUsd, reservedUsd: reserved, worstUsd: usdH * hours }) : guard;
+    log(`gcp: ${day.ok ? "" : "refused: "}${day.reason} (spent ~$${spend.usd.toFixed(2)} since ${cfg.creditAsOf.slice(0, 10)}${reserved ? `, $${reserved.toFixed(2)} held for running pool VMs` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
+    if (!day.ok) return { ok: false, reason: day.reason };
     const name = `pool-${id.replace(/^cj-/, "")}`;
     const c = await createVm({ name, spec, cfg: avoidZones.length ? { ...cfg, zones: zonesAvoiding(cfg.zones, avoidZones) } : cfg, hours, pubKey, image, run, signal, log, prices, labels: { "compute-pool": "1", job: id, host } });
     if (!c.ok) return { ok: false, reason: `no zone had a Spot ${spec.machine}${spec.tier ? ` + ${spec.tier}` : ""} (${c.tried.map((t) => `${t.zone}: ${t.message.slice(0, 50)}`).join("; ")})`, tried: c.tried };
