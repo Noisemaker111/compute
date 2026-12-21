@@ -86,8 +86,8 @@ export async function returned(r) {
     }
   }
   // Timings and the checkout line (it names the slot) differ by design, and the old script never said what it left
-  // behind (git-ignored paths); everything else must match.
-  const err = r.err.filter((l) => !/^compute: (git: checked out|git: stored|deps: |\d+ git-ignored path)/.test(l)).map((l) => l.replace(/; kept on this place in \S+ for 14 days/, ""));
+  // behind (git-ignored paths, package installs not kept); everything else must match.
+  const err = r.err.filter((l) => !/^compute: (git: checked out|git: stored|deps: |\d+ git-ignored path|\d+ package install\(s\) the job made)/.test(l)).map((l) => l.replace(/; kept on this place in \S+ for 14 days/, ""));
   return { code: r.code, out: r.out, err, files, manifest };
 }
 

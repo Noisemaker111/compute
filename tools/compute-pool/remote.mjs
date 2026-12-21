@@ -425,7 +425,7 @@ cleanup() {
 # old), slots unused for 14 days, and temp files a week old (never a lock or pid file: a running job's watcher reads
 # those). Only dirs an hour old are looked at, so a job still setting up is never one. 2026-12-12: 26 dirs, 4.6 GB.
 prune() {
-  local d
+  local d k
   find /tmp -maxdepth 1 -name "cw-cj-*" ! -name "*.main" ! -name "*.pid" -mtime +7 -exec rm -rf {} + 2>/dev/null
   while IFS= read -r -d "" d; do
     if [ -e "$d.lock" ]; then (exec 7>"$d.lock"; flock -n 7) || continue
@@ -441,6 +441,11 @@ prune() {
   while IFS= read -r -d "" d; do
     (exec 7>>"$d/run.lock"; flock -n 7 && wipe "$d")
   done < <(find "$C/runs" "$C/kept" -mindepth 1 -maxdepth 1 -type d -mtime +14 -print0 2>/dev/null)
+  # Package installs kept before pack stopped keeping them: a lockfile makes each again, so none waits out its 14 days.
+  while IFS= read -r -d "" d; do
+    k=\${d#"$C/kept/"}; k="$C/kept/\${k%%/*}"
+    (exec 7>>"$k/run.lock"; flock -n 7 && wipe "$d")
+  done < <(find "$C/kept" -mindepth 2 -maxdepth 6 -type d -name node_modules -prune -print0 2>/dev/null)
   cargo_prune
 }
 # Shared cargo target dirs (cargo_target) are a cache: a dir unused for ${CARGO_TARGET_IDLE_DAYS} days goes, and while the disk
@@ -780,16 +785,21 @@ if [ -n "$T0" ]; then
     fi
     # What the job wrote that git ignores (a clean slot or a fresh dir holds none before it): auto-back never takes
     # these, so say so. node_modules made by deps is the place's own; one named with --out came back already.
-    ign=()
+    # A package install the job made itself (its own bun or pnpm install) is its lockfile's to make again: never kept,
+    # and said in a line of its own. 2026-12-21: 582 of them were 9.8 GB of a door runner's kept store (pnpm hard
+    # links: 4.5 GB a job, counted once each).
+    ign=(); pkg=0
     while IFS= read -r -d '' e; do
       case $e in "! "*)
         f=\${e#! }; f=\${f%/}; k=\${f#${shQuote(rel ? `${rel.replace(/\/+$/, "")}/` : "")}}
         case "/$f/" in */.runs/*|*/.scratch/*|*/.tla/*) continue;; esac
         [ "$D/$f" = "$NM" ] && continue
         if [ "$PNPM_DEPS" = 1 ]; then case /$f/ in */node_modules/*) continue;; esac; fi
+        case "/$f/" in */node_modules/*) pkg=$((pkg + 1)); continue;; esac
         { [ -n "$k" ] && [ -n "\${seen[$k]+x}" ]; } || ign+=("$f");;
       esac
     done < <(GIT_INDEX_FILE="$IX" git status --porcelain=v2 -z --ignored=traditional -unormal --ignore-submodules=all 2>/dev/null)
+    [ $pkg = 0 ] || echo "compute: $pkg package install(s) the job made (node_modules) not kept: the lockfile makes them again" >&2
     if [ \${#ign[@]} -gt 0 ]; then
       keep "\${ign[@]}"
       nm=$(printf '%s, ' "\${ign[@]:0:4}"); nm=\${nm%, }; [ \${#ign[@]} -gt 4 ] && nm+=", ..."

@@ -313,15 +313,18 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("git-ignored paths a job wrote are n
     const err = [];
     const r = await runOverSsh({
       id, sshArgs: [], transport: [gitBash, "-c"], env: process.env, out: () => {}, err: (l) => err.push(l), onNeed: (tips) => ws.packFor(tips).pack,
-      script: remoteScript({ id, nonce: "i1", tarBytes: ws.tgz.length, cmd: "mkdir -p target && echo t > target/o; echo l > x.log; echo l2 > y.log", outs: ["y.log"], git: { key: ws.key, head: ws.head, branch: ws.branch, deleted: ws.deleted }, base: sh(`${cache}/jobs`), cache: sh(cache) }),
+      // node_modules here is the job's own package install (no deps were made for it): its lockfile's, so never kept.
+      script: remoteScript({ id, nonce: "i1", tarBytes: ws.tgz.length, cmd: "mkdir -p target node_modules/pkg && echo t > target/o && echo p > node_modules/pkg/index.js; echo l > x.log; echo l2 > y.log", outs: ["y.log"], git: { key: ws.key, head: ws.head, branch: ws.branch, deleted: ws.deleted }, base: sh(`${cache}/jobs`), cache: sh(cache) }),
       tgz: ws.tgz,
     });
     assert.equal(r.code, 0, err.join("\n"));
     const line = err.filter((l) => /git-ignored/.test(l));
     assert.equal(line.length, 1, err.join("\n"));
     assert.match(line[0], /^compute: 2 git-ignored path\(s\) the job wrote not brought back \(target, x\.log\); kept on this place in .*kept\/cj-.* for 14 days/);
+    assert.ok(err.includes("compute: 1 package install(s) the job made (node_modules) not kept: the lockfile makes them again"), err.join("\n"));
     assert.equal(r.kept, path.join(cache, "kept", id));
     assert.equal(readFileSync(path.join(r.kept, "target", "o"), "utf8"), "t\n");
+    assert.ok(!existsSync(path.join(r.kept, "node_modules")), "a package install is never kept");
   } finally {
     rm(repo.dir, cache);
   }
@@ -365,11 +368,15 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("what killed jobs left is pruned: de
     mkdirSync(path.join(idle, "0"), { recursive: true });
     writeFileSync(path.join(idle, "0.state"), "clean abc\n");
     old(path.join(idle, "0.state"), 15 * 24);
+    // An earlier job's kept paths from before pack stopped keeping package installs: those go now, the rest waits 14 days.
+    const kept = path.join(cache, "kept", "cj-earlier");
+    for (const d of ["node_modules/.pnpm/a", "web/node_modules/b", "target/debug"]) mkdirSync(path.join(kept, d), { recursive: true });
     const r = await run(remoteScript, ws, "true", { cache });
     assert.equal(r.code, 0, r.err.join("\n"));
     settle(cache);
     assert.deepEqual(readdirIf(jobs).sort(), ["cj-legacy-new", "cj-young"]);
     assert.equal(existsSync(path.join(idle, "0")), false);
+    assert.deepEqual([existsSync(path.join(kept, "node_modules")), existsSync(path.join(kept, "web", "node_modules")), existsSync(path.join(kept, "target", "debug"))], [false, false, true]);
     assert.ok(existsSync(path.join(cache, "wt", ws.key, "0")), "the slot just used stays");
   } finally {
     rm(repo.dir, cache);
