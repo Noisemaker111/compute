@@ -1,4 +1,5 @@
 // Tests for the compute PreToolUse hook (hook.ts): heavy build/test lines move to `compute --` with their cd steps, 2>&1 and read-only filters kept; host-only, unsafe and plumbed lines pass through untouched and fast; the real process fails open.
+// compute: any OS (it names ShooterGame.pdb only as fixture text, so it must not be read as a Windows-only test)
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
 import { expect, test } from "bun:test";
@@ -324,6 +325,8 @@ test("from a Windows PC, a command the repo marks Windows-only stays here; the s
   writeFileSync(path.join(w, "tools", "check.ts"), `// gate\nconst pdb = "ShooterGame.pdb";\n`);
   writeFileSync(path.join(w, "tools", "host.test.ts"), `// compute check: this PC\n`);
   writeFileSync(path.join(w, "tools", "plain.test.ts"), `// nothing special\n`);
+  // Naming the artifact is not reading it: a test that writes it into a fixture says so (compute: any OS) and still moves.
+  writeFileSync(path.join(w, "tools", "fixture.test.ts"), `// compute: any OS (fixture text only)\nconst p = "ShooterGame.pdb";\n`);
   writeFileSync(path.join(w, "package.json"), JSON.stringify({ scripts: { check: "bun tools/check.ts", test: "bun test tools/plain.test.ts" } }));
   const win = (c: string, cwd = w) => {
     const out = hookOutput(ev(c, { cwd }), { ...seams, env: {}, platform: "win32" });
@@ -344,7 +347,7 @@ test("from a Windows PC, a command the repo marks Windows-only stays here; the s
   // A light Windows-only command is left exactly as written.
   expect(win("cargo metadata --format-version 1")).toBeNull();
   // Not marked (or marked Linux-fine): still moves.
-  for (const c of ["cargo test -p plain", "cargo test -p server", "bun test tools/plain.test.ts", "npm test"])
+  for (const c of ["cargo test -p plain", "cargo test -p server", "bun test tools/plain.test.ts", "bun test tools/fixture.test.ts", "npm test"])
     expect([c, win(c)]).toEqual([c, `compute -- '${c}'`]);
   expect(win("cargo test", path.join(w, "crates", "plain"))).toBe("compute -- 'cargo test'");
   // On Linux there is no Windows place to keep it on: the marks change nothing.

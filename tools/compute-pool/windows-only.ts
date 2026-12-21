@@ -10,6 +10,8 @@
 //   - a Cargo crate with `test-os = [...]` (any table) that does not list "linux" (game `[package.metadata.game-test]`);
 //   - a script or test file whose first 1 KB says `[\w-]+ check: this PC` or `windows-only` (Compute's host mark);
 //   - a script, test file or crate source that reads a Windows-only artifact, such as ARK's client `ShooterGame.pdb`.
+//     A file that only names one (fixture text in a test) says `compute: any OS` in its first 1 KB and is not marked
+//     (Dec 21: compute's own hook.test.ts was pinned to Jon's PC for naming it).
 // Used by placement too (compute.mjs withPin): an agent's own `compute -- ...` and a harness router obey the same marks.
 // A script whose first 1 KB says `compute: here` changes the machine it runs on and runs where it was started (hereOnlyWhy).
 // Wrappers (`timeout 590`, `time`, `env`, `nice`, `exec-sift --`) and `cd x &&` are seen through (statementsOf).
@@ -25,6 +27,8 @@ import { classifyOsCapability } from "./os-abstraction.mjs";
 const HEAD_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*(?:[\w-]+ check: this PC\b|windows-only\b)/im;
 /** A script that must run on the machine that started it (it changes that machine's own settings): `// compute: here`. */
 const HERE_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*compute: here\b/im;
+/** A file that names a Windows artifact without reading it (test fixtures) says so near its top. */
+const ANY_OS_MARK = /^\s*(?:\/\/|#|\/\*+|\*)\s*compute: any OS\b/im;
 /** Windows-only artifacts a file may read: a Linux box has none of these, so a run there skips or fakes the check. */
 const READS_WINDOWS_ARTIFACT = /\bShooterGame\.pdb\b/;
 /** `test-os = ["windows"]` (or any list without "linux") in a Cargo.toml. */
@@ -63,6 +67,7 @@ export function fileWhy(file: string): string | null {
   const text = readHead(file);
   if (!text) return null;
   if (HEAD_MARK.test(text.slice(0, 1024))) return `${path.basename(file)} is marked for this PC`;
+  if (ANY_OS_MARK.test(text.slice(0, 1024))) return null;
   const m = READS_WINDOWS_ARTIFACT.exec(text);
   return m ? `${path.basename(file)} reads ${m[0]}` : null;
 }
