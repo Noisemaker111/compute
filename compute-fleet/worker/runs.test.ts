@@ -35,6 +35,18 @@ const at = (p: string) => new URL(`https://hub.test${p}`);
 const call = (store: RunStore, method: string, p: string, o: { admin?: boolean; bearer?: string; body?: Uint8Array; now?: number } = {}) =>
   handleRuns(new Request(at(p), { method, headers: o.bearer ? { Authorization: `Bearer ${o.bearer}` } : {} }), at(p), store, { admin: o.admin ?? false, body: o.body, now: o.now });
 
+/**
+ * Byte-for-byte equality in one native compare. toEqual walks a 240 KB Uint8Array element by element: ~0.9 s of CPU
+ * on an idle box, the whole cost of this file, which passed vitest's 5 s timeout once after-land ran it under the
+ * runner's low after-land CPU weight (compute#18). On a mismatch it names the first differing byte.
+ */
+function expectSameBytes(got: Uint8Array, want: Uint8Array) {
+  expect(got.byteLength).toBe(want.byteLength);
+  if (Buffer.compare(got, want) === 0) return;
+  const i = got.findIndex((b, j) => b !== want[j]);
+  expect({ index: i, got: got[i] }).toEqual({ index: i, got: want[i] });
+}
+
 describe("run bundles", () => {
   it("the limit is the one the remote script packs to", () => {
     const remote = readFileSync(join(import.meta.dirname, "..", "..", "tools", "compute-pool", "remote.mjs"), "utf8");
@@ -57,7 +69,7 @@ describe("run bundles", () => {
     expect((await call(store, "GET", "/api/runs/cj-1a2b3c", { now }))!.status).toBe(401);
     const got = await call(store, "GET", "/api/runs/cj-1a2b3c", { admin: true, now });
     expect(got!.headers.get("X-Run-By")).toBe("place");
-    expect(new Uint8Array(await got!.arrayBuffer())).toEqual(body);
+    expectSameBytes(new Uint8Array(await got!.arrayBuffer()), body);
     const list = (await (await call(store, "GET", "/api/runs", { admin: true, now }))!.json()) as { runs: unknown[] };
     expect(list.runs).toEqual([{ id: "cj-1a2b3c", bytes: body.byteLength, at: "2026-12-14T20:00:00.000Z", by: "place" }]);
   });
