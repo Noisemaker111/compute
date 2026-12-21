@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isoSeconds, judgeRecurring, readRecurring } from "./recurring.mjs";
+import { isoSeconds, judgeRecurring, readRecurring, residentCosts } from "./recurring.mjs";
 import { WIN_TIMERS } from "./daemon-timers.mjs";
 
 test("ISO durations from Task Scheduler", () => {
@@ -26,10 +26,25 @@ test("a fast job passes only with a reason and a measured cost under budget", ()
 });
 
 test("the daemon's own table passes, and an unlisted scheduled task fails", () => {
-  const v = readRecurring({ allowFile: "nonexistent.json", tasks: () => [{ name: "SomeTask", path: "\\", everyS: 60 }] });
+  const v = readRecurring({ allowFile: "nonexistent.json", tasks: () => [{ name: "SomeTask", path: "\\", everyS: 60 }], residents: () => [] });
   const daemon = v.rows.filter((r) => r.source === "compute daemon");
   assert.equal(daemon.length, WIN_TIMERS.length);
   assert.ok(daemon.every((r) => r.ok), JSON.stringify(daemon.filter((r) => !r.ok)));
   assert.ok(!WIN_TIMERS.some((t) => /reap/i.test(t.name)), "the reaper is gone from the daemon");
   assert.equal(v.rows.find((r) => r.name === "SomeTask").ok, false);
+});
+
+test("a resident poller is measured live: under budget passes, over budget fails until its owner fixes it", () => {
+  const procs = [
+    { pid: 1, cmd: '"C:\\x\\ettin-serve.exe" --port 1', cpuS: 289 * 4, ageH: 4 },
+    { pid: 2, cmd: "node C:/p/compute/tools/compute-daemon.mjs", cpuS: 19 * 3, ageH: 3 },
+    { pid: 3, cmd: "notepad.exe", cpuS: 9999, ageH: 1 },
+  ];
+  const costs = residentCosts(procs);
+  assert.deepEqual(costs.map((c) => [c.name, c.cpuMsPerHour]), [["compute daemon (PC meter)", 19_000], ["Ettin serve", 289_000]]);
+  const v = readRecurring({ allowFile: "nonexistent.json", tasks: () => [], residents: () => costs });
+  assert.equal(v.rows.find((r) => r.name === "compute daemon (PC meter)").ok, true);
+  const ettin = v.rows.find((r) => r.name === "Ettin serve");
+  assert.equal(ettin.ok, false);
+  assert.match(ettin.problems.join(), /289 s CPU an hour \(budget 60 s\)/);
 });

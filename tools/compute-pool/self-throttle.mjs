@@ -190,12 +190,41 @@ export function scanAll(roots, looseDirs, { exceptions = readExceptions() } = {}
   return { searched, sites, excused };
 }
 
+/**
+ * Scheduled tasks on this Windows PC that launch below normal. Task Scheduler gives a task priority 7 unless it says
+ * otherwise, and 7-10 start the process BelowNormal or lower (4-6 are Normal), so every service registered with the
+ * default quietly throttled itself: 2026-12-21, 15 of the agent stack's tasks (T3's hub and guard, Ettin, Ember, the
+ * tunnel, compute's console guard). Vendor tasks (an action under Program Files) and Jon's game tooling are not ours.
+ * tasks: [{name, path, priority, execute}] (windowsTasks reads them).
+ */
+export function taskSites(tasks) {
+  return tasks
+    .filter((t) => !/^\\(?:Microsoft|SoftLanding)\\/i.test(t.path ?? "\\") && t.priority >= 7)
+    .filter((t) => !/\\Program Files( \(x86\))?\\/i.test(t.execute ?? "") && !/^ROBRUN/i.test(t.name))
+    .map((t) => ({ repo: "scheduled task", file: `${t.path ?? "\\"}${t.name}`, line: 0, what: `Task Scheduler priority ${t.priority} (starts BelowNormal; 4 is Normal)`, text: String(t.execute ?? "").slice(0, 160) }));
+}
+
+/** This PC's scheduled tasks with their priority and first action (one PowerShell call). */
+export function windowsTasks() {
+  const ps = `Get-ScheduledTask | % { [pscustomobject]@{ name=$_.TaskName; path=$_.TaskPath; priority=$_.Settings.Priority; execute=(@($_.Actions)[0].Execute + ' ' + @($_.Actions)[0].Arguments) } } | ConvertTo-Json -Compress`;
+  const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 16 << 20 });
+  return out.trim() ? [].concat(JSON.parse(out)) : [];
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const roots = [];
   for (let i = 2; i < process.argv.length; i++) if (process.argv[i] === "--root") roots.push(process.argv[++i]);
   const home = os.homedir();
   const loose = roots.length ? [] : [path.join(home, ".claude", "tools"), path.join(home, ".claude", "hooks")];
   const r = scanAll(roots.length ? roots : [path.join(home, "Projects")], loose);
+  if (!roots.length && process.platform === "win32") {
+    try {
+      r.sites.push(...taskSites(windowsTasks()));
+      r.searched++;
+    } catch (e) {
+      console.log(`self-throttle: scheduled tasks NOT READ (${String(e.message).split("\n")[0]}); repos only`);
+    }
+  }
   if (!r.searched) {
     console.log("self-throttle: NOT RUN (no repo or tool dir found under the roots)");
     process.exit(3);
