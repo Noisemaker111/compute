@@ -70,9 +70,10 @@ export const infoOnly = (prog: string) => INFO_ONLY.test(prog.split(/\s--(?=\s|$
 
 /** Tools that act on this machine, its accounts or other machines: never moved, wherever they appear as a whole word.
  *  `portmap` reads private decompile corpora and notes that exist only on this PC (Dec 20: a spilled lookup failed on
- *  the VPS, another Linux server, a Boat VM and Colab in turn, ~60 s, for a 0.2 s local answer). */
+ *  the VPS, another Linux server, a Boat VM and Colab in turn, ~60 s, for a 0.2 s local answer). `door` lands this
+ *  checkout: it sends the change to its own runner, so moved it checks a copy with no runner and lands nothing (Dec 21). */
 const HOST_ONLY = new Set(
-  "powershell pwsh cmd csc winget taskkill nvidia-smi browse windows-mcp watch-run sync-harness repo-check git gh ssh scp rsync robocopy claude codex opencode agy docker podman explorer reg sc schtasks wrangler alchemy compute session-job git-bash-shim pc-probe start open portmap".split(" "),
+  "powershell pwsh cmd csc winget taskkill nvidia-smi browse windows-mcp watch-run sync-harness repo-check git gh ssh scp rsync robocopy claude codex opencode agy docker podman explorer reg sc schtasks wrangler alchemy compute session-job git-bash-shim pc-probe start open portmap door".split(" "),
 );
 /** Host-only by shape: Windows scripts and binaries, PowerShell Verb-Noun cmdlets, Windows paths, deploys, watch and dev modes, a repo's Windows-bound scripts/check.mjs. */
 const PWSH_CMDLET_RE = /(?:^|[\s;|&(])(?:Get|Set|New|Remove|Invoke|Stop|Start|Restart|Add|Clear|Copy|Move|Rename|Test|Out|Write|Read|Format|Measure|Where|ForEach|Select|ConvertFrom|ConvertTo|Export|Import|Resolve|Enable|Disable|Wait|Join|Split|Push|Pop|Show|Enter|Exit|Find|Install|Uninstall|Update|Save|Register|Unregister|Compare|Sort|Group|Tee)-[A-Z][A-Za-z0-9]+\b/;

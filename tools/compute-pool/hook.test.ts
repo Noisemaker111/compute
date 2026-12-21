@@ -107,6 +107,12 @@ test("portmap stays on the PC: its corpora and notes exist nowhere else", () => 
   expect(hostOnly("cargo test -p portmap")).toBe("portmap"); // whole-word rule: building the small crate stays local too
 });
 
+test("door stays on the PC: it lands this checkout and ships the checking to its own runner", () => {
+  expect(hostOnly("door")).toBe("door");
+  expect(hostOnly("door --no-land")).toBe("door");
+  expect(hostOnly("bun test tools/compute-pool/door.test.ts")).toBeNull();
+});
+
 test("whyMove never moves a host-only command, even on an overloaded PC (Dec 20: `portmap status` spilled and hung)", () => {
   const busy = { ...seams, platform: "win32", hostLoad: { cpuPct: 95, ramUsedPct: 40, at: Date.now() } };
   // The fluid spillover alone would move these: prove it is live in this setup, then that host-only wins.
