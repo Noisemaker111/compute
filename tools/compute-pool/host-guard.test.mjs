@@ -53,7 +53,10 @@ test("parallelismEnv caps Rust/Rayon/OMP/ORT/CMake/Make workers to <= 60% of hos
 
 test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   const wl = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: {} });
-  assert.deepEqual(wl, { cpuPct: WIN_CPU_CAP_PCT, ramMb: winRamCapMb(64 * 1024 ** 3, WIN_RAM_CAP_PCT), belowNormal: true, bgIo: true });
+  // Work runs at Normal priority and I/O unless a run opts in (one system, no self-throttling: 2026-12-21).
+  assert.deepEqual(wl, { cpuPct: WIN_CPU_CAP_PCT, ramMb: winRamCapMb(64 * 1024 ** 3, WIN_RAM_CAP_PCT), belowNormal: false, bgIo: false });
+  const optIn = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: { COMPUTE_WIN_BELOW_NORMAL: "1", COMPUTE_WIN_BG_IO: "1" } });
+  assert.equal(optIn.belowNormal && optIn.bgIo, true);
   assert.equal(wl.ramMb, Math.floor(64 * 1024 * 0.6));
   assert.equal(winJobLimits({ env: { COMPUTE_WIN_UNCAP: "1" } }), null);
 

@@ -523,7 +523,7 @@ export async function probeVps() {
     `games=$(systemctl ${GAME_SERVICE_ARGS.map((a) => "'" + a + "'").join(" ")})`,
     "echo ARK_MAPS=$(awk '/^ark-map@/{n++} END{print n+0}' <<< \"$games\")",
     "echo ASA_SERVERS=$(awk '/^asa-.*server/{n++} END{print n+0}' <<< \"$games\")",
-    "for pair in USER:$user POOL:$pool; do name=${pair%%:*}; dir=${pair#*:}; if [ -r \"$dir/cpu.max\" ]; then echo ${name}_CPU=$(cat \"$dir/cpu.max\"); fi; if [ -r \"$dir/memory.max\" ]; then echo ${name}_RAM=$(cat \"$dir/memory.max\"); fi; done",
+    "for pair in USER:$user POOL:$pool; do name=${pair%%:*}; dir=${pair#*:}; if [ -r \"$dir/cpu.max\" ]; then echo ${name}_CPU=$(cat \"$dir/cpu.max\"); fi; if [ -r \"$dir/memory.max\" ]; then echo ${name}_RAM=$(cat \"$dir/memory.max\"); fi; done", // self-throttle: ok (reads cgroup cpu.max for a status line; sets nothing)
     'if [ -r "$pool/cpu.idle" ]; then echo "POOL_IDLE=$(cat "$pool/cpu.idle")"; fi',
     'for resource in cpu memory io; do for source in system host; do if [ "$source" = system ]; then file=/sys/fs/cgroup/system.slice/$resource.pressure; key=SYSTEM_PSI; else file=/proc/pressure/$resource; key=PSI; fi; if [ -r "$file" ] && read -r some < "$file"; then echo "${key}_$resource=$some"; fi; done; done',
     "if [ -r \"$pool/memory.stat\" ]; then awk '/^(anon|shmem) /{print \"POOL_MEM=\" $0}' \"$pool/memory.stat\"; fi",
