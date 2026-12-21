@@ -414,14 +414,21 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("in a kept slot a file the caller se
   }
 });
 
-/** Live processes carrying CW_TEST_TAG=<tag> in their environment: everything a job started, watcher included. */
+/**
+ * Live processes carrying CW_TEST_TAG=<tag> in their environment (everything a job started, watcher included), each as
+ * "<pid> <state> <command line>". The settle test below failed 1 run in 20 on a door runner at load ~36, on the code
+ * before and after the kept-prune change alike, and a bare pid said nothing of what was left: this says which process.
+ */
 function tagged(tag) {
-  return readdirIf("/proc").filter((p) => {
-    if (!/^\d+$/.test(p)) return false;
+  return readdirIf("/proc").flatMap((p) => {
+    if (!/^\d+$/.test(p)) return [];
     try {
-      return readFileSync(`/proc/${p}/environ`, "latin1").split("\0").includes(`CW_TEST_TAG=${tag}`);
+      if (!readFileSync(`/proc/${p}/environ`, "latin1").split("\0").includes(`CW_TEST_TAG=${tag}`)) return [];
+      const stat = readFileSync(`/proc/${p}/stat`, "latin1");
+      const cmd = readFileSync(`/proc/${p}/cmdline`, "latin1").replace(/\0+$/, "").replace(/\0/g, " ");
+      return [`${p} ${stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]} ${cmd.slice(0, 300)}`];
     } catch {
-      return false;
+      return [];
     }
   });
 }
