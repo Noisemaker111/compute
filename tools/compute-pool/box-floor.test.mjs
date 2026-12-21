@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { floorHosts, floorVerdict } from "./box-floor.mjs";
+import { doorRunnerAliases, floorHosts, floorVerdict } from "./box-floor.mjs";
+
+test("box-floor --door-runners: only the door's ssh runners, each with its hosts.json floor or the default", () => {
+  assert.deepEqual(doorRunnerAliases({ runner: "r1", runners: ["r1", "boat:door-runner", "r2", "r1"] }), ["r1", "r2"]);
+  assert.deepEqual(doorRunnerAliases({ runner: "r1" }), ["r1"]);
+  assert.deepEqual(doorRunnerAliases({}), []);
+  const hosts = [
+    { alias: "box", sshHost: "box", status: "active" }, // not a runner: never asked
+    { alias: "r1", sshHost: "r1", status: "cancelled", diskFloorGb: 50 },
+  ];
+  // r2 (a new runner hosts.json doesn't list yet) is still checked, over ssh by its alias, at the default floor.
+  assert.deepEqual(floorHosts(hosts, 40, ["r1", "r2"]), [
+    { alias: "r1", sshHost: "r1", floorGb: 50 },
+    { alias: "r2", sshHost: "r2", floorGb: 40 },
+  ]);
+  assert.deepEqual(floorHosts(hosts, 40, []), []);
+});
 
 test("box-floor: a box under its floor fails; unreachable boxes are reported, not failed", () => {
   const hosts = [

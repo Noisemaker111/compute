@@ -231,6 +231,8 @@ run("Public open-source leak audit", process.execPath, ["scripts/public-audit.mj
 // ends): not earlier (its paid compute is free until then), and nothing may point at it later. Its jobs live in this
 // PC's config, so the stage runs only here.
 if (IS_WIN) run("Retired hosts: a box going away is left inside its exit window, not early and not late", process.execPath, ["tools/compute-pool/retired-hosts.mjs"]);
+// A door runner under its disk floor stops every repo's door; `door prune` keeps it over, and this says when it can't.
+if (IS_WIN) run("Disk floor: every ssh door runner has 40 GB free", process.execPath, ["tools/compute-pool/box-floor.mjs", "--door-runners"]);
 
 
 
