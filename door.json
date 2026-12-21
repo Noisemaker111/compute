@@ -1,0 +1,112 @@
+{
+  "install": [
+    {
+      "dir": ".",
+      "lock": "bun.lock",
+      "run": "bun install --frozen-lockfile"
+    },
+    {
+      "dir": "compute-fleet",
+      "lock": "bun.lock",
+      "run": "bun install --frozen-lockfile"
+    }
+  ],
+  "format": [
+    {
+      "name": "whitespace and conflict markers",
+      "run": "git diff --check {base} {sha}"
+    }
+  ],
+  "lint": [
+    {
+      "name": "node --check",
+      "files": "**/*.{mjs,js,cjs}",
+      "run": "for f in {files}; do node --check \"$f\" || exit 1; done"
+    },
+    {
+      "name": "docs/cli.md matches the command spec",
+      "when": [
+        "tools/compute-api/**",
+        "docs/cli.md"
+      ],
+      "run": "node tools/compute-api/docs.ts --check"
+    }
+  ],
+  "typecheck": [
+    {
+      "name": "compute-api tsc",
+      "when": [
+        "tools/**/*.{ts,mts,d.mts}",
+        "compute-fleet/shared/**"
+      ],
+      "run": "node compute-fleet/node_modules/typescript/bin/tsc -p tools/compute-api --incremental --tsBuildInfoFile {cache}/api.tsbuildinfo"
+    },
+    {
+      "name": "compute-fleet tsc",
+      "when": [
+        "compute-fleet/**/*.{ts,tsx,mjs}",
+        "compute-fleet/tsconfig.json",
+        "compute-fleet/package.json"
+      ],
+      "cwd": "compute-fleet",
+      "run": "node scripts/bundle-agent.mjs && node_modules/.bin/tsc --noEmit --incremental --tsBuildInfoFile {cache}/fleet.tsbuildinfo"
+    }
+  ],
+  "tests": [
+    {
+      "name": "node tests",
+      "tests": [
+        "tools/**/*.test.mjs",
+        "scripts/**/*.test.mjs"
+      ],
+      "env": {
+        "COMPUTE_STATE_DIR": "{tmp}/state",
+        "COMPUTE_ALLOW_REAL_CLOUD": "0"
+      },
+      "run": "node --test --test-concurrency=12 {tests}"
+    },
+    {
+      "name": "bun tests",
+      "tests": "tools/**/*.test.ts",
+      "env": {
+        "COMPUTE_STATE_DIR": "{tmp}/bun-state",
+        "COMPUTE_ALLOW_REAL_CLOUD": "0"
+      },
+      "run": "bun test --timeout 50000 {tests}"
+    },
+    {
+      "name": "compute-fleet vitest related",
+      "files": "compute-fleet/{src,worker,worker-agent,shared,scripts}/**/*.{ts,tsx,mjs}",
+      "cwd": "compute-fleet",
+      "run": "node_modules/.bin/vitest related --run --passWithNoTests {files}"
+    },
+    {
+      "name": "compute-fleet vitest (config or deps changed: all)",
+      "when": [
+        "compute-fleet/vite.config.ts",
+        "compute-fleet/package.json",
+        "compute-fleet/bun.lock",
+        "compute-fleet/tsconfig.json"
+      ],
+      "cwd": "compute-fleet",
+      "run": "node_modules/.bin/vitest run"
+    }
+  ],
+  "leak": {
+    "public": true,
+    "ignore": [
+      "Noisemaker111/compute"
+    ],
+    "forbidFiles": "(^|/)(?:\\.env(?:\\..*)?|\\.dev\\.vars.*|\\.npmrc|\\.agents|\\.compute-fleet|AGENTS\\.md|COMMANDS\\.md|STATE\\.md|PERF\\.md|HISTORY\\.md|potholes\\.json|compute\\.json|hosts\\.json|hub\\.json|credentials\\.json|privacy-rules\\.json|.*\\.private\\.json|id_(?:rsa|ed25519)|.*\\.(?:key|p12|pfx|pem|exe|dll|pdb|sqlite|log))(?:/|$)"
+  },
+  "after": [
+    {
+      "run": "node scripts/check.mjs --here-only",
+      "okExit": [
+        0,
+        3
+      ],
+      "maxMinutes": 30
+    }
+  ]
+}

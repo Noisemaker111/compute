@@ -6,7 +6,7 @@ Before running a job, decide which files the destination can see and which accou
 
 Treat a remote machine as a recipient of your repository. Compute can send Git objects for HEAD, tracked edits and untracked files, including changes outside the current subdirectory. Remote machines can retain Git objects and [pinned inputs](cli.md#scripts-and-pinned-inputs) between jobs. Ignoring a file does not remove it from prior commits. Review `git status --short --untracked-files=all` and the history before using a provider. Use `--here` to keep a job local.
 
-Keep personal settings, tokens, host inventories, logs and billing records out of source control. The [contributor hooks](../CONTRIBUTING.md#before-your-first-commit) check for known patterns. They cannot identify every secret. If you publish a credential, revoke or rotate it immediately, even if you have already removed the file.
+Keep personal settings, tokens, host inventories, logs and billing records out of source control. The [door](../CONTRIBUTING.md#before-your-first-commit) scans each change for known patterns. It cannot identify every secret. If you publish a credential, revoke or rotate it immediately, even if you have already removed the file.
 
 ## Execution boundaries
 

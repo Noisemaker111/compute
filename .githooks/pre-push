@@ -1,3 +1,0 @@
-#!/bin/sh
-set -eu
-exec node scripts/public-audit.mjs --pre-push

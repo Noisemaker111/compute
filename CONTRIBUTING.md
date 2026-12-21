@@ -19,9 +19,9 @@ Keep local configuration and notes outside the tracked tree. This repository ign
 
 ## Before your first commit
 
-Use the repository hooks with `git config core.hooksPath .githooks` if you do not already have a hook manager. Otherwise chain both hooks from your manager. The commit hook scans the index and the push hook scans each new commit, including messages and changes later reverted. CI repeats the public checks. Only commits descended exclusively from the original public release are accepted.
+Changes land on `main` through one check, the door: `door` from your checkout. It checks only what the change touches (format, lint on changed files, incremental typecheck, the tests the change reaches), scans the diff for secrets and machine details, and lands with a fast-forward push, in under 60 seconds. `door.json` at the root declares this repo's commands. There are no commit or push hooks and no CI gate. The long suite (`node scripts/check.mjs`) runs after landing.
 
-Keep local configuration in `~/.compute-fleet/`. For additional checks, put a JSON object with a `rules` array in `~/.compute-fleet/privacy-rules.json`. Each rule has an `id`, regular expression `source` and optional `flags`. These local patterns stay off GitHub. Run `node scripts/public-audit.mjs` to check staged files. Review new binary media manually before adding its Git blob ID to the approved list.
+Keep local configuration in `~/.compute-fleet/`. For additional checks, put a JSON object with a `rules` array in `~/.compute-fleet/privacy-rules.json`. Each rule has an `id`, regular expression `source` and optional `flags`. These local patterns stay off GitHub; the door's diff scan reads them. Without the door, run `node scripts/public-audit.mjs` to check staged files. Review new binary media manually before adding its Git blob ID to the approved list.
 
 ## Running the Full Check Suite
 
@@ -39,7 +39,7 @@ What `node scripts/check.mjs` runs:
 4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pc-sandbox` fluid limits, `pool-state`, and `compute-fleet` leases.
 5. **Fleet Hub (`compute-fleet/`)**: worker agent bundling, TypeScript typecheck, Vitest suite, and Vite production build.
 
-The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. The CLI and hub build from this checkout. Some Windows integration tests also require a desktop and a local T3 installation. GitHub’s privacy workflow checks content separately from these tests.
+The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. The CLI and hub build from this checkout. Some Windows integration tests also require a desktop and a local T3 installation. This is the after-land suite: the door starts it once a change lands, and a failure opens an issue rather than blocking landing.
 
 To run targeted suites during development:
 
@@ -96,5 +96,5 @@ If a Tear run finds a failure, it prints a deterministic `tpbt1_...` replay toke
 ## Pull Requests
 
 - Keep PRs focused on one problem or feature and explain the root cause or design choice in the PR description.
-- Ensure `node scripts/check.mjs` passes cleanly.
+- Ensure `door --no-land` passes (or `node scripts/check.mjs` without access to a door runner).
 - Update relevant documentation in `docs/` whenever you add or change a CLI flag, config key, or environment variable.
