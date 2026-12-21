@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { premise } from "./premise.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_CONFIG_NOSYSTEM: "1" };
@@ -19,7 +20,10 @@ const shot = (work, text, msg) => {
   return git(work, "rev-parse", "HEAD");
 };
 
-test("an install cloned before a history rewrite follows the rewrite and keeps its old tip on a branch", { skip: process.platform === "win32" }, () => {
+// install.sh is the Linux and macOS installer (install.ps1 is Windows'), run by a real bash.
+const onUnix = premise(process.platform === "darwin" ? "os=darwin,bash" : "os=linux,bash", import.meta.url);
+
+onUnix.gate(test)("an install cloned before a history rewrite follows the rewrite and keeps its old tip on a branch", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "install-update-"));
   try {
     const bare = path.join(root, "remote.git"), work = path.join(root, "work"), dir = path.join(root, "install"), bin = path.join(root, "bin");
