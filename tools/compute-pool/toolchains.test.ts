@@ -260,13 +260,13 @@ describe("bake script", () => {
     const line = s.split("\n").find((l) => l.includes("printf '#!/bin/bash\\nexport RUSTUP_HOME"));
     expect(line).toBeTruthy();
     // The wrapper is refreshed outside the install guard, so a box that already had rust gets it too.
-    expect(s).toContain('[ "$(head -n1 "/usr/local/bin/$b" 2>/dev/null)" = "#!/bin/bash" ] && continue');
+    expect(s).toContain('[ "$(head -n1 "$RP/bin/$b" 2>/dev/null)" = "#!/bin/bash" ] && continue');
     if (process.platform !== "linux") return;
     // The real wrapper, pointed at env instead of /usr/local/cargo/bin/<b>: a hyphenated variable reaches the program.
     const dir = mkdtempSync(path.join(os.tmpdir(), "rust-wrapper-"));
     try {
       const w = path.join(dir, "env");
-      const render = line!.trim().replace("/usr/local/cargo/bin/%s", "/usr/bin/%s").replace('| $SUDO tee "/usr/local/bin/$b" >/dev/null', `> '${w}'`);
+      const render = line!.trim().replace("/usr/local/cargo/bin/%s", "/usr/bin/%s").replace('| $SUDO tee "$RP/bin/$b" >/dev/null', `> '${w}'`);
       expect(spawnSync("bash", ["-c", `b=env; ${render}; chmod 755 '${w}'`]).status).toBe(0);
       const out = spawnSync(w, [], { env: { ...process.env, "CARGO_BIN_EXE_horizon-launcher": "/t/x" }, encoding: "utf8" }).stdout;
       expect(out).toContain("CARGO_BIN_EXE_horizon-launcher=/t/x");
@@ -316,6 +316,7 @@ describe("bake script", () => {
     delete env.PATH;
     const coreDir = path.dirname(bash!);
     env.PATH = process.platform === "win32" ? `${dir};${coreDir}` : `${dir}:${coreDir}:/bin`;
+    env.COMPUTE_RUST_PREFIX = dir.replace(/\\/g, "/"); // not the machine's /usr/local (its rust wrappers)
     return spawnSync(bash!, [file.replace(/\\/g, "/")], { encoding: "utf8", env });
   };
   onBash.gate(test)("idempotent: with every tool present the script runs no installer and verifies 0 bad", () => {

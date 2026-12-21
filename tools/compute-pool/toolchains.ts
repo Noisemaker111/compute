@@ -990,11 +990,13 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
         // identifier, so rustc never saw cargo's CARGO_BIN_EXE_<bin-name> (a hyphen) and every integration test that
         // reads it failed to compile (2026-12-21, mc-client-hyper's launcher). A /bin/sh wrapper left by an older run is
         // rewritten.
+        // COMPUTE_RUST_PREFIX: the tests' stand-in for /usr/local, so they never read the machine's own wrappers.
+        'RP="${COMPUTE_RUST_PREFIX:-/usr/local}"',
         "for b in cargo rustc rustdoc rustup rustfmt cargo-fmt cargo-clippy clippy-driver; do",
-        '  [ -e "/usr/local/cargo/bin/$b" ] || continue',
-        '  [ "$(head -n1 "/usr/local/bin/$b" 2>/dev/null)" = "#!/bin/bash" ] && continue',
-        `  printf '#!/bin/bash\\nexport RUSTUP_HOME="\${RUSTUP_HOME:-/usr/local/rustup}"\\nexec /usr/local/cargo/bin/%s "$@"\\n' "$b" | $SUDO tee "/usr/local/bin/$b" >/dev/null`,
-        '  $SUDO chmod 755 "/usr/local/bin/$b"',
+        '  [ -e "$RP/cargo/bin/$b" ] || continue',
+        '  [ "$(head -n1 "$RP/bin/$b" 2>/dev/null)" = "#!/bin/bash" ] && continue',
+        `  printf '#!/bin/bash\\nexport RUSTUP_HOME="\${RUSTUP_HOME:-/usr/local/rustup}"\\nexec /usr/local/cargo/bin/%s "$@"\\n' "$b" | $SUDO tee "$RP/bin/$b" >/dev/null`,
+        '  $SUDO chmod 755 "$RP/bin/$b"',
         "done",
         "if have rustup && ! rustc --version >/dev/null 2>&1 </dev/null; then",
         "  $SUDO env RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo rustup default stable || true",
