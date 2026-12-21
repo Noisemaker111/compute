@@ -43,9 +43,14 @@ if [ -r "$_rs_d/seats" ]; then
       *) { [ -z "$_rs_p" ] || kill -0 "$_rs_p" 2>/dev/null; } && _rs_used=$(( _rs_used + 1 )) ;;
     esac
   done
+  # Untagged work (an agent's vitest or cargo run straight over ssh, the fleet worker's hub jobs) fills seats too: the
+  # door measures it (door.mjs untagged-seats: 250 ms of this user's CPU) and both count it.
+  _rs_u=0; _rs_b="\${DOOR_UNTAGGED_CMD:-$_rs_d/../.bin/door.mjs}"
+  if [ -r "$_rs_b" ] && command -v node >/dev/null 2>&1; then _rs_u=$(timeout 5 node "$_rs_b" untagged-seats 2>/dev/null); [[ "$_rs_u" =~ ^[0-9]+$ ]] || _rs_u=0; fi
+  _rs_used=$(( _rs_used + _rs_u ))
   if [ $(( _rs_used + _rs_w )) -gt $(( _rs_n - 1 )) ]; then
     exec 7>&-
-    printf '%s %s\\n' "__CW_\${N}_FULL" "door runner seats: $_rs_used of $_rs_n held and this job needs $_rs_w; a door run always keeps one (doors first)"
+    printf '%s %s\\n' "__CW_\${N}_FULL" "door runner seats: $_rs_used of $_rs_n held ($_rs_u by untagged work) and this job needs $_rs_w; a door run always keeps one (doors first)"
     exit 69
   fi
   RSD="$_rs_d/job-$J.lock"

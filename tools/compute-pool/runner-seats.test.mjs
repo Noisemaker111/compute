@@ -13,9 +13,9 @@ import { premise } from "../premise.mjs";
 const onLinux = premise("os=linux,cmd:flock,cmd:setsid", import.meta.url);
 
 /** Runs the snippet as remoteScript's START does, then reports what it set. */
-function seat(dir, cores, { id = "cj-test" } = {}) {
+function seat(dir, cores, { id = "cj-test", env = {} } = {}) {
   const script = `set -u\nJ=${id}; N=n1; FLOCK=1\n${runnerSeatSnippet(cores)}\necho "RSD=$RSD RSC=$RSC"`;
-  return spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, DOOR_RUNNER_DIR: dir } });
+  return spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, DOOR_RUNNER_DIR: dir, DOOR_UNTAGGED_CMD: "/nonexistent", ...env } });
 }
 const door = (dir, i, pid) => (mkdirSync(path.join(dir, `${i}.lock`), { recursive: true }), writeFileSync(path.join(dir, `${i}.lock`, "pid"), String(pid)));
 
@@ -24,6 +24,21 @@ onLinux.gate(test)("a box that is no door runner (no seats file) takes no seat a
   const r = seat(dir, 4);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^RSD= RSC=$/m);
+  rmTree(dir);
+});
+
+onLinux.gate(test)("untagged work on the runner (the door's untagged-seats) counts as held seats, so a job that would not fit answers FULL", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "seats-untagged-"));
+  writeFileSync(path.join(dir, "seats"), "3 0-1 1\n");
+  const fake = path.join(dir, "fake-door.mjs");
+  writeFileSync(fake, "if (process.argv[2] === 'untagged-seats') console.log(2);\n");
+  const full = seat(dir, 1, { env: { DOOR_UNTAGGED_CMD: fake } });
+  assert.equal(full.status, 69, full.stderr);
+  assert.match(full.stdout, /door runner seats: 2 of 3 held \(2 by untagged work\)/);
+  writeFileSync(fake, "if (process.argv[2] === 'untagged-seats') console.log(0);\n");
+  const ok = seat(dir, 1, { env: { DOOR_UNTAGGED_CMD: fake } });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^RSD=\S+job-cj-test\.lock RSC=0-1$/m);
   rmTree(dir);
 });
 
@@ -44,7 +59,7 @@ onLinux.gate(test)("a job takes seats beside a door run, pinned to the door's cp
   // one door + one job = 2 of 3: the third is kept for a door
   const b = seat(dir, 1, { id: "cj-b" });
   assert.equal(b.status, 69);
-  assert.match(b.stdout, /__CW_n1_FULL door runner seats: 2 of 3 held and this job needs 1; a door run always keeps one/);
+  assert.match(b.stdout, /__CW_n1_FULL door runner seats: 2 of 3 held \(0 by untagged work\) and this job needs 1; a door run always keeps one/);
   // a job bigger than the box can ever seat beside a door goes elsewhere at once
   rmSync(path.join(dir, "job-cj-a.lock"), { recursive: true });
   rmSync(path.join(dir, "1.lock"), { recursive: true });
