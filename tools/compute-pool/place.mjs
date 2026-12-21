@@ -368,7 +368,7 @@ function queueNode(n, need, snap) {
   const prov = hasDeclaredNeeds(need) ? needsProvision(need, nodeFacts, { cls, history: snap.provisionHistory }) : null;
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   if (commands.some((cmd) => missingTool(cmd, cls, snap.caps, undefined, { ignoreFamilies: prov?.families?.size ? prov.families : null })) || neverStarts(snap.hist, cls)) return null;
-  if (snap.cross?.length && nodeOs(n) !== "windows" && crossMissing(snap.cross, cls, snap.caps ?? undefined)) return null;
+  if (snap.cross?.length && nodeOs(n) !== "windows" && crossMissing(snap.cross, cls, crossCaps(snap.caps, cls, n))) return null;
   const hw = n.hardware ?? {};
   if (hw.cores < jobCores(need) || hw.ramTotalGb < need.ramGb || hw.diskTotalGb < need.diskGb) return null;
   if (need.gpu && (!hw.gpuName || !(hw.vramTotalGb >= (need.vramGb || 1)) || (need.card && !hw.gpuName.toUpperCase().includes(need.card)))) return null;
@@ -437,7 +437,8 @@ export function buildCandidates(need, snap) {
       continue;
     }
     // A Windows caller's cargo build on a non-Windows place needs the cross toolchain for its target (cargo-target.mjs).
-    const cross = snap.cross?.length && candidateOs(c, s) !== "windows" ? crossMissing(snap.cross, cls, snap.caps ?? undefined) : null;
+    const crossNode = cls === "fleet" ? (s.fleetNodes || []).find((n) => n.id === c.nodeId) : null;
+    const cross = snap.cross?.length && candidateOs(c, s) !== "windows" ? crossMissing(snap.cross, crossNode ? c.place : cls, crossCaps(snap.caps, crossNode ? c.place : cls, crossNode)) : null;
     if (cross) {
       notes.push(`${c.place}: ${cross}`);
       continue;
@@ -490,6 +491,18 @@ export function quietMissing(need, notes) {
 }
 
 /** A candidate's machine facts: snap.facts by place class (facts.mjs placeFacts), a fleet machine's own `facts`. */
+/**
+ * The cross-toolchain probe crossMissing reads for a place: `compute caps` for the PC, the VPS and cloud classes; a fleet
+ * node never goes through `compute caps`, so its own report counts (facts tools + the Rust targets its worker found).
+ */
+export function crossCaps(caps, key, node) {
+  if (!node || caps?.hosts?.[key]) return caps ?? undefined;
+  const tools = node.facts?.tools ?? node.capabilities?.facts?.tools;
+  const rustTargets = node.capabilities?.crossTargets;
+  if (!tools || !rustTargets) return caps ?? undefined;
+  return { ...caps, hosts: { ...caps?.hosts, [key]: { tools, rustTargets } } };
+}
+
 function placeFactsOf(c, snap) {
   const cls = c.place.split(":")[0];
   if (cls === "fleet") {

@@ -1136,6 +1136,8 @@ export function parseRunArgs(argv) {
       throw Error("--inputs requires one remote Linux CPU job on a configured SSH host");
     o.noPaid = true;
     o.cloud = true;
+    // Inputs travel only to a Linux SSH host; that is a place, not the caller's build target (a Windows caller's cargo build still cross-builds).
+    if (!o.need.os) o.placeOnlyLinux = true;
     o.need = parseNeed(parts.concat("os=linux").join(","));
     o.flags.push("--inputs");
   }

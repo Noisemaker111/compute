@@ -241,7 +241,8 @@ async function runJobLive(opts, snap, id, live) {
   const linuxCmd = literalScript ? cmd : normalizeRemoteShellCmd(normMode === "active" ? linuxNorm.cmd : cmd);
   // Build products are for the caller. Checks may run natively unless the caller requests Windows.
   const explicitWinTarget = /--target(?:=|\s+)\S*windows/i.test(linuxCmd);
-  const host = literalScript || opts.need?.os === "linux" ? null : (/\bcargo\b/.test(linuxCmd) ? (opts.hostTriple ?? (process.platform === "win32" ? hostTriple() : null)) : null);
+  // A typed os=linux asks for a Linux build; the os=linux --inputs adds only says where it can run (placeOnlyLinux).
+  const host = literalScript || (opts.need?.os === "linux" && !opts.placeOnlyLinux) ? null : (/\bcargo\b/.test(linuxCmd) ? (opts.hostTriple ?? (process.platform === "win32" ? hostTriple() : null)) : null);
   const cross = host ? cargoForPlace(linuxCmd, {
     hostTriple: host, placeOs: "linux", cwd: opts.cwd,
     artifactsOnly: !explicitWinTarget && opts.need?.os !== "windows", trackArtifacts: true,

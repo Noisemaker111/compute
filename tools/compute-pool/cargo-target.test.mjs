@@ -151,6 +151,12 @@ test("a Linux place without the cross toolchain is skipped with a reason; vps wi
   const node = (id, platform) => ({ id, label: id, online: true, caps: [], hardware: { hostname: id, platform, cores: 8, ramTotalGb: 32 }, limits: { enabled: true, maxRamGb: 16 }, telemetry: { ramFreeGb: 20 } });
   const fleet = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: capable, pc: null, fleetNodes: [node("lin", "linux"), node("win", "win32")] }));
   assert.deepEqual(fleet.candidates.map((c) => c.place), ["vps", "fleet:win"]);
+  // A Linux fleet machine never goes through `compute caps`: its own report (facts tools + worker Rust targets) counts.
+  const crossLin = { ...node("xlin", "linux"), facts: { tools: { "cargo-xwin": "0.24.2", cargo: "1.99.1" } }, capabilities: { os: "linux", crossTargets: [MSVC] } };
+  const noTarget = { ...node("ylin", "linux"), facts: { tools: { "cargo-xwin": "0.24.2" } }, capabilities: { os: "linux", crossTargets: [] } };
+  const reported = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: vpsProbe({}, []), pc: null, fleetNodes: [crossLin, noTarget] }));
+  assert.deepEqual(reported.candidates.map((c) => c.place), ["fleet:xlin"]);
+  assert.ok(reported.notes.some((n) => /^fleet:ylin: it has no Rust x86_64-pc-windows-msvc target/.test(n)), reported.notes.join("\n"));
 });
 
 test("runJob places a Windows caller's cargo build only where it can be cross-built (dry run, seams)", async () => {
@@ -165,6 +171,11 @@ test("runJob places a Windows caller's cargo build only where it can be cross-bu
   // Explicit os=linux NEVER hijacks cargo build / clippy into Windows cargo-xwin.
   const linBuild = await runJob({ need: parseNeed("os=linux"), cmdParts: ["cargo build --release"], outs: [], sync: false, cwd: os.tmpdir(), dryRun: true, history: { rows: [], caps: vpsProbe({}, []) }, hostTriple: MSVC, sink }, snap());
   assert.equal(linBuild.place, "vps");
+  // The os=linux that --inputs adds is only a place: a Windows caller's build there still cross-builds, so a Linux
+  // place without cargo-xwin is passed over and one with it is used.
+  const pinned = (caps) => runJob({ need: parseNeed("os=linux"), placeOnlyLinux: true, cmdParts: ["cargo build --release"], outs: [], sync: false, cwd: os.tmpdir(), dryRun: true, history: { rows: [], caps }, hostTriple: MSVC, sink }, snap({ pc: null }));
+  assert.equal((await pinned(capable)).place, "vps");
+  assert.equal((await pinned(vpsProbe({}, []))).code, 69);
   // Clippy may run natively. Build outputs must match the caller even for a portable manifest.
   const crossDir = mkdtempSync(path.join(os.tmpdir(), "ct-crossplat-"));
   try {
