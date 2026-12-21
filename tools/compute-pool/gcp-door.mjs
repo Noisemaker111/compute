@@ -1,0 +1,138 @@
+// The door runner on GCP: one Spot VM that STOPS (never deletes) when Google preempts it, on a reserved static IP so the
+// PC's ssh alias never changes, and that this PC's compute daemon starts again (keepDoorVmUp, the "door vm" timer).
+// It is not a pool VM: no compute-pool label, so sweepOrphans and the warm reaper never touch it, and no max-run
+// duration. Spend still counts against the free credit through the audit log like every VM in the project.
+//
+// Config: gcp.json `doorRunner` { name, zone, machine, diskGb, address, user, sshAlias } (DOOR_VM_DEFAULTS fill the rest).
+//   compute gcp door up       reserve the IP, create the VM (idempotent), start it when stopped, print the ssh block
+//   compute gcp door status   its state, IP and $/day
+// Measured 2026-12-21: c3d-standard-8 Spot $2.09/day + 100 GB pd-balanced $0.33 + the IP on a Spot VM $0.06 = ~$2.48/day
+// (the old runner's ~/door alone was ~45 GB: clones, slots and build caches).
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { gcloudRun, hourlyUsd, loadGcpConfig, loadPrices, specOfMachine, cpuImageArgs } from "./gcp.mjs";
+
+export const DOOR_VM_DEFAULTS = {
+  name: "door-runner",
+  zone: "us-central1-a",
+  machine: "c3d-standard-8",
+  diskGb: 100,
+  address: "door-runner-ip",
+  user: "ubuntu", // the old runner's login: a copied runner home keeps every absolute path in its build caches valid
+  sshAlias: "gcp-door",
+  key: "~/.ssh/gcp_door",
+};
+/** States from which `instances start` brings a VM back (a preempted Spot VM with action STOP reads TERMINATED). */
+export const DOOR_VM_STOPPED = new Set(["TERMINATED", "STOPPED", "SUSPENDED"]);
+
+export const doorVmConfig = (cfg = loadGcpConfig()) => (cfg.doorRunner ? { ...DOOR_VM_DEFAULTS, ...cfg.doorRunner } : null);
+const region = (zone) => zone.replace(/-[a-z]$/, "");
+const home = (p) => p.replace(/^~(?=\/|$)/, os.homedir());
+
+/** $/day of the door VM while it runs: Spot machine + disk + the in-use IP on a Spot VM. */
+export function doorVmUsdDay(d, prices = loadPrices()) {
+  const spec = specOfMachine(d.machine);
+  const vmH = spec ? hourlyUsd(spec, { ...prices, diskGbH: 0 }, 0) : NaN;
+  const diskH = (d.diskGb * (prices.diskGbMonth?.["pd-balanced"] ?? 0.1)) / 730;
+  const ipH = prices.ip?.spotVmH ?? 0.0025;
+  return (vmH + diskH + ipH) * 24;
+}
+
+/** gcloud argv that creates the door VM (Spot, STOP on preemption, the reserved IP, the golden image). */
+export function createArgs(d, cfg, { ip, keysFile }) {
+  return [
+    "compute", "instances", "create", d.name, `--project=${cfg.project}`, `--zone=${d.zone}`, `--machine-type=${d.machine}`,
+    "--provisioning-model=SPOT", "--instance-termination-action=STOP", "--maintenance-policy=TERMINATE",
+    `--boot-disk-size=${d.diskGb}GB`, "--boot-disk-type=pd-balanced", "--no-boot-disk-auto-delete",
+    ...cpuImageArgs(cfg),
+    `--address=${ip}`, "--labels=door-runner=1",
+    `--metadata-from-file=ssh-keys=${keysFile}`, "--format=json",
+  ];
+}
+
+/** { status, ip } of the door VM, or { status: "MISSING" }. */
+export async function doorVmState({ d, cfg, run = gcloudRun }) {
+  const r = await run(["compute", "instances", "describe", d.name, `--zone=${d.zone}`, `--project=${cfg.project}`, "--format=json(status,networkInterfaces[0].accessConfigs[0].natIP,lastStartTimestamp,lastStopTimestamp)"]);
+  if (!r.ok) return /not found|was not found/i.test(r.err) ? { status: "MISSING" } : { status: "UNKNOWN", error: r.err.split(/\r?\n/).pop() };
+  const j = JSON.parse(r.out);
+  return { status: j.status, ip: j.networkInterfaces?.[0]?.accessConfigs?.[0]?.natIP ?? null, lastStart: j.lastStartTimestamp, lastStop: j.lastStopTimestamp };
+}
+
+/** Reserve (or read) the static IP; then create the VM if missing, or start it if stopped. Idempotent. */
+export async function doorVmUp({ cfg = loadGcpConfig(), run = gcloudRun, log = console.log } = {}) {
+  const d = doorVmConfig(cfg);
+  if (!d) throw new Error("gcp.json has no doorRunner (set { \"doorRunner\": {} } for the defaults)");
+  const addr = ["compute", "addresses", "describe", d.address, `--region=${region(d.zone)}`, `--project=${cfg.project}`, "--format=value(address)"];
+  let a = await run(addr);
+  if (!a.ok) {
+    const c = await run(["compute", "addresses", "create", d.address, `--region=${region(d.zone)}`, `--project=${cfg.project}`]);
+    if (!c.ok) throw new Error(`reserve ${d.address}: ${c.err.split(/\r?\n/).pop()}`);
+    a = await run(addr);
+  }
+  const ip = a.out.trim();
+  let s = await doorVmState({ d, cfg, run });
+  if (s.status === "MISSING") {
+    const pub = readFileSync(home(d.key) + ".pub", "utf8").trim();
+    const keysFile = path.join(os.tmpdir(), `door-vm-keys-${process.pid}`);
+    writeFileSync(keysFile, `${d.user}:${pub}\n`);
+    const c = await run(createArgs(d, cfg, { ip, keysFile }));
+    rmSync(keysFile, { force: true });
+    if (!c.ok) throw new Error(`create ${d.name}: ${c.err.split(/\r?\n/).pop()}`);
+    log(`created ${d.name} in ${d.zone} (${d.machine} Spot, stops on preemption)`);
+  } else if (DOOR_VM_STOPPED.has(s.status)) {
+    await startDoorVm({ d, cfg, run, log });
+  }
+  s = await doorVmState({ d, cfg, run });
+  return { ...s, ip, d };
+}
+
+export async function startDoorVm({ d, cfg, run = gcloudRun, log = console.log }) {
+  const r = await run(["compute", "instances", "start", d.name, `--zone=${d.zone}`, `--project=${cfg.project}`, "--async"]);
+  log(r.ok ? `started ${d.name} (was stopped)` : `start ${d.name} refused: ${r.err.split(/\r?\n/).pop()}`);
+  return r.ok;
+}
+
+/** The ~/.ssh/config block for the door VM's alias. */
+export const sshBlock = (d, ip) => `Host ${d.sshAlias}\n    HostName ${ip}\n    User ${d.user}\n    IdentityFile ${d.key}\n    IdentitiesOnly yes\n`;
+
+/**
+ * One daemon tick: read the VM's state over REST (one access token per ~45 min, the only gcloud spawn) and start it when
+ * Google stopped it. Returns { status, started } or null when no door VM is configured. `run` and `fetchImpl` are test seams.
+ */
+export function doorVmKeeper({ cfg = loadGcpConfig(), run = gcloudRun, fetchImpl = fetch, log = (l) => console.error(`compute-daemon: ${l}`), now = Date.now } = {}) {
+  const d = doorVmConfig(cfg);
+  if (!d || !cfg.project) return null;
+  let token = null;
+  let tokenAt = 0;
+  const base = `https://compute.googleapis.com/compute/v1/projects/${cfg.project}/zones/${d.zone}/instances/${d.name}`;
+  const call = async (url, method = "GET") => {
+    if (!token || now() - tokenAt > 45 * 60_000) {
+      const t = await run(["auth", "print-access-token"]);
+      if (!t.ok) throw new Error(`gcloud auth print-access-token: ${t.err.split(/\r?\n/).pop()}`);
+      token = t.out.trim();
+      tokenAt = now();
+    }
+    const res = await fetchImpl(url, { method, headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
+    if (res.status === 401) token = null;
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`${method} ${d.name}: ${j.error?.message ?? res.status}`);
+    return j;
+  };
+  let busy = false;
+  return async function tick() {
+    if (busy) return null;
+    busy = true;
+    try {
+      const vm = await call(base);
+      if (!DOOR_VM_STOPPED.has(vm.status)) return { status: vm.status, started: false };
+      await call(`${base}/start`, "POST");
+      log(`door vm ${d.name} was ${vm.status} (preempted at ${vm.lastStopTimestamp ?? "?"}); asked GCP to start it`);
+      return { status: vm.status, started: true };
+    } catch (e) {
+      return { status: "UNKNOWN", error: e.message, started: false };
+    } finally {
+      busy = false;
+    }
+  };
+}

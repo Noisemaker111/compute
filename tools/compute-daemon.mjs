@@ -37,6 +37,7 @@ import { statePath } from "./compute-pool/state-dir.mjs";
 import { fleetLoadWriter, gameCpuPct, ownerGame, pcMinuteLogger } from "./compute-pool/fleet-load.mjs";
 import { PC_TARGET_PCT } from "./compute-pool/pc-budget.mjs";
 import { unsupervisedFromAgent } from "./compute-pool/pc-meter-supervisor.mjs";
+import { doorVmKeeper } from "./compute-pool/gcp-door.mjs";
 
 const T3_DB = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
 export const WORKER_CONFIG = () => process.env.COMPUTE_WORKER_CONFIG || path.join(os.homedir(), ".compute-worker", "config.json");
@@ -295,6 +296,12 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
     logMinute();
     if (++winTicks === 1 || winTicks % pushEvery === 0) pushMetrics();
   }, tickMs).unref();
+  // The GCP door runner: started again when a Spot preemption stopped it (gcp-door.mjs; nothing when none is configured).
+  const keepDoorVm = doorVmKeeper();
+  if (keepDoorVm) {
+    keepDoorVm();
+    setInterval(keepDoorVm, timer("door vm").everyS * 1000).unref();
+  }
   const startedAt = new Date().toISOString();
   // The supervisor's pid when pc-meter-supervisor.mjs started this meter (the compute-pc-meter scheduled task), else null.
   const supervisor = Number(process.env.COMPUTE_PC_METER_SUPERVISED) || null;

@@ -1982,8 +1982,24 @@ async function gcpCommand(args, jsonMode) {
     console.log(`Swept ${gone.length} orphan pool VM(s); ${left.length} VM(s) now in ${cfg.project}${left.length ? `: ${left.map((v) => `${v.name} (${v.status})`).join(", ")}` : ""}`);
     return 0;
   }
+  if (sub === "door") {
+    const { doorVmConfig, doorVmState, doorVmUp, doorVmUsdDay, sshBlock } = await import("./compute-pool/gcp-door.mjs");
+    const verb = args.filter((a) => !a.startsWith("--"))[1] ?? "status";
+    const d = doorVmConfig(cfg);
+    if (!d) {
+      console.error("compute gcp door: gcp.json has no doorRunner (set { \"doorRunner\": {} } for the defaults)");
+      return EXIT_POOL;
+    }
+    const s = verb === "up" ? await doorVmUp({ cfg }) : await doorVmState({ d, cfg });
+    if (jsonMode) console.log(JSON.stringify({ ...s, d, usdDay: doorVmUsdDay(d) }, null, 2));
+    else {
+      console.log(`${d.name} (${d.machine} Spot, ${d.zone}): ${s.status}${s.ip ? ` at ${s.ip}` : ""}, ~$${doorVmUsdDay(d).toFixed(2)}/day while running${s.error ? ` (${s.error})` : ""}`);
+      if (verb === "up" && s.ip) console.log(`\n~/.ssh/config:\n${sshBlock(d, s.ip)}`);
+    }
+    return s.status === "RUNNING" || s.status === "PROVISIONING" || s.status === "STAGING" ? 0 : EXIT_POOL;
+  }
   if (!["status", "ps", "sync"].includes(sub)) {
-    console.error(`compute gcp: unknown "${sub}" (status | ps [--fast] | sync [--no-push] | record | credit <usd> | prices | sweep)`);
+    console.error(`compute gcp: unknown "${sub}" (status | ps [--fast] | sync [--no-push] | record | credit <usd> | prices | sweep | door [up|status])`);
     return 2;
   }
   // ps, sync and status all read the project live and refresh gcp-status.json; sync also updates the hub's dashboard.

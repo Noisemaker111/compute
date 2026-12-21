@@ -31,6 +31,16 @@ export const WIN_TIMERS = [
     diskMbPerDay: 0, // rides fleet-load.json's existing 5 s rewrite
     measured: "2026-12-21 12:05Z on Jon's PC, Start-Process TotalProcessorTime, 3 samples against the door runner",
   },
+  {
+    // The GCP door runner (gcp-door.mjs) is Spot: Google stops it on preemption and only a start brings it back. The PC
+    // hears no event for that, and every door waits on Boat (or fails) until it runs again, so 2 minutes bounds the gap.
+    name: "door vm",
+    everyS: 120,
+    reason: "a Spot preemption sends the PC no event; doors fall back to Boat until the VM is started again",
+    cpuMsPerHour: 3_000, // 30 REST GETs 281 ms (fetch, no spawn) + ~1.3 `gcloud auth print-access-token` spawns at ~2 s each
+    diskMbPerDay: 0,
+    measured: "2026-12-21 16:10Z on Jon's PC, process.cpuUsage around 30 ticks against the live door VM",
+  },
 ];
 
 export const timer = (name) => WIN_TIMERS.find((t) => t.name === name);
