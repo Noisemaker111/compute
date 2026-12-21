@@ -20,7 +20,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, statfsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statfsSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -229,6 +229,14 @@ async function statusAnswer(base) {
  *   GET /health       { ok, pid, port, startedAt }
  *   POST /own         held open by a compute run for its remote job's life (compute-pool/owner-watch.mjs)
  */
+/** One line per reaper pass that ended or failed to end a ghost, in <state dir>/ghosts.jsonl. */
+function appendGhostLog(entry) {
+  try {
+    mkdirSync(statePath(), { recursive: true });
+    appendFileSync(statePath("ghosts.jsonl"), `${JSON.stringify(entry)}\n`);
+  } catch {}
+}
+
 export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
   const meter = new PcMeter();
   const probe = startProbe(meter);
@@ -272,12 +280,29 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
       postGuardMetrics(hubCfg, m, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     } catch {}
   };
+  // Once a minute, end agent processes that outlived their T3 thread (compute-pool/ghosts.mjs): a parked, settled or
+  // archived thread's session and anything it left running from its worktree. COMPUTE_GHOST_REAPER=0 turns it off.
+  let reaping = false;
+  let lastReap = null;
+  const reapGhosts = () => {
+    if (reaping || process.env.COMPUTE_GHOST_REAPER === "0") return;
+    reaping = true;
+    import("./compute-pool/ghosts.mjs")
+      .then((g) => g.reap({ kill: true }))
+      .then((r) => {
+        lastReap = { at: new Date().toISOString(), killed: r.killed.map((x) => ({ pid: x.pid, kind: x.kind, state: x.state, title: x.title, wsMb: x.wsMb, names: x.names })), failed: r.failed.length, error: r.error ?? null };
+        if (r.killed.length || r.failed.length) appendGhostLog(lastReap);
+      })
+      .catch(() => {})
+      .finally(() => (reaping = false));
+  };
   let winTicks = 0;
   setInterval(() => {
     runs.reconcile();
     probe.ask();
     saveWinLoad();
     if (++winTicks === 5 || winTicks % 60 === 0) pushMetrics();
+    if (winTicks % 60 === 30) reapGhosts();
   }, tickMs).unref();
   const startedAt = new Date().toISOString();
   const server = daemonServer((req, res) => {
@@ -295,7 +320,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = 1000 } = {}) {
       return;
     }
     if (req.method === "GET" && url.pathname === "/health") {
-      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status() }));
+      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status(), lastReap }));
       return;
     }
     res.statusCode = 404;
