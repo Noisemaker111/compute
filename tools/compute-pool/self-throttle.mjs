@@ -29,6 +29,8 @@ export const PATTERNS = [
   ["nice/ionice/renice", /(?:^|[\s;&|("'`])(?:nice\s+-n\s*\d+|nice\s+-\d+|ionice\s+-c|renice\s+[-+]?\d)/],
   ["Job Object CPU cap", /JOB_OBJECT_CPU_RATE_CONTROL_(?:HARD_CAP|ENABLE)|JobObjectCpuRateControlInformation/],
   ["own CPU cap env", /\bCOMPUTE_WIN_CPU_CAP_PCT\b|\bworkCpuPct\b/],
+  // A systemd unit, scope or slice given a CPU quota or a low/idle weight (an empty "CPUQuota=" resets one: not a cap).
+  ["systemd CPU cap", /\bCPUQuota=(?:\d|\$\{|["'] ?\+)|\bCPUWeight=(?:idle\b|\d|\$\{|["'] ?\+)|\bsystemd-run\b[^\n]*\s-p\s*["']?CPU(?:Quota|Weight)=\S/],
   ["cgroup cpu.max write", /(?:>\s*["']?[^\s"']*cpu\.max\b|write\w*\([^\n]*cpu\.max["'`][^\n]*["'`]\d+ \d+)/],
 ];
 
@@ -40,9 +42,10 @@ export const ALLOWED = [
   [/^tools\/compute-supervise\//, "the Job Object container (kill-on-close, RAM ceiling); it can apply a cap only when a caller passes one, and none does"],
   [/^tools\/pc-sandbox\//, "the contained side T3 server's sandbox, not the live T3"],
   [/^tools\/compute-pool\/(?:vps-guard|door)\./, "Linux runner and game-host slices; being replaced by shared runner seats (door leftovers item 9)"],
-  [/^tools\/compute-pool\/self-throttle\./, "this check"],
+  [/^tools\/compute-pool\/self-throttle(?:-exceptions)?\./, "this check and its exceptions list"],
+  [/^tools\/compute-pool\/host-share\./, "the game host's share: every other login is idle-weight beside Jon's live game servers, on purpose (like vps-guard's game-host slice)"],
   [/^tools\/compute\/(?:sandbox-bench|smoothness-bench|smooth)\./, "benches that measure what a priority class does to the desktop"],
-  [/^compute-fleet\/worker-agent\//, "a donor's machine (Compute Give): the donor sets the share they give, it is their PC"],
+  [/^compute-fleet\/worker-agent\//, "a donor's machine (Compute Give): the donor sets the share they give, it is their PC; the owner's dedicated boxes get no quota (linuxCpuQuotaFor)"],
   [/^apps\/compute-give\//, "a donor's machine (Compute Give): the donor sets the share they give, it is their PC"],
 ];
 

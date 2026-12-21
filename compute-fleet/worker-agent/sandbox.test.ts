@@ -36,6 +36,15 @@ describe("Linux job sandbox command builders", () => {
     expect(args.slice(-6)).toEqual(["--", "bash", "-o", "pipefail", "-lc", "make -j && echo ok"]);
   });
 
+  it("a machine that is all the fleet's (100%) gets no CPUQuota and no thread cap; a donor's smaller share is its quota", () => {
+    expect(W.linuxCpuQuotaFor(100, 12)).toBeNull();
+    expect(W.linuxCpuQuotaFor(50, 12)).toBe(600);
+    const [, args] = W.linuxJobArgv({ unit: "u.scope", cmd: "true", cpuQuotaPct: W.linuxCpuQuotaFor(100, 12), memMaxMb: 512, systemd: true });
+    expect(args.join(" ")).not.toMatch(/CPUQuota/);
+    const src = readFileSync(new URL("./compute-worker.mjs", import.meta.url), "utf8");
+    expect(src).not.toMatch(/Math\.min\(cpuPct, 70\)|env\[k\] = parCap|CARGO_BUILD_JOBS/);
+  });
+
   it("without a worker service or systemd it does not invent a binding, and never wraps the job in nice", () => {
     const [, scoped] = W.linuxJobArgv({ unit: "u.scope", cmd: "true", cpuQuotaPct: 50, memMaxMb: 10, systemd: true });
     expect(scoped.join(" ")).not.toMatch(/BindsTo|nice/);

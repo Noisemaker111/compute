@@ -698,7 +698,7 @@ function buildRaw(need, snap) {
           kind: snap.onVps ? "local" : "ssh",
           ssh: VPS_SSH,
           limits,
-          why: pressureFallback ? `local fallback in ${limits.slice} (CPUWeight=${limits.cpuWeight}); ${pressure}` : `${vps.ramAvailGb} GB RAM free, ~${freeCores.toFixed(1)} of ${vps.cores} cores ${share ? "left by games" : "idle"}, pool has room for ${capacityCores} leased cores`,
+          why: pressureFallback ? `local fallback in ${limits.slice} (CPUWeight=${limits.cpuWeight}); ${pressure}` : `${vps.ramAvailGb} GB RAM free, ~${freeCores.toFixed(1)} of ${vps.cores} cores ${share ? "left by games" : "idle"}, pool has room for ${capacityCores} leased cores`, // self-throttle: ok (reason text naming the slice's weight; sets nothing)
         });
       }
     } else notes.push(`vps: unreachable${vps?.error ? ` (${vps.error})` : ""}`);

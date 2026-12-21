@@ -29,6 +29,21 @@ test("each mechanism is caught: priority classes, nice, Job Object caps, own cap
   for (const l of lines) assert.equal(scanLines("other", [row("x.ts", l)]).length >= 1, true, l);
 });
 
+test("systemd CPU caps are caught: a quota, an idle or numeric weight, systemd-run -p CPU...; an empty reset is not a cap", () => {
+  const caps = [
+    "CPUQuota=50%",
+    "CPUWeight=idle",
+    'systemctl("set-property", "--runtime", SLICE, "CPUWeight=1", "IOWeight=1")',
+    "systemd-run --user --scope -p CPUQuota=200% -- make",
+    '...(has("cpu") ? ["-p", `CPUQuota=${q}%`] : []),',
+    '"CPUQuota=" + ceil.cpuQuotaPct + "%",',
+  ];
+  for (const l of caps) assert.equal(scanLines("other", [row("x.ts", l)]).length, 1, l);
+  assert.equal(scanLines("other", [row("x.ts", 'run("systemctl", ["set-property", "--runtime", s, "CPUQuota=", "MemoryMax=infinity"]);')]).length, 0);
+  // compute's own game-host share passes (on purpose); the same line in another repo does not
+  assert.equal(scanLines("compute", [row("tools/compute-pool/host-share.mjs", "CPUWeight=idle")]).length, 0);
+});
+
 test("prose, comments, marked lines and look-alikes pass", () => {
   assert.equal(scanLines("other", [row("docs/PERF.md", "ran under nice -n 19")]).length, 0);
   assert.equal(scanLines("other", [row("x.cs", "// Priority stays Normal: BELOW_NORMAL choked live chats")]).length, 0);

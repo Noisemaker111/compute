@@ -10,8 +10,8 @@
  * --out globs go back as a tar.gz in job_output chunks before job_exit. The job dir is removed afterwards.
  *
  * Owner caps: a job gets at most the stricter of the cores slider and the CPU % slider, at normal priority (never
- * throttled by priority; Windows: Job Object hard rate cap + core affinity + memory limit; Linux: cgroup CPUQuota +
- * MemoryMax). A GPU job is stopped (exit 75) the moment the card passes the owner's temperature limit,
+ * throttled by priority; Windows: Job Object hard rate cap + core affinity + memory limit; Linux: cgroup CPUQuota (only
+ * for a share below the whole machine) + MemoryMax; no thread caps). A GPU job is stopped (exit 75) the moment the card passes the owner's temperature limit,
  * polled every 3 s, and no GPU job starts while it is over.
  * Zero ghost processes: every job lives in one kernel container that is killed whole when the job's command exits, is
  * cancelled, or the worker stops, so even a `setsid -f` / `start /b` child that escaped its parent dies with it.
@@ -1170,6 +1170,13 @@ export function scopeUnit(jobId) {
  * is born in the job's own scope, which killScope() empties with cgroup.kill. Without one, the command leads its own
  * process group (spawn detached) and only that group can be killed: a `setsid` child escapes, so CAPS stays honest.
  */
+/**
+ * The job scope's CPUQuota (per-core %), or null for none: only a donor's own chosen share below the whole machine caps
+ * a job. A machine that is all the fleet's (--dedicated, the owner's rented boxes) gets 100% and so no quota, and no
+ * job gets a thread cap: 2026-12-21, a fixed 70% clamp gave every job on the owner's 12-core pool box CPUQuota=840%.
+ */
+export const linuxCpuQuotaFor = (cpuPct, totalCores) => (cpuPct >= 100 ? null : Math.max(1, cpuPct) * Math.max(1, totalCores));
+
 export function linuxJobArgv({ unit, cmd, cpuQuotaPct, memMaxMb, memHighPct = 75, ioWeight = 50, systemd, bindTo = null, cwd = null, controllers = null }) {
   const shell = ["bash", "-o", "pipefail", "-lc", cmd];
   if (!systemd) return [shell[0], shell.slice(1)];
@@ -1187,7 +1194,7 @@ export function linuxJobArgv({ unit, cmd, cpuQuotaPct, memMaxMb, memHighPct = 75
       "-p", "TimeoutStopSec=5s",
       // The scope is its own cgroup, outside the worker's: if the worker's service stops or restarts, so does the job.
       ...(bindTo ? ["-p", `BindsTo=${bindTo}`, "-p", `After=${bindTo}`] : []),
-      ...(has("cpu") ? ["-p", `CPUQuota=${Math.max(1, Math.round(cpuQuotaPct))}%`] : []),
+      ...(has("cpu") && Number.isFinite(cpuQuotaPct) && cpuQuotaPct > 0 ? ["-p", `CPUQuota=${Math.max(1, Math.round(cpuQuotaPct))}%`] : []),
       ...(has("memory") ? ["-p", `MemoryHigh=${Math.max(30, Math.min(95, Math.round(memHighPct)))}%`, "-p", `MemoryMax=${Math.max(64, Math.round(memMaxMb))}M`] : []),
       ...(has("io") ? ["-p", `IOWeight=${Math.max(1, Math.min(10000, Math.round(ioWeight)))}`] : []),
       "--",
@@ -1856,14 +1863,7 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     const { args, windowsVerbatimArguments } = windowsShell(cmd);
     child = spawn("cmd.exe", args, { cwd, env, windowsVerbatimArguments, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   } else {
-    const cappedCpuPct = Math.min(cpuPct, 70);
-    const parCap = String(Math.max(1, Math.floor(totalCores * 0.6)));
-    for (const k of ["CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "OMP_NUM_THREADS", "ORT_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL"]) {
-      const cur = Number(env[k]);
-      if (!Number.isFinite(cur) || cur <= 0 || cur > Number(parCap)) env[k] = parCap;
-    }
-    if (!String(env.MAKEFLAGS || "").includes("-j")) env.MAKEFLAGS = env.MAKEFLAGS ? `${env.MAKEFLAGS} -j${parCap}` : `-j${parCap}`;
-    const [file, argv] = linuxJobArgv({ unit, cmd, cpuQuotaPct: cappedCpuPct * totalCores, memMaxMb: ramMb, memHighPct: 75, ioWeight: 50, systemd: hasUserSystemd, bindTo: ownUnit, cwd, controllers: delegatedControllers });
+    const [file, argv] = linuxJobArgv({ unit, cmd, cpuQuotaPct: linuxCpuQuotaFor(cpuPct, totalCores), memMaxMb: ramMb, memHighPct: 75, ioWeight: 50, systemd: hasUserSystemd, bindTo: ownUnit, cwd, controllers: delegatedControllers });
     // Without a scope the command leads its own process group, the most that can be killed as one.
     child = spawn(file, argv, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: !hasUserSystemd });
   }
