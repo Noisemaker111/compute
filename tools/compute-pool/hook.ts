@@ -5,7 +5,9 @@
 //   1. a known cross-platform heavy command (HEAVY: bun test, cargo test, go test, vitest, tsc, gradle, pytest, ...),
 //   2. a command proven for this repo (proven.mjs), or
 //   3. a command whose (repo, signature) averaged >= 4 CPU-s or >= 80 processes in ~/.compute-fleet/cmd-history.jsonl
-//      (read incrementally through a small cache, heavy-cache.json next to it, so a call stays around a millisecond).
+//      (read incrementally through a small cache, heavy-cache.json next to it, so a call stays around a millisecond), or
+//      whose last 2 runs in the repo were each heavy (>= 4 CPU-s or >= 150 processes), counting the runs inside a
+//      compound line (`cd x && node scan.mjs . | head`) when that line holds no other real command (HEAVY_STREAK).
 // Shape it understands: `[cd <dir> && ...] [ENV=VAL ...] <cmd> [2>&1] [| tail/head/grep/Select-Object ...]`, rewritten
 // to `[cd <dir> && ...] compute -- '<ENV=VAL ... cmd>' [2>&1] [| filters]`. Anything else (`;`, `||`, `&`,
 // `$`, backticks, `<`, `>` other than 2>&1, other pipes), any host-only tool (HOST_ONLY: git, ssh, powershell, browse,
@@ -168,14 +170,37 @@ export function hostOnly(body: string): string | null {
 export const historyFile = () => process.env.COMPUTE_CMD_HISTORY || statePath("cmd-history.jsonl");
 const cacheFile = (hist: string) => path.join(path.dirname(hist), "heavy-cache.json");
 const TAIL_BYTES = 1 << 20;
-type Agg = Record<string, [n: number, cpuS: number, procs: number]>;
+/** n, cpuS and procs sum plain single-command runs; streak counts the latest runs in a row that were heavy, compound lines included. */
+type Agg = Record<string, [n: number, cpuS: number, procs: number, streak: number]>;
 const keyOf = (repo: string | null, sig: string) => `${String(repo ?? "").toLowerCase()}\u0000${sig}`;
 // Bumped whenever what the cache sums changes, so an older heavy-cache.json is rebuilt instead of trusted.
-const CACHE_V = 3;
+const CACHE_V = 4;
 /** Never heavy on their own: a history row that says so measured a compound line or a wrapper, not them. */
 const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true false sleep tee xargs env time date pwd cd export set return exit".split(" "));
 // Runs a command needs in this repo's history before its average moves it.
 export const HEAVY_MIN_RUNS = 2;
+/**
+ * Heavy runs in a row that move a command whatever its average: one-off scripts and benchmarks run inside compound lines
+ * (`cd x && node scan.mjs . | head -1`), which the averages never see. Replayed on 24 h of real PC calls
+ * (2026-12-20/21): 2 in a row at >= 4 CPU-s or >= 150 processes would have moved 198 more heavy calls (97k of the PC's
+ * ~710k processes) for 172 light calls moved; 1 in a row moved 421 for 579 light, a 4-CPU-s/80-process bar 206 for 190.
+ */
+export const HEAVY_STREAK = 2;
+export const HEAVY_STREAK_PROCS = 150;
+const leadWord = /^(?:cd|export|set|source|pushd|popd|\.)(?:\s|$)/;
+/** The one real command in a shell line (not a cd/export, a light tool or a host-only one), else null: whose cost the line is. */
+function soleCommand(line: string): string | null {
+  let found: string | null = null;
+  for (const st of statements(line, "posix")) {
+    if (st.opaque) return null;
+    const end = Math.min(st.end, st.redirect < 0 ? st.end : st.redirect, st.pipes[0] ?? st.end);
+    const body = leaf(line.slice(st.start, end).trim());
+    if (!body || leadWord.test(body) || hostOnly(body) || LIGHT.has(program(body).split(/\s/)[0])) continue;
+    if (found) return null;
+    found = body;
+  }
+  return found;
+}
 
 /** Only plain single commands count: a compound row's cost belongs to the whole line, not its first word. */
 function foldRows(text: string, agg: Agg) {
@@ -186,14 +211,23 @@ function foldRows(text: string, agg: Agg) {
       if (typeof r.cmd !== "string") continue;
       if (r.src === "compute-guard" && !(r.event === "os-clamp" && r.place === "pc" &&
           Number.isFinite(r.userS) && Number.isFinite(r.kernelS))) continue;
-      const one = splitLine(core(r.cmd)); // core drops the shell wrapper's `cd x; export MSYS_NO_PATHCONV=1;`
+      const shell = core(r.cmd); // core drops the shell wrapper's `cd x; export MSYS_NO_PATHCONV=1;`
+      const cpuS = Number(r.userS ?? 0) + Number(r.kernelS ?? 0);
+      const procs = Number(r.procs ?? 0);
+      const sole = soleCommand(shell);
+      const soleSig = sole ? signature(sole) : "";
+      if (soleSig && !/<inline>|<stdin-script>/.test(soleSig)) {
+        const a = (agg[keyOf(r.repo, soleSig)] ??= [0, 0, 0, 0]);
+        a[3] = cpuS >= HEAVY_CPU_S || procs >= HEAVY_STREAK_PROCS ? (a[3] ?? 0) + 1 : 0;
+      }
+      const one = splitLine(shell);
       if (!one || one.cds.length || hostOnly(one.body) || LIGHT.has(program(one.body).split(/\s/)[0])) continue;
       const sig = signature(one.body);
       if (!sig) continue;
-      const a = (agg[keyOf(r.repo, sig)] ??= [0, 0, 0]);
+      const a = (agg[keyOf(r.repo, sig)] ??= [0, 0, 0, 0]);
       a[0]++;
-      a[1] += Number(r.userS ?? 0) + Number(r.kernelS ?? 0);
-      a[2] += Number(r.procs ?? 0);
+      a[1] += cpuS;
+      a[2] += procs;
     } catch {}
   }
 }
@@ -239,14 +273,17 @@ export function historyAgg(file = historyFile()): Agg {
   return cache.agg;
 }
 
-/** "averaged 12.3 CPU-s, 40 processes over 4 runs" when this command was heavy in this repo before, else null. */
+/** "averaged 12.3 CPU-s, 40 processes over 4 runs" (or "its last 2 runs here were heavy") when this command was heavy in this repo before, else null. */
 export function heavyByHistory(agg: Agg, repo: string | null, body: string): string | null {
   const sig = signature(body);
   const a = sig ? agg[keyOf(repo, sig)] : null;
-  if (!a || a[0] < HEAVY_MIN_RUNS) return null;
-  const cpu = a[1] / a[0];
-  const procs = a[2] / a[0];
-  return cpu >= HEAVY_CPU_S || procs >= HEAVY_PROCS ? `averaged ${cpu.toFixed(1)} CPU-s, ${Math.round(procs)} processes over ${a[0]} runs` : null;
+  if (!a) return null;
+  if (a[0] >= HEAVY_MIN_RUNS) {
+    const cpu = a[1] / a[0];
+    const procs = a[2] / a[0];
+    if (cpu >= HEAVY_CPU_S || procs >= HEAVY_PROCS) return `averaged ${cpu.toFixed(1)} CPU-s, ${Math.round(procs)} processes over ${a[0]} runs`;
+  }
+  return (a[3] ?? 0) >= HEAVY_STREAK ? `its last ${a[3]} runs here were heavy (>= ${HEAVY_CPU_S} CPU-s or >= ${HEAVY_STREAK_PROCS} processes each)` : null;
 }
 
 // ---- the rewrite ----

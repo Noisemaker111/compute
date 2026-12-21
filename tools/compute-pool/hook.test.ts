@@ -27,7 +27,12 @@ writeFileSync(histFile, row("python bench/sweep.py all", 30, 4) + row("python be
   // A compound line's cost is the whole line's: it never makes its first word heavy, nor does one run, nor a light tool.
   row("make lint && bun test", 40, 300) + row("make lint && bun test", 40, 300) + row("make once", 90, 9) +
   row("cd /c/x; export MSYS_NO_PATHCONV=1; make wrapped", 12, 4) + row("cd /c/x; export MSYS_NO_PATHCONV=1; make wrapped", 12, 4) +
-  row("cp a.txt b.txt", 30, 300) + row("cp a.txt b.txt", 30, 300));
+  row("cp a.txt b.txt", 30, 300) + row("cp a.txt b.txt", 30, 300) +
+  // One-off scripts run inside compound lines the averages never read (2026-12-21: `git add -A && node scan.mjs . summary`,
+  // 10,733 processes): 2 heavy runs in a row move it; one, or heavy then light, does not.
+  row("git add -A && node scan.mjs . summary | head -1 > final.log", 365, 10733) + row("git status && node scan.mjs . lines | sort > /tmp/x", 8, 477) +
+  row("git add -A && node once.mjs", 50, 900) +
+  row("git add -A && node flip.mjs", 50, 900) + row("git add -A && node flip.mjs", 0.3, 12));
 const seams = { proven, agg: historyAgg(histFile) };
 const ev = (command: string, extra = {}) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command, description: "d" }, cwd: repo, ...extra });
 const moved = (c: string, cwd = repo) => rewrite(c, cwd, seams);
@@ -99,6 +104,10 @@ test("a proven command and a command heavy in this repo's history move too; ligh
   expect(moved("make once")).toBeNull(); // one run is not a pattern
   expect(moved("make wrapped")).toBe("compute -- 'make wrapped'"); // the shell wrapper's cd/export is not a compound
   expect(moved("cp a.txt b.txt")).toBeNull();
+  expect(moved("node scan.mjs . summary")).toBe("compute -- 'node scan.mjs . summary'"); // its last 2 runs, in compound lines, were heavy
+  expect(whyMove("node scan.mjs . summary", repo, seams)).toMatch(/its last 2 runs here were heavy/);
+  expect(moved("node once.mjs")).toBeNull(); // one heavy run is not a pattern
+  expect(moved("node flip.mjs")).toBeNull(); // its latest run was light
   expect(rewrite("make all", path.join(tmp), seams)).toBeNull(); // outside any git repo: nothing to ship
 });
 
@@ -280,12 +289,12 @@ test("history is read incrementally: appended rows count, a half-written last ro
   mkdirSync(path.dirname(f), { recursive: true });
   writeFileSync(f, row("make slow", 1, 1));
   writeFileSync(path.join(path.dirname(f), "heavy-cache.json"), JSON.stringify({ offset: 0, agg: { stale: [9, 9, 9] } })); // an older cache format is rebuilt
-  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([1, 1, 1]);
+  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([1, 1, 1, 0]);
   expect(existsSync(path.join(path.dirname(f), "heavy-cache.json"))).toBe(true);
   appendFileSync(f, row("make slow", 11, 1) + row("make slow", 9, 1).slice(0, 20));
-  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([2, 12, 2]);
+  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([2, 12, 2, 1]);
   appendFileSync(f, row("make slow", 9, 1).slice(20));
-  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([3, 21, 3]);
+  expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([3, 21, 3, 2]);
 });
 
 // Its start-up cost against bare bun is hook.perf.test.ts: a timing ratio only holds on a box running nothing else.
