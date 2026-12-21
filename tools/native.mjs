@@ -43,6 +43,8 @@ export const HELPERS = {
       "tools/compute-supervise/src/stack.rs",
       "tools/compute-supervise/src/symbol.rs",
       "tools/compute-supervise/src/win_job.rs",
+      "tools/compute-supervise/src/work_cap.rs",
+      "tools/compute-supervise/src/rotating_log.rs",
       "tools/compute-supervise/src/win_stack.rs",
       "tools/compute-supervise/src/linux_sup.rs",
       "tools/compute-supervise/src/linux_stack.rs",
