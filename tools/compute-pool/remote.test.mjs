@@ -112,7 +112,7 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("two jobs on one repo at once each l
     await run(remoteScript, ws, "true", { cache }); // slot 0 exists and is clean
     settle(cache);
     // Each writes its id, waits until the other has written too, then reads back the tree.
-    const cmd = `echo $COMPUTE_JOB_ID > who.txt; echo $COMPUTE_JOB_ID >> a.txt; touch ${sh(bar)}/$COMPUTE_JOB_ID; until [ $(ls ${sh(bar)} | wc -l) -ge 2 ]; do sleep 0.01; done; cat who.txt; tail -1 a.txt; ls | grep -c who`;
+    const cmd = `echo $COMPUTE_JOB_ID > who.txt; echo $COMPUTE_JOB_ID >> a.txt; touch ${sh(bar)}/$COMPUTE_JOB_ID; n=0; until [ $(ls ${sh(bar)} | wc -l) -ge 2 ] || [ $n -ge 3000 ]; do n=$((n+1)); sleep 0.01; done; cat who.txt; tail -1 a.txt; ls | grep -c who`;
     const [r1, r2] = await Promise.all([run(remoteScript, ws, cmd, { cache, nonce: "n1" }), run(remoteScript, ws, cmd, { cache, nonce: "n2" })]);
     for (const r of [r1, r2]) {
       assert.equal(r.code, 0, r.err.join("\n"));
@@ -457,7 +457,7 @@ on_os_linux_cmd_flock_systemd_user.gate(test)("a process that left the job's pro
   try {
     const ws = await gitSnapshot(repo.dir);
     // Its own session (as a daemon makes), writing into the slot until something kills it; the job ends once it runs.
-    const cmd = `setsid bash -c 'echo $$ > ${pidFile}; trap "" TERM HUP; while :; do echo x >> esc.txt; done' >/dev/null 2>&1 </dev/null & until [ -s ${pidFile} ]; do :; done`;
+    const cmd = `setsid bash -c 'echo $$ > ${pidFile}; trap "" TERM HUP; end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do echo x >> esc.txt; done' >/dev/null 2>&1 </dev/null & n=0; until [ -s ${pidFile} ] || [ $n -ge 3000 ]; do n=$((n+1)); sleep 0.01; done`;
     const r = await run(remoteScript, ws, cmd, { cache, limits: { slice, cores: null, ramGb: null, cpuWeight: 100, ioWeight: 100 } });
     assert.equal(r.code, 0, r.err.join("\n"));
     pid = Number(readFileSync(pidFile, "utf8"));
@@ -597,7 +597,7 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("folded boxLease in remoteScript STA
     };
 
     // First job takes 2 of 2 cores and blocks on the fifo while holding its lease file.
-    const firstP = runOne("cj-bl1", `read -r _ < ${fifo}; echo first-ok`, { cores: 2, ramGb: 2, capacityCores: 2, capacityGb: 16 });
+    const firstP = runOne("cj-bl1", `exec 3<>${fifo}; read -r -t 60 _ <&3; echo first-ok`, { cores: 2, ramGb: 2, capacityCores: 2, capacityGb: 16 });
     const deadline = Date.now() + 5000;
     while (!readdirIf(leaseDir).includes("cj-bl1.lease") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
     assert.ok(readdirIf(leaseDir).includes("cj-bl1.lease"), "lease file written at remote START");
@@ -666,7 +666,7 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("a holder's box lease moves to the j
     const holder = (e, signal) => (holderChild = localHolder({ ...e, LEASE_DIR: leaseDir }, signal));
     const lease = await takeBoxLease({ id: "cj-hold1", cores: 2, ramGb: 1, capacityCores: 2 }, { holder });
     assert.equal(lease.type, "placed");
-    job = startJob({ id: "cj-hold1", cmd: `echo started; read -r _ < ${fifo}; echo done`, cache, env, boxLeaseHeld: true });
+    job = startJob({ id: "cj-hold1", cmd: `exec 3<>${fifo}; echo started; read -r -t 60 _ <&3; echo done`, cache, env, boxLeaseHeld: true });
     await job.printed("started");
     // The agent is killed: the mux cancels its holder (SIGKILL, no handler). The job's supervisor runs on.
     const gone = new Promise((r) => holderChild.once("close", r));
@@ -716,7 +716,7 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("an inline box lease names the super
   execFileSync("mkfifo", [fifo]);
   let job;
   try {
-    job = startJob({ id: "cj-inl1", cmd: `echo started; read -r _ < ${fifo}`, cache, env: { ...process.env, LEASE_DIR: leaseDir }, boxLease: { cores: 1, ramGb: 1, capacityCores: 2 } });
+    job = startJob({ id: "cj-inl1", cmd: `exec 3<>${fifo}; echo started; read -r -t 60 _ <&3`, cache, env: { ...process.env, LEASE_DIR: leaseDir }, boxLease: { cores: 1, ramGb: 1, capacityCores: 2 } });
     await job.printed("started");
     const [pid] = readFileSync(path.join(leaseDir, "cj-inl1.lease"), "utf8").trim().split(" ");
     // The supervisor runs in a process group of its own (set -m), so the main shell's death (ssh dropped, the mux

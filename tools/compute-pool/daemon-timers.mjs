@@ -22,9 +22,14 @@ export const WIN_TIMERS = [
   },
   {
     // Runner load for fleet-load.json (Ops' worker cap, the night log): one ssh per ssh runner and one `boat list` (plus a
-    // `boat ssh` only while the Boat box runs). Async, off the tick.
+    // `boat ssh` only while the Boat box runs). Async, off the tick. Was every 600 s: Ops' 10-minute sweep then read a
+    // runner sample up to 10 minutes old (runnersAt 583 s behind pc.at at 12:02Z) and sized the night's workers on it.
     name: "runner load",
-    everyS: 600,
+    everyS: 60,
+    reason: "a runner's load has no event the PC can hear; Ops' sweep needs it under a minute old",
+    cpuMsPerHour: 10_000, // ssh 0-125 ms + boat list 16-31 ms CPU a sample (3 samples), ~170 ms a minute at worst
+    diskMbPerDay: 0, // rides fleet-load.json's existing 5 s rewrite
+    measured: "2026-12-21 12:05Z on Jon's PC, Start-Process TotalProcessorTime, 3 samples against the door runner",
   },
 ];
 

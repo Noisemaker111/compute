@@ -98,7 +98,7 @@ onLinux.gate(test)("a real job on a door runner holds its seat (by its superviso
       holder = Number(readFileSync(path.join(lock, "pid"), "utf8"));
       writeFileSync(gate, "");
     },
-    script: remoteScript({ id: "cj-run", nonce: "s1", tarBytes: 0, seatCores: 1, base: `${cache}/jobs`, cache, cmd: `test -e '${lock}/pid' && echo held; until [ -e '${gate}' ]; do read -r -t 0.05 _ < /dev/zero 2>/dev/null || :; done` }),
+    script: remoteScript({ id: "cj-run", nonce: "s1", tarBytes: 0, seatCores: 1, base: `${cache}/jobs`, cache, cmd: `test -e '${lock}/pid' && echo held; n=0; until [ -e '${gate}' ] || [ $n -ge 600 ]; do n=$((n+1)); read -r -t 0.05 _ < /dev/zero 2>/dev/null || :; done` }),
   });
   assert.equal(r.code, 0);
   assert.ok(holder && holder !== process.pid, "a live supervisor pid held the seat");

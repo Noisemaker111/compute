@@ -239,7 +239,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
   let lastLoad = null;
   let lastLoadWrittenAt = 0;
   // fleet-load.json: whole-PC CPU and Jon's game for Ops' sweep, plus each door runner's load (one ssh / boat call per
-  // runner at most every 10 minutes, async), so no reader needs ssh or PowerShell (fleet-load.mjs).
+  // runner at most once a minute, async), so no reader needs ssh or PowerShell (fleet-load.mjs).
   const fleet = fleetLoadWriter({ runnerEveryMs: timer("runner load").everyS * 1000 });
   // pc-minutes.jsonl: one line per closed minute (whole-PC CPU, agent share, Jon's game and its share), the record
   // of how the ~70% target holds with the game up (pc-budget.mjs).

@@ -122,7 +122,7 @@ on_os_linux_cmd_flock.gate(test)("two runJob calls racing for the last vps core:
         },
         snap,
       );
-    const first = job(`read -r _ < ${fifo}; echo first`);
+    const first = job(`exec 3<>${fifo}; read -r -t 60 _ <&3; echo first`);
     // The first job's lease is on disk before the second job asks.
     while (liveFiles(dir).length === 0) await new Promise((r) => setImmediate(r));
     const second = await job("echo second");

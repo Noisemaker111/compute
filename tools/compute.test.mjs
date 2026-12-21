@@ -1205,7 +1205,7 @@ on_bash.gate(test)("a PC job that finished before the probe and broker reply kee
   t.after(() => server.close());
   const gpu = { name: "RTX 3070", utilPct: 2, vramUsedMb: 800, vramTotalMb: 8192, tempC: 50 };
   const r = await runJob({
-    need: parseNeed("rtx3070"), cmdParts: ["until [ -f probe ]; do sleep 0.02; done"], cwd, outs: [], sync: false,
+    need: parseNeed("rtx3070"), cmdParts: ["n=0; until [ -f probe ] || [ $n -ge 1500 ]; do n=$((n+1)); sleep 0.02; done"], cwd, outs: [], sync: false,
     gpuBroker: true, gpuBrokerUrl: `http://127.0.0.1:${server.address().port}`,
     supervise: false, yieldPollMs: 10, live: false, sink: { out: () => {}, err: () => {} },
     probePc: () => {

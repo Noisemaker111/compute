@@ -7,10 +7,10 @@
 //                                 // whole-PC CPU % over the last tick; game = name of Jon's running game or null (a known
 //                                 // game exe not started by an agent); gameCpuPct = that game's share of the whole PC
 //                                 // over the last closed minute; targetPct = the whole-PC target compute places against
-//     runners: [{ name, cores, load1, loadPct, state, at, error }],
-//                                 // each door runner (~/.door/config.json runners): 1-min load average, load1/cores as %,
+//     runners: [{ name, cores, load1, load5, loadPct, state, at, error }],
+//                                 // each door runner (~/.door/config.json runners): 1- and 5-min load averages, load1/cores as %,
 //                                 // state ("up", or Boat's "idle"/"stopped"..., where load1 is 0 and nothing runs),
-//                                 // sampled at most once every 10 minutes, async, never on the daemon's tick
+//                                 // sampled at most once a minute (daemon-timers.mjs "runner load"), async, never on the tick
 //     runnersAt                   // when the runner sample finished
 //   }
 //
@@ -60,13 +60,13 @@ export function doorRunners(file = path.join(os.homedir(), ".door", "config.json
   }
 }
 
-/** `nproc; cat /proc/loadavg` output -> { cores, load1 }. */
+/** `nproc; cat /proc/loadavg` output -> { cores, load1, load5 }. */
 export function parseLoad(text) {
   const lines = String(text).trim().split(/\r?\n/);
   const cores = Number(lines[0]);
-  const load1 = Number(String(lines[1] ?? "").split(/\s+/)[0]);
+  const [load1, load5] = String(lines[1] ?? "").split(/\s+/).map(Number);
   if (!Number.isFinite(cores) || cores <= 0 || !Number.isFinite(load1)) return null;
-  return { cores, load1 };
+  return { cores, load1, load5: Number.isFinite(load5) ? load5 : null };
 }
 
 const runOut = (bin, args, timeoutMs, spawnImpl = spawn) =>
@@ -107,7 +107,7 @@ export async function sampleRunner(spec, { run = runOut } = {}) {
     box = (JSON.parse(ls.out).sandboxes ?? []).find((s) => s.name === name) ?? null;
   } catch {}
   if (!box) return { name: spec, cores: null, load1: null, loadPct: null, state: "missing", at, error: (ls.err || "no sandbox by that name").trim().slice(0, 160) };
-  if (box.state !== "running") return { name: spec, cores: box.vcpu ?? null, load1: 0, loadPct: 0, state: box.state, at, error: null };
+  if (box.state !== "running") return { name: spec, cores: box.vcpu ?? null, load1: 0, load5: 0, loadPct: 0, state: box.state, at, error: null };
   const r = await run(boatBin(), ["ssh", box.id, LOAD_CMD], 30_000);
   const l = r.code === 0 ? parseLoad(r.out) : null;
   return l ? { name: spec, ...l, loadPct: Math.round((l.load1 / l.cores) * 100), state: "up", at, error: null } : { name: spec, cores: box.vcpu ?? null, load1: null, loadPct: null, state: "unreachable", at, error: (r.err || `exit ${r.code}`).trim().slice(0, 160) };

@@ -15,7 +15,7 @@ test("Jon's game is a known game exe no agent started; its share comes from the 
 });
 
 test("runner load: ssh runners by nproc + loadavg, an idle Boat box by its listing with no ssh", async () => {
-  assert.deepEqual(parseLoad("12\n38.46 51.09 48.57 32/910 749479\n"), { cores: 12, load1: 38.46 });
+  assert.deepEqual(parseLoad("12\n38.46 51.09 48.57 32/910 749479\n"), { cores: 12, load1: 38.46, load5: 51.09 });
   const calls = [];
   const run = async (bin, args) => {
     calls.push([bin, args.at(-1)]);
@@ -70,4 +70,9 @@ test("one line per closed minute: whole-PC CPU, agent share and Jon's game, writ
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the daemon samples runners at least once a minute, so Ops' 10-minute sweep never sizes workers on a stale runner", async () => {
+  const { timer } = await import("./daemon-timers.mjs");
+  assert.ok(timer("runner load").everyS <= 60, `runner load every ${timer("runner load").everyS} s`);
 });
