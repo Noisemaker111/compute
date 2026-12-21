@@ -186,3 +186,23 @@ test("three heavy --here jobs on one PC slot run one after another, not at once"
     rmSync(state, { recursive: true, force: true });
   }
 });
+
+test("the two 2026-12-21 02:56 misses, exactly as typed in the render workspace, stay on the Windows PC", async () => {
+  // Both went to a Boat Linux VM and failed in the crate's build script (it reads the game's PDB): exit 101.
+  const w = mkdtempSync(path.join(os.tmpdir(), "pin-render-"));
+  try {
+    mkdirSync(path.join(w, ".git"));
+    const ws = path.join(w, "game-render");
+    mkdirSync(path.join(ws, "crates", "game-render", "src"), { recursive: true });
+    writeFileSync(path.join(ws, "Cargo.toml"), `[workspace]\nresolver = "3"\nmembers = ["crates/game-render"]\n`);
+    writeFileSync(path.join(ws, "crates", "game-render", "Cargo.toml"), `[package]\nname = "game-render"\nversion = "0.1.0"\n\n[package.metadata.game-test]\ntest-os = ["windows"]\n`);
+    writeFileSync(path.join(ws, "crates", "game-render", "src", "lib.rs"), "pub fn f() {}\n");
+    for (const cmd of ["timeout 1500 cargo test --lib --profile fast -p game-render wheel::", "time cargo test -p game-render --lib --profile fast -- wheel:: pings::"]) {
+      const o = await withPin(run(["--", cmd], ws), { platform: "win32", triple: WIN_TRIPLE });
+      assert.equal(o.here, true, cmd);
+      assert.match(o.pinned, /crate game-render has test-os = \["windows"\]/, cmd);
+    }
+  } finally {
+    rmSync(w, { recursive: true, force: true });
+  }
+});
