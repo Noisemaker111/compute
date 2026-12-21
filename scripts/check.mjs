@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // compute check: this PC. The hook keeps `bun run check` here like `node scripts/check.mjs`: its display, Job Object
 // and Git Bash tests hold only on this PC, and it places its Linux-only tests itself (below), so no run of it lies.
-// Every check this repo has, in one run: `node scripts/check.mjs [--with-vps] [--here-only]` builds pc-probe and win-supervise, runs the Node and Bun tests, the compute-fleet hub's types/tests/build and privacy audit and doc sync; --with-vps also proves the VPS install is in sync and runs.
+// Every check this repo has, in one run: `node scripts/check.mjs [--with-vps] [--here-only] [--not-run-json <file>]` builds pc-probe and win-supervise, runs the Node and Bun tests, the compute-fleet hub's types/tests/build and privacy audit and doc sync; --with-vps also proves the VPS install is in sync and runs.
 //
 // Every test that needs a machine says so in one place (tools/premise.mjs). Where its premise does not hold here, the
 // test reports "not run"; the check then runs it where the premise holds (`compute run --need <premise>`; --here-only
@@ -12,7 +12,7 @@
 // fails still stops it: what follows needs it), and the end lists every failure with each stage's time. Stopping at
 // the first failure hid every stage after it, so one unrelated failure cost a full rerun per stage it hid.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,9 +22,17 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IS_WIN = process.platform === "win32";
 const bun = IS_WIN ? "bun.exe" : "bun";
 const HERE_ONLY = process.argv.includes("--here-only");
+// --not-run-json <file>: the groups that ran on no machine, as { groups: [{ file, premise, missing, names, argv, cwd }] }.
+// The door's after-land run on its Linux runner passes it; the door hands the file to the PC's Windows lane.
+const NOT_RUN_JSON = (() => {
+  const i = process.argv.indexOf("--not-run-json");
+  return i >= 0 ? process.argv[i + 1] : null;
+})();
 
 /** What ran on no machine: { what, why }. Printed at the end; any entry makes the verdict NOT RUN (exit 3). */
 const notRun = [];
+/** The not-run groups the Windows PC can still hold (never os=linux/darwin or systemd-user), for --not-run-json. */
+const handoff = [];
 /** Check stages that failed: { what, why }. Printed at the end; any entry fails the check (exit 1). */
 const failed = [];
 /** Every stage's wall time, printed at the end: { what, ms, ok }. */
@@ -86,6 +94,9 @@ async function needWords() {
   }
 }
 
+/** Test names as one regex of letters, digits and spaces (any other character matches any one): nothing to quote. */
+const namePattern = (names) => [...names].map((n) => n.replace(/[^A-Za-z0-9 ]/g, ".")).join("|");
+
 /**
  * Runs each test that reported "not run" here on a machine where its premise holds: one `compute run --need` per
  * (file, premise), only that file's gated tests (by name). A placed run that fails is a failure; one no machine can
@@ -100,6 +111,17 @@ async function placeNotRun(records, nodeTests) {
     groups.get(k).names.add(r.name);
   }
   const accepts = await needWords();
+  const hand = (g) => {
+    if (g.premise.split(",").some((w) => ["os=linux", "os=darwin", "systemd-user"].includes(w))) return;
+    const pattern = namePattern(g.names);
+    const fleetFile = g.file.startsWith("compute-fleet/") ? g.file.slice("compute-fleet/".length) : null;
+    const [argv, cwd] = nodeTests.includes(g.file)
+      ? [["node", "--test", `--test-name-pattern=${pattern}`, g.file], ""]
+      : fleetFile
+        ? [["bun", "run", "test", fleetFile, "-t", pattern], "compute-fleet"]
+        : [["bun", "test", "--timeout", "60000", g.file, "-t", pattern], ""];
+    handoff.push({ file: g.file, premise: g.premise, missing: g.missing, names: [...g.names], argv, cwd });
+  };
   const compute = HERE_ONLY ? null : whichCmd("compute");
   for (const g of groups.values()) {
     const what = `${g.file}: ${g.names.size} test(s) needing ${g.premise}`;
@@ -107,14 +129,15 @@ async function placeNotRun(records, nodeTests) {
     if (!need) {
       const how = g.missing.includes("owner-desktop") ? "; this check ran on a private compute job desktop, so run it from a terminal on the owner's desktop" : "";
       notRun.push({ what, why: `no pool machine can give ${g.missing.join(", ")} (this PC's own state)${how}` });
+      hand(g);
       continue;
     }
     if (!compute) {
       notRun.push({ what, why: HERE_ONLY ? `--here-only: not placed on a machine with ${need}` : `missing ${g.missing.join(", ")} here, and no \`compute\` to place it on a machine with ${need}` });
+      hand(g);
       continue;
     }
-    // Names become a regex of letters, digits and spaces (any other character matches any character): nothing to quote.
-    const pattern = [...g.names].map((n) => n.replace(/[^A-Za-z0-9 ]/g, ".")).join("|");
+    const pattern = namePattern(g.names);
     // compute-fleet's tests are vitest, run from the fleet folder like its own check does.
     const runner = nodeTests.includes(g.file)
       ? ["node", "--test", `--test-name-pattern=${pattern}`, g.file]
@@ -134,6 +157,7 @@ async function placeNotRun(records, nodeTests) {
     process.stderr.write(r.stderr ?? "");
     if ([69, 75, 127].includes(r.status ?? -1)) {
       notRun.push({ what, why: `no machine with ${need} could run it (compute exit ${r.status})` });
+      hand(g);
       continue;
     }
     if (r.status !== 0) {
@@ -144,7 +168,7 @@ async function placeNotRun(records, nodeTests) {
     // Only the tests sent there count: the placed file also reports its other premises (the Windows tests this machine
     // already ran) as not run, which says nothing about the ones placed.
     const still = parseNotRun(`${r.stdout ?? ""}${r.stderr ?? ""}`).filter((s) => g.names.has(s.name));
-    if (still.length) notRun.push({ what, why: `placed with --need ${need}, but there it still lacked ${[...new Set(still.flatMap((s) => s.missing))].join(", ")}` });
+    if (still.length) notRun.push({ what, why: `placed with --need ${need}, but there it still lacked ${[...new Set(still.flatMap((s) => s.missing))].join(", ")}` }), hand(g);
   }
 }
 
@@ -200,6 +224,8 @@ run("Public open-source leak audit", process.execPath, ["scripts/public-audit.mj
 
 
 if (process.argv.includes("--with-vps")) run("VPS compute in sync and runs", process.execPath, ["tools/compute-pool/vps.mjs"]);
+
+if (NOT_RUN_JSON) writeFileSync(path.resolve(NOT_RUN_JSON), `${JSON.stringify({ groups: handoff }, null, 2)}\n`);
 
 const secs = (ms) => `${(ms / 1000).toFixed(1).padStart(6)} s`;
 console.log(`\nStage times (${secs(performance.now() - tStart).trim()} in all):`);
