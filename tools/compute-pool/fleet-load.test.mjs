@@ -15,7 +15,7 @@ test("Jon's game is a known game exe no agent started; its share comes from the 
 });
 
 test("runner load: ssh runners by nproc + loadavg, an idle Boat box by its listing with no ssh", async () => {
-  assert.deepEqual(parseLoad("12\n38.46 51.09 48.57 32/910 749479\n"), { cores: 12, load1: 38.46, load5: 51.09 });
+  assert.deepEqual(parseLoad("12\n38.46 51.09 48.57 32/910 749479\n"), { cores: 12, load1: 38.46, load5: 51.09, busyPct: null, doorBusyPct: null, afterBusyPct: null });
   const calls = [];
   const run = async (bin, args) => {
     calls.push([bin, args.at(-1)]);
@@ -27,6 +27,19 @@ test("runner load: ssh runners by nproc + loadavg, an idle Boat box by its listi
   const b = await sampleRunner("boat:door-runner", { run });
   assert.deepEqual([b.state, b.cores, b.load1], ["idle", 4, 0]);
   assert.equal(calls.filter(([bin]) => bin !== "ssh").length, 1, "one boat list, no boat ssh for an idle box");
+});
+
+test("a runner's busy % is CPU really used, split door vs after-land cores: a full fence on 3 cores is not a busy door", () => {
+  // 4 cores: the fence is cpu0, the door cpu1-3. Over the 1 s window cpu0 ran flat out (100 ticks busy), cpu1 half, the
+  // rest idle, while the fence's queue pushed load1 to 9 (225%).
+  const row = (n, user, idle) => `cpu${n} ${user} 0 0 ${idle} 0 0 0 0 0 0`;
+  const before = [row(0, 1000, 0), row(1, 500, 500), row(2, 0, 1000), row(3, 0, 1000)];
+  const after = [row(0, 1100, 0), row(1, 550, 550), row(2, 0, 1100), row(3, 0, 1100)];
+  const l = parseLoad(["4", "9.00 8.00 7.00 30/900 1", ...before, "--", ...after].join("\n"));
+  assert.equal(Math.round((l.load1 / l.cores) * 100), 225);
+  assert.equal(l.afterBusyPct, 100);
+  assert.equal(l.doorBusyPct, 17);
+  assert.equal(l.busyPct, 38);
 });
 
 test("a stopped Boat runner reads stopped, not missing: the listing asks for stopped boxes too", async () => {

@@ -7,8 +7,12 @@
 //                                 // whole-PC CPU % over the last tick; game = name of Jon's running game or null (a known
 //                                 // game exe not started by an agent); gameCpuPct = that game's share of the whole PC
 //                                 // over the last closed minute; targetPct = the whole-PC target compute places against
-//     runners: [{ name, cores, load1, load5, loadPct, state, at, error }],
-//                                 // each door runner (~/.door/config.json runners): 1- and 5-min load averages, load1/cores as %,
+//     runners: [{ name, cores, busyPct, doorBusyPct, afterBusyPct, load1, load5, loadPct, state, at, error }],
+//                                 // each door runner (~/.door/config.json runners). busyPct: the CPU really in use over 1 s
+//                                 // (/proc/stat), doorBusyPct on the door's cores, afterBusyPct on the after-land fence's
+//                                 // (door.mjs corePlan: the first quarter of the cores). Read these, not loadPct: the fence
+//                                 // queues ~30 runnable tasks on 3 cores, so load1 read 120-330% while the door's 9 cores
+//                                 // sat idle (12:12Z). load1/load5 and loadPct (load1/cores as %) stay for the record;
 //                                 // state ("up", or Boat's "idle"/"stopped"..., where load1 is 0 and nothing runs),
 //                                 // sampled at most once a minute (daemon-timers.mjs "runner load"), async, never on the tick
 //     runnersAt                   // when the runner sample finished
@@ -60,13 +64,54 @@ export function doorRunners(file = path.join(os.homedir(), ".door", "config.json
   }
 }
 
-/** `nproc; cat /proc/loadavg` output -> { cores, load1, load5 }. */
+/** The door's core plan (door.mjs corePlan): the after-land fence on the first quarter of the cores, the door on the rest. */
+export function corePlan(cores) {
+  if (!(cores >= 2)) return null;
+  const k = Math.max(1, Math.floor(cores / 4));
+  return { after: Array.from({ length: k }, (_, i) => i), door: Array.from({ length: cores - k }, (_, i) => k + i) };
+}
+
+const cpuLines = (lines) => {
+  const m = new Map();
+  for (const l of lines) {
+    const f = /^cpu(\d+)\s+(.*)$/.exec(l.trim());
+    if (!f) continue;
+    const v = f[2].split(/\s+/).map(Number);
+    const total = v.slice(0, 8).reduce((a, b) => a + (b || 0), 0);
+    m.set(Number(f[1]), { total, idle: (v[3] || 0) + (v[4] || 0) });
+  }
+  return m;
+};
+
+/** Busy % of `cpus` between two /proc/stat cpuN snapshots, or null. */
+const busyOf = (a, b, cpus) => {
+  let busy = 0;
+  let all = 0;
+  for (const c of cpus) {
+    const x = a.get(c);
+    const y = b.get(c);
+    if (!x || !y) return null;
+    all += y.total - x.total;
+    busy += y.total - x.total - (y.idle - x.idle);
+  }
+  return all > 0 ? Math.round((busy / all) * 100) : null;
+};
+
+/** `LOAD_CMD` output -> { cores, load1, load5, busyPct, doorBusyPct, afterBusyPct } (busy fields null without /proc/stat). */
 export function parseLoad(text) {
   const lines = String(text).trim().split(/\r?\n/);
   const cores = Number(lines[0]);
   const [load1, load5] = String(lines[1] ?? "").split(/\s+/).map(Number);
   if (!Number.isFinite(cores) || cores <= 0 || !Number.isFinite(load1)) return null;
-  return { cores, load1, load5: Number.isFinite(load5) ? load5 : null };
+  const split = lines.indexOf("--");
+  const a = cpuLines(split > 0 ? lines.slice(2, split) : []);
+  const b = cpuLines(split > 0 ? lines.slice(split + 1) : []);
+  const plan = corePlan(cores);
+  const all = Array.from({ length: cores }, (_, i) => i);
+  return {
+    cores, load1, load5: Number.isFinite(load5) ? load5 : null,
+    busyPct: busyOf(a, b, all), doorBusyPct: plan ? busyOf(a, b, plan.door) : null, afterBusyPct: plan ? busyOf(a, b, plan.after) : null,
+  };
 }
 
 const runOut = (bin, args, timeoutMs, spawnImpl = spawn) =>
@@ -89,7 +134,7 @@ const runOut = (bin, args, timeoutMs, spawnImpl = spawn) =>
     });
   });
 
-const LOAD_CMD = "nproc; cat /proc/loadavg";
+const LOAD_CMD = "nproc; cat /proc/loadavg; grep '^cpu[0-9]' /proc/stat; echo --; sleep 1; grep '^cpu[0-9]' /proc/stat";
 export const boatBin = () => process.env.DOOR_BOAT || [path.join(os.homedir(), ".ascii", "bin", process.platform === "win32" ? "boat.exe" : "boat")].find((p) => existsSync(p)) || "boat";
 
 /** One runner's load. ssh alias: one ssh. "boat:<name>": one `boat list`; one `boat ssh` only when the box is running. */
@@ -110,7 +155,7 @@ export async function sampleRunner(spec, { run = runOut } = {}) {
     box = named.find((s) => /^(?:ready|idle|running)$/.test(s.state)) ?? named[0] ?? null;
   } catch {}
   if (!box) return { name: spec, cores: null, load1: null, loadPct: null, state: "missing", at, error: (ls.err || "no sandbox by that name").trim().slice(0, 160) };
-  if (box.state !== "running") return { name: spec, cores: box.vcpu ?? null, load1: 0, load5: 0, loadPct: 0, state: box.state, at, error: null };
+  if (box.state !== "running") return { name: spec, cores: box.vcpu ?? null, load1: 0, load5: 0, loadPct: 0, busyPct: 0, doorBusyPct: 0, afterBusyPct: 0, state: box.state, at, error: null };
   const r = await run(boatBin(), ["ssh", box.id, LOAD_CMD], 30_000);
   const l = r.code === 0 ? parseLoad(r.out) : null;
   return l ? { name: spec, ...l, loadPct: Math.round((l.load1 / l.cores) * 100), state: "up", at, error: null } : { name: spec, cores: box.vcpu ?? null, load1: null, loadPct: null, state: "unreachable", at, error: (r.err || `exit ${r.code}`).trim().slice(0, 160) };
