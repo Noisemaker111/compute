@@ -996,6 +996,70 @@ on_bash.gate(test)("pnpm remote deps install at the workspace root before a nest
   }
 });
 
+// 2026-12-21: every *.browser.test.tsx run on a Linux box failed with "Executable doesn't exist … chrome-headless-shell".
+premise("os=linux,bash", import.meta.url).gate(test)("a job whose packages pin Playwright gets that version's Chromium once per box, its system libraries checked once", async () => {
+  const browsersJson = JSON.stringify({ browsers: [
+    { name: "chromium", revision: "1248", installByDefault: true },
+    { name: "chromium-headless-shell", revision: "1248", installByDefault: true },
+    { name: "webkit", revision: "2370", revisionOverrides: { mac14: "2251" } },
+  ] }, null, 2);
+  const repo = makeRepo({ "package.json": "{}", "pnpm-lock.yaml": "lockfileVersion: '9.0'", "pnpm-workspace.yaml": "packages: ['apps/*']", "apps/a/package.json": "{}" });
+  const cache = mkdtempSync(path.join(os.tmpdir(), "compute-pw-"));
+  const bin = path.join(cache, "bin");
+  const reg = path.join(cache, "ms-playwright");
+  const calls = path.join(cache, "calls");
+  mkdirSync(bin);
+  const store = "node_modules/.pnpm/playwright@1.64.1/node_modules";
+  // pnpm's layout: playwright and its playwright-core side by side in the virtual store.
+  const install = (core = true) => `pnpm() { mkdir -p ${store}/playwright ${store}/playwright-core && printf '%s\\n' '{' '  "name": "playwright",' '  "version": "1.64.1"' '}' > ${store}/playwright/package.json && : > ${store}/playwright/cli.js && ${core ? `printf '%s' '${browsersJson}' >` : "rm -f"} ${store}/playwright-core/browsers.json; }`;
+  // The playwright CLI as a stand-in: install writes what Playwright's would (the markers and the shell binary).
+  writeFileSync(path.join(bin, "node"), `#!/bin/sh
+case "$1" in */playwright/cli.js) ;; *) exec '${process.execPath}' "$@";; esac
+echo "$2 $3" >> '${calls}'
+[ "$2" = install ] || exit 0
+for d in chromium-1248 chromium_headless_shell-1248; do mkdir -p "$PLAYWRIGHT_BROWSERS_PATH/$d" && : > "$PLAYWRIGHT_BROWSERS_PATH/$d/INSTALLATION_COMPLETE"; done
+x="$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1248/chrome-headless-shell-linux64"
+mkdir -p "$x" && printf '#!/bin/sh\\n' > "$x/chrome-headless-shell" && chmod +x "$x/chrome-headless-shell"
+`, { mode: 0o755 });
+  const lacking = (yes) => writeFileSync(path.join(bin, "ldd"), `#!/bin/sh\n${yes ? 'echo "\tlibnss3.so => not found"' : 'echo "\tlibc.so.6 => /lib/libc.so.6"'}\n`, { mode: 0o755 });
+  writeFileSync(path.join(bin, "sudo"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, PLAYWRIGHT_BROWSERS_PATH: reg };
+  delete env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD;
+  const said = (r) => r.err.filter((l) => l.startsWith("compute: browsers:"));
+  const callsMade = () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : []);
+  try {
+    const ws = await gitSnapshot(path.join(repo.dir, "apps/a"));
+    lacking(true);
+    const first = await runRemote(ws, "echo ran", { cache, env, prelude: install() });
+    assert.equal(first.code, 0, first.err.join("\n"));
+    assert.deepEqual(first.out, ["ran"], "the command runs whatever the browser step found");
+    assert.deepEqual(callsMade(), ["install chromium"]);
+    assert.match(said(first)[0], /Playwright 1\.64\.1's chromium-1248 chromium_headless_shell-1248 not on this box, installing it once/);
+    assert.match(said(first)[1], /Chromium ready in \d+ ms/);
+    assert.match(said(first)[2], /Chromium lacks system libraries here: libnss3\.so\. They did not install/, "no passwordless sudo: it says what is missing");
+    // The libraries came later (a bake): the next job checks them again, finds them and says nothing; after that it is stats only.
+    lacking(false);
+    const second = await runRemote(ws, "echo ran", { cache, env, prelude: install() });
+    assert.deepEqual([second.code, second.out, said(second)], [0, ["ran"], []], second.err.join("\n"));
+    assert.ok(existsSync(path.join(reg, "chromium_headless_shell-1248", ".compute-libs-ok")));
+    lacking(true);
+    const third = await runRemote(ws, "echo ran", { cache, env, prelude: install() });
+    assert.deepEqual([third.code, said(third)], [0, []], "checked once per browser, not per job");
+    assert.deepEqual(callsMade(), ["install chromium"], "installed once per box");
+    // A browser gone (Playwright collected it) installs again; Playwright told to skip downloads, or no browsers.json, installs nothing.
+    rmSync(path.join(reg, "chromium-1248"), { recursive: true, force: true });
+    const skip = await runRemote(ws, "echo ran", { cache, env: { ...env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1" }, prelude: install() });
+    const bare = await runRemote(ws, "echo ran", { cache, env, prelude: install(false) });
+    assert.deepEqual([said(skip), said(bare), callsMade()], [[], [], ["install chromium"]]);
+    const again = await runRemote(ws, "echo ran", { cache, env, prelude: install() });
+    assert.match(said(again)[0], /Playwright 1\.64\.1's chromium-1248 not on this box/);
+    assert.deepEqual(callsMade(), ["install chromium", "install chromium"]);
+  } finally {
+    settle(cache);
+    for (const d of [repo.dir, cache]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
 on_bash.gate(test)("dependencies install once per lockfile hash and link into each job; a changed lockfile installs again", async () => {
   const repo = makeRepo({ "package.json": '{"name":"t"}\n', "bun.lock": "lock-v1\n", "src/x.txt": "x\n" });
   const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));

@@ -175,6 +175,82 @@ cargo_target() {
   echo "compute: cargo: shared target dir $CARGO_TARGET_DIR" >&2
 }`.replace("%PNPM_PROVISION%", PNPM_PROVISION_SH);
 
+// The browser the job's Playwright drives, on Linux, before the command runs. If node_modules holds the playwright package
+// (what @playwright/test and Vitest's browser mode launch through), that version's Chromium and headless shell must be in
+// the box's shared ms-playwright cache. Playwright's own INSTALLATION_COMPLETE marker says whether they are, for the
+// revisions its browsers.json names: a few stats, no process. If they are missing, the package's own CLI installs them
+// once per version per box, under a lock. Playwright drops a version once no checkout on the box links it.
+// Chromium's system libraries are checked once per browser: when some are missing and sudo needs no password,
+// Playwright installs them; otherwise a line says what is missing. A failed install never fails the job: the command
+// runs and Playwright's own error names what is missing. playwright-core alone (a library driving an installed Chrome)
+// does not count, and PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD skips it all. 2026-12-21: every *.browser.test.tsx run on a
+// Linux box failed with "Executable doesn't exist … chrome-headless-shell", so workers ran them on the owner's PC.
+// (No dollar-brace in here: String.raw keeps the escape.)
+export const BROWSERS_SH = String.raw`browsers() {
+  [ -n "$NM" ] && [ -d "$NM" ] || return 0
+  case $OSTYPE in linux*) ;; *) return 0;; esac
+  if [ -v PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD ]; then case $PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD in ''|0|false) ;; *) return 0;; esac; fi
+  local reg=$HOME/.cache/ms-playwright pw core r k v name cr hs miss ver t bin libs ok
+  [ -v XDG_CACHE_HOME ] && [ -n "$XDG_CACHE_HOME" ] && reg=$XDG_CACHE_HOME/ms-playwright
+  [ -v PLAYWRIGHT_BROWSERS_PATH ] && [ -n "$PLAYWRIGHT_BROWSERS_PATH" ] && reg=$PLAYWRIGHT_BROWSERS_PATH
+  shopt -s nullglob
+  set -- "$NM"/playwright "$NM"/.pnpm/playwright@*/node_modules/playwright
+  shopt -u nullglob
+  for pw in "$@"; do
+    [ -f "$pw/cli.js" ] || continue
+    core=$pw/node_modules/playwright-core
+    [ -f "$core/browsers.json" ] || { up "$pw"; core=$UP/playwright-core; }
+    [ -f "$core/browsers.json" ] || continue
+    r=$reg; [ "$r" = 0 ] && r=$core/.local-browsers
+    name=; cr=; hs=; miss=; ver=
+    while IFS='"' read -r _ k _ v _; do
+      case $k in
+        name) name=$v ;;
+        revision)
+          case $name in
+            chromium) cr=$r/chromium-$v; [ -f "$cr/INSTALLATION_COMPLETE" ] || miss+=" chromium-$v" ;;
+            chromium-headless-shell) hs=$r/chromium_headless_shell-$v; [ -f "$hs/INSTALLATION_COMPLETE" ] || miss+=" chromium_headless_shell-$v" ;;
+          esac
+          name= ;;
+      esac
+    done < "$core/browsers.json"
+    # Before Playwright 1.49 the headless shell came inside chromium's own folder.
+    [ -n "$hs" ] || hs=$cr
+    [ -n "$hs" ] || continue
+    ok=$hs/.compute-libs-ok
+    [ -z "$miss" ] && [ -f "$ok" ] && continue
+    # A published package.json has one key a line.
+    while IFS='"' read -r _ k _ v _; do [ "$k" = version ] && { ver=$v; break; }; done < "$pw/package.json"
+    [ -n "$ver" ] || ver="(unknown version)"
+    us; t=$US
+    if [ -n "$miss" ]; then
+      echo "compute: browsers: Playwright $ver's$miss not on this box, installing it once" >&2
+      if ( mkdir -p "$r" && exec 9>>"$r/.compute-install.lock" && { [ $FLOCK = 0 ] || flock -x 9; } && timeout 900 node "$pw/cli.js" install chromium </dev/null ) > "$R/browsers.out" 2>&1; then
+        echo "compute: browsers: Playwright $ver's Chromium ready in $(ms $t) ms" >&2
+      else
+        echo "compute: browsers: Playwright $ver's Chromium did not install: $(tail -n 3 "$R/browsers.out" | tr '\n' ' ')" >&2
+        continue
+      fi
+    fi
+    bin=
+    for bin in "$hs"/chrome-headless-shell-linux64/chrome-headless-shell "$hs"/chrome-linux/headless_shell "$hs"/chrome-linux/chrome ""; do [ -x "$bin" ] && break; done
+    [ -n "$bin" ] && command -v ldd >/dev/null || continue
+    libs=$(ldd "$bin" 2>/dev/null | awk '/not found/ { printf " %s", $1 }')
+    if [ -n "$libs" ]; then
+      if sudo -n true 2>/dev/null; then
+        echo "compute: browsers: Chromium lacks$libs here, installing its system libraries" >&2
+        ( exec 9>>"$r/.compute-install.lock" && { [ $FLOCK = 0 ] || flock -x 9; } && timeout 900 node "$pw/cli.js" install-deps chromium </dev/null ) >> "$R/browsers.out" 2>&1
+        libs=$(ldd "$bin" 2>/dev/null | awk '/not found/ { printf " %s", $1 }')
+      fi
+      if [ -n "$libs" ]; then
+        echo "compute: browsers: Chromium lacks system libraries here:$libs. They did not install (no passwordless sudo, or apt failed): bake them into this box" >&2
+        continue
+      fi
+    fi
+    : > "$ok"
+  done
+}`;
+
 // A cross-built `cargo build` (cargo-target.mjs builds): list the top-level .exe and .dll of <target dir>/<sub> as
 // "index, workspace dir relative to the job, name, bytes, path". The workspace comes from cargo itself, so the caller
 // can put the files where its own build would have (<workspace>/target/...). No deps/, .pdb or incremental files.
@@ -662,6 +738,8 @@ ${DEPS_SH}
 us; dep_start=$US
 deps || { e=$?; [ $e = 65 ] && { printf '\\n%s 65 0 0m0s 0m0s 0 0\\n' "__CW_\${N}_EXIT"; exit 65; }; printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 69; }
 [ -z "$NM" ] || export PATH="$NM/.bin:$PATH"
+${BROWSERS_SH}
+browsers
 ${inputs?.bin.length ? `export PATH="$P/.compute-bin:$PATH"` : ""}
 cargo_target
 us; dep_ms=$(( (US - dep_start) / 1000 ))
