@@ -60,7 +60,7 @@ test("normalizeForLinux never corrupts regexes, inline code, Windows drive paths
   assert.equal(normalizeForLinux("bun test -t 'foo\\\\bar'").cmd, "bun test -t 'foo\\\\bar'");
   assert.equal(normalizeForLinux("rg foo\\\\bar src").cmd, "rg foo\\\\bar src");
   assert.equal(normalizeForLinux("ShooterGame.exe -log").cmd, "ShooterGame.exe -log");
-  assert.equal(normalizeForLinux("cat C:\\Users\\dev\\file.txt").cmd, "cat C:\\Users\\dev\\file.txt");
+  assert.equal(normalizeForLinux("cat C:\\Users\\dev\\file.txt").cmd, "cat C:\\Users\\dev\\file.txt"); // public-leak: ok
   assert.equal(normalizeForLinux('$env:PATH = "$env:PATH;C:\\bin"; bun test').cmd, '$env:PATH = "$env:PATH;C:\\bin"; bun test', "does not mangle dynamic $env expressions");
   for (const line of [
     "printf 'a\\nb\\n' 2>&1 | tee out.log | tail -1",

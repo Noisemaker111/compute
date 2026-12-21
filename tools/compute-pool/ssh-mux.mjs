@@ -1,4 +1,4 @@
-// Persistent multiplexed SSH relay, loopback daemon, and client for compute: cuts build-box job dispatch from ~700 ms to ~35-80 ms on Windows and Linux without OpenSSH ControlMaster.
+// Persistent multiplexed SSH relay, loopback daemon, and client for compute: cuts VPS job dispatch from ~700 ms to ~35-80 ms on Windows and Linux without OpenSSH ControlMaster.
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";

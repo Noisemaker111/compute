@@ -1206,7 +1206,7 @@ fn real_compute_worker_runs_behind_the_app() {
         serde_json::from_str(line.trim_start_matches(&format!("export const {name} = ")).trim_end_matches(';')).unwrap()
     };
     let (script, exec_cs) = (literal("WORKER_MJS"), literal("WORKER_EXEC_CS"));
-    let token = "cg_0123456789abcdef0123456789abcdef";
+    let token = "cg_0123456789abcdef0123456789abcdef"; // public-leak: ok
     let (url, seen) = hub(move |s| match s.path.as_str() {
         "/worker.mjs" => (200, script.clone()),
         "/worker-exec.cs" => (200, exec_cs.clone()),

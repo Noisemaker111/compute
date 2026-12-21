@@ -222,7 +222,7 @@ export function splitCommandPrefix(value: string): string[] {
   for (let i = 0; i < value.length; i++) {
     const ch = value[i];
     // Only treat backslash as an escape before a quote or backslash,
-    // so Windows paths like C:\Users\... survive intact.
+    // so Windows paths like C:\Users\<name>\... survive intact.
     if (ch === "\\" && (inDouble || inSingle) && (value[i + 1] === '"' || value[i + 1] === "'" || value[i + 1] === "\\")) {
       cur += value[++i];
       hasToken = true;

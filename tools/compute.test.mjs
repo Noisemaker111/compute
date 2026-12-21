@@ -315,7 +315,7 @@ test("retry: a 127 for a file missing from the workspace is not a missing tool",
     "/usr/bin/bash: scripts/x.sh: No such file or directory\n": "scripts/x.sh",
     "sh: 1: ./x.sh: not found": "./x.sh",
     "bash: x.sh: No such file or directory\r": "x.sh",
-    "bash: C:\\Users\\dev\\AppData\\Local\\Temp\\opencode\\pdbq.sh: No such file or directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\opencode\\pdbq.sh",
+    "bash: C:\\Users\\dev\\AppData\\Local\\Temp\\opencode\\pdbq.sh: No such file or directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\opencode\\pdbq.sh", // public-leak: ok
     "bash: /tmp/pdbq2.sh: No such file or directory": "/tmp/pdbq2.sh",
     "bash: /var/tmp/probe.sh: No such file or directory": "/var/tmp/probe.sh",
   };
@@ -1220,16 +1220,16 @@ on_bash.gate(test)("a PC job that finished before the probe and broker reply kee
 
 test("gcloud is found on PATH, then in the per-user SDK; the SDK's own Python is used when it is there", async () => {
   const { findGcloud, gcloudArgv } = await import("./compute-pool/gcp.mjs");
-  const sdk = "C:\\Users\\j\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk";
+  const sdk = "C:\\Users\\j\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk"; // public-leak: ok
   const have = (set) => (p) => set.has(p);
   const userSdk = findGcloud({
     platform: "win32",
-    env: { PATH: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\j\\AppData\\Local" },
+    env: { PATH: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\j\\AppData\\Local" }, // public-leak: ok
     exists: have(new Set([`${sdk}\\bin\\gcloud.cmd`, `${sdk}\\platform\\bundledpython\\python.exe`, `${sdk}\\lib\\gcloud.py`])),
   });
   assert.equal(userSdk.bin, `${sdk}\\bin\\gcloud.cmd`);
   assert.deepEqual(gcloudArgv(userSdk, ["config", "list"]), [`${sdk}\\platform\\bundledpython\\python.exe`, `${sdk}\\lib\\gcloud.py`, "config", "list"]);
-  const onPath = findGcloud({ platform: "linux", env: { PATH: "/usr/bin:/opt/g/bin", HOME: "/home/j" }, exists: have(new Set(["/opt/g/bin/gcloud"])) });
+  const onPath = findGcloud({ platform: "linux", env: { PATH: "/usr/bin:/opt/g/bin", HOME: "/home/j" }, exists: have(new Set(["/opt/g/bin/gcloud"])) }); // public-leak: ok
   assert.deepEqual(gcloudArgv(onPath, ["info"]), ["/opt/g/bin/gcloud", "info"]);
   assert.equal(findGcloud({ platform: "linux", env: { PATH: "/usr/bin" }, exists: () => false }), null);
   const pinned = findGcloud({ platform: "linux", env: { COMPUTE_GCLOUD: "/x/gcloud", PATH: "/opt/g/bin" }, exists: have(new Set(["/x/gcloud", "/opt/g/bin/gcloud"])) });

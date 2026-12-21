@@ -83,7 +83,7 @@ describe("classify: direction B (The PC owner started it -> Tier 0)", () => {
     expect(classify(t).owner.map((g) => g.pid)).toEqual([900]);
   });
   test("ordinary windows (Chrome, Discord) are not games", () => {
-    const t = [...base, P(1000, 100, "chrome.exe", { visible: true, path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" }), P(1010, 100, "Discord.exe", { visible: true, path: "C:\\Users\\x\\AppData\\Local\\Discord\\app\\Discord.exe" })];
+    const t = [...base, P(1000, 100, "chrome.exe", { visible: true, path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" }), P(1010, 100, "Discord.exe", { visible: true, path: "C:\\Users\\x\\AppData\\Local\\Discord\\app\\Discord.exe" })]; // public-leak: ok
     expect(classify(t)).toEqual({ owner: [], agent: [] });
   });
 });

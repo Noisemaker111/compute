@@ -4,7 +4,7 @@
 // to lapse costs nothing. Places sort by class, then by effective $/h:
 //   lapsing  paid capacity forecast to lapse (Boat plan hours at the current pace, a cancelled host paid into the
 //            future that the pool can still reach): use it first, soonest deadline first.
-//   paid     flat or plan capacity that renews (the build-box, fleet machines, Colab CU on pace): no cash per job.
+//   paid     flat or plan capacity that renews (the VPS, fleet machines, Colab CU on pace): no cash per job.
 //   owner    the owner's own GPU (GPU jobs only, when the broker shows no game).
 //   scarce   credit that survives (GCP free credit, nothing lapses before Dec 2027): every dollar used is gone.
 // The owner's PC is last for CPU work, always. The owner's routing priority (place.mjs mergeRoutingOrder) still wins

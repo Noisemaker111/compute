@@ -405,7 +405,7 @@ describe("revoking a paired PC", () => {
 
     const sock = await connect(dev.deviceToken);
     expect(sock.status).toBe(101);
-    const ownerToken = "owner-tok-host-access-test-00001";
+    const ownerToken = "owner-tok-host-access-test-00001"; // public-leak: ok
     sock.webSocket.send(JSON.stringify({
       type: "hello",
       nodeId: dev.deviceId,

@@ -201,7 +201,7 @@ describe("pure helpers", () => {
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "dark", linkedEnvironmentsEnabled: true });
   });
   onWindows.gate(test)("wall allowlist: dev trees RW, tools RO, never the profile root, personal folders or the owner's main T3 home", () => {
-    const home = "C:\\Users\\someone";
+    const home = "C:\\Users\\someone"; // public-leak: ok
     const base = path.join(home, ".t3-pc-sandbox");
     const pathEnv = [
       path.join(home, "Documents", "bin"),
@@ -591,7 +591,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
     spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(HERE, "setup-agent-user.ps1"), "-Action", "cred-selftest", "-CredFile", file, "-User", user, "-Json"], { encoding: "utf8", windowsHide: true });
 
   test("plan: dev trees RW, tools RO, links into its own profile; never ~/.compute-fleet, ~/.t3, Documents, Desktop, Chrome or Discord", () => {
-    const home = "C:\\Users\\someone";
+    const home = "C:\\Users\\someone"; // public-leak: ok
     const h = (...p: string[]) => path.join(home, ...p);
     const base = h(".t3-pc-sandbox");
     const pathEnv = [h(".local", "bin"), h(".local", "pwsh7"), h(".cargo", "bin"), h(".t3", "bin"), h(".compute-fleet", "bin"), h("Documents", "tools"), h("AppData", "Local", "Microsoft", "WinGet", "Packages", "x", "bin"), "C:\\Windows\\system32"].join(";");
@@ -631,7 +631,7 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
     // Every link target is itself granted.
     for (const l of plan.links) expect(plan.grants.some((g) => inside(l.target, g.path))).toBe(true);
     expect(plan.credFile).toBe(h(".compute-fleet", "pc-sandbox-user.dpapi"));
-    expect(plan.profileDir).toBe("C:\\Users\\compute-agent");
+    expect(plan.profileDir).toBe("C:\\Users\\compute-agent"); // public-leak: ok
     expect(plan.rights).toEqual(["SeBatchLogonRight"]);
   });
 

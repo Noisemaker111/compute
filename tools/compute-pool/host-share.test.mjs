@@ -45,7 +45,7 @@ function fakeFs(tree, root = "/cg") {
   };
 }
 
-/** The build-box of Dec 14 20:44Z, scaled to seconds: game, testmaps, two MC servers and an agent, and the door's pool. */
+/** The VPS of Dec 14 20:44Z, scaled to seconds: game, testmaps, two MC servers and an agent, and the door's pool. */
 function box(t, { mc = 3, testmaps = 2, maps = 1.5 } = {}) {
   const s = (cores) => Math.round(cores * t * 1e6);
   return {

@@ -338,7 +338,7 @@ describe("bake runners", () => {
     expect(out).toContain("# To install: go");
     expect(out).toContain("dry run: nothing changed");
   });
-  test("bake vps --apply: script over ssh my-server, then a fresh t3 probe decides", async () => {
+  test("bake vps --apply: script over ssh to the VPS, then a fresh probe decides", async () => {
     const calls: { host: string; script: string }[] = [];
     let after = probeOut(ALL_PRESENT);
     const exec: Exec = async (host, script) => (calls.push({ host, script }), host === "vps" ? { code: 0, out: "== go\nTOOLCHAINS_VERIFY bad=0\n", err: "" } : { code: 0, out: after, err: "" });
@@ -407,7 +407,7 @@ describe("bake runners", () => {
   });
 
   const sampleEnv: EnvManifest = {
-    file: "/home/u/compute/env/mise.toml",
+    file: "/home/u/compute/env/mise.toml", // public-leak: ok
     raw: `[tools]\nbun = "1.4.5"\nnode = "24.24.0"\npython = "3.12.16"\njava = "temurin-25.0.5.1+2.0.LTS"\ngo = "1.27.5"\njq = "1.8.2"\nripgrep = "16.0.0"\n[vars]\nrust_toolchain = "1.99.1"\nkache_version = "2.5.1"\nmise_version = "2026.12.5"\n`,
     tools: { bun: "1.4.5", node: "24.24.0", python: "3.12.16", java: "temurin-25.0.5.1+2.0.LTS", go: "1.27.5", jq: "1.8.2", ripgrep: "16.0.0" },
     vars: { rust_toolchain: "1.99.1", kache_version: "2.5.1", mise_version: "2026.12.5" },

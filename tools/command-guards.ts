@@ -13,7 +13,7 @@
 //        and exits 124 after 300 s with no output and no CPU or I/O in the group. Left alone: interactive ssh, piped or
 //        redirected stdin, forwards and tunnels (-N -L -R -D -W), -f/-M/-s/-t, `--`, lines that start something on
 //        purpose in the background (nohup, setsid, tmux, `&`, ...), and anything with plumbing it does not parse.
-//        Compound lines (`cd x && ssh t3-host uptime; echo ok`) get each ssh part rewritten: 446 raw ssh calls on 2026-12-09
+//        Compound lines (`cd x && ssh <host> uptime; echo ok`) get each ssh part rewritten: 446 raw ssh calls on 2026-12-09
 //        sat in such lines, which the single-command parser refused.
 //   show  a build/test line ending in `2>&1 | Select-Object -Last N`, `| tail -n N` or `| tail -N` ->
 //        `watch-run show --last N -- <cmd>` (same N), which logs the full output under .runs/ and prints the first
@@ -735,7 +735,7 @@ const PASSIVE_CMD = /^\s*(?:rg|grep|git\s+(?:commit|log|show|diff|grep)|echo|pri
 const SHELL_POLL_LOOP = /(?:^|[\s"'`;(&|])(?:while|until)\b[\s\S]{0,400}\bdo\b[\s\S]{0,400}\bsleep\b|(?:^|[\s"'`;(&|])for\b[\s\S]{0,200}\bdo\b[\s\S]{0,400}\bsleep\b/i;
 const PWSH_POLL_LOOP = /(?:^|[\s"'`;(&|])(?:while|for|foreach)\s*\([\s\S]{0,300}\)\s*\{[\s\S]{0,400}\b(?:Start-Sleep|sleep)\b|(?:^|[\s"'`;(&|])do\s*\{[\s\S]{0,400}\b(?:Start-Sleep|sleep)\b[\s\S]{0,120}\}\s*(?:while|until)\b/i;
 const SCRIPT_POLL_LOOP = /\b(?:python3?|bun|node)\b[\s\S]{0,80}(?:-[a-z]*[ce]\b|<<)[\s\S]{0,600}\b(?:while|for)\b[\s\S]{0,300}\b(?:time\.sleep|Bun\.sleep|setTimeout)\b/i;
-/** Standalone blind sleep wait step (>= 5 s) in bash, pwsh, or quoted remote ssh payload (`ssh my-server "sleep 30 && ..."`). */
+/** Standalone blind sleep wait step (>= 5 s) in bash, pwsh, or quoted remote ssh payload (`ssh <host> "sleep 30 && ..."`). */
 const BLIND_SLEEP_STEP =
   /(?:^|[;&|]\s*|&&\s*|\|\|\s*|\n\s*|["']\s*)(?:sleep\s+(?:[5-9]|\d{2,})(?:\.\d+)?[smhd]?|Start-Sleep\s+(?:(?:-(?:Seconds|s)\s+)?(?:[5-9]|\d{2,})|-(?:Milliseconds|ms|m)\s+(?:[5-9]\d{3}|\d{5,}))|read\s+(?:-\S+\s+)*-t\s*(?:[5-9]|\d{2,})|ping(?:\.exe)?\s+(?:[^;&|\n]*\s)?(?:-t\b|-n\s+(?:[5-9]|\d{2,})\s+(?:127\.0\.0\.1|localhost)))(?:\s|$|[;&|"'`])/i;
 

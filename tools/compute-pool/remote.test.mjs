@@ -635,7 +635,7 @@ on_os_linux_cmd_flock_systemd_user.gate(test)("a process that left the job's pro
 on_bash.gate(test)("default-ceiling scope guards cpu/memory/io controllers, sets CG for reap, passes --working-directory, and fails loudly on bad rel cwd or silent scope death", async () => {
   const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
   try {
-    // 1. Only cpu + memory delegated (like Cloud-box: no io) -> emits CPUQuota & MemoryHigh, omits IOWeight, sets CG & --working-directory.
+    // 1. Only cpu + memory delegated (like some VPS kernels: no io) -> emits CPUQuota & MemoryHigh, omits IOWeight, sets CG & --working-directory.
     const body = remoteScript({
       id: "cj-scope1",
       nonce: "sc1",
@@ -892,7 +892,7 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("an inline box lease names the super
 const on_os_linux_cmd_flock = premise("os=linux,cmd:flock", import.meta.url);
 // The job script's cargo_prune, run on its own against a scratch cache with `df` stubbed: idle target dirs go, a low disk
 // removes unused ones oldest first, and a dir a running job holds is never removed. 2026-12-20: 138 GB of target dirs
-// with no eviction put the Cloud-box build box at its disk floor.
+// with no eviction put a fleet build server at its disk floor.
 on_os_linux_cmd_flock.gate(test)("cargo_prune: idle target dirs go, low disk removes unused ones, a dir in use stays", () => {
   const script = remoteScript({ id: "cj-prune", nonce: "n", tarBytes: 0, cmd: "true" });
   const fn = (name) => {

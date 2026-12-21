@@ -2064,7 +2064,7 @@ async function main() {
   const deviceId = deviceToken ? String(args["device-id"] || process.env.COMPUTE_DEVICE_ID || saved.deviceId || "") : "";
   const label = args.name || process.env.COMPUTE_NODE_NAME || saved.label || os.hostname();
   // A new machine's id comes from its name (`compute node add <ssh-alias>` names it after the alias), so two boxes that
-  // share a hostname (every fresh "build-box" image) are told apart; a machine that joined before keeps its saved id.
+  // share a hostname (every fresh image of the same VPS) are told apart; a machine that joined before keeps its saved id.
   const nodeId = deviceId || saved.nodeId || `${String(label).toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${randomBytes(3).toString("hex")}`;
   const dedicated = !guest && (args.dedicated === true || process.env.COMPUTE_DEDICATED === "1" || saved.dedicated === true);
   const ownerToken = saved.ownerToken || randomBytes(24).toString("hex");

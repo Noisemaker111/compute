@@ -70,7 +70,7 @@ export const infoOnly = (prog: string) => INFO_ONLY.test(prog.split(/\s--(?=\s|$
 
 /** Tools that act on this machine, its accounts or other machines: never moved, wherever they appear as a whole word.
  *  `portmap` reads private decompile corpora and notes that exist only on this PC (Dec 20: a spilled lookup failed on
- *  build-box, the VPS, a Boat VM and Colab in turn, ~60 s, for a 0.2 s local answer). */
+ *  the VPS, another Linux server, a Boat VM and Colab in turn, ~60 s, for a 0.2 s local answer). */
 const HOST_ONLY = new Set(
   "powershell pwsh cmd csc winget taskkill nvidia-smi browse windows-mcp watch-run sync-harness repo-check git gh ssh scp rsync robocopy claude codex opencode agy docker podman explorer reg sc schtasks wrangler alchemy compute session-job git-bash-shim pc-probe start open portmap".split(" "),
 );
@@ -449,7 +449,7 @@ export function hookOutput(
 }
 
 /**
- * On a Linux game host (build-box): why heavy agent commands should go through `compute --` now, else null. Its game host
+ * On a Linux game host (the VPS): why heavy agent commands should go through `compute --` now, else null. Its game host
  * share is full (host-share.mjs), so placement will send them to Boat/GCP/Colab instead of adding idle-slice work the
  * box has no room for. Read from compute-daemon's host-share.json (no sampling here, well under a millisecond); a stale or
  * missing file is null and the command runs as written. Compute's harness hook asks this on Linux, where it otherwise

@@ -4,7 +4,7 @@
 // Two windows of the same length, idle then loaded. The load is real agent work: N parallel `cargo build --release`
 // of a 519-crate workspace started as the `t3` login over plain ssh (an agent session, outside the compute pool),
 // no compiler cache, every core (crates the box lacks are fetched once). In each window it measures:
-//   - ssh login: wall time of a fresh `ssh my-server true` (new TCP + key exchange + session scope), every few seconds
+//   - ssh login: wall time of a fresh `ssh <host> true` (new TCP + key exchange + session scope), every few seconds
 //   - T3: one call to the T3 server on the box (curl 127.0.0.1:<--t3-port>/api/health, curl's own time), every few seconds
 //   - the map: its game thread's run-delay (ms per second spent runnable but waiting for a CPU, /proc/<tid>/schedstat)
 //     and the tick heartbeats arkfix writes to server-diag.jsonl every 30 s

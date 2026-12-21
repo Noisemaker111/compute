@@ -1,4 +1,4 @@
-// compute vps-guard: inspect system.slice PSI and pool cgroup usage, or install fluid systemd weights for build-box.
+// compute vps-guard: inspect system.slice PSI and pool cgroup usage, or install fluid systemd weights for the VPS.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -244,7 +244,7 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length }) 
   };
 }
 
-/** Durable 70% CPU / 75% MemoryHigh / IOWeight=50 cgroup v2 slice + sshd protection for any Linux worker host (Cloud-box, Boat, GCP). */
+/** Durable 70% CPU / 75% MemoryHigh / IOWeight=50 cgroup v2 slice + sshd protection for any Linux worker host (a fleet server, Boat, GCP). */
 export function renderLinuxHostGuardUnits({ cores = os.cpus().length, io = true } = {}) {
   const ceil = linuxSliceCeiling({ cores });
   const sliceBody = (desc, withIo) => [
@@ -294,7 +294,7 @@ export function findAbandonedZombies(scopes = [], { minAgeMs = ABANDONED_ZOMBIE_
 
 /**
  * Inspect this user's own `session-*.scope` units on Linux and terminate confirmed abandoned test-client zombies
- * (e.g. orphaned `Xvfb` + `RealClientTest` JVMs from dead SSH sessions that otherwise pin build-box CPU for days).
+ * (e.g. orphaned `Xvfb` + `RealClientTest` JVMs from dead SSH sessions that otherwise pin the VPS's CPU for days).
  */
 export function reapAbandonedZombies({ uid = process.getuid?.(), root = CGROUP, minAgeMs = ABANDONED_ZOMBIE_MIN_AGE_MS, nowMs = Date.now(), killFn = (pid) => process.kill(pid, "SIGTERM") } = {}) {
   if (process.platform !== "linux" || uid == null || uid === 0) return [];
@@ -359,7 +359,7 @@ export async function vpsGuardCommand(args, { isVps, getLimits }) {
     return 0;
   }
   if (!isVps) {
-    console.error("compute vps-guard runs locally on build-box");
+    console.error("compute vps-guard runs locally on the VPS");
     return 2;
   }
   const t3 = t3Account();
@@ -379,7 +379,7 @@ export async function vpsGuardCommand(args, { isVps, getLimits }) {
     return 0;
   }
   if (mode === "--apply" && process.getuid() !== 0) {
-    console.error("compute vps-guard --apply requires root on build-box");
+    console.error("compute vps-guard --apply requires root on the VPS");
     return 2;
   }
   const io = ioDelegated(uid);

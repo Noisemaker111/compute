@@ -8,7 +8,7 @@
 // *.mjs under tools|scripts, build.gradle(.kts)/pom.xml/.java-version, compute.json needs (repo and task: java majors as jdk@<major>, tools with minimum versions). CORE_TOOLS are always in the union. Default repos: ~/Projects/*.
 // Targets: local = capabilities.mjs toolchains() live; vps = one `ssh -o BatchMode=yes t3 bash -s` probe, each name as itself (no aliases);
 // boat and gcp = facts.mjs facts of the snapshot / image their VMs boot from (a bake probes them; facts-seed.json until then). jdk@<major> rows: every JDK major a repo declares (compute.json needs.java), all baked side by side.
-// bake --apply: vps runs the script over `ssh my-server` (sudo) and re-probes `ssh t3-host`; boat is boatGuard-gated (never the wallet), boots a temp VM from the
+// bake --apply: vps runs the script over ssh to the VPS (sudo) and re-probes it over the pool login; boat is boatGuard-gated (never the wallet), boots a temp VM from the
 // current snapshot, bakes + verifies (0 bad + env/verify.ts when present), saves --snapshot (default compute-base-v2), deletes the VM;
 // gcp is spend-guarded via openGcp, boots a temp e2-standard-4 Spot VM from stock Ubuntu, bakes + verifies, stops it, creates --image (default compute-dev-v1), records cpuImage in gcp.json, and deletes the temp VM + disk in finally.
 // Tests: tools/compute-pool/toolchains.test.ts.
@@ -552,7 +552,7 @@ export const sshExec: Exec = async (host, script) => {
   });
 };
 
-/** OVH KS-5 (`build-box`) as the pool's login sees it, in one SSH round trip. */
+/** The VPS as the pool's login sees it, in one SSH round trip. */
 export async function probeVps(names: string[], { host = configuredVpsLogin(), exec = sshExec }: { host?: string; exec?: Exec } = {}): Promise<Target> {
   const t0 = performance.now();
   const base = { id: "vps" as const, label: "Remote Linux host", source: `live \`ssh -o BatchMode=yes ${host}\` probe (command -v + version, no aliases)`, notes: {} as Record<string, string> };
@@ -1000,7 +1000,7 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
       );
     }
     if (pins.length) {
-      // build-box: the pool login's own rustup (its profile puts it on PATH). Any other host: the system-wide rustup this
+      // The VPS: the pool login's own rustup (its profile puts it on PATH). Any other host: the system-wide rustup this
       // script installs, which only root can write.
       const as = opts.verifyUser ? `sudo -n -H -u ${opts.verifyUser} bash -lc` : `$SUDO env RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH bash -c`;
       L.push("", `step 'pinned Rust toolchains (rust-toolchain.toml): ${pins.join(" ")}'`);

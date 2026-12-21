@@ -37,7 +37,7 @@ describe("summarizeCommand", () => {
 
   it("drops cd prefixes, shortens absolute paths and .exe", () => {
     expect(summarizeCommand("cd /srv/renderer && cargo build --release")).toBe("cargo build --release");
-    expect(summarizeCommand("C:\\Users\\alice\\.bun\\bin\\bun.exe run test")).toBe("bun run test");
+    expect(summarizeCommand("C:\\Users\\alice\\.bun\\bin\\bun.exe run test")).toBe("bun run test"); // public-leak: ok
   });
 
   it("names a pc-sandbox process by its exe and truncates long commands", () => {

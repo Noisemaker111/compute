@@ -1,5 +1,5 @@
 // What agents read is what they type (the 2026-12-12 flag audit: a Lead read `compute run --help`, then put
-// `--no-paid --node build-box` into every brief it wrote). Help is one short screen with no machine-picking flag in it;
+// `--no-paid --node <host>` into every brief it wrote). Help is one short screen with no machine-picking flag in it;
 // everything else is `compute help all` or `compute help <command>`.
 import "./test-env.mjs";
 import assert from "node:assert/strict";

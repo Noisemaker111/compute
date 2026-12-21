@@ -1,4 +1,4 @@
-// Game host share: build-box is also the game host, so live ARK maps and game measurement testmaps
+// Game host share: the VPS is also the game host, so live ARK maps and game measurement testmaps
 // come first for CPU at all times, and nothing else may take CPU from them (the owner, Dec 14: "it shouldnt be possible").
 //
 // Two halves:

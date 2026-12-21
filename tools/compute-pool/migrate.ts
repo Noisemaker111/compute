@@ -1048,9 +1048,9 @@ export function smallFileTraps(scan: SrvScan, o: { skip?: string[]; roots?: stri
 
 // ---------------------------------------------------------------- smart defaults
 
-/** Sustained source -> dest rate measured on the real Cloud-box -> OVH KS-5 move (2026-12-09: 96.4 GB warm copy in 34 min). */
+/** Sustained source -> dest rate measured on a real VPS-to-dedicated-server move (2026-12-09: 96.4 GB warm copy in 34 min). */
 export const MEASURED_SYNC_BYTES_PER_SEC = (96.4 * GB) / (34 * 60);
-/** Measured on the real Cloud-box -> OVH KS-5 move: bootstrap (apt, Docker, Caddy, 134 packages) ran 168 s before any /srv byte moved. */
+/** Measured on a real VPS-to-dedicated-server move: bootstrap (apt, Docker, Caddy, 134 packages) ran 168 s before any /srv byte moved. */
 export const MEASURED_SETUP_SEC = 168;
 
 /** 2 s link probe: RTT source -> dest (ping), source -> dest over SSH (after the migration key), dest -> Cloudflare CDN. */
@@ -1476,7 +1476,7 @@ rs(){ local rc=0; rsync -aHAX --info=progress2 --rsync-path='sudo -n rsync' -e "
 rs_quiet(){ local rc=0; rsync -aHAX --rsync-path='sudo -n rsync' -e "$MSSH" "$@" </dev/null || rc=$?; [ "$rc" -eq 0 ] || [ "$rc" -eq 24 ] || return "$rc"; }
 `;
 
-/** Parallel rsync streams for /srv (the Cloud-box -> OVH move: one stream for 677k files took 4.5 min just to scan). */
+/** Parallel rsync streams for /srv (a real VPS-to-dedicated-server move: one stream for 677k files took 4.5 min just to scan). */
 export const STREAMS = 6;
 /** Top-level /srv dirs at least this big fan out their own children across the streams too. */
 export const SPLIT_BYTES = 10 * GB;
@@ -2827,7 +2827,7 @@ function routingActions(ctx: Ctx, result: MigrationResult, deps: Deps, io: { rea
         const vps = path.join(import.meta.dir, "vps.mjs");
         const code = (deps.runLocal ?? defaultRunLocal)(["node", vps, "--install"]);
         if (code !== 0) throw new Failure(`node ${vps} --install exited ${code}`);
-        // Restart any persistent Windows SSH tunnel (e.g. "\vps T3 tunnel") so linked T3 build-box immediately follows the new IP.
+        // Restart any persistent Windows SSH tunnel (e.g. "\vps T3 tunnel") so the linked T3 server immediately follows the new IP.
         if (process.platform === "win32" && !deps.runLocal) {
           const ps = `Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'vps|t3.*tunnel' -and $_.State -eq 'Running' } | ForEach-Object { Stop-ScheduledTask -TaskName $_.TaskName -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName $_.TaskName -ErrorAction SilentlyContinue; $_.TaskName }`;
           const r = spawnSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8" });

@@ -59,8 +59,8 @@ test("known heavy build/test/check commands move to compute off-PC first, cd ste
   // Default normalizerMode is "active": PowerShell/Windows syntax & in-repo paths remap cleanly to POSIX.
   expect(moved('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20')).toBe("compute -- 'CI=1 bun test tools/foo.test.ts' | Select-Object -Last 20");
   expect(moved("cargo.exe check --manifest-path crates\\engine\\Cargo.toml")).toBe("compute -- 'cargo check --manifest-path crates/engine/Cargo.toml'");
-  expect(moved('"C:\\Users\\alice\\.cargo\\bin\\cargo.exe" test -p mchyper-jvmrt')).toBe("compute -- 'cargo test -p mchyper-jvmrt'");
-  expect(moved('& "C:\\Users\\alice\\.cargo\\bin\\cargo.exe" clippy -p mchyper-ir')).toBe("compute -- 'cargo clippy -p mchyper-ir'");
+  expect(moved('"C:\\Users\\alice\\.cargo\\bin\\cargo.exe" test -p mchyper-jvmrt')).toBe("compute -- 'cargo test -p mchyper-jvmrt'"); // public-leak: ok
+  expect(moved('& "C:\\Users\\alice\\.cargo\\bin\\cargo.exe" clippy -p mchyper-ir')).toBe("compute -- 'cargo clippy -p mchyper-ir'"); // public-leak: ok
   expect(moved("pnpm --filter @t3tools/web build")).toBe("compute -- 'pnpm --filter @t3tools/web build'");
   expect(moved("vp test run")).toBe("compute -- 'vp test run'");
   expect(moved("cargo.exe build --target x86_64-pc-windows-gnu")).toBeNull();
@@ -131,12 +131,12 @@ test("host-only, unsafe, plumbed and non-repo lines pass through untouched", () 
     "bun test | xargs echo",
     "bun test --watch",
     "vitest -w",
-    "bun test C:/Users/x/foo.test.ts",
+    "bun test C:/Users/x/foo.test.ts", // public-leak: ok
     "bun test /c/Users/x/foo.test.ts",
     "cargo build --target x86_64-pc-windows-msvc.exe",
     "bun test tools/compute-pool/hook.test.ts --here",
     "COMPUTE_HOOK_OFF=1 bun test",
-    "ssh t3-host 'cargo test'",
+    "ssh build-host 'cargo test'",
     "docker build .",
     "wrangler deploy",
     "npm run dev",
@@ -165,7 +165,7 @@ test("compound agent lines route each heavy statement and preserve the caller's 
 });
 
 test("splitLine keeps a quoted Windows cd and refuses escapes inside double quotes", () => {
-  expect(splitLine('cd "C:\\Users\\x\\app" && bun test')).toEqual({ cds: ["C:\\Users\\x\\app"], body: "bun test", prefix: 'cd "C:\\Users\\x\\app" && ', suffix: "" });
+  expect(splitLine('cd "C:\\Users\\x\\app" && bun test')).toEqual({ cds: ["C:\\Users\\x\\app"], body: "bun test", prefix: 'cd "C:\\Users\\x\\app" && ', suffix: "" }); // public-leak: ok
   expect(splitLine('bun test -t "a\\"b"')).toBeNull();
   expect(splitLine("bun test | tail -5 && echo")).toBeNull(); // no && after a pipe
   expect(splitLine("| tail")).toBeNull();
@@ -218,10 +218,10 @@ test("Codex: heavy lines come back with allow and Codex's own schema; on Windows
   expect(codex("cd app && bun test -t 'a b' 2>&1 | Select-Object -Last 20", "win32", { normalizerMode: "log-only" })?.updatedInput.command).toBe("cd app && compute -- 'bun test -t ''a b''' 2>&1 | Select-Object -Last 20");
   expect(codex("bun test -t 'a b'", "linux")?.updatedInput.command).toBe(`compute -- 'bun test -t '\\''a b'\\'''`);
   expect(codex('bun test -t "a b"', "linux")?.updatedInput.command).toBe(`compute -- 'bun test -t "a b"'`);
-  expect(codex("ssh t3-host 'cargo test'")).toEqual({
+  expect(codex("ssh build-host 'cargo test'")).toEqual({
     hookEventName: "PreToolUse",
     permissionDecision: "allow",
-    updatedInput: { command: "watch-run ssh --stall 300s t3 -- 'cargo test'" },
+    updatedInput: { command: "watch-run ssh --stall 300s build-host -- 'cargo test'" },
   });
   const encoded = codex('bun test -t "a b"; Get-Content log')?.updatedInput.command;
   expect(Buffer.from(/@compute-shell:([\w-]+)/.exec(encoded)?.[1] ?? "", "base64url").toString()).toBe('bun test -t "a b"');
@@ -235,15 +235,15 @@ test("command guards: ssh remote commands wrap in watch-run ssh (even inside poo
     const out = hookOutput(ev(c), { ...seams, watchRunSsh: true, env, platform });
     return out ? JSON.parse(out).hookSpecificOutput.updatedInput.command : null;
   };
-  expect(call('ssh t3-host "uptime"')).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s t3 -- "uptime"');
-  expect(call('ssh t3-host "uptime"', {}, "linux")).toBe('watch-run ssh --stall 300s t3 -- "uptime"');
+  expect(call('ssh build-host "uptime"')).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s build-host -- "uptime"');
+  expect(call('ssh build-host "uptime"', {}, "linux")).toBe('watch-run ssh --stall 300s build-host -- "uptime"');
   expect(call('ssh -o StrictHostKeyChecking=no user@34.1.2.3 "ls -la"')).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s -o StrictHostKeyChecking=no user@34.1.2.3 -- "ls -la"');
   expect(call('ssh -i ~/.ssh/google_compute_engine user@34.1.2.3 "ls -la"', {}, "linux")).toBe('watch-run ssh --stall 300s -i ~/.ssh/google_compute_engine user@34.1.2.3 -- "ls -la"');
   // Safeguards stay active even inside pool jobs / when compute hook is off:
-  expect(call('ssh t3-host "uptime"', { COMPUTE_JOB_ID: "cj-1", COMPUTE_HOOK_OFF: "1" })).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s t3 -- "uptime"');
+  expect(call('ssh build-host "uptime"', { COMPUTE_JOB_ID: "cj-1", COMPUTE_HOOK_OFF: "1" })).toBe('MSYS_NO_PATHCONV=1 watch-run ssh --stall 300s build-host -- "uptime"');
   // Opt-out and non-guarded ssh forms pass through untouched:
-  expect(call('ssh t3-host "uptime"', { COMMAND_GUARDS_OFF: "1" })).toBeNull();
-  for (const c of ["ssh t3-host", "echo hi | ssh t3-host cat", "ssh -N -L 3776:127.0.0.1:3773 t3"])
+  expect(call('ssh build-host "uptime"', { COMMAND_GUARDS_OFF: "1" })).toBeNull();
+  for (const c of ["ssh build-host", "echo hi | ssh build-host cat", "ssh -N -L 3776:127.0.0.1:3773 build-host"])
     expect([c, call(c)]).toEqual([c, null]);
 });
 

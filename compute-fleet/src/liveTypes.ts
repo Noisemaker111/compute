@@ -204,7 +204,7 @@ export function jobCategory(job: PoolRunningJob): JobCategory {
   return isProcessJob(job) ? "server" : "job";
 }
 
-/** A real pool job (Boat, GCP, Colab, build-box, friend worker) rather than a reported machine process. */
+/** A real pool job (Boat, GCP, Colab, the VPS, friend worker) rather than a reported machine process. */
 export function isPoolJob(job: PoolRunningJob): boolean {
   return !isProcessJob(job) && !jobIsBackground(job);
 }

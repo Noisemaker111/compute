@@ -96,7 +96,7 @@ pub fn has_shell_syntax(cmd: &str) -> bool {
 
 /// Tokenize a simple command line (already verified free of shell metacharacters).
 /// Supports single quotes, double quotes (with `\"` / `\\` escapes), and whitespace separation.
-/// Preserves Windows literal backslashes like `C:\Users\foo\bar.exe`.
+/// Preserves Windows literal backslashes like `C:\Users\<name>\bar.exe`.
 pub fn tokenize_simple(cmd: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut cur = String::new();

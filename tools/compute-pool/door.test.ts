@@ -1,4 +1,4 @@
-// The build door decides from /proc and acts on cgroupfs; these tests give it an in-memory kernel shaped like build-box's.
+// The build door decides from /proc and acts on cgroupfs; these tests give it an in-memory kernel shaped like the VPS's.
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
 import { classify, Door, type Io, listenMessage, mirrorName, parseProcEvent, POOL_REL, PROC_EVENT_EXEC, PROC_EVENT_EXIT, skipCgroup } from "./door.ts";
@@ -52,7 +52,7 @@ test("proc connector messages: the subscribe request and exec/exit events at the
   expect(parseProcEvent(ev, 40)).toBeNull();
 });
 
-/** build-box in miniature: files by absolute path, cgroup dirs, and a record of every kernel write. */
+/** The VPS in miniature: files by absolute path, cgroup dirs, and a record of every kernel write. */
 function kernel() {
   const files = new Map<string, string>();
   const dirs = new Set<string>();

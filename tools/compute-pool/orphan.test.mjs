@@ -113,7 +113,7 @@ on_os_windows.gate(test)("compute stops when the process that started it is kill
 test("--need quiet only takes a machine to itself; with no route to one it fails naming what is missing, never the shared box", () => {
   assert.equal(parseNeed("cpu:16g,quiet").quiet, true);
   const vps = { reachable: true, cores: 8, ramAvailGb: 40, diskFreeGb: 200, cpuPct: 5, load1: 0.5 };
-  // The build-box itself, with no gcloud, Boat or Colab CLI on it (2026-12-14: a timed benchmark ran on the shared box).
+  // The VPS itself, with no gcloud, Boat or Colab CLI on it (2026-12-14: a timed benchmark ran on the shared box).
   const onBox = { onVps: true, vps, boat: { available: false }, colab: { available: false }, gcp: { available: false, error: "gcloud not installed on this machine" }, fleetNodes: [], vpsNode: { id: "build-box" } };
   const loud = buildCandidates(parseNeed("cpu:16g"), onBox);
   assert.equal(loud.candidates[0]?.place, "vps", "without quiet the box still takes it");

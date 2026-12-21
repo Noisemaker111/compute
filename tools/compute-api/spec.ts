@@ -416,7 +416,7 @@ export const LEGACY: LegacySpec[] = [
     "    or compute catalog add --json '{\"provider\":...}'   One offer (same provider + plan updates it); tools/compute-pool/catalog.mjs",
     "compute catalog remove <id>        Delete an offer (ids: compute catalog --json)",
   ]),
-  legacy("vps-guard", "machines", ["compute vps-guard [--status | --dry-run | --apply]   Inspect or install build-box's aggregate Linux cgroup guard"]),
+  legacy("vps-guard", "machines", ["compute vps-guard [--status | --dry-run | --apply]   Inspect or install the VPS's aggregate Linux cgroup guard"]),
   legacy("guard", "machines", [
     "compute guard [status|set|reset|sync|calibrate]    Inspect, hand-dial, sync, or hardware-calibrate host ceilings & spillover triggers",
   ]),

@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn round_trips_base64() {
-        for s in ["", "a", "ab", "abc", "hello world\n", "C:\\Users\\test\\foo bar"] {
+        for s in ["", "a", "ab", "abc", "hello world\n", "C:\\Users\\test\\foo bar"] { // public-leak: ok
             let enc = encode(s.as_bytes());
             assert_eq!(decode_utf8(&enc).as_deref(), Some(s));
         }

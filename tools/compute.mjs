@@ -1732,7 +1732,7 @@ function pcSandboxCommand(args) {
 
 /**
  * Probe a place's facts (facts.mjs: JDKs, user systemd, tools, threads, RAM, GPU, disk) and save them: this machine in
- * its own shell (PowerShell on Windows), the build-box over `ssh t3-host` from anywhere else. No timer: ssh's ConnectTimeout
+ * its own shell (PowerShell on Windows), the VPS over ssh from anywhere else. No timer: ssh's ConnectTimeout
  * ends a dead link and every tool answer in the probe has its own `timeout 5`. Returns the facts or null.
  */
 export async function probeFacts(cls) {
@@ -1781,8 +1781,8 @@ async function capsSpeed() {
     assertCloudAllowed("ssh", "t3 caps probe");
     // This checkout's probe goes over stdin, so every box is measured on the same axes as the PC (no install needed first).
     // Fleet build boxes are probed too, under the place name placement checks ("fleet:<id>"): 2026-12-20, ten Windows
-    // cargo builds were refused by the Cloud-box build box as "no cargo-xwin (never probed)" though it had it, and fell
-    // back to the PC, because only the PC and build-box were ever probed.
+    // cargo builds were refused by a fleet build server as "no cargo-xwin (never probed)" though it had it, and fell
+    // back to the PC, because only the PC and the VPS were ever probed.
     const src = readFileSync(path.join(__dirname, "compute-pool", "capabilities.mjs"), "utf8");
     const boxes = [["vps", "t3"], ...Object.entries(readHostSshByNode()).map(([id, ssh]) => [`fleet:${id}`, ssh])];
     await Promise.all(boxes.map(async ([cls, ssh]) => {

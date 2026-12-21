@@ -79,7 +79,7 @@ test("defender: an unreadable list (no admin) is not a pass", () => {
 test("defender: root shapes are exact", () => {
   assert.ok(isWorktreeRoot(`${HOME}\\.T3\\WorkTrees\\`, HOME));
   assert.ok(isWorktreeRoot("D:\\src\\repo\\.claude\\worktrees", HOME));
-  assert.ok(!isWorktreeRoot("C:\\Users\\other\\.t3\\worktrees", HOME));
+  assert.ok(!isWorktreeRoot("C:\\Users\\other\\.t3\\worktrees", HOME)); // public-leak: ok
   assert.ok(!isWorktreeRoot("C:\\.claude\\worktrees\\x", HOME));
 });
 

@@ -140,20 +140,20 @@ test("invisible OS abstraction: classifies linux-only commands and remaps host p
   for (const cmd of ["flock /tmp/a true", "ldd ./target/release/server", "readelf -h app", "cat /proc/cpuinfo", "systemctl --user status foo"]) {
     assert.equal(classifyOsCapability(cmd).scope, "linux-only", `expected linux-only for: ${cmd}`);
   }
-  const repoRoot = "C:\\Users\\owner\\Projects\\demo";
+  const repoRoot = "C:\\Users\\owner\\Projects\\demo"; // public-leak: ok
   const r1 = normalizeForLinux(
     `cargo.exe test --manifest-path=${repoRoot}\\crates\\server\\Cargo.toml 2>NUL`,
-    { cwd: repoRoot, repoRoot, homeDir: "C:\\Users\\owner" },
+    { cwd: repoRoot, repoRoot, homeDir: "C:\\Users\\owner" }, // public-leak: ok
   );
   assert.equal(r1.cmd, "cargo test --manifest-path=crates/server/Cargo.toml 2>/dev/null");
   const r2 = normalizeForLinux(
     ".venv\\Scripts\\python.exe -m pytest tests\\unit.py",
-    { cwd: repoRoot, repoRoot, homeDir: "C:\\Users\\owner" },
+    { cwd: repoRoot, repoRoot, homeDir: "C:\\Users\\owner" }, // public-leak: ok
   );
   assert.equal(r2.cmd, ".venv/bin/python -m pytest tests/unit.py");
   const r3 = normalizeForLinux(
     "python.exe $env:USERPROFILE\\.tools\\check.py > $null",
-    { cwd: repoRoot, repoRoot, homeDir: "C:\\Users\\owner" },
+    { cwd: repoRoot, repoRoot, homeDir: "C:\\Users\\owner" }, // public-leak: ok
   );
   assert.equal(r3.cmd, "python $HOME/.tools/check.py >/dev/null");
 });

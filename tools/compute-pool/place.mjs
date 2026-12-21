@@ -487,7 +487,7 @@ export function quietMissing(need, notes) {
   if (!need?.quiet) return "";
   const missing = notes.filter((n) => /^(boat|colab|gcp)\b/.test(n));
   const detail = missing.length ? ` (${missing.join("; ")})` : "";
-  return `; no route from here to a machine of its own${detail} — quiet is for exclusive timed benchmarks (skips Cloud-box/build-box); drop quiet to share Boat/Cloud-box`;
+  return `; no route from here to a machine of its own${detail} — quiet is for exclusive timed benchmarks (skips shared fleet servers and the VPS); drop quiet to share Boat and fleet servers`;
 }
 
 /** A candidate's machine facts: snap.facts by place class (facts.mjs placeFacts), a fleet machine's own `facts`. */

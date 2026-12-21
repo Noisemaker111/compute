@@ -37,7 +37,7 @@ const NOW = Date.parse("2026-12-10T03:00:00Z");
 const FAKE = {
   login: "tester@example.com",
   password: "Sup3r-Secret-Passw0rd!",
-  totpSecret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+  totpSecret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", // public-leak: ok
   recovery: "RCV-11112222 RCV-33334444",
   bearer: "eyJhbGciOiJSUzI1NiJ9.fake-bearer-token.sig",
 };
@@ -67,7 +67,7 @@ function sampleFixtures(nowMs = NOW): HostRecord[] {
     },
     {
       alias: "old-server", name: "Example Cloud-box VPS (EU)", provider: "cloud-box", status: "cancelled", ip: "198.51.100.20",
-      hostId: "900001234", instanceName: "vmi900001234", orderId: "ORD-10002",
+      hostId: "900001234", instanceName: "vmi900001234", orderId: "ORD-10002", // public-leak: ok
       plan: "Cloud VPS 12 vCPU / 48 GB RAM / 400 GB SSD", region: "EU", monthlyUsd: 30,
       billedCardLast4: "4242", startedAt: "2026-11-30", cancelDate: "2026-12-29", sshHost: "old-server",
       credsPath: "~/.compute-fleet/example-cloud-box-login.txt", consoleUrl: "https://my.cloud-box.com/servers/vps",
@@ -84,7 +84,7 @@ function seeded(): string {
 }
 
 describe("computeTotp (RFC 6238 SHA-1)", () => {
-  const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"; // base32("12345678901234567890")
+  const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"; // base32("12345678901234567890"), the RFC test secret; public-leak: ok
   test.each([
     [59, "287082"],
     [1111111109, "081804"],

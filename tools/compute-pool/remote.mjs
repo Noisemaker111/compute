@@ -345,7 +345,7 @@ TR=${trace ? 1 : 0}; PH=; us; LAST=$US
 st() { [ $TR = 1 ] || return 0; us; PH+=" $1=$(( (US - LAST) / 100 ))"; LAST=$US; }
 FLOCK=0; command -v flock >/dev/null 2>&1 && FLOCK=1
 # GNU tar reads an archive name with a colon before its first slash as host:path (rmt), so an archive in the run dir
-# under a HOME like C:/Users/... (Git Bash) failed with "Cannot connect to C:" and --out came back empty. Every
+# under a HOME like C:/Users/<name> (Git Bash) failed with "Cannot connect to C:" and --out came back empty. Every
 # archive this script names is a local file. (The script's own tar only; the job's command is not affected.)
 tar() { command tar --force-local "$@"; }
 SLOT=0; [ -n "$H" ] && [ $FLOCK = 1 ] && [ ${overlay ? 1 : 0} = 0 ] && SLOT=1

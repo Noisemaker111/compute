@@ -75,7 +75,7 @@ export function jobWeight(need, hist, cmd, c, machineCores) {
   const unseen = hist?.n ? `${hist.n} run(s), CPU never measured` : "first run";
   if (ALL_CORES_RE.test(` ${cmd ?? ""}`)) {
     if (machineCores > 0) {
-      // Dedicated fleet nodes (e.g. Cloud-box) have no live game servers and run under host-guard's thread/CPU caps:
+      // Dedicated fleet nodes (e.g. a rented build server) have no live game servers and run under host-guard's thread/CPU caps:
       // demanding 100% of physical cores caused even 1% daemon CPU to bounce every first-seen build past them to Boat.
       if (placeKind(c) === "fleet") {
         return { cores: Math.max(1, Math.ceil(machineCores * 0.5)), ramGb, from: `${unseen}; a compiler or test runner: half the machine` };
@@ -200,7 +200,7 @@ export function fitFor(c, need, snap, reserve) {
 /**
  * Reorder contiguous runs of fitting shared flat hosts (`vps` and `fleet:*`) coolest-first when their pool utilization
  * differs by more than `margin` (default LOAD_BALANCE_MARGIN = 20%), while preserving routing priority within the band.
- * This spreads load smoothly across Cloud-box and build-box instead of hammering one host to 90% while the other sits idle.
+ * This spreads load smoothly across a dedicated fleet node and the VPS instead of hammering one host to 90% while the other sits idle.
  */
 export function balanceFittingFlatHosts(entries, margin = LOAD_BALANCE_MARGIN) {
   const isFlat = (e) => {

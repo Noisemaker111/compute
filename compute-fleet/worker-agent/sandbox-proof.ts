@@ -1,7 +1,7 @@
 // sandbox-proof — live proof of the worker's Linux job sandbox: runs real jobs through compute-worker.mjs's runJob in a
 // throwaway /tmp state dir and checks 0 ghost processes (a `setsid -f sleep` that escapes its parent) after a normal
 // exit, a cancel and a worker stop, plus a byte-identical copy-on-write store with timed overlay mounts.
-// Usage (Linux host with the worker's prerequisites, e.g. `ssh t3-host`):  bun worker-agent/sandbox-proof.ts [--json]
+// Usage (Linux host with the worker's prerequisites):  bun worker-agent/sandbox-proof.ts [--json]
 // Exit 0 = every check passed. Everything it makes lives in one mkdtemp dir that is removed at exit.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

@@ -388,7 +388,7 @@ async function runJobLive(opts, snap, id, live) {
     },
   });
   const downFor = opts.hubCfg ? hubDownRecently() : null;
-  // An ssh my-server job folds its box admission straight into remoteScript START instead of spending a separate ~45 ms
+  // A job over ssh to the VPS folds its box admission straight into remoteScript START instead of spending a separate ~45 ms
   // `hop.take()` RTT before shipping the script/workspace (and needs no ssh-mux for it). Local vps (--here on the box)
   // and custom test holders take it on a holder first.
   let inlineBoxLease = null;

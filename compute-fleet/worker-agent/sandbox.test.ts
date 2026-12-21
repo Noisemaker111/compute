@@ -43,7 +43,7 @@ describe("Linux job sandbox command builders", () => {
     expect(W.linuxJobArgv({ unit: "u.scope", cmd: "true", cpuQuotaPct: 50, memMaxMb: 512, systemd: false })).toEqual(["bash", ["-o", "pipefail", "-lc", "true"]]);
   });
 
-  it("omits undelegated cgroup controllers (e.g. Cloud-box without io) and passes explicit --working-directory when cwd is set", () => {
+  it("omits undelegated cgroup controllers (e.g. a VPS without io) and passes explicit --working-directory when cwd is set", () => {
     const [, args] = W.linuxJobArgv({
       unit: "u.scope",
       cmd: "cargo test",

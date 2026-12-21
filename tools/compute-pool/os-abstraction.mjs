@@ -2,14 +2,14 @@
 //   1. Explicit OS capability table (OS_AGNOSTIC_TOOLS vs tiny WINDOWS_ONLY_TOOLS / WINDOWS_ONLY_PATTERNS allowlist),
 //      shared by hook.ts, windows-only.ts, place.mjs and job.mjs.
 //   2. normalizeForLinux(cmd): translates common Windows/PowerShell leaks into portable POSIX before shipping to any
-//      Linux place (Boat, Cloud-box fleet, Colab, GCP, build-box):
+//      Linux place (Boat, fleet workers, Colab, GCP, the VPS):
 //        - leading `$env:NAME="val";` / `$env:NAME=val &&` -> `NAME='val'` (safe literals only)
 //        - portable `.exe`/`.cmd` command names (`bun.exe`, `node.exe`, `cargo.exe`, `git.exe`, ...) -> bare POSIX names
 //        - repo-relative backslashes (`tools\foo\bar.test.ts`, `--manifest-path=crates\a\Cargo.toml`) -> `/`
 // Filters and redirects belong to the caller. Never discard pipeline stages.
 // Pure string/token transforms, idempotent, zero I/O.
 
-/** Portable cross-platform tools that route cleanly to Linux cloud (boat > cloud-box > colab > gcp). */
+/** Portable cross-platform tools that route cleanly to Linux cloud (Boat > fleet worker > Colab > GCP). */
 export const OS_AGNOSTIC_TOOLS = new Set([
   "bun", "bunx", "node", "npm", "npx", "pnpm", "yarn",
   "tsc", "vitest", "jest", "vite", "vp", "eslint", "biome",
@@ -69,7 +69,7 @@ export function isPortableExe(token) {
   return PORTABLE_EXE_RE.test(String(token ?? ""));
 }
 
-/** Strip `.exe`/`.cmd` (or a host Windows install path like `C:\Users\...\.cargo\bin\cargo.exe`) ONLY from portable tools; real Windows binaries (`ShooterGame.exe`, `build.cmd`) stay untouched. */
+/** Strip `.exe`/`.cmd` (or a host Windows install path like `C:\Users\<name>\.cargo\bin\cargo.exe`) ONLY from portable tools; real Windows binaries (`ShooterGame.exe`, `build.cmd`) stay untouched. */
 export function stripPortableExe(token) {
   const s = String(token ?? "");
   const m = PORTABLE_EXE_RE.exec(s) ?? PORTABLE_HOST_BIN_RE.exec(s);
@@ -216,7 +216,7 @@ function normSlash(p) {
 
 /**
  * Remap one path token (optionally prefixed with `--flag=`) from Windows/macOS host layout to Linux workspace layout:
- *   - in-repo absolute paths (`C:\Users\...\repo\a\b` or `/Users/.../repo/a/b`) -> relative POSIX `a/b`
+ *   - in-repo absolute paths (`C:\Users\<name>\repo\a\b` or `/Users/<name>/repo/a/b`) -> relative POSIX `a/b`
  *   - Windows venv paths (`.venv\Scripts\python.exe`, `venv/Scripts/pytest.exe`) -> `.venv/bin/python`
  *   - home-dir references (`$env:USERPROFILE\.foo`, `%USERPROFILE%\.foo`, `<homeDir>\.foo`) -> `$HOME/.foo`
  *   - repo-relative Windows backslashes (`tools\foo\bar.test.ts`) -> `tools/foo/bar.test.ts`

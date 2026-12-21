@@ -1,0 +1,59 @@
+{
+  "allow": [
+    {
+      "rule": "box-name",
+      "paths": [
+        "compute-fleet/scripts/telemetry-bench.ts",
+        "compute-fleet/shared/telemetry-wire.test.ts",
+        "compute-fleet/shared/types.test.ts",
+        "compute-fleet/shared/types.ts",
+        "compute-fleet/src/components/HostGuardSection.tsx",
+        "compute-fleet/src/components/ProcessActivityFeed.tsx",
+        "compute-fleet/src/components/resourceBlocks.test.tsx",
+        "compute-fleet/src/components/RoutingPrioritySection.test.ts",
+        "compute-fleet/src/components/RoutingPrioritySection.tsx",
+        "compute-fleet/src/components/ServerCatalogView.test.ts",
+        "compute-fleet/src/useTelemetryStream.test.ts",
+        "compute-fleet/src/useTelemetryStream.ts",
+        "compute-fleet/worker/dedicated.test.ts",
+        "compute-fleet/worker/index.test.ts",
+        "compute-fleet/worker/installers.test.ts",
+        "compute-fleet/worker/pair.test.ts",
+        "compute-fleet/worker/pool.test.ts",
+        "compute-fleet/worker/pool.ts",
+        "compute-fleet/worker/queue.test.ts",
+        "compute-fleet/worker-agent/control.test.ts"
+      ],
+      "why": "Fleet Hub routing and host-guard keys (the VPS node label it matches, the per-provider guard host key) and the test fixtures that exercise them; working identifiers, renaming changes behavior"
+    },
+    {
+      "rule": "box-name",
+      "paths": [
+        "scripts/latency.test.ts",
+        "tools/compute.mjs",
+        "tools/compute.test.mjs",
+        "tools/compute-api/api.test.mjs",
+        "tools/compute-pool/box-lease.test.mjs",
+        "tools/compute-pool/capacity.mjs",
+        "tools/compute-pool/capacity.test.mjs",
+        "tools/compute-pool/fast-read.test.mjs",
+        "tools/compute-pool/fit.test.mjs",
+        "tools/compute-pool/guard-cli.mjs",
+        "tools/compute-pool/host-guard.mjs",
+        "tools/compute-pool/host-guard.test.mjs",
+        "tools/compute-pool/hosts.test.ts",
+        "tools/compute-pool/hosts.ts",
+        "tools/compute-pool/migrate.test.ts",
+        "tools/compute-pool/migrate.ts",
+        "tools/compute-pool/needs.test.mjs",
+        "tools/compute-pool/orphan.test.mjs",
+        "tools/compute-pool/owner-watch.test.mjs",
+        "tools/compute-pool/placement-tiers.test.mjs",
+        "tools/compute-pool/ssh-mux.test.mjs",
+        "tools/compute-pool/state-dir.test.mjs",
+        "tools/compute-pool/vps-guard.test.mjs"
+      ],
+      "why": "CLI placement targets, host-guard keys, the hosting-provider adapter (sign-in, cancel, migrate default ssh alias) and the tests that exercise them; working identifiers, renaming changes behavior"
+    }
+  ]
+}

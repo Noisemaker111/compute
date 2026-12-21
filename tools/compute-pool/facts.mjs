@@ -4,8 +4,8 @@
 //
 // One probe per OS: PROBE_SH (bash, Linux/macOS/Git Bash) and PROBE_PS1 (PowerShell, Windows). Both print the same
 // "key value" lines, read by parseProbe. When it runs:
-//   - enrol / first contact: `compute caps` probes this machine (and the build-box from the PC); a job that declares a
-//     JDK or systemd need and finds no build-box facts probes it once before placement (compute.mjs ensureFacts);
+//   - enrol / first contact: `compute caps` probes this machine (and the VPS from the PC); a job that declares a
+//     JDK or systemd need and finds no VPS facts probes it once before placement (compute.mjs ensureFacts);
 //   - image bake: `compute toolchains bake boat|gcp --apply` probes the temp VM and saves facts under the image id
 //     (`gcp-image:<name>`, `boat-snapshot:<name>`);
 //   - VM boot: every job's preflight checks its needs on the booted machine, and what a failed preflight names is
@@ -29,7 +29,7 @@ export const PROBED_TOOLS = [
   "pnpm", "corepack", "pkg-config", "x86_64-w64-mingw32-gcc", "clang-cl", "lld-link",
 ];
 
-/** Bash probe: "key value" lines (parseProbe). Under a second on the build-box; starts no JVM for JDKs with a release file. */
+/** Bash probe: "key value" lines (parseProbe). Under a second on the VPS; starts no JVM for JDKs with a release file. */
 export const PROBE_SH = [
   'for _d in "$HOME/.local/share/mise/shims" "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin" /usr/local/bin; do',
   '  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH";; esac',
@@ -214,7 +214,7 @@ export function readSeeds(file = SEED_FILE) {
 }
 
 /**
- * The facts key a place class reads: the build-box and the PC by class, Boat by the snapshot its VMs boot from, GCP by
+ * The facts key a place class reads: the VPS and the PC by class, Boat by the snapshot its VMs boot from, GCP by
  * the image its VMs boot from (facts keyed by image id), fleet machines by id.
  */
 export function factsKey(cls, { gcpImage = null, boatSnapshot = "" } = {}) {

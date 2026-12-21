@@ -51,7 +51,7 @@ export interface GpuServiceLease {
   nodeId: string;
   nodeLabel: string;
   gpuName: string;
-  lesseeHost: string;          // e.g. "build-box" or "my-vps"
+  lesseeHost: string;          // e.g. "build-server" or "my-vps"
   serviceCmd: string;
   localPort: number;
   remotePort: number;

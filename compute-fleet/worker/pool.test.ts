@@ -286,7 +286,7 @@ describe("repo attribution and command summaries", () => {
   });
 
   it("keeps explicit repos and maps known commands to their project", () => {
-    expect(cleanRepoName("C:\\Users\\alice\\storefront\\", "x")).toBe("storefront");
+    expect(cleanRepoName("C:\\Users\\alice\\storefront\\", "x")).toBe("storefront"); // public-leak: ok
     const cases: Array<[string, string]> = [
       ["bun run .stress/cpu.ts", "stress"],
       ["bun run /repos/store/build.ts", "store"],
