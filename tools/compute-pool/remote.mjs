@@ -25,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { boxLeaseAcquireSnippet } from "./box-lease.mjs";
+import { RUNNER_SEAT_PIN, RUNNER_SEAT_RELEASE, RUNNER_SEAT_TAKEOVER, runnerSeatSnippet } from "./runner-seats.mjs";
 import { LINUX_CPU_CAP_PCT, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT, linuxParallelismSnippet } from "./host-guard.mjs";
 import { poolSystemdArgs, slicePath, USER_CGROUP } from "./vps-guard.mjs";
 import { extractPlainSshHost, spawnViaMux } from "./ssh-mux.mjs";
@@ -312,7 +313,7 @@ export function normalizeRemoteShellCmd(cmd) {
   );
 }
 
-export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, boxLeaseHeld = false, startAck = false }) {
+export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, boxLeaseHeld = false, startAck = false, seatCores = 1 }) {
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shQuote(v)}`)
     .join("\n");
@@ -353,6 +354,8 @@ BLF=; BLC=1; BLR=0
 ${boxLease ? boxLeaseAcquireSnippet({ id, ...boxLease }) : ""}
 ${boxLeaseHeld ? `# A lease holder (box-lease.mjs BOX_LEASE_SCRIPT) already admitted this job; the supervisor below takes its file over.
 BLF="\${LEASE_DIR:-/dev/shm/compute-box-leases-$UID}/$J.lease"` : ""}
+# A door runner (tokens-and-context tools/door) counts this job in its seats, or it goes elsewhere (runner-seats.mjs).
+${runnerSeatSnippet(seatCores)}
 watcher=; D=; pw=
 # What a place that exists only for this job (a GCP VM) runs once the caller's connection is gone, whoever closed it:
 # a caller killed with no handler running leaves nobody to delete the VM, so the VM ends itself. Runs once.
@@ -682,6 +685,7 @@ rust_ready
 # the ledgers passed only because \`| tail\` hid a failure.
 RUN=(bash -o pipefail -c "$CMD")
 ${limits ? remotePoolScope(limits) : remoteDefaultCeilingScope()}
+${RUNNER_SEAT_PIN}
 st scope
 # What comes back, packed by the supervisor into $R/out.tgz once the command is over (OUTN its bytes): --out files,
 # cross-built products, and every file a git job changed. Nothing is skipped without a line saying so: changed files
@@ -850,9 +854,11 @@ set -m
       printf '%s %s\\n' "__CW_\${N}_FULL" "the box lease ended before the command started"
       printf '\\n' > "$R/p"
       printf '69 0 0m0s 0m0s 0 0\\n' > "$R/exit"
+      ${RUNNER_SEAT_RELEASE}
       exit 69
     fi
   fi
+  ${RUNNER_SEAT_TAKEOVER}
   tee -p -a "$R/out.log" < "$R/o" 9>&- & t1=$!
   tee -p -a "$R/err.log" < "$R/e" >&2 9>&- & t2=$!
   setsid "\${RUN[@]}" > "$R/o" 2> "$R/e" 9>&- &
@@ -865,6 +871,7 @@ set -m
   times > "$R/times"; { read -r _ _; read -r cu cs; } < "$R/times"
   # Before the changed files are listed: nothing of the command may still be writing them.
   reap "$pid"
+  ${RUNNER_SEAT_RELEASE}
   wait "$t1" "$t2"
   if [ "$rc" != 0 ] && [ -n "$UNIT" ] && [ ! -s "$R/out.log" ] && [ ! -s "$R/err.log" ]; then
     _cw_j=$(journalctl --user -p warning -u "$UNIT.scope" -n 8 --no-pager --output=cat 2>/dev/null | tr '\\n' ' ' | sed 's/[[:space:]]*$//')

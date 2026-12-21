@@ -1,0 +1,92 @@
+// runner-seats.mjs: a compute job on a door runner takes the door's seats, never the last one, and gives them back.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { remoteScript, runOverSsh } from "./remote.mjs";
+import { runnerSeatSnippet } from "./runner-seats.mjs";
+import { premise } from "../premise.mjs";
+
+const onLinux = premise("os=linux,cmd:flock,cmd:setsid", import.meta.url);
+
+/** Runs the snippet as remoteScript's START does, then reports what it set. */
+function seat(dir, cores, { id = "cj-test" } = {}) {
+  const script = `set -u\nJ=${id}; N=n1; FLOCK=1\n${runnerSeatSnippet(cores)}\necho "RSD=$RSD RSC=$RSC"`;
+  return spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, DOOR_RUNNER_DIR: dir } });
+}
+const door = (dir, i, pid) => (mkdirSync(path.join(dir, `${i}.lock`), { recursive: true }), writeFileSync(path.join(dir, `${i}.lock`, "pid"), String(pid)));
+
+onLinux.gate(test)("a box that is no door runner (no seats file) takes no seat and changes nothing", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "seats-none-"));
+  const r = seat(dir, 4);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^RSD= RSC=$/m);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a test run never takes the box's live seats: COMPUTE_ALLOW_REAL_CLOUD=0 without its own seat dir skips them", () => {
+  assert.match(runnerSeatSnippet(1), /\[ -z "\$\{DOOR_RUNNER_DIR:-\}" \] && \[ "\$\{COMPUTE_ALLOW_REAL_CLOUD:-\}" = 0 \] && _rs_d=\/nonexistent/);
+});
+
+onLinux.gate(test)("a job takes seats beside a door run, pinned to the door's cpus, but never the seat a door needs", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "seats-"));
+  writeFileSync(path.join(dir, "seats"), "3 3-11 3\n");
+  door(dir, 1, process.pid);
+  const a = seat(dir, 2, { id: "cj-a" });
+  assert.equal(a.status, 0, a.stdout + a.stderr);
+  assert.match(a.stdout, new RegExp(`RSD=${dir}/job-cj-a.lock RSC=3-11`));
+  // the job's shell has exited, so its seat would read as dead: hold it as a live process would
+  writeFileSync(path.join(dir, "job-cj-a.lock", "pid"), String(process.pid));
+  assert.equal(readFileSync(path.join(dir, "job-cj-a.lock", "seats"), "utf8").trim(), "1");
+  // one door + one job = 2 of 3: the third is kept for a door
+  const b = seat(dir, 1, { id: "cj-b" });
+  assert.equal(b.status, 69);
+  assert.match(b.stdout, /__CW_n1_FULL door runner seats: 2 of 3 held and this job needs 1; a door run always keeps one/);
+  // a job bigger than the box can ever seat beside a door goes elsewhere at once
+  rmSync(path.join(dir, "job-cj-a.lock"), { recursive: true });
+  rmSync(path.join(dir, "1.lock"), { recursive: true });
+  assert.equal(seat(dir, 9, { id: "cj-c" }).status, 69);
+  // a dead job's seat is not counted, and is removed
+  mkdirSync(path.join(dir, "job-gone.lock"));
+  writeFileSync(path.join(dir, "job-gone.lock", "pid"), "999999");
+  writeFileSync(path.join(dir, "job-gone.lock", "seats"), "2");
+  assert.equal(seat(dir, 6, { id: "cj-d" }).status, 0);
+  assert.equal(existsSync(path.join(dir, "job-gone.lock")), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("the remote script takes the seat at its start, hands it to the supervisor, pins the command, and frees it when the command ends", () => {
+  const s = remoteScript({ id: "cj-x", nonce: "n1", tarBytes: 0, cmd: "true", seatCores: 5 });
+  const start = s.indexOf('_rs_d="${DOOR_RUNNER_DIR:-$HOME/door/.runner}"');
+  assert.ok(start > 0 && start < s.indexOf("mkfifo"), "seats are taken before anything is sent or started");
+  assert.match(s, /_rs_w=\$\(\( \(5 \+ _rs_per - 1\) \/ _rs_per \)\)/);
+  assert.ok(s.indexOf('RUN=(taskset -c "$RSC"') > s.indexOf('RUN=(bash -o pipefail -c "$CMD")'));
+  const take = s.indexOf(`printf '%s\\n' "$BASHPID" > "$RSD/pid"`);
+  assert.ok(take > 0 && take < s.indexOf('setsid "${RUN[@]}"'));
+  assert.ok(s.indexOf('rm -rf "$RSD"', take) > s.indexOf('reap "$pid"'));
+});
+
+onLinux.gate(test)("a real job on a door runner holds its seat (by its supervisor) while it runs and gives it back at its end", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "seats-run-"));
+  const cache = mkdtempSync(path.join(os.tmpdir(), "seats-cache-"));
+  writeFileSync(path.join(dir, "seats"), "3 0-1 1\n");
+  const gate = path.join(cache, "go");
+  const lock = path.join(dir, "job-cj-run.lock");
+  let holder = null;
+  const r = await runOverSsh({
+    id: "cj-run", sshArgs: [], transport: ["bash", "-c"], env: { ...process.env, DOOR_RUNNER_DIR: dir }, err: () => {},
+    out: (l) => {
+      if (l !== "held") return;
+      holder = Number(readFileSync(path.join(lock, "pid"), "utf8"));
+      writeFileSync(gate, "");
+    },
+    script: remoteScript({ id: "cj-run", nonce: "s1", tarBytes: 0, seatCores: 1, base: `${cache}/jobs`, cache, cmd: `test -e '${lock}/pid' && echo held; until [ -e '${gate}' ]; do read -r -t 0.05 _ < /dev/zero 2>/dev/null || :; done` }),
+  });
+  assert.equal(r.code, 0);
+  assert.ok(holder && holder !== process.pid, "a live supervisor pid held the seat");
+  assert.equal(existsSync(lock), false, "the seat is back once the command ended");
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(cache, { recursive: true, force: true });
+});
