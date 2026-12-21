@@ -103,8 +103,18 @@ const DEPS_SH = String.raw`deps() {
     install="$pm install --frozen-lockfile"
     [ "$lock" = pnpm-workspace.yaml ] && install="$pm install --lockfile=false"
     echo "compute: deps: $lock, $install in place" >&2
-    (cd "$d" && CI=true $install </dev/null) >&2 || { echo "compute: deps: $install failed" >&2; return 69; }
-    return 0
+    (cd "$d" && CI=true $install </dev/null) 2>&1 | tee "$R/deps.out" >&2
+    [ "$PIPESTATUS" = 0 ] && return 0
+    # A lockfile no machine can install (a package gone from its registry, a lockfile out of date) fails the same on every
+    # box: say so and stop (65), never 69, which tries the next box. 2026-12-21: a lockfile pinning a deleted preview
+    # package sent each job through 2-3 boxes at 30-87 s of install apiece, even "which node" and "cut".
+    local lockerr; lockerr=$(grep -m1 -oE 'ERR_PNPM_(FETCH_4[0-9][0-9]|OUTDATED_LOCKFILE|LOCKFILE_[A-Z_]+|NO_MATCHING_VERSION|TARBALL_INTEGRITY|BAD_TARBALL_SIZE)[^[:cntrl:]]{0,160}' "$R/deps.out")
+    if [ -n "$lockerr" ]; then
+      echo "compute: deps: $lock cannot install on any machine: $lockerr (fix the lockfile; a retry elsewhere would fail the same)" >&2
+      return 65
+    fi
+    echo "compute: deps: $install failed" >&2
+    return 69
   fi
   [ -e "$d/node_modules" ] && return 0
   case $lock in package-lock.json) pm=npm; install="npm ci --no-audit --no-fund";; *) pm=bun; install="bun install --frozen-lockfile";; esac
@@ -645,7 +655,7 @@ cd ${shQuote(rel || ".")} 2>/dev/null || { mkdir -p ${shQuote(rel || ".")} && cd
 ${reportCwd ? `printf "%s %s\\n" ${shQuote(`__CW_${nonce}_CWD`)} "$(pwd -W 2>/dev/null || pwd -P)" >&2` : ""}
 ${DEPS_SH}
 us; dep_start=$US
-deps || { printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 69; }
+deps || { e=$?; [ $e = 65 ] && { printf '\\n%s 65 0 0m0s 0m0s 0 0\\n' "__CW_\${N}_EXIT"; exit 65; }; printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"; exit 69; }
 [ -z "$NM" ] || export PATH="$NM/.bin:$PATH"
 ${inputs?.bin.length ? `export PATH="$P/.compute-bin:$PATH"` : ""}
 cargo_target

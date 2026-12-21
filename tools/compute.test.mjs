@@ -979,6 +979,17 @@ on_bash.gate(test)("pnpm remote deps install at the workspace root before a nest
     const fail = await runRemote(ws, "echo should-not-run", { cache, prelude: "pnpm() { return 1; }" });
     assert.equal(fail.code, 69);
     assert.deepEqual(fail.out, []);
+    // A lockfile no box can install (its package is gone from the registry) is not this box's fault: exit 65, not 69, so
+    // compute does not try the next box with the same lockfile (2026-12-21: 2-3 boxes a job, 30-87 s of install each).
+    const gone = await runRemote(ws, "echo should-not-run", {
+      cache,
+      prelude: "pnpm() { echo ' ERR_PNPM_FETCH_404  GET https://registry.example/pkg/078ff00: Not Found - 404' >&2; return 1; }",
+    });
+    assert.equal(gone.code, 65, gone.err.join("\n"));
+    assert.deepEqual(gone.out, []);
+    assert.match(gone.err.join("\n"), /cannot install on any machine: ERR_PNPM_FETCH_404/);
+    assert.equal(retryPlan({ code: 65, poolFailure: false, tried: "boat:bx_1" }, { cmdParts: ["echo"] }), null, "no next box");
+    assert.ok(retryPlan({ code: 69, poolFailure: true, tried: "boat:bx_1" }, { cmdParts: ["echo"] }), "a box's own failure still moves on");
   } finally {
     settle(cache);
     for (const d of [repo.dir, cache]) rmSync(d, { recursive: true, force: true });
