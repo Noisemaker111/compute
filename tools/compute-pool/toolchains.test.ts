@@ -225,6 +225,13 @@ describe("bake script: Windows cross builds", () => {
   test("a fleet without Rust gets no cross toolchain", () => {
     expect(buildBakeScript(["go"], "vps")).not.toContain("cargo-xwin");
   });
+  test("a fleet that builds Rust gets pkg-config + libssl-dev (openssl-sys), and the verification checks libssl-dev", () => {
+    const s = buildBakeScript(["cargo"], "vps");
+    expect(s).toContain("apt_install build-essential pkg-config libssl-dev");
+    expect(s).toContain("dpkg -s libssl-dev >/dev/null 2>&1; then echo \"  ok libssl-dev\"; else echo \"  MISSING libssl-dev\"; BAD=$((BAD+1))");
+    const go = buildBakeScript(["go"], "vps");
+    expect(go).not.toContain("libssl-dev");
+  });
 });
 
 describe("bake script", () => {
@@ -307,6 +314,19 @@ describe("bake script", () => {
     writeFileSync(path.join(dir, "sudo"), `#!/bin/sh\necho "sudo $*" >> '${log}'\ncase "$*" in *"apt-get update"*) exit 0;; esac\nexit 1\n`);
     const r = run(buildBakeScript(["cargo"], "vps"), dir);
     expect(readFileSync(log, "utf8")).toMatch(/apt-get .*install .*clang-20 lld-20 llvm-20/);
+    expect(r.status).not.toBe(0);
+  }, 60_000);
+  // 2026-12-21: a pool box without libssl-dev failed every openssl-sys build ("Could not find openssl via pkg-config").
+  onBash.gate(test)("libssl-dev: a Rust bake installs it and the final verification fails while dpkg -s libssl-dev fails", () => {
+    const { dir, log } = stubs();
+    writeFileSync(path.join(dir, "dpkg"), '#!/bin/sh\n[ "$1" = "--print-architecture" ] && { echo amd64; exit 0; }\n[ "$2" = libssl-dev ] && exit 1\nexit 0\n');
+    chmodSync(path.join(dir, "dpkg"), 0o755);
+    // sudo "succeeds" without changing dpkg's answer, so only the verification can catch the still-missing package.
+    writeFileSync(path.join(dir, "sudo"), `#!/bin/sh\necho "sudo $*" >> '${log}'\nexit 0\n`);
+    chmodSync(path.join(dir, "sudo"), 0o755);
+    const r = run(buildBakeScript(union, "boat"), dir);
+    expect(readFileSync(log, "utf8")).toMatch(/apt-get .*install .*libssl-dev/);
+    expect(r.stdout).toContain("MISSING libssl-dev");
     expect(r.status).not.toBe(0);
   }, 60_000);
   onBash.gate(test)("missing go: fetches the go.dev tarball (and the failed fetch stops the script non-zero)", () => {
@@ -444,6 +464,8 @@ describe("bake runners", () => {
     expect(script).toContain("kache-x86_64-unknown-linux-musl.tar.gz");
     expect(script).toContain("/usr/local/bin/watch-run");
     expect(script).toContain("bun /opt/compute-env/verify.ts --manifest /opt/compute-env/mise.toml");
+    expect(script).toMatch(/^apt_install ca-certificates curl git .*\bpkg-config libssl-dev\b/m);
+    expect(script).toContain("MISSING libssl-dev");
     expect(script).toContain('ENV_VERIFY ok=1');
     expect(script).toContain('TOOLCHAINS_VERIFY bad=$BAD');
     expect(verifyBakeOutput(0, "ENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0", true)).toBe(true);

@@ -37,6 +37,7 @@ import { GPU_APIS } from "./profile.mjs";
 import { hostShareVerdict } from "./host-share.mjs";
 import { dialsForHost, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
+import { readClosedPlaces } from "./game-host.mjs";
 import { POOL_CPU_WEIGHT, POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
 
 // Colab accelerators, cheapest first, with the VRAM each one has.
@@ -225,7 +226,8 @@ export function orderedPlaceKeys(need, snap = {}, candidateKeys = []) {
   const facts = snap.costOrder?.[need?.gpu ? "gpu" : "cpu"];
   if (facts) defaults = rankKeys(defaults, facts).keys;
   const order = mergeRoutingOrder(defaults, need?.gpu ? r.gpuOrder : r.cpuOrder);
-  return order.filter((k) => !off.has(k));
+  // A host closed to pool work (game-host.mjs, hosts.json poolWork: false) is never first, so nothing defers to it.
+  return order.filter((k) => !off.has(k) && !snap.closedPlaces?.[k]);
 }
 
 /** Ordered, enabled CPU place keys from hub data alone (`routing`, `fleetNodes`, `vpsNode`). */
@@ -359,6 +361,7 @@ function queueNode(n, need, snap) {
   const sameHost = !n.pairedFriend && Boolean(host && host.toLowerCase() === snap.thisHost?.toLowerCase());
   const cls = n.id === snap.vpsNode?.id ? "vps" : sameHost && snap.pc?.local ? "pc" : key;
   if (!n.online || n.limits?.enabled === false || snap.routing?.disabled?.some((k) => k === key || k === cls)) return null;
+  if (snap.closedPlaces?.[key] || snap.closedPlaces?.[cls]) return null;
   if ((snap.queueExclude ?? snap.exclude)?.some((k) => k === key || k === cls || (cls === "pc" && k === "pc:gpu"))) return null;
   if (snap.cloud && (sameHost || (snap.onVps && cls === "vps"))) return null;
   if (need.local && cls !== "pc") return null;
@@ -385,13 +388,16 @@ function queueNode(n, need, snap) {
  * routing ({ cpuOrder, gpuOrder, disabled } from the hub's /api/routing; absent = built-in order).
  */
 export function buildCandidates(need, snap) {
+  // --here is the user's own pin: it runs where it is asked, closed host or not.
   if (snap.here) return hereCandidate(need, snap);
-  let s = snap;
+  // Hosts closed to pool work (game-host.mjs: hosts.json poolWork: false, e.g. the box running live game servers) are no
+  // place for any routed job, `--need os=linux` included. `--node` passes closedPlaces: {} (its pin is explicit).
+  let s = { ...snap, closedPlaces: snap.closedPlaces ?? readClosedPlaces() };
   const pre = [];
   if (snap.cloud) {
     const me = String(snap.thisHost ?? "").toLowerCase();
     const isMe = (n) => me && [n.label, n.host, n.hardware?.hostname, n.telemetry?.host].some((h) => String(h ?? "").toLowerCase() === me);
-    s = { ...snap, pc: null, vps: snap.onVps ? null : snap.vps, fleetNodes: (snap.fleetNodes || []).filter((n) => !isMe(n)) };
+    s = { ...s, pc: null, vps: snap.onVps ? null : snap.vps, fleetNodes: (snap.fleetNodes || []).filter((n) => !isMe(n)) };
     pre.push("pc: --cloud never uses the local PC");
   }
   const raw = buildRaw(need, s);
@@ -402,6 +408,11 @@ export function buildCandidates(need, snap) {
   const out = [];
   for (const c of [...candidates.filter((c) => !c.pressureFallback), ...candidates.filter((c) => c.pressureFallback)]) {
     const cls = c.place.split(":")[0];
+    const closed = s.closedPlaces[routingKeyOf(c.place)];
+    if (closed) {
+      notes.push(`${c.place}: ${closed}`);
+      continue;
+    }
     if (need.quiet && !QUIET_KINDS.has(c.kind)) {
       notes.push(`${c.place}: shared with other work (need quiet takes a machine to itself: a Boat VM, a Colab session or a GCP VM)`);
       continue;
@@ -635,6 +646,7 @@ function buildRaw(need, snap) {
     const reqCores = jobCores(need);
     const vpsSkip = capabilitySkip(need, snap.vpsNode ?? vps, "linux");
     if (vpsSkip) notes.push(`vps: ${vpsSkip}`);
+    else if (snap.closedPlaces?.vps) notes.push(`vps: ${snap.closedPlaces.vps}`);
     else if (vps?.reachable) {
       const slider = snap.vpsNode?.limits;
       const freeGb = Number(vps.ramAvailGb ?? 0) - VPS_HEADROOM_GB;

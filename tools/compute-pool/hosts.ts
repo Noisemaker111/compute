@@ -49,6 +49,8 @@ export interface HostRecord {
   cancelDate?: string;
   sshHost?: string;
   fleetNodeId?: string;
+  /** false closes the host to routed pool jobs (game-host.mjs), e.g. a box running live game servers; pins still run. */
+  poolWork?: boolean;
   credsPath?: string;
   consoleUrl?: string;
   cancelHint?: string;
@@ -59,7 +61,7 @@ export interface HostRecord {
 const REQUIRED_KEYS = ["alias", "name", "provider", "status", "ip", "hostId", "plan", "region", "monthlyUsd", "updatedAt"] as const;
 const OPTIONAL_KEYS = [
   "instanceName", "orderId", "billedCardLast4", "startedAt", "renewalDay", "cancelDate",
-  "sshHost", "fleetNodeId", "credsPath", "consoleUrl", "cancelHint", "notes",
+  "sshHost", "fleetNodeId", "poolWork", "credsPath", "consoleUrl", "cancelHint", "notes",
 ] as const;
 const KNOWN_KEYS = new Set<string>([...REQUIRED_KEYS, ...OPTIONAL_KEYS]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -109,6 +111,7 @@ export function validateHost(rec: HostRecord): HostRecord {
   if (rec.renewalDay !== undefined && !(Number.isInteger(rec.renewalDay) && rec.renewalDay >= 1 && rec.renewalDay <= 31)) {
     throw new Error(`${where}: renewalDay must be an integer 1..31`);
   }
+  if (rec.poolWork !== undefined && typeof rec.poolWork !== "boolean") throw new Error(`${where}: poolWork must be true or false`);
   for (const k of ["name", "plan", "notes", "cancelHint"] as const) {
     if (rec[k] && CARD_NUMBER_RE.test(rec[k]!)) throw new Error(`${where}: ${k} looks like it holds a card number; keep only last4 in billedCardLast4`);
   }
@@ -520,7 +523,7 @@ const FIELD_FLAGS: Record<string, keyof HostRecord> = {
   region: "region", monthly: "monthlyUsd", "monthly-usd": "monthlyUsd", card: "billedCardLast4", "card-last4": "billedCardLast4",
   started: "startedAt", "started-at": "startedAt", "renewal-day": "renewalDay", "cancel-date": "cancelDate", ssh: "sshHost",
   "ssh-host": "sshHost", creds: "credsPath", "creds-path": "credsPath", console: "consoleUrl", "console-url": "consoleUrl",
-  "cancel-hint": "cancelHint", notes: "notes",
+  "cancel-hint": "cancelHint", notes: "notes", "pool-work": "poolWork",
 };
 const CLI_ONLY_FLAGS = new Set(["file", "all", "json", "apply", "force", "help", "date", "note"]);
 
@@ -536,6 +539,10 @@ function recordFromFlags(flags: Parsed["flags"]): Partial<HostRecord> {
       if (!Number.isFinite(n)) throw new Error("--monthly must be a number");
       rec[field] = n;
     } else if (field === "renewalDay") rec[field] = Number(v);
+    else if (field === "poolWork") {
+      if (!/^(true|false)$/i.test(String(v))) throw new Error("--pool-work takes true or false");
+      rec[field] = /^true$/i.test(String(v));
+    }
     else if (field === "billedCardLast4") {
       const digits = String(v).replace(/\D/g, "");
       if (digits.length !== 4) throw new Error("--card takes only the last 4 digits of the card, never the full number");

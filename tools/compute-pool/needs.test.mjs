@@ -11,7 +11,8 @@ import test from "node:test";
 import { buildBakeScript, declaredToolchains, scanRepoToolchains } from "./toolchains.ts";
 import { describeFacts, factsFor, factsKey, parseProbe, PROBE_PS1, PROBE_SH, probePs1Args, readSeeds, recordPreflight, saveProbe } from "./facts.mjs";
 import { commandPrograms } from "./history.mjs";
-import { commandLineTools, EXIT_PREFLIGHT, manifestNeedTokens, needsMissing, preflightMissing, preflightScript, withPreflight } from "./needs.mjs";
+import { commandLineTools, EXIT_PREFLIGHT, LIBRARY_TOOLS, manifestNeedTokens, needsMissing, preflightMissing, preflightScript, withPreflight } from "./needs.mjs";
+import { canRepairCommand, missingDependency, recoverableInputs } from "./workspace-inputs.mjs";
 import { ALLOWED_TOOLS, isAllowedJava, isAllowedTool, needsProvision, parseProvisionTimings, provisionScript, recordProvisionTiming } from "./provision.mjs";
 import { buildCandidates, parseNeed } from "./place.mjs";
 import { windowsBash } from "./remote.mjs";
@@ -270,6 +271,48 @@ onLinux.gate(test)("preflight: tools with minimum versions, data after setup, an
   const derived = runPreflight(withPreflight("cargo build", parseNeed("cpu"), { tools: ["cargo"] }), { home, path: bin });
   assert.equal(derived.code, EXIT_PREFLIGHT);
   assert.deepEqual(derived.missing, ["tool cargo"]);
+});
+
+// 2026-12-21: openssl-sys builds failed on a pool box without libssl-dev, and nothing recorded or routed around it.
+const OPENSSL_SYS_FAILURES = [
+  "error: failed to run custom build command for `openssl-sys v0.9.104`\n\nCaused by:\n  process didn't exit successfully",
+  "  Could not find openssl via pkg-config:\n  pkg-config exited with status code 1",
+  "  Package openssl was not found in the pkg-config search path.\n  Perhaps you should add the directory containing `openssl.pc'",
+];
+
+test("libssl-dev: an openssl-sys build failure names it; the preflight checks it as a package; a recorded lack refuses the place", () => {
+  for (const stderr of OPENSSL_SYS_FAILURES) {
+    assert.deepEqual(missingDependency(stderr).tools, ["libssl-dev"], stderr);
+    // Not installable by compute: the retry declares it, excludes the failed place and records its lack (compute.mjs).
+    assert.deepEqual(recoverableInputs(stderr, "", os.tmpdir(), { PATH: "" }).requiredTools, ["libssl-dev"]);
+  }
+  assert.deepEqual(missingDependency("error: failed to run custom build command for `ring v0.17.8`").tools, []);
+  assert.equal(isAllowedTool("libssl-dev"), false);
+  assert.equal(canRepairCommand("cargo build --release", { code: 101, tried: "vps", stderr: OPENSSL_SYS_FAILURES[0] }), true);
+
+  const need = parseNeed("tool=libssl-dev");
+  const script = preflightScript(need);
+  assert.ok(script.includes(LIBRARY_TOOLS["libssl-dev"]), script);
+  assert.ok(!script.includes("command -v 'libssl-dev'"), "a package is not a program on PATH");
+  assert.deepEqual(needsMissing(need, { lacks: ["tool libssl-dev"] }), ["tool libssl-dev"]);
+  assert.deepEqual(needsMissing(need, { tools: {} }), []);
+  const lacking = buildCandidates(need, { vps: vps(), pc: null, colab: { available: false }, gcp: { available: false }, facts: { vps: { lacks: ["tool libssl-dev"] } } });
+  assert.ok(!lacking.candidates.some((c) => c.place === "vps"), lacking.candidates.map((c) => c.place).join(", "));
+  assert.ok(lacking.notes.some((n) => /^vps: lacks tool libssl-dev$/.test(n)), lacking.notes.join("\n"));
+});
+
+onLinux.gate(test)("preflight: tool=libssl-dev passes where pkg-config knows openssl and fails, naming it, where it does not", () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "pf-ssl-"));
+  const bin = path.join(home, "bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "pkg-config"), '#!/bin/sh\n[ "$1" = --exists ] && [ "$2" = openssl ] && [ -n "$HAS_SSL" ]\n', { mode: 0o755 });
+  writeFileSync(path.join(bin, "dpkg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const script = preflightScript(parseNeed("tool=libssl-dev"));
+  const miss = runPreflight(script, { home, path: bin });
+  assert.equal(miss.code, EXIT_PREFLIGHT, miss.stderr);
+  assert.deepEqual(miss.missing, ["tool libssl-dev"]);
+  const r = spawnSync(BASH, ["-c", `${script}\necho RAN`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { HOME: home, PATH: bin, HAS_SSL: "1" } });
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test("compute.json: task needs, setup and out; repo needs; the toolchains bake list gets every declared JDK", () => {

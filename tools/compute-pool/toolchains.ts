@@ -820,7 +820,7 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
     L.push(
       "",
       "step 'OS base packages + pool CLIs (zstd, rsync, git)'",
-      "apt_install ca-certificates curl git openssh-client build-essential pkg-config perl unzip xz-utils zstd rsync",
+      "apt_install ca-certificates curl git openssh-client build-essential pkg-config libssl-dev perl unzip xz-utils zstd rsync",
       "",
       `step 'mise ${miseVer} (compute/env/mise.toml)'`,
       `if [ "$(mise --version 2>/dev/null | grep -oE '[0-9]{4}\\.[0-9]+\\.[0-9]+' | head -n1 || true)" != "${miseVer}" ]; then`,
@@ -1045,6 +1045,18 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
       }
     }
   }
+  // Rust crates that link OpenSSL (openssl-sys) need its headers and pkg-config on every box that builds Rust; without
+  // them the build dies in openssl-sys's build script ("Could not find openssl via pkg-config"). Idempotent (dpkg -s).
+  const needsSsl = Boolean(fwEnv) || verifyTools.includes("cargo") || verifyTools.includes("rustc");
+  if (needsSsl && !fwEnv) {
+    L.push(
+      "",
+      "step 'Rust native build deps (build-essential, pkg-config, libssl-dev)'",
+      "if ! dpkg -s libssl-dev >/dev/null 2>&1 || ! have pkg-config; then",
+      "  apt_install build-essential pkg-config libssl-dev",
+      "fi",
+    );
+  }
   if (jdkPins.length) {
     // Every JDK major a repo declares, side by side under /usr/lib/jvm (jobs pick theirs by path; the default `java` stays).
     L.push("", `step 'JDKs ${jdkPins.join(", ")} (OpenJDK headless, side by side in /usr/lib/jvm)'`);
@@ -1080,6 +1092,7 @@ export function buildBakeScript(input: string[] | MissingEntry[] | FleetUnion, t
     else if (isPin(t)) V.push(`pin ${pinOf(t)}`);
     else V.push(`chk ${t} ${q(t === "java" ? (javaVersion(min(t)) ?? "") : (min(t) ?? ""))} ${((TOOLCHAINS as any)[t]?.args ?? ["--version"]).filter((a: string) => !a.startsWith("--query") && !a.startsWith("--format")).map(q).join(" ")}`);
   }
+  if (needsSsl) V.push('if dpkg -s libssl-dev >/dev/null 2>&1; then echo "  ok libssl-dev"; else echo "  MISSING libssl-dev"; BAD=$((BAD+1)); fi');
   V.push('echo "TOOLCHAINS_VERIFY bad=$BAD"', '[ "$BAD" -eq 0 ]');
   if (verifyTools.includes("cargo")) L.push(...windowsCrossSteps());
   L.push(
