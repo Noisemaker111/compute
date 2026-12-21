@@ -1,0 +1,25 @@
+// Every recurring job the compute daemon runs on Jon's PC, in one table the daemon schedules from and
+// tools/compute-pool/recurring.mjs checks. A job that runs more often than every 10 minutes carries the reason no event
+// can replace it and its measured cost (CPU ms an hour, disk MB a day); the check fails without them or past budget.
+
+/** @type {{name: string, everyS: number, reason?: string, cpuMsPerHour?: number, diskMbPerDay?: number, measured?: string}[]} */
+export const WIN_TIMERS = [
+  {
+    // Was 1 s. No OS event carries CPU load: placement reads host-load.json (stale after 15 s, host-guard.mjs) and
+    // pc-top's minute buckets name the process families behind lag, so the meter samples; 5 s is the longest interval
+    // that keeps host-load fresh for placement.
+    name: "pc meter",
+    everyS: 5,
+    reason: "CPU load has no event; placement needs host-load.json under 15 s old",
+    cpuMsPerHour: 18_800, // daemon + pc-probe: 313 ms CPU a minute at 5 s (was ~101 s an hour at 1 s)
+    diskMbPerDay: 5, // host-load.json, ~280 bytes every 5 s (atomic rename)
+    measured: "2026-12-21 06:50Z on Jon's PC, side daemon from this table, 60 s window",
+  },
+  {
+    // Was every 60 s. The hub keeps no freshness rule for guard metrics; dial edits arrive over the hub websocket.
+    name: "guard metrics push",
+    everyS: 600,
+  },
+];
+
+export const timer = (name) => WIN_TIMERS.find((t) => t.name === name);
