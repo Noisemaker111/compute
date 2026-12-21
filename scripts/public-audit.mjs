@@ -12,8 +12,10 @@ const publicRoot = "47aa996700f41732819fd0fb70ede002ca5ed877";
 const localFile = process.env.COMPUTE_PRIVACY_RULES || path.join(os.homedir(), ".compute-fleet", "privacy-rules.json");
 const privateNames = /(^|\/)(?:\.env(?:\..*)?|\.dev\.vars.*|\.npmrc|\.agents|\.compute-fleet|AGENTS\.md|COMMANDS\.md|STATE\.md|PERF\.md|HISTORY\.md|potholes\.json|compute\.json|hosts\.json|hub\.json|credentials\.json|privacy-rules\.json|.*\.private\.json|id_(?:rsa|ed25519)|.*\.(?:key|p12|pfx|pem|exe|dll|pdb|sqlite|log))(?:\/|$)/i;
 
+// Blocks only what identifies Jon's machines or grants access (HQ, 2026-12-21): hostnames, IPs and tailnet names,
+// usernames and home paths, box names, keys and tokens. Project and repo names are public on purpose and pass; so does
+// any local rule marked "kind": "personal" in privacy-rules.json (the same file tokens-and-context's public-leak reads).
 export const GENERIC_LEAK_RULES = [
-  { id: "card-last4", re: /\b(visa|mastercard|amex|card)\s*(ending\s*(in)?\s*)?[*x•]+\s*(?!4242\b|0000\b)\d{4}\b/i },
   { id: "tailscale-ip", re: /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/ },
   { id: "tailscale-host", re: /\b[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b/i },
   { id: "secret-private-key", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
@@ -24,13 +26,12 @@ export const GENERIC_LEAK_RULES = [
 
   { id: "cloud-key", re: /\b(?:AIza[\w-]{35}|xox[baprs]-[\w-]{18,}|eyJhbG[\w-]+\.[\w-]{8,}\.[\w-]{12,})\b/ },
   { id: "worker-id", re: /\bbuild-box-[a-f0-9]{6}\b/i },
-  { id: "billing-id", re: /billingAccounts\/[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}/i },
   { id: "credential-url", re: /https?:\/\/[^/\s:@]+:[^/\s@]+@(?!example\.com\b)/i },
 ];
 function localRules() {
   if (!existsSync(localFile) && !process.env.COMPUTE_PRIVACY_RULES) return [];
   const { rules } = JSON.parse(readFileSync(localFile, "utf8"));
-  return rules.map(({ id, source, flags }) => ({ id, re: new RegExp(source, flags) }));
+  return rules.filter(({ kind }) => kind !== "personal").map(({ id, source, flags }) => ({ id, re: new RegExp(source, flags) }));
 }
 export const LEAK_RULES = [...GENERIC_LEAK_RULES, ...localRules()];
 export function inspect(file, data, rules = LEAK_RULES) {
