@@ -1,0 +1,11 @@
+{
+  "why": "Repos whose own priority/nice/cap sites the compute worker may not change. Each names who owns the removal. self-throttle.mjs --all lists their sites. Remove an entry as soon as its owner lands the removal.",
+  "repos": [
+    { "repo": "noisemaker111/openark", "reason": "OpenARK's ARK work is parked by Jon (2026-12-21, batch 20); its runner builds use nice -n 5/10", "owner": "OpenARK worker when Jon unparks it" },
+    { "repo": "noisemaker111/ark-render", "reason": "parked by Jon (batch 20, ARK); nice -n 5/10 runner builds and Idle-priority bench hosts", "owner": "OpenARK worker when Jon unparks it" },
+    { "repo": "noisemaker111/openark-engine", "reason": "parked with ARK (batch 20)", "owner": "OpenARK worker when Jon unparks it" },
+    { "repo": "noisemaker111/jgengine", "reason": "scripts/machine-priority.ts drops perf/drive/shoot browser runs to below-normal; jgengine does not land through the door yet (door leftovers item 1) and its main checkout holds unpushed work", "owner": "jgengine door worker (routed via Ops 2026-12-21)" },
+    { "repo": "anomalyco/flicks", "reason": "upstream repo with no fork of Jon's; the BELOW_NORMAL still-frame encoder is the product's own", "owner": "upstream" },
+    { "repo": "jdx/mr-boxington", "reason": "upstream (a fork checkout of jdx/mr-boxington); its cgroup code is the product's sandbox, not agent work", "owner": "upstream" }
+  ]
+}
