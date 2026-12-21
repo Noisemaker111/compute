@@ -1,7 +1,8 @@
-// runner-seats.mjs: a compute job on a door runner takes the door's seats, never the last one, and gives them back.
+// runner-seats.mjs: a door runner refuses compute jobs (doors only); with COMPUTE_JOBS_ON_DOOR_RUNNER=1 a job takes the
+// door's seats, never the last one, and gives them back.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -15,7 +16,7 @@ const onLinux = premise("os=linux,cmd:flock,cmd:setsid", import.meta.url);
 /** Runs the snippet as remoteScript's START does, then reports what it set. */
 function seat(dir, cores, { id = "cj-test", env = {} } = {}) {
   const script = `set -u\nJ=${id}; N=n1; FLOCK=1\n${runnerSeatSnippet(cores)}\necho "RSD=$RSD RSC=$RSC"`;
-  return spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, DOOR_RUNNER_DIR: dir, DOOR_UNTAGGED_CMD: "/nonexistent", ...env } });
+  return spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, DOOR_RUNNER_DIR: dir, DOOR_UNTAGGED_CMD: "/nonexistent", COMPUTE_JOBS_ON_DOOR_RUNNER: "1", ...env } });
 }
 const door = (dir, i, pid) => (mkdirSync(path.join(dir, `${i}.lock`), { recursive: true }), writeFileSync(path.join(dir, `${i}.lock`, "pid"), String(pid)));
 
@@ -39,6 +40,16 @@ onLinux.gate(test)("untagged work on the runner (the door's untagged-seats) coun
   const ok = seat(dir, 1, { env: { DOOR_UNTAGGED_CMD: fake } });
   assert.equal(ok.status, 0, ok.stderr);
   assert.match(ok.stdout, /^RSD=\S+job-cj-test\.lock RSC=0-1$/m);
+  rmTree(dir);
+});
+
+onLinux.gate(test)("a door runner runs doors only: every compute job there answers FULL, even with every seat free", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "seats-doors-only-"));
+  writeFileSync(path.join(dir, "seats"), "3 3-11 3\n");
+  const r = seat(dir, 1, { env: { COMPUTE_JOBS_ON_DOOR_RUNNER: "" } });
+  assert.equal(r.status, 69, r.stdout + r.stderr);
+  assert.match(r.stdout, /__CW_n1_FULL door runner: doors only/);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".lock")), [], "no seat taken");
   rmTree(dir);
 });
 
@@ -92,7 +103,7 @@ onLinux.gate(test)("a real job on a door runner holds its seat (by its superviso
   const lock = path.join(dir, "job-cj-run.lock");
   let holder = null;
   const r = await runOverSsh({
-    id: "cj-run", sshArgs: [], transport: ["bash", "-c"], env: { ...process.env, DOOR_RUNNER_DIR: dir }, err: () => {},
+    id: "cj-run", sshArgs: [], transport: ["bash", "-c"], env: { ...process.env, DOOR_RUNNER_DIR: dir, COMPUTE_JOBS_ON_DOOR_RUNNER: "1" }, err: () => {},
     out: (l) => {
       if (l !== "held") return;
       holder = Number(readFileSync(path.join(lock, "pid"), "utf8"));

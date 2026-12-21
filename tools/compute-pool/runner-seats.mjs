@@ -6,7 +6,8 @@
 // `seats` file it writes on every run, "<seats> <door cpus> <cores per seat>". A compute job that lands on such a box
 // takes seats there too, as job-<id>.lock (pid, seats), so door and compute share one count.
 //
-// Doors come first: a job takes seats only while doors and jobs together leave one seat free, so a door always finds
+// Since 14:20Z 2026-12-21 a door runner takes no compute job at all (FULL; COMPUTE_JOBS_ON_DOOR_RUNNER=1 undoes it).
+// With it on, doors come first: a job takes seats only while doors and jobs together leave one seat free, so a door always finds
 // one, and the door counts job seats before it takes its own. A job that does not fit answers FULL (exit 69) before
 // anything is sent, and compute places it elsewhere. A seated job runs on the door's cpus (taskset; placement, never a
 // priority or a CPU cap), since that is what its seats stand for. A box with no seats file is not a door runner and
@@ -24,6 +25,13 @@ export function runnerSeatSnippet(cores = 1) {
 _rs_d="\${DOOR_RUNNER_DIR:-$HOME/door/.runner}"
 # A test run (COMPUTE_ALLOW_REAL_CLOUD=0) never takes the box's live seats unless it names its own seat dir.
 [ -z "\${DOOR_RUNNER_DIR:-}" ] && [ "\${COMPUTE_ALLOW_REAL_CLOUD:-}" = 0 ] && _rs_d=/nonexistent
+# A door runner runs doors only (2026-12-21 14:20Z: 2 doors and 1 compute job held the door runner's 3 seats, and the next two
+# hq-ops doors failed "full" with half their budget left): every job there answers FULL and is placed elsewhere.
+# COMPUTE_JOBS_ON_DOOR_RUNNER=1 brings back the shared count below (doors first, one seat always kept for a door).
+if [ -r "$_rs_d/seats" ] && [ "\${COMPUTE_JOBS_ON_DOOR_RUNNER:-0}" != 1 ]; then
+  printf '%s %s\\n' "__CW_\${N}_FULL" "door runner: doors only, so compute places this job on another box"
+  exit 69
+fi
 if [ -r "$_rs_d/seats" ]; then
   _rs_n=; _rs_cpus=; _rs_per=
   read -r _rs_n _rs_cpus _rs_per _ < "$_rs_d/seats" 2>/dev/null
