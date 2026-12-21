@@ -1,0 +1,57 @@
+// fleet-load.json: the cheap read of the PC's and the runners' load (Ops' sweep reads it; no ssh or PowerShell).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fleetLoadWriter, gameCpuPct, ownerGame, parseLoad, readFleetPc, sampleRunner } from "./fleet-load.mjs";
+
+test("Jon's game is a known game exe no agent started; its share comes from the last closed minute", () => {
+  const procs = new Map([[1, { name: "ROB RUN.exe", agent: false }], [2, { name: "node.exe", agent: true }]]);
+  assert.equal(ownerGame({ procs }), "ROB RUN.exe");
+  assert.equal(ownerGame({ procs: new Map([[1, { name: "ROB RUN.exe", agent: true }]]) }), null, "an agent's game is not Jon's");
+  const meter = { cores: 24, ring: [{ secs: 60, fam: { "rob run": [0, 360, 0] } }] };
+  assert.equal(gameCpuPct(meter, "ROB RUN.exe"), 25);
+});
+
+test("runner load: ssh runners by nproc + loadavg, an idle Boat box by its listing with no ssh", async () => {
+  assert.deepEqual(parseLoad("12\n38.46 51.09 48.57 32/910 749479\n"), { cores: 12, load1: 38.46 });
+  const calls = [];
+  const run = async (bin, args) => {
+    calls.push([bin, args.at(-1)]);
+    if (bin === "ssh") return { code: 0, out: "12\n24.0 1 1 1/1 1\n", err: "" };
+    return { code: 0, out: JSON.stringify({ sandboxes: [{ name: "door-runner", id: "bx_1", state: "idle", vcpu: 4 }] }), err: "" };
+  };
+  const a = await sampleRunner("old-server", { run });
+  assert.equal(a.loadPct, 200);
+  const b = await sampleRunner("boat:door-runner", { run });
+  assert.deepEqual([b.state, b.cores, b.load1], ["idle", 4, 0]);
+  assert.equal(calls.filter(([bin]) => bin !== "ssh").length, 1, "one boat list, no boat ssh for an idle box");
+});
+
+test("the writer writes the PC on every call and samples runners at most once per interval", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "fleet-load-"));
+  try {
+    const file = path.join(dir, "fleet-load.json");
+    let t = 1_000_000;
+    let samples = 0;
+    const w = fleetLoadWriter({ file, runners: () => ["old-server"], sample: async (n) => (samples++, { name: n, cores: 12, load1: 6, loadPct: 50, state: "up" }), runnerEveryMs: 600_000, now: () => t });
+    w.pc({ cpuPct: 33, cores: 24, game: null, gameCpuPct: null, targetPct: 70 });
+    await w.sampleRunners();
+    t += 5_000;
+    w.pc({ cpuPct: 34, cores: 24, game: null, gameCpuPct: null, targetPct: 70 });
+    await w.sampleRunners();
+    assert.equal(samples, 1);
+    const f = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(f.pc.cpuPct, 34);
+    assert.equal(f.runners[0].loadPct, 50);
+    assert.equal(readFleetPc(file, { now: t }).cpuPct, 34);
+    assert.equal(readFleetPc(file, { now: t + 60_000 }), null, "stale: the daemon is down");
+    t += 600_000;
+    w.pc({ cpuPct: 35, cores: 24 });
+    await w.sampleRunners();
+    assert.equal(samples, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

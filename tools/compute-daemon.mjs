@@ -34,6 +34,8 @@ import { cpuStatusBetween, GAME_SERVICE_ARGS, parseGameServices, readCgroupStatu
 import { HOST_SHARE_STATE, hostShareState, passwdLogins, readHostUsage, rollingSplit } from "./compute-pool/host-share.mjs";
 import { collectGuardMetrics, writeGuardPolicy, writeHostLoad } from "./compute-pool/host-guard.mjs";
 import { statePath } from "./compute-pool/state-dir.mjs";
+import { fleetLoadWriter, gameCpuPct, ownerGame } from "./compute-pool/fleet-load.mjs";
+import { PC_TARGET_PCT } from "./compute-pool/pc-budget.mjs";
 
 const T3_DB = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
 export const WORKER_CONFIG = () => process.env.COMPUTE_WORKER_CONFIG || path.join(os.homedir(), ".compute-worker", "config.json");
@@ -236,6 +238,9 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
   const runs = runJobs(probe, T3_DB);
   let lastLoad = null;
   let lastLoadWrittenAt = 0;
+  // fleet-load.json: whole-PC CPU and Jon's game for Ops' sweep, plus each door runner's load (one ssh / boat call per
+  // runner at most every 10 minutes, async), so no reader needs ssh or PowerShell (fleet-load.mjs).
+  const fleet = fleetLoadWriter({ runnerEveryMs: timer("runner load").everyS * 1000 });
   const saveWinLoad = (forceWrite = false) => {
     const totalGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
     const freeGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
@@ -257,6 +262,8 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
         ramTotalGb: totalGb,
       });
       lastLoadWrittenAt = now;
+      const game = ownerGame(meter);
+      fleet.pc({ cpuPct, cores: meter.cores, game, gameCpuPct: gameCpuPct(meter, game), targetPct: PC_TARGET_PCT });
     } else {
       lastLoad = { ...lastLoad, at: now, cpuPct, ramUsedPct, ramFreeGb: freeGb, ramTotalGb: totalGb };
     }

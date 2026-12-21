@@ -20,6 +20,12 @@ export const WIN_TIMERS = [
     name: "guard metrics push",
     everyS: 600,
   },
+  {
+    // Runner load for fleet-load.json (Ops' worker cap, the night log): one ssh per ssh runner and one `boat list` (plus a
+    // `boat ssh` only while the Boat box runs). Async, off the tick.
+    name: "runner load",
+    everyS: 600,
+  },
 ];
 
 export const timer = (name) => WIN_TIMERS.find((t) => t.name === name);

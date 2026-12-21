@@ -1,0 +1,165 @@
+// fleet-load — one small file anyone can read for "how busy is the fleet right now", with no ssh and no PowerShell:
+//
+//   ~/.compute-fleet/fleet-load.json (COMPUTE_STATE_DIR moves it)
+//   {
+//     at,                         // ms epoch of the last write (the daemon rewrites it with host-load.json, every 5 s)
+//     pc: { cpuPct, cores, game, gameCpuPct, targetPct, at },
+//                                 // whole-PC CPU % over the last tick; game = name of Jon's running game or null (a known
+//                                 // game exe not started by an agent); gameCpuPct = that game's share of the whole PC
+//                                 // over the last closed minute; targetPct = the whole-PC target compute places against
+//     runners: [{ name, cores, load1, loadPct, state, at, error }],
+//                                 // each door runner (~/.door/config.json runners): 1-min load average, load1/cores as %,
+//                                 // state ("up", or Boat's "idle"/"stopped"..., where load1 is 0 and nothing runs),
+//                                 // sampled at most once every 10 minutes, async, never on the daemon's tick
+//     runnersAt                   // when the runner sample finished
+//   }
+//
+// Why: Ops' 10-minute sweep sets how many workers may run from Jon's PC load and the runners' load, and logs the night
+// for the morning digest. Reading two numbers must cost nothing on the PC, so the daemon (which already samples the
+// PC every 5 s for placement) writes them here instead of each reader spawning ssh or PowerShell.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { statePath } from "./state-dir.mjs";
+
+export const FLEET_LOAD_STATE = "fleet-load.json";
+
+/** Game executables (lowercase) Jon plays; the same list pc-probe.cs keeps in KnownGames. */
+export const KNOWN_GAMES = new Set([
+  "marathon.exe", "shootergame.exe", "factorio.exe", "subnautica2.exe", "subnautica.exe",
+  "borderlands2.exe", "rob run.exe", "simulator.exe", "cs2.exe",
+  "valorant-win64-shipping.exe", "eldenring.exe", "helldivers2.exe",
+]);
+
+/** Jon's running game from a PcMeter's process table: a known game exe that no agent started. */
+export function ownerGame(meter) {
+  for (const p of meter?.procs?.values?.() ?? []) {
+    if (KNOWN_GAMES.has(String(p.name).toLowerCase()) && !p.agent) return p.name;
+  }
+  return null;
+}
+
+/** The game's share of the whole PC (%) over the meter's last closed minute, or null. */
+export function gameCpuPct(meter, game) {
+  const b = meter?.ring?.at?.(-1);
+  if (!game || !b || !b.secs || !meter.cores) return null;
+  const f = b.fam?.[String(game).toLowerCase().replace(/\.exe$/, "")];
+  if (!f) return 0;
+  return Math.round(((f[0] + f[1]) / (b.secs * meter.cores)) * 100);
+}
+
+/** Door runners from ~/.door/config.json (`runners`, else `runner`). */
+export function doorRunners(file = path.join(os.homedir(), ".door", "config.json")) {
+  try {
+    const c = JSON.parse(readFileSync(file, "utf8"));
+    const list = Array.isArray(c.runners) ? c.runners : c.runner ? [c.runner] : [];
+    return list.map(String).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** `nproc; cat /proc/loadavg` output -> { cores, load1 }. */
+export function parseLoad(text) {
+  const lines = String(text).trim().split(/\r?\n/);
+  const cores = Number(lines[0]);
+  const load1 = Number(String(lines[1] ?? "").split(/\s+/)[0]);
+  if (!Number.isFinite(cores) || cores <= 0 || !Number.isFinite(load1)) return null;
+  return { cores, load1 };
+}
+
+const runOut = (bin, args, timeoutMs, spawnImpl = spawn) =>
+  new Promise((resolve) => {
+    let out = "";
+    let err = "";
+    let child;
+    try {
+      child = spawnImpl(bin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BOAT_NO_UPDATE: "1" } });
+    } catch (e) {
+      return resolve({ code: -1, out: "", err: String(e.message) });
+    }
+    const t = setTimeout(() => child.kill(), timeoutMs);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("error", (e) => (err += e.message));
+    child.on("close", (code) => {
+      clearTimeout(t);
+      resolve({ code, out, err });
+    });
+  });
+
+const LOAD_CMD = "nproc; cat /proc/loadavg";
+export const boatBin = () => process.env.DOOR_BOAT || [path.join(os.homedir(), ".ascii", "bin", process.platform === "win32" ? "boat.exe" : "boat")].find((p) => existsSync(p)) || "boat";
+
+/** One runner's load. ssh alias: one ssh. "boat:<name>": one `boat list`; one `boat ssh` only when the box is running. */
+export async function sampleRunner(spec, { run = runOut } = {}) {
+  const at = Date.now();
+  if (!spec.startsWith("boat:")) {
+    const r = await run("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", spec, LOAD_CMD], 20_000);
+    const l = r.code === 0 ? parseLoad(r.out) : null;
+    return l ? { name: spec, ...l, loadPct: Math.round((l.load1 / l.cores) * 100), state: "up", at, error: null } : { name: spec, cores: null, load1: null, loadPct: null, state: "unreachable", at, error: (r.err || `exit ${r.code}`).trim().slice(0, 160) };
+  }
+  const name = spec.slice(5);
+  const ls = await run(boatBin(), ["list", "--json"], 30_000);
+  let box = null;
+  try {
+    box = (JSON.parse(ls.out).sandboxes ?? []).find((s) => s.name === name) ?? null;
+  } catch {}
+  if (!box) return { name: spec, cores: null, load1: null, loadPct: null, state: "missing", at, error: (ls.err || "no sandbox by that name").trim().slice(0, 160) };
+  if (box.state !== "running") return { name: spec, cores: box.vcpu ?? null, load1: 0, loadPct: 0, state: box.state, at, error: null };
+  const r = await run(boatBin(), ["ssh", box.id, LOAD_CMD], 30_000);
+  const l = r.code === 0 ? parseLoad(r.out) : null;
+  return l ? { name: spec, ...l, loadPct: Math.round((l.load1 / l.cores) * 100), state: "up", at, error: null } : { name: spec, cores: box.vcpu ?? null, load1: null, loadPct: null, state: "unreachable", at, error: (r.err || `exit ${r.code}`).trim().slice(0, 160) };
+}
+
+/** The writer the daemon holds: pc() on every host-load write, runners() at most every `runnerEveryMs`. */
+export function fleetLoadWriter({ file = statePath(FLEET_LOAD_STATE), runners = doorRunners, sample = sampleRunner, runnerEveryMs = 600_000, now = Date.now } = {}) {
+  let pc = null;
+  let runnerRows = [];
+  let runnersAt = null;
+  let lastSampleStart = 0;
+  let sampling = null;
+  const write = () => {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ at: now(), pc, runners: runnerRows, runnersAt }));
+      renameSync(tmp, file);
+    } catch {} // a state file must never stop the daemon
+  };
+  const sampleRunners = () => {
+    if (sampling || now() - lastSampleStart < runnerEveryMs) return sampling;
+    lastSampleStart = now();
+    sampling = Promise.all(runners().map((r) => sample(r).catch((e) => ({ name: r, state: "error", error: String(e?.message ?? e), at: now() }))))
+      .then((rows) => {
+        runnerRows = rows;
+        runnersAt = now();
+        write();
+      })
+      .finally(() => (sampling = null));
+    return sampling;
+  };
+  return {
+    /** pc: { cpuPct, cores, game, gameCpuPct, targetPct } */
+    pc(next) {
+      pc = { ...next, at: now() };
+      write();
+      sampleRunners();
+    },
+    sampleRunners,
+    get state() {
+      return { pc, runners: runnerRows, runnersAt };
+    },
+  };
+}
+
+/** The PC part of fleet-load.json when it is under `staleMs` old, else null (the daemon is down: a broken measurement). */
+export function readFleetPc(file = statePath(FLEET_LOAD_STATE), { now = Date.now(), staleMs = 15_000 } = {}) {
+  try {
+    const f = JSON.parse(readFileSync(file, "utf8"));
+    return f?.pc && typeof f.pc.at === "number" && now - f.pc.at <= staleMs ? f.pc : null;
+  } catch {
+    return null;
+  }
+}
