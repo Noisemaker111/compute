@@ -266,7 +266,8 @@ test("history is read incrementally: appended rows count, a half-written last ro
   expect(historyAgg(f)[`${repo.toLowerCase()}\u0000make slow`]).toEqual([3, 21, 3]);
 });
 
-test("the real hook process: heavy lines come back rewritten, passthrough prints nothing, bad input fails open, at close to bun's own start-up cost", async () => {
+// Its start-up cost against bare bun is hook.perf.test.ts: a timing ratio only holds on a box running nothing else.
+test("the real hook process: heavy lines come back rewritten, passthrough prints nothing, bad input fails open", async () => {
   const run = async (stdin: string) => {
     const t0 = performance.now();
     const p = Bun.spawn(["bun", path.join(import.meta.dir, "hook.ts")], {
@@ -282,23 +283,6 @@ test("the real hook process: heavy lines come back rewritten, passthrough prints
   expect(JSON.parse(movedRun.out).hookSpecificOutput.updatedInput.command).toBe("compute -- 'bun test foo.test.ts' 2>&1 | tail -20");
   for (const c of ["git status", "bun run deploy"]) expect(await run(JSON.stringify(ev(c)))).toMatchObject({ out: "", code: 0 });
   for (const bad of ["not json", "", "null", '{"tool_name":"Bash","tool_input":{"command":42}}']) expect(await run(bad)).toMatchObject({ out: "", code: 0 });
-  // A ratio, not a 100 ms budget: the hook process costs about 1.5x a bare `bun -e 0` (59 vs 39 ms idle, 2026-12-14),
-  // timed in turns with it so load slows both alike; a hook that spawned git or read all history would not fit in 2.5x.
-  const bare = async () => {
-    const s0 = performance.now();
-    await Bun.spawn([process.execPath, "-e", "0"], { stdout: "ignore" }).exited;
-    return performance.now() - s0;
-  };
-  const hookMs: number[] = [];
-  const bareMs: number[] = [];
-  for (let i = 0; i < 3; i++) {
-    const timed = await run(JSON.stringify(ev("cd app && bun x vitest run 2>&1 | tail -20")));
-    expect(timed.out).toContain("compute --");
-    hookMs.push(timed.ms);
-    bareMs.push(await bare());
-  }
-  console.log(`hook process: ${Math.min(...hookMs).toFixed(0)} ms; bare bun: ${Math.min(...bareMs).toFixed(0)} ms`);
-  expect(Math.min(...hookMs)).toBeLessThan(2.5 * Math.min(...bareMs));
 });
 
 test("from a Windows PC, a command the repo marks Windows-only stays here; the same command on Linux, or unmarked, still moves", () => {

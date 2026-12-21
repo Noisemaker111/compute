@@ -166,7 +166,7 @@ const testStateDir = mkdtempSync(path.join(os.tmpdir(), "compute-check-state-"))
 const notRunFile = path.join(testStateDir, "not-run.jsonl");
 const testEnv = { ...process.env, COMPUTE_STATE_DIR: testStateDir, COMPUTE_ALLOW_REAL_CLOUD: "0", COMPUTE_CHECK_NOT_RUN: notRunFile };
 // pc-sandbox's tests are listed on every OS: off Windows its gated tests report not run instead of vanishing.
-const bunTests = ["tools/compute/smoothness-bench.test.ts", "tools/compute/sandbox-bench.test.ts", "tools/compute-pool/hook.test.ts", "tools/compute-pool/disk-hygiene.test.ts", "tools/compute-pool/migrate.test.ts", "tools/compute-pool/hosts.test.ts", "tools/compute-pool/toolchains.test.ts", "tools/compute-pool/supervise.test.ts", "tools/compute-pool/door.test.ts", "tools/gpu-broker/gpu-broker.test.ts", "tools/pc-sandbox/pc-sandbox.test.ts"];
+const bunTests = ["tools/compute/smoothness-bench.test.ts", "tools/compute/sandbox-bench.test.ts", "tools/compute-pool/hook.test.ts", "tools/compute-pool/hook.perf.test.ts", "tools/compute-pool/disk-hygiene.test.ts", "tools/compute-pool/migrate.test.ts", "tools/compute-pool/hosts.test.ts", "tools/compute-pool/toolchains.test.ts", "tools/compute-pool/supervise.test.ts", "tools/compute-pool/door.test.ts", "tools/gpu-broker/gpu-broker.test.ts", "tools/pc-sandbox/pc-sandbox.test.ts"];
 try {
   // One list of Node tests: the `test` script in package.json. A second copy here drifted (six files missing) and
   // conflicted on every merge.
