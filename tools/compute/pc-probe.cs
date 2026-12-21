@@ -112,6 +112,33 @@ static class PcProbe
         return 0;
     }
 
+    /// Game launchers and Jon's desktop shell. A process whose nearest such ancestor comes before any agent root is Jon's.
+    static readonly HashSet<string> OwnerLaunchers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "steam.exe", "start_protected_game.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "battle.net.exe",
+        "riotclientservices.exe", "eadesktop.exe", "galaxyclient.exe", "upc.exe", "explorer.exe"
+    };
+
+    /// Who a process belongs to, by its nearest ancestor that decides: a launcher or Jon's shell -> Jon's, an agent CLI ->
+    /// the agent's. Nothing decisive (a parent that exited, e.g. a Steam launcher stub) -> Jon's: only a process an agent
+    /// started is ever agent work. Window visibility never decides (2026-12-21: Jon's Steam game, fullscreen and not seen
+    /// as a visible window, was labelled an agent game test and worked around as agent load).
+    static bool OwnedByAgent(Dictionary<uint, Tuple<uint, string>> procs, uint pid)
+    {
+        var seen = new HashSet<uint>();
+        uint cur = pid;
+        while (seen.Add(cur))
+        {
+            Tuple<uint, string> info;
+            if (!procs.TryGetValue(cur, out info)) break;
+            if (cur != pid && OwnerLaunchers.Contains(info.Item2)) return false;
+            if (AgentRoots.Contains(info.Item2)) return true;
+            if (info.Item1 == 0 || info.Item1 == cur) break;
+            cur = info.Item1;
+        }
+        return false;
+    }
+
     static bool UnderAgent(Dictionary<uint, Tuple<uint, string>> procs, uint pid)
     {
         var seen = new HashSet<uint>();
@@ -229,8 +256,8 @@ static class PcProbe
                 var item = string.Format("{{\"name\":\"{0}\",\"pid\":{1},\"ramGb\":{2:0.00},\"visible\":{3},\"foreground\":{4},\"underAgent\":{5}}}",
                     Esc(name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name),
                     pid, ramMb / 1024.0, visible ? "true" : "false", pid == fgPid ? "true" : "false", underAgent ? "true" : "false");
-                if (visible && !underAgent) games.Add(item);
-                else agentGames.Add(item);
+                if (OwnedByAgent(procs, pid)) agentGames.Add(item);
+                else games.Add(item);
             }
             else if (ramMb >= 1536 || name.IndexOf("strata", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("llama", StringComparison.OrdinalIgnoreCase) >= 0)
             {

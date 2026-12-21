@@ -33,6 +33,9 @@ export function threadStates(rows, now = Date.now()) {
   return out;
 }
 
+/** Game launchers: anything they started is Jon's (pc-probe.cs OwnerLaunchers holds the same list). */
+export const OWNER_LAUNCHERS = /^(?:steam|start_protected_game|steamwebhelper|epicgameslauncher|battle\.net|riotclientservices|eadesktop|galaxyclient|upc)\.exe$/i;
+
 /** The ghosts in a process snapshot. procs: [{pid, ppid, name, cmd, createdMs, wsMb}]; sessionThread(sessionId) -> thread id. */
 export function findGhosts({ procs, root, threads, sessionThread, now = Date.now(), graceMs = 60_000 }) {
   const byPid = new Map(procs.map((p) => [p.pid, p]));
@@ -60,6 +63,8 @@ export function findGhosts({ procs, root, threads, sessionThread, now = Date.now
     if (!old(p) || (t && !settledLongAgo(t))) continue;
     if (!t && !sid) continue; // a wrapper we can't map: leave it
     const all = tree(p.pid);
+    // A session tree that holds a game launcher holds Jon's games (a launcher an agent happened to start): never a ghost.
+    if (all.some((x) => OWNER_LAUNCHERS.test(x.name ?? ""))) continue;
     ghosts.push({ kind: "session", pid: p.pid, thread: tid, title: t?.title ?? "(no thread owns this session)", state: t?.state ?? "gone", procs: all.length, wsMb: all.reduce((s, x) => s + (x.wsMb || 0), 0), names: [...new Set(all.map((x) => x.name))] });
   }
   // Parentless processes running from a T3 worktree.
