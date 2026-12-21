@@ -284,9 +284,9 @@ export function predictSeconds(hist, cls, caps = readCaps()) {
   return null;
 }
 
-/** A place class this command keeps failing to start on (2+ unavailable, never ok), or null. */
+/** A place class this command keeps failing to start on (its last 2+ runs there, inside 6 h, never got going), or null. */
 export function neverStarts(hist, cls) {
   const s = hist?.byPlace?.[cls];
   if (!s) return null;
-  return s.exits.unavailable >= 2 && s.exits.ok === 0 ? `\`${hist.sig}\` failed to start there ${s.exits.unavailable} times and never ran ok` : null;
+  return s.startFails >= 2 ? `\`${hist.sig}\` failed to start there ${s.startFails} times in a row (last 6 h)` : null;
 }

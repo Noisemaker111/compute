@@ -444,6 +444,16 @@ test("stock Colab and GCP reject missing toolchains before placement, leaving Py
   assert.ok(busy.notes.some((note) => note.startsWith("pc: CPU 75%")), busy.notes.join("; "));
 });
 
+test("a start-failure mark clears: a later run that got going, 6 h passing, or a slow exit 69 is not a start failure", () => {
+  const at = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+  const row = (place, exit, ts, extra = {}) => makeRow({ place, cmd: "vp test run", repo: "C:/r", exit, ts, wallMs: 1000, ...extra });
+  const never = (rows) => neverStarts(historyFor({ cmd: "vp test run", cwd: null, rows }), "vps");
+  assert.match(never([row("vps", 127, at(2)), row("vps", 127, at(1))]), /2 times in a row/);
+  assert.equal(never([row("vps", 127, at(3)), row("vps", 127, at(2)), row("vps", 1, at(1))]), null, "a run that started (exit 1) clears it");
+  assert.equal(never([row("vps", 127, at(8)), row("vps", 127, at(7))]), null, "older than 6 h: the place is tried again");
+  assert.equal(never([row("vps", 69, at(2), { wallMs: 87000, split: { runMs: 86000 } }), row("vps", 69, at(1), { wallMs: 80000, split: { runMs: 79000 } })]), null, "ran 80 s then exited 69: it started");
+});
+
 test("history: RAM and cores from past runs, a p50 per place, and a place that never starts is dropped", () => {
   const row = (place, exit, extra = {}) => makeRow({ place, cmd: "cargo build --release", repo: "C:/r", exit, wallMs: 20000, cpuUserS: 120, cpuKernelS: 20, peakRamMb: 5000, ...extra });
   const rows = [row("pc", 0), row("pc", 0, { wallMs: 30000 }), row("pc", 0, { wallMs: 25000 }), row("vps", 127), row("vps", 127)];

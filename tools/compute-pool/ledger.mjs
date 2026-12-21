@@ -660,7 +660,12 @@ const median = (xs) => pct(xs, 0.5);
  * (the L5 speed model's P), processes spawned per second, peak RAM p90 and how runs ended.
  * Only ok runs feed the timing numbers, so a command that fails fast doesn't look cheap.
  */
-export function summarize(rows, { since = 0 } = {}) {
+/** How long a start failure counts against a place: past it, the place is tried again (its box or PATH may be fixed). */
+export const START_FAIL_WINDOW_MS = 6 * 3600_000;
+/** A run that never got going: command not found / not executable, or a precondition (exit 69) that failed inside 5 s. */
+const startFailed = (r) => r.exitClass === "unavailable" && (r.exit === 127 || r.exit === 126 || ((r.split?.runMs ?? r.wallMs) ?? 0) < 5000);
+
+export function summarize(rows, { since = 0, now = Date.now() } = {}) {
   const groups = new Map();
   for (const r of rows) {
     if (Date.parse(r.ts) < since) continue;
@@ -675,6 +680,14 @@ export function summarize(rows, { since = 0 } = {}) {
     const withCpu = ok.filter((r) => r.cpuUserS !== null && r.wallMs > 0);
     const cpu = withCpu.map((r) => r.cpuUserS + (r.cpuKernelS ?? 0));
     const exits = Object.fromEntries(EXIT_CLASSES.map((c) => [c, rs.filter((r) => r.exitClass === c).length]));
+    // Start failures in a row since the last run that got going, inside the window. All-time "never ran ok" refused a
+    // command at every place forever: a refused command never runs, so it never earns the ok that would clear it
+    // (vp test run, 2026-12-21: refused everywhere after exit-127 runs from one scratch checkout).
+    let startFails = 0;
+    for (const r of [...rs].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))) {
+      if (now - Date.parse(r.ts) > START_FAIL_WINDOW_MS || !startFailed(r)) break;
+      startFails++;
+    }
     return {
       ...g,
       n: rs.length,
@@ -688,6 +701,7 @@ export function summarize(rows, { since = 0 } = {}) {
       peakRamMbP90: pct(ok.map((r) => r.peakRamMb).filter((v) => v !== null), 0.9),
       peakVramMbP90: pct(ok.map((r) => r.peakVramMb).filter((v) => v !== null), 0.9),
       exits,
+      startFails,
     };
   }).sort((a, b) => b.n - a.n);
 }
