@@ -1,16 +1,15 @@
-// The remote half of a pool job through a real bash (the same script ssh runs): working-copy slots against the old
-// fresh-checkout script (remote-oracle.mjs) byte for byte, slots never shared or left dirty, a SIGKILLed session
-// still cleaned up and its command stopped, and what killed jobs left behind pruned.
+// The remote half of a pool job through a real bash (the same script ssh runs): slots never shared or left dirty, a SIGKILLed session
+// still cleaned up and its command stopped, and what killed jobs left behind pruned. The byte-for-byte comparison
+// with the old fresh-checkout script is remote-differential.test.mjs.
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AUTO_BACK_MAX_FILES, applyOutputs, extractOutputs, remoteScript, runOverSsh, shQuote } from "./remote.mjs";
-import { remoteScript as oracleScript } from "./fixtures/remote-oracle.mjs";
+import { BASE, gitBash, makeRepo, readdirIf, returned, rm, run, sh, write } from "./fixtures/remote-harness.mjs";
 import { rmTree, settle } from "./fixtures/settle.mjs";
 import { gitSnapshot } from "./workspace.mjs";
 import { workspaceInputs } from "./workspace-inputs.mjs";
@@ -19,59 +18,6 @@ import { premise } from "../premise.mjs";
 const on_bash = premise("bash", import.meta.url);
 const on_os_linux_cmd_flock_cmd_setsid = premise("os=linux,cmd:flock,cmd:setsid", import.meta.url);
 const on_os_linux_cmd_flock_systemd_user = premise("os=linux,cmd:flock,systemd-user", import.meta.url);
-
-const gitBash = process.platform === "win32" ? path.join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "bash.exe") : "bash";
-// Slots need flock, which every Linux place has (Git Bash has none, so there a job gets a fresh dir as before): the
-// slot tests' premise is os=linux,cmd:flock,cmd:setsid.
-const sh = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p);
-// Waits for the after-exit cleanup of every job that used the folder (2026-12-12: a plain rmSync here raced the
-// second job's cleanup, ENOTEMPTY in about 1 pool run in 4).
-const rm = (...ds) => ds.forEach((d) => rmTree(d));
-
-function makeRepo(files, branch = "feat/x") {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-repo-"));
-  const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ...a], { stdio: "ignore" });
-  execFileSync("git", ["init", "-q", "-b", branch, dir]);
-  git("config", "core.autocrlf", "false");
-  git("remote", "add", "origin", "https://example.test/o/r.git");
-  write(dir, files);
-  git("add", "-A");
-  git("commit", "-qm", "base");
-  return { dir, git };
-}
-
-function write(dir, files) {
-  for (const [p, body] of Object.entries(files)) {
-    const f = path.join(dir, p);
-    if (body === null) rmSync(f, { force: true });
-    else {
-      mkdirSync(path.dirname(f), { recursive: true });
-      writeFileSync(f, body);
-    }
-  }
-}
-
-/**
- * One job through `script` (the current remoteScript or the oracle) and a real bash; output split as the client sees
- * it. `ws` null: a job without a workspace (a fresh dir). `base`: where fresh dirs go (default <cache>/jobs).
- * `prefix`: bash run before the script (fault injection). `env`, `limits`: as a pool job gets them.
- */
-async function run(script, ws, cmd, { cache, base = `${cache}/jobs`, outs = [], nonce = "n0", transport = [gitBash, "-c"], prefix = "", env = process.env, limits = null, endHost = "", startAck = false, inputs = null } = {}) {
-  const id = `cj-t${process.pid}${Math.random().toString(36).slice(2, 8)}`;
-  const body = script({
-    id, nonce, tarBytes: ws?.tgz.length ?? 0, cmd, rel: ws?.rel ?? "", outs, limits, endHost, startAck, inputs,
-    git: ws && { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted },
-    base: sh(base), cache: sh(cache),
-  });
-  const out = [];
-  const err = [];
-  const r = await runOverSsh({
-    id, sshArgs: [], script: `command -v setsid >/dev/null || setsid() { "$@"; }\n${prefix}\n${body}`,
-    tgz: inputs?.tgz ? Buffer.concat([ws.tgz, inputs.tgz]) : ws?.tgz, env,
-    out: (l) => out.push(l), err: (l) => err.push(l), onNeed: (tips) => ws.packFor(tips).pack, transport,
-  });
-  return { id, code: r.code, out, err, outTgz: r.outTgz, lost: r.lost, poolFailure: r.poolFailure, runDir: r.runDir };
-}
 
 on_bash.gate(test)("the remote sees sibling working files and ignored inputs and returns ignored scratch changes", async (t) => {
   const { dir, git } = makeRepo({ ".gitignore": ".runs/\n", "src/main.js": "import '../../sibling/helper.js';\n" });
@@ -97,75 +43,6 @@ on_bash.gate(test)("the remote sees sibling working files and ignored inputs and
   assert.equal(readFileSync(path.join(dir, ".runs/input.txt"), "utf8"), "ignored input");
 });
 
-function readdirIf(d) {
-  try {
-    return readdirSync(d);
-  } catch {
-    return [];
-  }
-}
-
-/** What the client got, in a form two scripts can be compared on: exit code, lines, and every returned file's bytes. */
-async function returned(r) {
-  const files = {};
-  let manifest = [];
-  if (r.outTgz?.length) {
-    const dest = mkdtempSync(path.join(os.tmpdir(), "compute-back-"));
-    try {
-      for (const f of await extractOutputs(r.outTgz, dest)) {
-        const body = readFileSync(path.join(dest, f));
-        if (f === ".cw-auto.manifest") manifest = body.toString("utf8").split("\n").filter(Boolean).sort();
-        else files[f] = createHash("sha256").update(body).digest("hex");
-      }
-    } finally {
-      rm(dest);
-    }
-  }
-  // Timings and the checkout line (it names the slot) differ by design, and the old script never said what it left
-  // behind (git-ignored paths); everything else must match.
-  const err = r.err.filter((l) => !/^compute: (git: checked out|git: stored|deps: |\d+ git-ignored path)/.test(l)).map((l) => l.replace(/; kept on this place in \S+ for 14 days/, ""));
-  return { code: r.code, out: r.out, err, files, manifest };
-}
-
-const MESSY = [
-  "echo job >> a.txt; echo fresh > n2.txt; mkdir -p d/e && echo deep > d/e/f.txt; echo ign > x.log; mkdir -p target && echo t > target/o",
-  "chmod +x run.sh; ln -s a.txt link.txt; touch keep.txt; cp keep.txt k.tmp && mv k.tmp keep.txt; printf 'same\\n' > 'sp ace.txt'",
-  "echo uni >> 'ünï.txt'; mkdir -p node_modules/.vite && echo c > node_modules/.vite/x",
-  "git status --porcelain | sort; git log --oneline | wc -l; git branch --show-current; git remote get-url origin",
-].join("; ");
-
-const BASE = {
-  ".gitignore": "target/\n*.log\nnode_modules/\n",
-  "a.txt": "a\n", "b.txt": "b\n", "keep.txt": "k\n", "sp ace.txt": "same\n", "ünï.txt": "u\n", "run.sh": "echo hi\n", "sub/c.txt": "c\n",
-};
-
-on_bash.gate(test)("differential: the same jobs return the same exit code, lines, files and manifest as the fresh-checkout script", async () => {
-  const cases = [
-    { name: "edits, new files, deletes, modes, links, ignored, unicode, --out", outs: ["d/**", "x.log", "missing.txt"], cmd: MESSY, local: { "a.txt": "mine\n", "n1.txt": "new\n", "b.txt": null, "ünï.txt": "u2\n" } },
-    { name: "from a subfolder, failing", cwd: "sub", outs: ["out.txt"], cmd: "echo o > out.txt; echo s >> ../a.txt; echo n > c2.txt; exit 7", local: { "sub/c.txt": "c2\n" } },
-    { name: "nothing changed", cmd: "cat a.txt", local: {} },
-    { name: "over the auto-back limit", cmd: `mkdir many; for i in $(seq 1 ${AUTO_BACK_MAX_FILES + 1}); do echo $i > many/$i.txt; done; echo one > a.txt`, local: {} },
-  ];
-  for (const c of cases) {
-    const repo = makeRepo(BASE);
-    const caches = [mkdtempSync(path.join(os.tmpdir(), "compute-cache-")), mkdtempSync(path.join(os.tmpdir(), "compute-cache-"))];
-    try {
-      write(repo.dir, c.local);
-      const ws = await gitSnapshot(path.join(repo.dir, c.cwd ?? ""));
-      const was = await returned(await run(oracleScript, ws, c.cmd, { cache: caches[0], outs: c.outs }));
-      // Twice on the new script: a fresh slot, then the same slot kept from the first job.
-      for (const pass of ["fresh slot", "kept slot"]) {
-        const now = await returned(await run(remoteScript, ws, c.cmd, { cache: caches[1], outs: c.outs }));
-        assert.deepEqual(now, was, `${c.name} (${pass})`);
-        settle(caches[1]);
-      }
-      assert.ok(Object.keys(was.files).length > 0 || c.name === "nothing changed" || c.name.startsWith("over"), `${c.name}: the case brings something back`);
-    } finally {
-      rm(repo.dir, ...caches);
-    }
-  }
-});
-
 on_bash.gate(test)("a job over the auto-back limit keeps every changed file on the place at its own path: nested, odd names, and a folder past one mv's worth of names", async () => {
   const repo = makeRepo(BASE);
   const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
@@ -189,50 +66,6 @@ on_bash.gate(test)("a job over the auto-back limit keeps every changed file on t
     assert.equal(readFileSync(path.join(kept, "a.txt"), "utf8"), "one\n");
   } finally {
     rm(repo.dir, cache);
-  }
-});
-
-on_bash.gate(test)("differential: after a job that commits, branches, tags, configures and litters, the next job sees what a fresh checkout shows", async () => {
-  const repo = makeRepo(BASE);
-  const caches = [mkdtempSync(path.join(os.tmpdir(), "compute-cache-")), mkdtempSync(path.join(os.tmpdir(), "compute-cache-"))];
-  const litter = [
-    "echo x > a.txt; echo u > untracked.txt; mkdir -p target node_modules/p && echo o > target/o && echo m > node_modules/p/i.js",
-    "git add -A && git -c user.name=j -c user.email=j@j commit -qm job; git branch side; git tag v9; git config alias.zz status; git config user.name Other",
-    "git checkout -q -b other; mkdir -p .git/info && echo '*.txt' > .git/info/exclude; git stash list; chmod -w run.sh; mkdir ro && echo r > ro/f && chmod a-w ro",
-  ].join("; ");
-  const look = [
-    "git status --porcelain -uall --ignored; git log --oneline | wc -l; git branch -a; git tag; git stash list",
-    "git config --get-regexp '^(user|remote|alias)\\.' | sort; ls -A | sort; cat a.txt; git rev-parse HEAD; git branch --show-current; test -w run.sh && echo writable",
-  ].join("; ");
-  try {
-    write(repo.dir, { "a.txt": "caller\n" });
-    const ws = await gitSnapshot(repo.dir);
-    const seen = [];
-    for (const [i, script] of [oracleScript, remoteScript].entries()) {
-      await run(script, ws, litter, { cache: caches[i] });
-      settle(caches[i]);
-      const after = await returned(await run(script, ws, look, { cache: caches[i] }));
-      settle(caches[i]);
-      // A new commit: a kept slot moves to it (only what differs is written) and still shows the fresh tree.
-      write(repo.dir, { "b.txt": "b2\n", "sub/c.txt": null, "new/dir.txt": "n\n" });
-      repo.git("add", "-A");
-      repo.git("commit", "-qm", "two");
-      write(repo.dir, { "a.txt": "caller2\n" });
-      const ws2 = await gitSnapshot(repo.dir);
-      const moved = await returned(await run(script, ws2, look.replace("git rev-parse HEAD", "git log -1 --format=%s"), { cache: caches[i] }));
-      settle(caches[i]);
-      repo.git("reset", "-q", "--hard", "HEAD~1");
-      seen.push({ after, moved });
-    }
-    assert.deepEqual(seen[1], seen[0]);
-    assert.ok(seen[0].after.out.includes("caller"), "the caller's edit is there");
-  } finally {
-    for (const c of caches) {
-      try {
-        execFileSync(gitBash, ["-c", `chmod -R u+w '${sh(c)}' 2>/dev/null; true`]);
-      } catch {}
-    }
-    rm(repo.dir, ...caches);
   }
 });
 

@@ -1,4 +1,4 @@
-// ORACLE for remote.test.mjs: remote.mjs as of 932df08 (fresh checkout + full-tree git add per job), unchanged. Never edit; the
+// ORACLE for remote-differential.test.mjs: remote.mjs as of 932df08 (fresh checkout + full-tree git add per job), unchanged. Never edit; the
 // differential test runs the same jobs through this and through remote.mjs and compares every returned byte.
 // Runs one pool job over a single SSH connection (VPS login or Colab's ssh proxy): workspace in, live output out, --out files back, remote dir removed.
 //
