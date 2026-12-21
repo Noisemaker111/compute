@@ -312,6 +312,7 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
     fn GetLastError() -> Dword;
+    fn IsProcessInJob(process: Handle, job: Handle, result: *mut Bool) -> Bool;
 }
 
 type FnNtSetInformationProcess =
@@ -2350,6 +2351,12 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
         unsafe { CloseHandle(nul_rw) };
     }
 
+    // Agent work (shells and what they run) goes into a nested job capped by limits-file workCpuPct, so a cpuPct of 100
+    // on this job leaves the server and the agent CLIs uncapped while builds stay capped.
+    if let Some(limits) = opts.limits_file.clone() {
+        let tele = opts.telemetry_path.clone();
+        thread::spawn(move || run_work_cap(root_pid, Some(limits), 250, tele));
+    }
     let tele_file = opts.telemetry_path.as_ref().and_then(|p| {
         OpenOptions::new().create(true).append(true).open(p).ok()
     });
@@ -2599,4 +2606,288 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
     } else {
         0
     }
+}
+
+// ---------- work cap: agent work in a nested, capped job; the server and agent CLIs outside the cap ----------
+
+const PROCESS_SET_QUOTA: u32 = 0x0100;
+const PROCESS_TERMINATE_RIGHT: u32 = 0x0001;
+
+fn process_created(h: Handle) -> i64 {
+    let (mut c, mut e, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    c.to_i64()
+}
+
+/// One work job: a job nested inside an agent session's job (or the guard's, for shells the server starts) holding that
+/// session's shells and everything they run, with a hard CPU cap the budget split sets.
+pub struct WorkCap {
+    job: Handle,
+    cap: f64,
+    placed: HashSet<(u32, i64)>,
+    skipped: HashSet<(u32, i64)>,
+    last_at: Instant,
+    /// CPU time (100 ns) placed processes had already used when they joined: job accounting counts a process's whole
+    /// past CPU the moment it joins, so work CPU = job total - this. Children born inside start at zero.
+    joined_base: i64,
+    last_total: i64,
+}
+
+enum Placement {
+    Placed,
+    Already,
+    Skipped,
+    Failed(u32),
+}
+
+impl WorkCap {
+    /// Named ("Local\\compute-work-<owner pid>-<owner creation FILETIME>"): the git-bash shim joins the same job before it
+    /// starts each command (a command already in the shim's own job can never be moved into a sibling job from outside),
+    /// and a restarted helper or the guard reopens it rather than adding a second cap beside the first.
+    pub fn new(owner: u32) -> Option<Self> {
+        let oh = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, owner) };
+        if oh.is_null() {
+            return None;
+        }
+        let created = process_created(oh);
+        unsafe { CloseHandle(oh) };
+        let name = wide_null(&format!("Local\\compute-work-{owner}-{created}"));
+        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), name.as_ptr()) };
+        if job.is_null() {
+            return None;
+        }
+        // No kill-on-close: if this closes, the work keeps running in the session's job. A reopened job already holds
+        // CPU history: measure from now.
+        let acct: JobObjectBasicAndIoAccountingInformation = query_job(job, JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION);
+        let last_total = acct.total_user_time.saturating_add(acct.total_kernel_time);
+        Some(WorkCap { job, cap: -1.0, placed: HashSet::new(), skipped: HashSet::new(), last_at: Instant::now(), joined_base: 0, last_total })
+    }
+
+    /// Hard cap in % of the whole machine; <= 0 or >= 100 clears it.
+    pub fn set_cap(&mut self, pct: f64) {
+        let rate = (pct * 100.0).round() as u32;
+        if self.cap >= 0.0 && (self.cap * 100.0).round() as u32 == rate {
+            return;
+        }
+        self.cap = pct;
+        if pct <= 0.0 || pct >= 100.0 {
+            guard_clear_cpu_cap(self.job);
+            return;
+        }
+        let info = JobObjectCpuRateControlInformation {
+            control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            cpu_rate: rate.clamp(1, 10_000),
+        };
+        set_job_info(self.job, JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION, &info);
+    }
+
+    /// Places one process. Only a process already in some job (the guard's: a free process is never captured) and created
+    /// after its parent (a reused parent pid is not its parent) is placed. Children of a placed shell start inside on their
+    /// own; the sweep catches the ones a shell started before it was placed.
+    fn place(&mut self, pid: u32, snap: &HashMap<u32, (u32, String)>) -> Placement {
+        let h = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE_RIGHT | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return Placement::Skipped;
+        }
+        let created = process_created(h);
+        let id = (pid, created);
+        let out = if self.placed.contains(&id) {
+            Placement::Already
+        } else if self.skipped.contains(&id) {
+            Placement::Skipped
+        } else {
+            let ppid = snap.get(&pid).map(|(p, _)| *p).unwrap_or(0);
+            let ph = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, ppid) };
+            let parent_ok = !ph.is_null() && process_created(ph) <= created;
+            if !ph.is_null() {
+                unsafe { CloseHandle(ph) };
+            }
+            let (mut in_any, mut in_work): (Bool, Bool) = (0, 0);
+            unsafe {
+                IsProcessInJob(h, std::ptr::null_mut(), &mut in_any);
+                IsProcessInJob(h, self.job, &mut in_work);
+            }
+            if in_work != 0 {
+                self.placed.insert(id);
+                Placement::Already
+            } else if !parent_ok || in_any == 0 {
+                self.skipped.insert(id);
+                Placement::Skipped
+            } else if unsafe { AssignProcessToJobObject(self.job, h) } != 0 {
+                let (mut c, mut e, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+                if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0 {
+                    self.joined_base += k.to_i64().saturating_add(u.to_i64());
+                }
+                self.placed.insert(id);
+                Placement::Placed
+            } else {
+                // ERROR_ACCESS_DENIED (5): the process sits in another job under the session's (a compute job's own
+                // clamp), which already caps it.
+                let err = unsafe { GetLastError() };
+                self.skipped.insert(id);
+                // A process that exited between the snapshot and here refuses with the same error 5: it is gone, not
+                // escaping (most agent commands live well under a second).
+                let mut code: Dword = 0;
+                let exited = unsafe { GetExitCodeProcess(h, &mut code) } != 0 && code != 259; // 259 = STILL_ACTIVE
+                if exited {
+                    Placement::Skipped
+                } else {
+                    Placement::Failed(err)
+                }
+            }
+        };
+        unsafe { CloseHandle(h) };
+        out
+    }
+
+    /// CPU since the last call, in % of the whole machine.
+    fn measure(&mut self, ncpu: f64) -> f64 {
+        let acct: JobObjectBasicAndIoAccountingInformation = query_job(self.job, JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION);
+        let total = acct.total_user_time.saturating_add(acct.total_kernel_time) - self.joined_base;
+        let wall = self.last_at.elapsed().as_secs_f64().max(0.001);
+        let pct = (total - self.last_total).max(0) as f64 / 10_000_000.0 / wall * 100.0 / ncpu;
+        self.last_total = total;
+        self.last_at = Instant::now();
+        pct
+    }
+
+    fn active(&self) -> u32 {
+        let acct: JobObjectBasicAndIoAccountingInformation = query_job(self.job, JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION);
+        acct.active_processes
+    }
+}
+
+impl Drop for WorkCap {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.job) };
+    }
+}
+
+/// Every agent session's work job under one guarded root, sharing one CPU budget (see work_cap::split_budget).
+pub struct WorkGroups {
+    root: u32,
+    groups: HashMap<u32, WorkCap>,
+    ncpu: f64,
+    pub placed: usize,
+    pub failed: usize,
+    pub errors: HashMap<u32, u32>,
+    /// Failed placements by "image name <- parent image name", for telling which tree refuses its work job.
+    pub failed_names: HashMap<String, u32>,
+    pub usage: Vec<(u32, f64)>,
+    pub caps: Vec<(u32, f64)>,
+}
+
+impl WorkGroups {
+    pub fn new(root: u32) -> Self {
+        let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+        WorkGroups { root, groups: HashMap::new(), ncpu, placed: 0, failed: 0, errors: HashMap::new(), failed_names: HashMap::new(), usage: Vec::new(), caps: Vec::new() }
+    }
+
+    /// Places new work processes into their session's work job; drops jobs whose session is gone and that are empty.
+    pub fn sweep(&mut self) {
+        let snap = guard_proc_snapshot();
+        for (pid, owner) in crate::work_cap::work_groups(&snap, self.root) {
+            if !self.groups.contains_key(&owner) {
+                let Some(wc) = WorkCap::new(owner) else { continue };
+                self.groups.insert(owner, wc);
+            }
+            match self.groups.get_mut(&owner).map(|g| g.place(pid, &snap)) {
+                Some(Placement::Placed) => self.placed += 1,
+                Some(Placement::Failed(e)) => {
+                    self.failed += 1;
+                    *self.errors.entry(e).or_default() += 1;
+                    let name = |p: u32| snap.get(&p).map(|(_, n)| n.as_str()).unwrap_or("?");
+                    let ppid = snap.get(&pid).map(|(pp, _)| *pp).unwrap_or(0);
+                    *self.failed_names.entry(format!("{} <- {}", name(pid), name(ppid))).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+        let live: HashSet<u32> = snap.keys().copied().collect();
+        self.groups.retain(|owner, g| {
+            g.placed.retain(|(p, _)| live.contains(p));
+            g.skipped.retain(|(p, _)| live.contains(p));
+            live.contains(owner) || g.active() > 0
+        });
+    }
+
+    /// Measures every group and sets its cap from `budget` (% of the machine; None, 0 or 100 = no cap).
+    pub fn rebalance(&mut self, budget: Option<f64>) {
+        let ncpu = self.ncpu;
+        self.usage = self.groups.iter_mut().map(|(o, g)| (*o, g.measure(ncpu))).collect();
+        self.caps = match budget {
+            Some(b) if b > 0.0 && b < 100.0 => crate::work_cap::split_budget(b, &self.usage, 1.0),
+            _ => self.usage.iter().map(|(o, _)| (*o, 0.0)).collect(),
+        };
+        for (o, c) in &self.caps {
+            if let Some(g) = self.groups.get_mut(o) {
+                g.set_cap(*c);
+            }
+        }
+    }
+}
+
+/// Runs the work cap for `root` until it exits: sweeps every `interval_ms`, re-reads `workCpuPct` (% of the machine) from
+/// the limits file and re-splits it every second, and appends a {"type":"work"} line to the telemetry file every 5 s.
+pub fn run_work_cap(root: u32, limits_file: Option<std::path::PathBuf>, interval_ms: u64, telemetry: Option<std::path::PathBuf>) -> i32 {
+    let rh = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, root) };
+    if rh.is_null() {
+        eprintln!("compute-supervise work-cap: root pid {root} is not running");
+        return 3;
+    }
+    let mut wg = WorkGroups::new(root);
+    let mut tele = telemetry.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+    let mut last_split = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut budget: Option<f64> = None;
+    loop {
+        wg.sweep();
+        if last_split.elapsed() >= Duration::from_secs(1) {
+            budget = limits_file
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| crate::work_cap::work_cap_from_limits(&t))
+                .map(|c| c as f64);
+            wg.rebalance(budget);
+            last_split = Instant::now();
+        }
+        if last_emit.elapsed() >= Duration::from_secs(5) {
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let r1 = |x: f64| (x * 10.0).round() / 10.0;
+            let groups: Vec<serde_json::Value> = wg
+                .usage
+                .iter()
+                .map(|(o, u)| {
+                    let cap = wg.caps.iter().find(|(c, _)| c == o).map(|(_, c)| *c).unwrap_or(0.0);
+                    serde_json::json!({"owner": o, "pct": r1(*u), "cap": r1(cap)})
+                })
+                .collect();
+            let line = serde_json::json!({
+                "type": "work", "t": now_ms, "rootPid": root, "budgetPct": budget,
+                "workPct": r1(wg.usage.iter().map(|(_, u)| u).sum::<f64>()),
+                "groups": groups, "placed": wg.placed, "failed": wg.failed,
+                "errors": wg.errors.iter().map(|(k, v)| (k.to_string(), *v)).collect::<HashMap<String, u32>>(),
+                "failedNames": wg.failed_names,
+            })
+            .to_string();
+            match tele.as_mut() {
+                Some(f) => {
+                    let _ = writeln!(f, "{line}");
+                }
+                None => println!("{line}"),
+            }
+            wg.placed = 0;
+            wg.failed = 0;
+            wg.errors.clear();
+            wg.failed_names.clear();
+            last_emit = Instant::now();
+        }
+        if unsafe { WaitForSingleObject(rh, interval_ms.max(50) as u32) } == WAIT_OBJECT_0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(rh) };
+    0
 }

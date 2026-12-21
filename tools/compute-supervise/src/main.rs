@@ -7,6 +7,7 @@ mod linux_sup;
 mod sieve;
 mod stack;
 mod symbol;
+mod work_cap;
 #[cfg(windows)]
 mod win_job;
 #[cfg(windows)]
@@ -35,6 +36,10 @@ Modes:
     compute-supervise [run] [--cwd <dir>] [--shell] [--stall <s>] [--spin <s>] [--spin-cpu <pct>] [--timeout <s>] [--until-log <re>] [--fail-on <re>] [--sift] [--sift-threshold <bytes>] [--max-errors <N>] [--tail <N>] [--log <path>] [--json] -- <cmd...>
   Guard mode (Windows, long-lived whole-server containment — the pc-sandbox supervisor, native):
     compute-supervise guard [--cwd <dir>] [--cpu-pct <5..100>] [--ram-mb <MB>] [--interval-ms <ms>] [--log <file>] [--telemetry-file <file>] [--passthrough-stdio] [--limits-file <file>] (--cmdline <line> | -- <cmd...>)
+
+  Work cap (Windows): put agent shells under a guarded server into a nested job capped by the limits file's workCpuPct
+    compute-supervise work-cap --root-pid <pid> [--limits-file <file>] [--interval-ms <ms>] [--telemetry-file <file>]
+    (guard mode starts the same work cap itself when it has a --limits-file)
 
 Guard: spawns one command (via cmd.exe /d /s /c) inside a kill-on-close Job Object, streams JSONL telemetry on stdout, takes JSONL control lines on stdin (limits/suspend/resume/killpid/tick/kill; stdin EOF kills).";
 
@@ -112,6 +117,38 @@ fn main() {
                 eprintln!("compute-supervise: {e}");
                 process::exit(1);
             }
+        }
+    }
+
+    // Mode 2c: work-cap (Windows): agent work under a running guard's root goes into a nested capped job.
+    if args[0] == "work-cap" {
+        #[cfg(windows)]
+        {
+            let (mut root, mut limits, mut tele, mut interval) = (0u32, None, None, 250u64);
+            let mut i = 1usize;
+            while i + 1 < args.len() {
+                match args[i].as_str() {
+                    "--root-pid" => root = args[i + 1].parse().unwrap_or(0),
+                    "--limits-file" => limits = Some(PathBuf::from(&args[i + 1])),
+                    "--telemetry-file" => tele = Some(PathBuf::from(&args[i + 1])),
+                    "--interval-ms" => interval = args[i + 1].parse().unwrap_or(250),
+                    other => {
+                        eprintln!("compute-supervise work-cap: unknown flag `{other}`");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            if root == 0 {
+                eprintln!("Usage: compute-supervise work-cap --root-pid <pid> [--limits-file <file>] [--interval-ms <ms>] [--telemetry-file <file>]");
+                process::exit(2);
+            }
+            process::exit(win_job::run_work_cap(root, limits, interval, tele));
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("compute-supervise work-cap: Windows only");
+            process::exit(2);
         }
     }
 
