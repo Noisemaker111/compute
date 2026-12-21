@@ -1,10 +1,10 @@
 // fleet-load.json: the cheap read of the PC's and the runners' load (Ops' sweep reads it; no ssh or PowerShell).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fleetLoadWriter, gameCpuPct, ownerGame, parseLoad, pcMinuteLogger, readFleetPc, sampleRunner } from "./fleet-load.mjs";
+import { fleetLoadWriter, gameCpuPct, ownerGame, parseLoad, pcMinuteLogger, readBoatSummary, readFleetPc, sampleRunner } from "./fleet-load.mjs";
 
 test("Jon's game is a known game exe no agent started; its share comes from the last closed minute", () => {
   const procs = new Map([[1, { name: "ROB RUN.exe", agent: false }], [2, { name: "node.exe", agent: true }]]);
@@ -126,4 +126,24 @@ test("one line per closed minute: whole-PC CPU, agent share and Jon's game, writ
 test("the daemon samples runners at least once a minute, so Ops' 10-minute sweep never sizes workers on a stale runner", async () => {
   const { timer } = await import("./daemon-timers.mjs");
   assert.ok(timer("runner load").everyS <= 60, `runner load every ${timer("runner load").everyS} s`);
+});
+
+test("readBoatSummary extracts idle/busy VM counts and plan hours from boat-status.json", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "boat-sum-"));
+  try {
+    const file = path.join(dir, "boat-status.json");
+    assert.equal(readBoatSummary(file), null);
+    writeFileSync(file, JSON.stringify({
+      readAt: "2026-12-22T04:17:31.000Z",
+      boat: { planHoursLeft: 83.82, sandboxes: [
+        { state: "idle", type: "large" }, { state: "idle", type: "large" },
+        { state: "idle", type: "default" }, { state: "running", type: "large" },
+      ] },
+    }));
+    assert.deepEqual(readBoatSummary(file), {
+      readAt: "2026-12-22T04:17:31.000Z", total: 4, idleLarge: 2, idleDefault: 1, busyCount: 1, planHoursLeft: 83.82,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

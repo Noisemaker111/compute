@@ -674,10 +674,21 @@ export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
     const cpuPct = pc.cpuPct ?? hostLoad?.cpuPct;
     const overload = hostOverloaded(hostLoad ? { ...hostLoad, cpuPct } : { cpuPct });
     const gameStr = pc.activeGames.length ? ` | GAMING (${pc.activeGames.map((g) => g.name).join(", ")})` : "";
+    let guardStr = "";
+    try {
+      const fl = JSON.parse(readFileSync(path.join(fleetStateDir(), "fleet-load.json"), "utf8"));
+      if (fl?.pc && Date.now() - Number(fl.pc.at) <= 15_000 && fl.pc.guardCapPct != null) {
+        const gUsed = fl.pc.guardCpuPct != null ? `${((fl.pc.guardCpuPct * (fl.pc.cores || 24)) / 100).toFixed(1)}c` : "?";
+        const gCap = `${fl.pc.guardCapPct}% (${(((fl.pc.cores || 24) * fl.pc.guardCapPct) / 100).toFixed(1)}c)`;
+        const gProcs = fl.pc.guardProcs != null ? `, ${fl.pc.guardProcs}p` : "";
+        const gAff = fl.pc.guardAffinityMask ? ", half-CPU" : "";
+        guardStr = ` | guard ${gUsed}/${gCap}${gProcs}${gAff}`;
+      }
+    } catch {}
     const gpuStr = pc.gpu
       ? `${pc.gpu.name}: ${pc.gpu.utilPct}% GPU, ${(pc.gpu.vramUsedMb / 1024).toFixed(1)}/${(pc.gpu.vramTotalMb / 1024).toFixed(1)} GB VRAM, ${pc.gpu.tempC}C`
       : "no NVIDIA GPU";
-    console.log(`PC (${pc.host}): CPU ${cpuPct == null ? "unknown" : `${cpuPct}%`}${overload ? " (overloaded)" : ""}${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free`);
+    console.log(`PC (${pc.host}): CPU ${cpuPct == null ? "unknown" : `${cpuPct}%`}${overload ? " (overloaded)" : ""}${guardStr}${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free`);
     if (pc.gpuApps?.length) console.log(`  PC GPU held by: ${pc.gpuApps.map((a) => `${a.name}(pid ${a.pid}, ${(a.usedMb / 1024).toFixed(1)}G)`).join(", ")}`);
     if (pc.agentGames?.length) console.log(`  PC agent game tests: ${pc.agentGames.map((g) => `${g.name}(pid ${g.pid}, ${g.ramGb}G, headless/agent)`).join(", ")}`);
     if (pc.heavyLocal?.length) console.log(`  PC heavy jobs: ${pc.heavyLocal.map((h) => `${h.name}(${h.ramGb}G)`).join(", ")}`);
@@ -764,6 +775,14 @@ function printPrices(snap) {
   for (const l of lines) console.log(`  ${l}`);
   if (snap.capacity) console.log(capacityStatusLine(snap.capacity));
   if (snap.boat?.cached) console.log(`  Boat numbers from ${snap.boat.readAt} (cached for --fast; re-read live before any start)`);
+  try {
+    const fl = JSON.parse(readFileSync(path.join(fleetStateDir(), "fleet-load.json"), "utf8"));
+    if (fl?.boat && !snap.boat?.sandboxes?.length) {
+      const ageMin = fl.boat.readAt ? Math.max(0, Math.round((Date.now() - Date.parse(fl.boat.readAt)) / 60_000)) : null;
+      const hrs = fl.boat.planHoursLeft != null ? `, ${fl.boat.planHoursLeft.toFixed(1)} plan h left` : "";
+      console.log(`  Boat pool (cached${ageMin != null ? ` ${ageMin}m ago` : ""}): ${fl.boat.idleLarge} idle large, ${fl.boat.idleDefault} idle default, ${fl.boat.busyCount} busy${hrs}`);
+    }
+  } catch {}
 }
 
 // --- Boat display cache for --fast reads -----------------------------------------------------------

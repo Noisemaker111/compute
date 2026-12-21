@@ -58,7 +58,7 @@ export const WINDOWS_ONLY_PATTERNS = [
   [/\b(?:d3d12|dxgi)\b/i, "DirectX/D3D12 API"],
   [/(?:^|\s)%[A-Za-z_][A-Za-z0-9_]*%(?=$|[\s\\/])/, "Windows batch %VAR% expansion"],
   [/(?:^|[\s"'=])[^\s"'=]+\.(?:ps1|bat)(?=$|[\s"'])/i, "Windows script (.ps1/.bat)"],
-  [/(?:^|\s)--target(?:=|\s+)\S+-windows-(?:msvc|gnu)\b/i, "explicit Windows target"],
+  [/(?:^|\s)--target(?:=|\s+)\S+-windows-msvc\b/i, "explicit Windows MSVC target"],
 ];
 
 const PORTABLE_EXE_RE = new RegExp(`^(${[...PORTABLE_EXE_BASES].join("|")})\\.(?:exe|cmd)$`, "i");

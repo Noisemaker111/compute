@@ -16,6 +16,7 @@ test("explicit OS capability table: OS-agnostic tools route to Linux; tiny Windo
     "bun.exe test tools\\foo.test.ts",
     "node.exe --test tools/compute.test.mjs",
     "cargo.exe check --manifest-path crates/a/Cargo.toml",
+    "cargo build --target x86_64-pc-windows-gnu",
     "cargo test -p ark-world",
     "CI=1 npx tsc --noEmit",
     "vitest run test/a.test.ts",
@@ -30,6 +31,7 @@ test("explicit OS capability table: OS-agnostic tools route to Linux; tiny Windo
   for (const cmd of [
     "ShooterGame.exe -nullrhi",
     "msbuild Solution.sln /p:Configuration=Release",
+    "cargo build --target x86_64-pc-windows-msvc",
     "powershell -NoProfile -Command Get-CimInstance Win32_Process",
     "pwsh -c 'Get-ItemProperty HKCU:\\Software\\Test'",
     "Get-Process node",

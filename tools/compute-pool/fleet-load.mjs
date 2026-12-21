@@ -28,6 +28,29 @@ import path from "node:path";
 import { statePath } from "./state-dir.mjs";
 
 export const FLEET_LOAD_STATE = "fleet-load.json";
+export const BOAT_STATUS_STATE = "boat-status.json";
+
+/** Lightweight summary of Boat sandboxes and plan hours from the cached boat-status.json (zero spawns). */
+export function readBoatSummary(file = statePath(BOAT_STATUS_STATE)) {
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    const boat = raw?.boat;
+    if (!boat || !Array.isArray(boat.sandboxes)) return null;
+    const idleLarge = boat.sandboxes.filter((s) => s.state === "idle" && s.type === "large").length;
+    const idleDefault = boat.sandboxes.filter((s) => s.state === "idle" && s.type === "default").length;
+    const busyCount = boat.sandboxes.filter((s) => s.state === "running" || s.state === "cloning" || s.state === "provisioned").length;
+    return {
+      readAt: raw.readAt ?? null,
+      total: boat.sandboxes.length,
+      idleLarge,
+      idleDefault,
+      busyCount,
+      planHoursLeft: Number.isFinite(Number(boat.planHoursLeft)) ? Number(boat.planHoursLeft) : null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /** Game executables (lowercase) Jon plays; the same list pc-probe.cs keeps in KnownGames. */
 export const KNOWN_GAMES = new Set([
@@ -165,17 +188,18 @@ export async function sampleRunner(spec, { run = runOut } = {}) {
 }
 
 /** The writer the daemon holds: pc() on every host-load write, runners() at most every `runnerEveryMs`. */
-export function fleetLoadWriter({ file = statePath(FLEET_LOAD_STATE), runners = doorRunners, sample = sampleRunner, runnerEveryMs = 600_000, now = Date.now } = {}) {
+export function fleetLoadWriter({ file = statePath(FLEET_LOAD_STATE), boatFile = statePath(BOAT_STATUS_STATE), runners = doorRunners, sample = sampleRunner, runnerEveryMs = 600_000, now = Date.now } = {}) {
   let pc = null;
   let runnerRows = [];
   let runnersAt = null;
+  let boat = null;
   let lastSampleStart = 0;
   let sampling = null;
   const write = () => {
     try {
       mkdirSync(path.dirname(file), { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ at: now(), pc, runners: runnerRows, runnersAt }));
+      writeFileSync(tmp, JSON.stringify({ at: now(), pc, boat, runners: runnerRows, runnersAt }));
       renameSync(tmp, file);
     } catch {} // a state file must never stop the daemon
   };
@@ -192,15 +216,16 @@ export function fleetLoadWriter({ file = statePath(FLEET_LOAD_STATE), runners = 
     return sampling;
   };
   return {
-    /** pc: { cpuPct, cores, game, gameCpuPct, targetPct } */
+    /** pc: { cpuPct, cores, game, gameCpuPct, targetPct, guardCpuPct?, guardCapPct?, guardProcs?, guardAffinityMask? } */
     pc(next) {
       pc = { ...next, at: now() };
+      boat = readBoatSummary(boatFile);
       write();
       sampleRunners();
     },
     sampleRunners,
     get state() {
-      return { pc, runners: runnerRows, runnersAt };
+      return { pc, boat, runners: runnerRows, runnersAt };
     },
   };
 }

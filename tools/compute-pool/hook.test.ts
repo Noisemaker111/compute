@@ -71,7 +71,9 @@ test("known heavy build/test/check commands move to compute off-PC first, cd ste
   expect(moved('& "C:\\Users\\alice\\.cargo\\bin\\cargo.exe" clippy -p mchyper-ir')).toBe("compute -- 'cargo clippy -p mchyper-ir'"); // public-leak: ok
   expect(moved("pnpm --filter @t3tools/web build")).toBe("compute -- 'pnpm --filter @t3tools/web build'");
   expect(moved("vp test run")).toBe("compute -- 'vp test run'");
-  expect(moved("cargo.exe build --target x86_64-pc-windows-gnu")).toBeNull();
+  // windows-gnu cross-compiles natively on Linux (mingw-w64); only windows-msvc stays Windows-only in os-abstraction.mjs.
+  expect(moved("cargo.exe build --target x86_64-pc-windows-gnu")).toBe("compute -- 'cargo build --target x86_64-pc-windows-gnu'");
+  expect(moved("cargo.exe build --target x86_64-pc-windows-msvc")).toBeNull();
   expect(moved("node.exe --test tools\\a.test.mjs 2>&1 | Tee-Object out.log")).toBe("compute -- 'node --test tools/a.test.mjs' 2>&1 | Tee-Object out.log");
   // In explicit "log-only" mode, Windows/PowerShell syntax is NOT mutated.
   expect(rewrite('$env:CI="1"; bun.exe test tools\\foo.test.ts | Select-Object -Last 20', repo, { ...seams, normalizerMode: "log-only" })).toBeNull();
