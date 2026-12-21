@@ -888,3 +888,43 @@ on_os_linux_cmd_flock_cmd_setsid.gate(test)("an inline box lease names the super
     rm(cache, leaseDir);
   }
 });
+
+const on_os_linux_cmd_flock = premise("os=linux,cmd:flock", import.meta.url);
+// The job script's cargo_prune, run on its own against a scratch cache with `df` stubbed: idle target dirs go, a low disk
+// removes unused ones oldest first, and a dir a running job holds is never removed. 2026-12-20: 138 GB of target dirs
+// with no eviction put the Cloud-box build box at its disk floor.
+on_os_linux_cmd_flock.gate(test)("cargo_prune: idle target dirs go, low disk removes unused ones, a dir in use stays", () => {
+  const script = remoteScript({ id: "cj-prune", nonce: "n", tarBytes: 0, cmd: "true" });
+  const fn = (name) => {
+    const m = new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, "m").exec(script);
+    assert.ok(m, `${name} is in the job script`);
+    return m[0];
+  };
+  const run = (freeGb, setup) => {
+    const C = mkdtempSync(path.join(os.tmpdir(), "cw-prune-"));
+    try {
+      const t = path.join(C, "cargo-target");
+      for (const d of ["idle", "old", "held", "new"]) mkdirSync(path.join(t, d, "debug"), { recursive: true });
+      const day = 86400;
+      const now = Date.now() / 1000;
+      utimesSync(path.join(t, "idle"), now - 5 * day, now - 5 * day);
+      utimesSync(path.join(t, "old"), now - 2 * day, now - 2 * day);
+      utimesSync(path.join(t, "held"), now - 2 * day + 60, now - 2 * day + 60);
+      const body = `set -u; FLOCK=1; C=${shQuote(C)}
+df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/x %d 0 %d 0%% /\\n' $((400 * 1048576)) $((${freeGb} * 1048576)); }
+${fn("wipe")}
+${fn("cargo_prune")}
+exec 12>"$C/cargo-target/held.lock"; flock -s 12
+${setup ?? ""}
+cargo_prune`;
+      execFileSync("bash", ["-c", body], { stdio: ["ignore", "ignore", "pipe"] });
+      return readdirSync(t).filter((d) => !d.endsWith(".lock")).sort();
+    } finally {
+      rmSync(C, { recursive: true, force: true });
+    }
+  };
+  // Plenty free: only the dir idle past the limit goes.
+  assert.deepEqual(run(200), ["held", "new", "old"]);
+  // Below the keep-free level: every unused dir goes, oldest first, and the one a job holds stays.
+  assert.deepEqual(run(10), ["held"]);
+});

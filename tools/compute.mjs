@@ -1779,16 +1779,22 @@ async function capsSpeed() {
   console.log(`${cls}: ${here.cpu.model}, ${here.cpu.singleMips} single / ${here.cpu.allMips} all MIPS; tools ${has(here.tools, here.rustTargets)}`);
   if (IS_WIN) {
     assertCloudAllowed("ssh", "t3 caps probe");
-    // This checkout's probe goes over stdin, so the VPS is measured on the same axes as the PC (no install needed first).
+    // This checkout's probe goes over stdin, so every box is measured on the same axes as the PC (no install needed first).
+    // Fleet build boxes are probed too, under the place name placement checks ("fleet:<id>"): 2026-12-20, ten Windows
+    // cargo builds were refused by the Cloud-box build box as "no cargo-xwin (never probed)" though it had it, and fell
+    // back to the PC, because only the PC and build-box were ever probed.
     const src = readFileSync(path.join(__dirname, "compute-pool", "capabilities.mjs"), "utf8");
-    const r = await runAsync("ssh", ["-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "t3", 'f=$(mktemp --suffix=.mjs) && cat > "$f" && node "$f" --json --quick; rc=$?; rm -f "$f"; exit $rc'], { timeout: 30000, input: src });
-    try {
-      const v = JSON.parse(r.stdout);
-      saveCaps("vps", v);
-      console.log(`vps: ${v.cpu.model}, ${v.cpu.singleMips} single / ${v.cpu.allMips} all MIPS; tools ${has(v.tools, v.rustTargets)}`);
-    } catch {
-      console.log(`vps: not probed (${(r.stderr || r.stdout || "no output").split("\n")[0].slice(0, 120)})`);
-    }
+    const boxes = [["vps", "t3"], ...Object.entries(readHostSshByNode()).map(([id, ssh]) => [`fleet:${id}`, ssh])];
+    await Promise.all(boxes.map(async ([cls, ssh]) => {
+      const r = await runAsync("ssh", ["-o", "ConnectTimeout=5", "-o", "BatchMode=yes", ssh, 'f=$(mktemp --suffix=.mjs) && cat > "$f" && node "$f" --json --quick; rc=$?; rm -f "$f"; exit $rc'], { timeout: 30000, input: src });
+      try {
+        const v = JSON.parse(r.stdout);
+        saveCaps(cls, v);
+        console.log(`${cls}: ${v.cpu.model}, ${v.cpu.singleMips} single / ${v.cpu.allMips} all MIPS; tools ${has(v.tools, v.rustTargets)}`);
+      } catch {
+        console.log(`${cls}: not probed (${(r.stderr || r.stdout || "no output").split("\n")[0].slice(0, 120)})`);
+      }
+    }));
   }
   return 0;
 }

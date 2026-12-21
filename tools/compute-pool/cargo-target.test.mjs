@@ -151,6 +151,11 @@ test("a Linux place without the cross toolchain is skipped with a reason; vps wi
   const node = (id, platform) => ({ id, label: id, online: true, caps: [], hardware: { hostname: id, platform, cores: 8, ramTotalGb: 32 }, limits: { enabled: true, maxRamGb: 16 }, telemetry: { ramFreeGb: 20 } });
   const fleet = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: capable, pc: null, fleetNodes: [node("lin", "linux"), node("win", "win32")] }));
   assert.deepEqual(fleet.candidates.map((c) => c.place), ["vps", "fleet:win"]);
+  // A Linux fleet box with its own probe (`compute caps` keeps it as "fleet:<id>") cross-builds: 2026-12-20, the Cloud-box
+  // build box was refused ten Windows builds as "never probed" though it had cargo-xwin, and they fell back to the PC.
+  const probed = { hosts: { "fleet:lin": capable.hosts.vps } };
+  const box = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: probed, vps: null, pc: null, fleetNodes: [node("lin", "linux")] }));
+  assert.deepEqual(box.candidates.map((c) => c.place), ["fleet:lin"], box.notes.join("\n"));
 });
 
 test("runJob places a Windows caller's cargo build only where it can be cross-built (dry run, seams)", async () => {

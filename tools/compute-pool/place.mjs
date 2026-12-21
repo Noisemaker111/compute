@@ -437,7 +437,8 @@ export function buildCandidates(need, snap) {
       continue;
     }
     // A Windows caller's cargo build on a non-Windows place needs the cross toolchain for its target (cargo-target.mjs).
-    const cross = snap.cross?.length && candidateOs(c, s) !== "windows" ? crossMissing(snap.cross, cls, snap.caps ?? undefined) : null;
+    // A fleet box's probe is kept under its own place name ("fleet:<id>", `compute caps`), not the shared "fleet" class.
+    const cross = snap.cross?.length && candidateOs(c, s) !== "windows" ? crossMissing(snap.cross, cls === "fleet" ? c.place : cls, snap.caps ?? undefined) : null;
     if (cross) {
       notes.push(`${c.place}: ${cross}`);
       continue;
