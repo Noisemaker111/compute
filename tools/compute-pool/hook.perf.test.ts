@@ -1,9 +1,13 @@
 // The compute PreToolUse hook runs before every agent shell call, so its process must cost close to bun's own start-up.
-// A wall-time ratio, so it runs alone: the door skips *.perf.test.ts (it runs tests in parallel), the after-land suite
-// (scripts/check.mjs) runs it with nothing else on the box.
+// A wall-time ratio, so it runs alone: the door skips *.perf.test.ts (it runs tests in parallel).
+// Windows only, so it runs in the PC's idle lane: the hook runs before every agent shell call on the owner's Windows PC,
+// and that is where 2.5x was measured (59 vs 39 ms). On the Linux door runner bare bun starts in 20-24 ms, so the hook's
+// fixed import cost alone is 2.2-2.5x idle (52 vs 24 ms, 2026-12-21), and the after-land suite shares its three cores
+// with every repo's after suite: it read ~4x on every compute landing (issues #4, #5) without the hook changing.
 // @ts-ignore plain .mjs module
 import "./test-env.mjs";
 import { expect, test } from "bun:test";
+import { premise } from "../premise.mjs";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +22,7 @@ writeFileSync(histFile, "");
 const provenFile = path.join(tmp, "remote-proven.json");
 const ev = (command: string) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command, description: "d" }, cwd: repo });
 
-test("the real hook process costs close to bun's own start-up", async () => {
+premise("os=windows", import.meta.url).gate(test)("the real hook process costs close to bun's own start-up", async () => {
   const run = async (stdin: string) => {
     const t0 = performance.now();
     const p = Bun.spawn(["bun", path.join(import.meta.dir, "hook.ts")], {
