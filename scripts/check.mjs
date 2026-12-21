@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 // compute check: this PC. The hook keeps `bun run check` here like `node scripts/check.mjs`: its display, Job Object
 // and Git Bash tests hold only on this PC, and it places its Linux-only tests itself (below), so no run of it lies.
-// Every check this repo has, in one run: `node scripts/check.mjs [--with-vps] [--here-only]` builds pc-probe and win-supervise, runs the Node and Bun tests, the compute-fleet hub's types/tests/build and privacy audit and doc sync; --with-vps also proves the VPS install is in sync and runs.
+//   node scripts/check.mjs [--here-only] [--with-vps]   the landing gate: the checks what changed touches (scripts/affected.mjs)
+//   node scripts/check.mjs --full [--here-only]          every check: all tests, both type checks, the hub build
+//   node scripts/check.mjs --sweep                       --full of trunk on a Linux pool box (off this PC); records the verdict
+// The landing gate (`bun run check`) runs the tests, tear models and type checks whose files reach a changed one, plus
+// the privacy audit and the test-list guard every time; on a pass it starts the sweep of trunk in the background when
+// trunk's commit has none yet, and it prints the last sweep that failed. The owner's call (2026-12-20): a gate that pinned the
+// PC for 10 minutes is no gate; the whole sweep never blocks a worker and never runs here.
 //
 // Every test that needs a machine says so in one place (tools/premise.mjs). Where its premise does not hold here, the
 // test reports "not run"; the check then runs it where the premise holds (`compute run --need <premise>`; --here-only
@@ -11,12 +17,14 @@
 // One run says everything: a failed check stage is recorded and the next one still runs (a build or install that
 // fails still stops it: what follows needs it), and the end lists every failure with each stage's time. Stopping at
 // the first failure hid every stage after it, so one unrelated failure cost a full rerun per stage it hid.
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { needFor, parseNotRun } from "../tools/premise.mjs";
+import { HELPERS, staleness } from "../tools/native.mjs";
+import { affected, changedFiles, repoFiles, repoGraph, touches } from "./affected.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IS_WIN = process.platform === "win32";
@@ -148,16 +156,44 @@ async function placeNotRun(records, nodeTests) {
   }
 }
 
+const FULL = process.argv.includes("--full");
+const nodeTests = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).scripts.test.replace(/^node --test\s+/, "").split(/\s+/).filter(Boolean);
+// pc-sandbox's tests are listed on every OS: off Windows its gated tests report not run instead of vanishing.
+const bunTests = ["tools/compute/smoothness-bench.test.ts", "tools/compute/sandbox-bench.test.ts", "tools/compute-pool/hook.test.ts", "tools/compute-pool/disk-hygiene.test.ts", "tools/compute-pool/migrate.test.ts", "tools/compute-pool/hosts.test.ts", "tools/compute-pool/toolchains.test.ts", "tools/compute-pool/supervise.test.ts", "tools/compute-pool/door.test.ts", "tools/gpu-broker/gpu-broker.test.ts", "tools/pc-sandbox/pc-sandbox.test.ts"];
+const tearModels = ["tools/gpu-broker/gpu-broker.tear.ts", "tools/pc-sandbox/fluid.tear.ts", "tools/compute-pool/pool-state.tear.ts"];
+const fleetTear = ["compute-fleet/shared/lease.tear.ts", "compute-fleet/shared/queue.tear.ts"];
+const fleet = path.join(root, "compute-fleet");
+
+if (process.argv.includes("--sweep")) process.exit(await sweep());
+
+// A *.test.mjs left off package.json's test list never ran (profile.test.mjs sat unrun until 2026-12-14): every tracked one must be on it.
+const unlisted = execFileSync("git", ["ls-files", "*.test.mjs"], { cwd: root, encoding: "utf8" }).split("\n").filter((f) => f && !nodeTests.includes(f));
+if (unlisted.length) {
+  console.error(`==> Node test files not in package.json's test script, so they never run:\n  ${unlisted.join("\n  ")}\n  add them to "scripts.test"`);
+  process.exit(1);
+}
+
+/** What this run checks: everything (--full), or what the changed files reach. */
+const plan = FULL ? fullPlan() : changedPlan();
+if (process.argv.includes("--plan")) {
+  console.log(JSON.stringify(plan, null, 2));
+  process.exit(0);
+}
+
+const supervisorStale = () => {
+  const exe = path.join(root, "tools", "pc-sandbox", "pc-sandbox-supervisor.exe");
+  return !existsSync(exe) || statSync(exe).mtimeMs < statSync(path.join(root, "tools", "pc-sandbox", "supervisor.cs")).mtimeMs;
+};
+// Native helpers rebuild only when stale (a source is newer than the exe), so a warm run spawns no compiler.
 if (IS_WIN) {
-  run("Build pc-probe.exe", "cmd", ["/c", path.join(root, "tools", "compute", "build.cmd")], root, undefined, { setup: true });
-  run("Build pc-sandbox-supervisor.exe", "cmd", ["/c", path.join(root, "tools", "pc-sandbox", "build.cmd")], root, undefined, { setup: true });
-  run("Build win-supervise.exe (compute run's Job Object supervisor)", "cmd", ["/c", path.join(root, "tools", "compute-pool", "build-supervise.cmd")], root, undefined, { setup: true });
+  if (staleness("pc-probe")) run("Build pc-probe.exe", "cmd", ["/c", path.join(root, "tools", "compute", "build.cmd")], root, undefined, { setup: true });
+  if (supervisorStale()) run("Build pc-sandbox-supervisor.exe", "cmd", ["/c", path.join(root, "tools", "pc-sandbox", "build.cmd")], root, undefined, { setup: true });
+  if (staleness("win-supervise")) run("Build win-supervise.exe (compute run's Job Object supervisor)", "cmd", ["/c", path.join(root, "tools", "compute-pool", "build-supervise.cmd")], root, undefined, { setup: true });
 }
 // The root's tear models import @anomaly/tear from the root's own node_modules (it was only the fleet's, so they never ran).
 const rootMods = path.join(root, "node_modules", "@anomaly", "tear");
 if (!existsSync(rootMods) || statSync(path.join(root, "bun.lock")).mtimeMs > statSync(path.join(root, "node_modules")).mtimeMs) run("Install root dependencies", bun, ["install", "--frozen-lockfile"], root, undefined, { setup: true });
 // test:tear needs the fleet-local executable even on a brand-new clone.
-const fleet = path.join(root, "compute-fleet");
 const lock = path.join(fleet, "bun.lock");
 const bin = path.join(fleet, "node_modules", ".bin");
 if (!existsSync(bin) || statSync(lock).mtimeMs > statSync(bin).mtimeMs) run("compute-fleet: install dependencies", bun, ["install", "--frozen-lockfile"], fleet, undefined, { setup: true });
@@ -165,24 +201,28 @@ if (!existsSync(bin) || statSync(lock).mtimeMs > statSync(bin).mtimeMs) run("com
 const testStateDir = mkdtempSync(path.join(os.tmpdir(), "compute-check-state-"));
 const notRunFile = path.join(testStateDir, "not-run.jsonl");
 const testEnv = { ...process.env, COMPUTE_STATE_DIR: testStateDir, COMPUTE_ALLOW_REAL_CLOUD: "0", COMPUTE_CHECK_NOT_RUN: notRunFile };
-// pc-sandbox's tests are listed on every OS: off Windows its gated tests report not run instead of vanishing.
-const bunTests = ["tools/compute/smoothness-bench.test.ts", "tools/compute/sandbox-bench.test.ts", "tools/compute-pool/hook.test.ts", "tools/compute-pool/disk-hygiene.test.ts", "tools/compute-pool/migrate.test.ts", "tools/compute-pool/hosts.test.ts", "tools/compute-pool/toolchains.test.ts", "tools/compute-pool/supervise.test.ts", "tools/compute-pool/door.test.ts", "tools/gpu-broker/gpu-broker.test.ts", "tools/pc-sandbox/pc-sandbox.test.ts"];
+const tsc = path.join(fleet, "node_modules", "typescript", "bin", "tsc");
+/** Per-checkout incremental type-check state in this worktree's git dir: a warm type check re-reads only what changed. */
+const tsState = (name) => {
+  const dir = path.resolve(root, execFileSync("git", ["rev-parse", "--git-dir"], { cwd: root, encoding: "utf8" }).trim(), "compute-check");
+  mkdirSync(dir, { recursive: true });
+  return ["--incremental", "--tsBuildInfoFile", path.join(dir, `${name}.tsbuildinfo`)];
+};
 try {
-  // One list of Node tests: the `test` script in package.json. A second copy here drifted (six files missing) and
-  // conflicted on every merge.
-  const nodeTests = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).scripts.test.replace(/^node --test\s+/, "").split(/\s+/).filter(Boolean);
-  // A *.test.mjs left off that list never ran (profile.test.mjs sat unrun until 2026-12-14): every tracked one must be on it.
-  const unlisted = execFileSync("git", ["ls-files", "*.test.mjs"], { cwd: root, encoding: "utf8" }).split("\n").filter((f) => f && !nodeTests.includes(f));
-  if (unlisted.length) {
-    console.error(`==> Node test files not in package.json's test script, so they never run:\n  ${unlisted.join("\n  ")}\n  add them to "scripts.test"`);
-    process.exit(1);
+  if (plan.node.length) run(`Node tests: ${plan.node.length} of the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", ...plan.node], root, testEnv);
+  if (plan.bun.length) run(`Bun tests: ${plan.bun.length} of ${bunTests.length} files`, bun, ["test", "--timeout", "60000", ...plan.bun], root, testEnv);
+  if (plan.tear.length) run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", ...plan.tear, "--runs", "200"], root, testEnv);
+  if (plan.fleetTear) run("Tear concurrent models (compute-fleet leases & durable queue)", bun, ["run", "test:tear"], fleet, testEnv);
+  if (FULL) {
+    // The fleet's own check keeps its env (its tests set their own state); only the not-run report is added.
+    run("compute-fleet: agent bundle, types, tests & build", bun, ["run", "check"], fleet, { ...process.env, COMPUTE_CHECK_NOT_RUN: notRunFile });
+  } else {
+    if (plan.fleetTypes) {
+      run("compute-fleet: agent bundle", process.execPath, ["scripts/bundle-agent.mjs"], fleet);
+      run("compute-fleet: types", process.execPath, [tsc, "--noEmit", ...tsState("fleet")], fleet);
+    }
+    if (plan.fleetTests.length) run(`compute-fleet: ${plan.fleetTests.length} test file(s)`, bun, ["run", "test", ...plan.fleetTests.map((f) => f.slice("compute-fleet/".length))], fleet, { ...process.env, COMPUTE_CHECK_NOT_RUN: notRunFile });
   }
-  run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", ...nodeTests], root, testEnv);
-  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker, pc-sandbox", bun, ["test", "--timeout", "60000", ...bunTests], root, testEnv);
-  run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/pc-sandbox/fluid.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
-  run("Tear concurrent models (compute-fleet leases & durable queue)", bun, ["run", "test:tear"], path.join(root, "compute-fleet"), testEnv);
-  // The fleet's own check keeps its env (its tests set their own state); only the not-run report is added.
-  run("compute-fleet: agent bundle, types, tests & build", bun, ["run", "check"], fleet, { ...process.env, COMPUTE_CHECK_NOT_RUN: notRunFile });
   const local = existsSync(notRunFile) ? readFileSync(notRunFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
   await placeNotRun(local, nodeTests);
 } finally {
@@ -191,19 +231,17 @@ try {
 
 // The command spec is the one source of the CLI, `compute help all`, the MCP server and docs/cli.md: its types must hold
 // against the hub's own (RoutingPolicy, NodeLimits, NodeHardware), and the docs must be what it generates.
-run("compute-api: typed command spec checks against the hub's types", process.execPath, [path.join(fleet, "node_modules", "typescript", "bin", "tsc"), "-p", "tools/compute-api"]);
-run("compute-api: docs/cli.md matches the command spec", process.execPath, ["tools/compute-api/docs.ts", "--check"]);
-
+if (plan.apiTypes) run("compute-api: typed command spec checks against the hub's types", process.execPath, [tsc, "-p", "tools/compute-api", ...(FULL ? [] : tsState("compute-api"))]);
+if (plan.apiDocs) run("compute-api: docs/cli.md matches the command spec", process.execPath, ["tools/compute-api/docs.ts", "--check"]);
 
 run("Public open-source leak audit", process.execPath, ["scripts/public-audit.mjs"]);
-
-
 
 if (process.argv.includes("--with-vps")) run("VPS compute in sync and runs", process.execPath, ["tools/compute-pool/vps.mjs"]);
 
 const secs = (ms) => `${(ms / 1000).toFixed(1).padStart(6)} s`;
 console.log(`\nStage times (${secs(performance.now() - tStart).trim()} in all):`);
 for (const st of stages) console.log(`  ${secs(st.ms)}  ${st.ok ? "ok  " : "FAIL"}  ${st.what}`);
+if (!FULL) lastSweep();
 if (failed.length) {
   console.log(`\nFAILED (${failed.length}):`);
   for (const f of failed) console.log(`  - ${f.what}: ${f.why}`);
@@ -215,4 +253,131 @@ if (notRun.length) {
   for (const n of notRun) console.log(`  - ${n.what}: ${n.why}`);
   process.exit(3);
 }
-console.log("ALL COMPUTE CHECKS PASSED.");
+if (!FULL) startSweep();
+console.log(FULL ? "ALL COMPUTE CHECKS PASSED." : "LANDING GATE PASSED: every check the changed files reach ran and passed.");
+
+function fullPlan() {
+  return { node: nodeTests, bun: bunTests, tear: tearModels, fleetTear: true, fleetTypes: true, fleetTests: [], apiTypes: true, apiDocs: true };
+}
+
+/** The checks the changed files reach (scripts/affected.mjs), printed with what changed. */
+function changedPlan() {
+  const { base, files: changed } = changedFiles(root);
+  const files = repoFiles(root);
+  const present = new Set(files);
+  // A deleted file stays a node: whatever named it must now be checked against its absence.
+  const nodes = [...files, ...changed.filter((f) => !present.has(f))];
+  const extra = Object.fromEntries(Object.values(HELPERS).map((h) => [h.exe, h.sources]));
+  // Generated and git-ignored: the hub imports it, scripts/bundle-agent.mjs writes it from the files it names.
+  extra["compute-fleet/worker/agent-bundle.ts"] = ["compute-fleet/scripts/bundle-agent.mjs"];
+  const graph = repoGraph(root, nodes, extra);
+  const fleetTypeRoots = files.filter((f) => /^compute-fleet\/(?:src|worker|shared)\//.test(f) || ["compute-fleet/vite.config.ts", "compute-fleet/alchemy.run.ts", "compute-fleet/tsconfig.json", "compute-fleet/package.json", "compute-fleet/bun.lock", "compute-fleet/scripts/bundle-agent.mjs"].includes(f));
+  const fleetTests = files.filter((f) => /^compute-fleet\/.*\.test\.tsx?$/.test(f));
+  const apiRoots = files.filter((f) => /^tools\/compute-api\/[^/]+\.(?:ts|json)$/.test(f));
+  const p = {
+    node: affected(graph, nodeTests, changed),
+    bun: affected(graph, bunTests, changed),
+    // The root manifest and lockfile pin @anomaly/tear, which only the tear models load.
+    tear: changed.some((f) => f === "package.json" || f === "bun.lock") ? tearModels : affected(graph, tearModels, changed),
+    fleetTear: touches(graph, fleetTear, changed),
+    fleetTypes: touches(graph, fleetTypeRoots, changed),
+    fleetTests: affected(graph, fleetTests, changed),
+    apiTypes: touches(graph, apiRoots, changed),
+    apiDocs: touches(graph, ["tools/compute-api/docs.ts", "docs/cli.md"], changed),
+  };
+  const n = p.node.length + p.bun.length + p.tear.length + p.fleetTests.length + [p.fleetTear, p.fleetTypes, p.apiTypes, p.apiDocs].filter(Boolean).length;
+  console.log(`==> Landing gate: ${changed.length} file(s) changed since ${base.slice(0, 8)}; ${n} check(s) reach them (all of them: --full; off this PC: --sweep)`);
+  for (const f of changed.slice(0, 20)) console.log(`    ${f}`);
+  if (changed.length > 20) console.log(`    ... and ${changed.length - 20} more`);
+  return p;
+}
+
+/** The git dir every worktree of this repo shares: sweep records live there, one per trunk commit. */
+function sweepDir() {
+  const dir = path.resolve(root, execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd: root, encoding: "utf8" }).trim(), "compute-sweep");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+/** Prints the newest sweep record: a failed or partly-not-run sweep of trunk is news for whoever lands next. */
+function lastSweep() {
+  try {
+    const dir = sweepDir();
+    const recs = readdirSync(dir).filter((f) => /^[0-9a-f]{40}\.json$/.test(f)).map((f) => JSON.parse(readFileSync(path.join(dir, f), "utf8"))).sort((a, b) => (a.at < b.at ? 1 : -1));
+    const last = recs[0];
+    if (!last) return console.log("\nFull sweep: none recorded yet (`node scripts/check.mjs --sweep`).");
+    const verdict = last.exit === 0 ? "passed" : last.exit === 3 ? "NOT RUN in part" : "FAILED";
+    console.log(`\nLast full sweep: trunk ${last.sha.slice(0, 8)} ${verdict} on ${last.where} at ${last.at} (${Math.round(last.seconds)} s)${last.exit === 0 ? "" : `; log: ${last.log}`}`);
+  } catch {}
+}
+
+/** Starts the off-PC sweep of trunk in the background when trunk's commit has no record and none is running. */
+function startSweep() {
+  if (process.env.COMPUTE_CHECK_NO_SWEEP === "1" || process.env.COMPUTE_JOB_ID || HERE_ONLY) return;
+  try {
+    const sha = execFileSync("git", ["rev-parse", "origin/main"], { cwd: root, encoding: "utf8" }).trim();
+    const dir = sweepDir();
+    if (existsSync(path.join(dir, `${sha}.json`))) return;
+    const lockFile = path.join(dir, "running.json");
+    if (existsSync(lockFile) && alive(JSON.parse(readFileSync(lockFile, "utf8")).pid)) return;
+    const child = spawn(process.execPath, [path.join(root, "scripts", "check.mjs"), "--sweep"], { cwd: root, detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+    console.log(`Full sweep of trunk ${sha.slice(0, 8)} started off this PC (pid ${child.pid}); the next check prints its verdict.`);
+  } catch (e) {
+    console.log(`Full sweep not started: ${e.message}`);
+  }
+}
+
+/**
+ * The whole sweep of trunk on a Linux pool box: a clean worktree at origin/main (no other worker's edits), then
+ * `compute run --need os=linux -- node scripts/check.mjs --full` (the os need overrides this script's PC mark). Its
+ * Windows-premise tests are placed back on this PC by that run: no other machine has Windows. Writes
+ * <git-common-dir>/compute-sweep/<sha>.json and .log; exits with the sweep's code.
+ */
+async function sweep() {
+  const dir = sweepDir();
+  const lockFile = path.join(dir, "running.json");
+  if (existsSync(lockFile) && alive(JSON.parse(readFileSync(lockFile, "utf8")).pid)) {
+    console.log(`A sweep is already running: ${readFileSync(lockFile, "utf8")}`);
+    return 0;
+  }
+  spawnSync("git", ["fetch", "-q", "origin", "main"], { cwd: root, windowsHide: true });
+  const sha = execFileSync("git", ["rev-parse", "origin/main"], { cwd: root, encoding: "utf8" }).trim();
+  writeFileSync(lockFile, JSON.stringify({ pid: process.pid, sha, at: new Date().toISOString() }));
+  const log = path.join(dir, `${sha}.log`);
+  const wt = mkdtempSync(path.join(os.tmpdir(), "compute-sweep-"));
+  const t = performance.now();
+  let exit = 1;
+  try {
+    // No hooks: the worktree's dependency install would run on this PC; the box installs its own.
+    const empty = mkdtempSync(path.join(os.tmpdir(), "compute-nohooks-"));
+    execFileSync("git", ["-c", `core.hooksPath=${empty}`, "worktree", "add", "--force", "--detach", wt, sha], { cwd: root, stdio: "ignore", windowsHide: true });
+    rmSync(empty, { recursive: true, force: true });
+    const compute = whichCmd("compute");
+    if (!compute) throw new Error("no `compute` on PATH to place the sweep");
+    let [cmd, argv] = [compute, ["run", "--need", "os=linux", "--", "node", "scripts/check.mjs", "--full"]];
+    if (IS_WIN && /\.cmd$/i.test(cmd)) [cmd, argv] = ["cmd", ["/d", "/s", "/c", cmd, ...argv]];
+    const r = spawnSync(cmd, argv, { cwd: wt, encoding: "utf8", maxBuffer: 1 << 28, windowsHide: true });
+    writeFileSync(log, `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}`);
+    exit = r.status ?? 1;
+  } catch (e) {
+    writeFileSync(log, String(e.stack ?? e));
+  } finally {
+    spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: root, windowsHide: true });
+    rmSync(wt, { recursive: true, force: true });
+    rmSync(lockFile, { force: true });
+  }
+  const rec = { sha, exit, where: "a Linux pool box (compute run --need os=linux)", at: new Date().toISOString(), seconds: (performance.now() - t) / 1000, log };
+  writeFileSync(path.join(dir, `${sha}.json`), JSON.stringify(rec, null, 2));
+  console.log(`Full sweep of ${sha.slice(0, 8)}: exit ${exit}; log ${log}`);
+  return exit;
+}
