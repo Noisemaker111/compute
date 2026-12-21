@@ -12,12 +12,13 @@
 // (AGENT_ROOTS), judged once when the process is first seen and its parent is still alive, so a child whose parent then
 // exits keeps its label.
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, watch } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, watch } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { statePath } from "./state-dir.mjs";
 import { nativeExe } from "../native.mjs";
+import { METER_EXITS, METER_TASK, meterTaskScript } from "./pc-meter-supervisor.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** pc-probe.exe, rebuilt first when any of its sources is newer (tools/native.mjs): never an exe without `cpu`. */
@@ -251,13 +252,53 @@ async function health(port) {
   }
 }
 
-/** Launches the daemon outside the caller's job (Win32_Process.Create), hidden, and resolves once it has written its runtime file. */
+const SUPERVISOR = path.join(HERE, "pc-meter-supervisor.mjs");
+const ps = (script) => spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
+const schtasks = (...args) => spawnSync("schtasks.exe", args, { encoding: "utf8", windowsHide: true });
+/** The compute-pc-meter task's state ("Ready", "Running", "Disabled"), or null when it is not installed. */
+function taskState() {
+  const r = ps(`(Get-ScheduledTask -TaskName '${METER_TASK}' -ErrorAction SilentlyContinue).State`);
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
+/** The last `n` meter exits the supervisor logged. */
+export function lastMeterExits(n = 3, file = statePath(METER_EXITS)) {
+  try {
+    return readFileSync(file, "utf8").trim().split("\n").slice(-n).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+/** Resolves true once the daemon has written its runtime file (a file event), false after 15 s. */
+function meterReady(file) {
+  return new Promise((resolve) => {
+    const w = watch(path.dirname(file), (_, name) => name === path.basename(file) && existsSync(file) && (w.close(), resolve(true)));
+    setTimeout(() => (w.close(), resolve(existsSync(file))), 15_000).unref();
+  });
+}
+
+/**
+ * Starts the meter outside the caller's job: through the compute-pc-meter scheduled task when it is installed (its
+ * supervisor restarts the meter and logs each exit), else Win32_Process.Create, hidden. Never from the caller's own
+ * shell: a meter started there dies with that agent session (2026-12-21 12:52:47Z).
+ */
 async function startMeter(port) {
   const h = await health(port);
-  if (h) return console.log(`PC meter already running (pid ${h.pid}) on 127.0.0.1:${port}`), 0;
+  if (h) return console.log(`PC meter already running (pid ${h.pid}${h.supervisor ? `, supervisor ${h.supervisor}` : ", NOT supervised: `compute top install`"}) on 127.0.0.1:${port}`), 0;
   const file = meterRuntimeFile();
   mkdirSync(path.dirname(file), { recursive: true });
   rmSync(file, { force: true });
+  const state = taskState();
+  if (state) {
+    if (state === "Disabled") schtasks("/Change", "/TN", METER_TASK, "/ENABLE");
+    const ready = meterReady(file);
+    const r = schtasks("/Run", "/TN", METER_TASK);
+    if (r.status !== 0) return console.error(`compute top: could not run the ${METER_TASK} task: ${(r.stderr || r.stdout).trim()}`), 1;
+    if (!(await ready)) return console.error(`compute top: the ${METER_TASK} task ran but the meter did not listen in 15 s; see ${statePath("pc-meter.log")} and ${statePath(METER_EXITS)}`), 1;
+    const up = await health(port);
+    console.log(`PC meter running (pid ${up?.pid}, supervisor ${up?.supervisor}) on 127.0.0.1:${port} from the ${METER_TASK} task`);
+    return 0;
+  }
   const line = [process.execPath, DAEMON].map(quoteArg).join(" ");
   const ps = [
     "$ErrorActionPreference='Stop'",
@@ -266,16 +307,13 @@ async function startMeter(port) {
     "if ($r.ReturnValue -ne 0) { throw ('Win32_Process.Create returned ' + $r.ReturnValue) }",
     "$r.ProcessId",
   ].join("; ");
-  const ready = new Promise((resolve) => {
-    const w = watch(path.dirname(file), (_, name) => name === path.basename(file) && existsSync(file) && (w.close(), resolve(true)));
-    // A daemon that cannot start never writes the file: give up after 15 s with the reason, not silently.
-    setTimeout(() => (w.close(), resolve(existsSync(file))), 15_000).unref();
-  });
+  // A daemon that cannot start never writes the file: give up after 15 s with the reason, not silently.
+  const ready = meterReady(file);
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, env: { ...process.env, PCM_CMD: line, COMPUTE_PC_DAEMON_PORT: String(port) } });
   const pid = Number(r.stdout.trim());
   if (r.status !== 0 || !pid) return console.error(`compute top: could not launch the PC meter: ${(r.stderr || r.stdout).trim()}`), 1;
   if (!(await ready)) return console.error(`compute top: the PC meter (pid ${pid}) did not start listening in 15 s; run \`node ${DAEMON}\` to see why`), 1;
-  console.log(`PC meter running (pid ${pid}) on 127.0.0.1:${port}; \`compute top\` shows the last hour once a minute has passed`);
+  console.log(`PC meter running (pid ${pid}) on 127.0.0.1:${port}, NOT supervised (nothing restarts it): \`compute top install\` makes it a scheduled task`);
   return 0;
 }
 
@@ -283,28 +321,46 @@ async function startMeter(port) {
 export async function pcMeterCommand(verb, { port = PC_DAEMON_PORT() } = {}) {
   if (verb === "start") return startMeter(port);
   if (verb === "stop") {
+    // The task is disabled first, or its supervisor (or the 10-minute repetition) would start the meter again.
+    const state = taskState();
+    if (state && state !== "Disabled") schtasks("/Change", "/TN", METER_TASK, "/DISABLE");
+    if (state === "Running") schtasks("/End", "/TN", METER_TASK);
     const h = await health(port);
-    if (!h) return console.log("PC meter is not running"), 0;
-    spawnSync("taskkill", ["/PID", String(h.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    if (h) spawnSync("taskkill", ["/PID", String(h.supervisor || h.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
     rmSync(meterRuntimeFile(), { force: true });
-    return console.log(`PC meter stopped (pid ${h.pid})`), 0;
+    const note = state ? `; ${METER_TASK} task disabled until \`compute top start\`` : "";
+    return console.log(h ? `PC meter stopped (pid ${h.pid}${note})` : `PC meter is not running${note}`), 0;
   }
   if (verb === "status") {
     const h = await health(port);
+    const state = taskState();
     console.log(h ? `PC meter running (pid ${h.pid}) on 127.0.0.1:${port} since ${h.startedAt}${h.error ? `; probe error: ${h.error}` : ""}` : `PC meter not running on 127.0.0.1:${port} (\`compute top start\`)`);
+    console.log(state ? `  ${METER_TASK} task: ${state}${h?.supervisor ? `, supervisor ${h.supervisor}` : ""}` : `  NOT supervised: no ${METER_TASK} task, so nothing restarts it (\`compute top install\`)`);
+    for (const e of lastMeterExits()) {
+      const last = e.tail ? `; last output: ${e.tail.split("\n").at(-1).slice(0, 160)}` : "";
+      console.log(`  exited ${e.at}: ${e.signal ? `signal ${e.signal}` : `code ${e.code}`} after ${e.upS} s${last}`);
+    }
     return h ? 0 : 3;
   }
   if (verb === "install") {
     const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
-    const value = [conhost, "--headless", process.execPath, DAEMON].map(quoteArg).join(" ");
-    const r = spawnSync("reg.exe", ["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f"], { encoding: "utf8", windowsHide: true });
-    if (r.status !== 0) return console.error(`compute top: reg add failed: ${r.stderr || r.stdout}`), 1;
-    console.log(`PC meter will start at logon (${RUN_KEY}\\${RUN_VALUE}):\n  ${value}`);
+    const r = ps(meterTaskScript({ name: METER_TASK, conhost, node: process.execPath, script: SUPERVISOR }));
+    if (r.status !== 0) return console.error(`compute top: registering the ${METER_TASK} task failed: ${(r.stderr || r.stdout).trim()}`), 1;
+    // The old logon entry started an unsupervised meter; the task's logon trigger replaces it.
+    spawnSync("reg.exe", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"], { windowsHide: true, stdio: "ignore" });
+    console.log(`PC meter is the ${METER_TASK} scheduled task: at logon, re-checked every 10 minutes (a no-op while it runs); its supervisor restarts the meter 1 s after any exit and logs it (${statePath(METER_EXITS)})`);
+    // A meter already running outside the task (no supervisor) is replaced, so the task owns the only one. taskkill /F
+    // returns once the process is terminated, which frees the port; a meter that still finds it taken exits and the
+    // supervisor tries again a second later.
+    const h = await health(port);
+    if (h && !h.supervisor) spawnSync("taskkill", ["/PID", String(h.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
     return startMeter(port);
   }
   if (verb === "uninstall") {
+    const had = taskState();
+    if (had) ps(`Unregister-ScheduledTask -TaskName '${METER_TASK}' -Confirm:$false`);
     const r = spawnSync("reg.exe", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"], { encoding: "utf8", windowsHide: true });
-    return console.log(r.status === 0 ? "PC meter logon entry removed" : "PC meter logon entry was not installed"), 0;
+    return console.log(had || r.status === 0 ? `PC meter ${METER_TASK} task removed (a running meter keeps running until \`compute top stop\`)` : "PC meter was not installed"), 0;
   }
   return null;
 }

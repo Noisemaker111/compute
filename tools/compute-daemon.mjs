@@ -36,6 +36,7 @@ import { collectGuardMetrics, writeGuardPolicy, writeHostLoad } from "./compute-
 import { statePath } from "./compute-pool/state-dir.mjs";
 import { fleetLoadWriter, gameCpuPct, ownerGame, pcMinuteLogger } from "./compute-pool/fleet-load.mjs";
 import { PC_TARGET_PCT } from "./compute-pool/pc-budget.mjs";
+import { unsupervisedFromAgent } from "./compute-pool/pc-meter-supervisor.mjs";
 
 const T3_DB = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
 export const WORKER_CONFIG = () => process.env.COMPUTE_WORKER_CONFIG || path.join(os.homedir(), ".compute-worker", "config.json");
@@ -295,6 +296,8 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
     if (++winTicks === 1 || winTicks % pushEvery === 0) pushMetrics();
   }, tickMs).unref();
   const startedAt = new Date().toISOString();
+  // The supervisor's pid when pc-meter-supervisor.mjs started this meter (the compute-pc-meter scheduled task), else null.
+  const supervisor = Number(process.env.COMPUTE_PC_METER_SUPERVISED) || null;
   const server = daemonServer((req, res) => {
     if (runs.route(req, res)) return;
     if (ownerRoute(req, res)) return;
@@ -310,7 +313,7 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
       return;
     }
     if (req.method === "GET" && url.pathname === "/health") {
-      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status() }));
+      res.end(JSON.stringify({ ok: !probe.error, pid: process.pid, port, startedAt, supervisor, error: probe.error, hubLive: Boolean(routingState?.live), runJobs: runs.status() }));
       return;
     }
     res.statusCode = 404;
@@ -324,14 +327,21 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
     console.log(`compute-daemon (PC meter) listening on 127.0.0.1:${port}`);
     try {
       mkdirSync(path.dirname(meterRuntimeFile()), { recursive: true });
-      writeFileSync(meterRuntimeFile(), JSON.stringify({ pid: process.pid, port, startedAt }));
+      writeFileSync(meterRuntimeFile(), JSON.stringify({ pid: process.pid, port, startedAt, supervisor }));
     } catch {}
   });
   return { meter, probe, server };
 }
 
 function main() {
-  if (process.platform === "win32") return mainWin();
+  if (process.platform === "win32") {
+    const refused = unsupervisedFromAgent(process.env);
+    if (refused) {
+      console.error(refused);
+      process.exit(64);
+    }
+    return mainWin();
+  }
   const PORT = Number(process.env.COMPUTE_DAEMON_PORT || "3777");
   const cores = os.cpus().length;
   let cpuSample = readLinuxCpuSample();

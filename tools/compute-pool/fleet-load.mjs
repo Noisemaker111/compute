@@ -212,6 +212,20 @@ export function readFleetPc(file = statePath(FLEET_LOAD_STATE), { now = Date.now
   }
 }
 
+/**
+ * The meter died (pc-meter-supervisor.mjs): `pc` becomes null and `meterDown` says when and why, so a reader of the
+ * file sees "unknown" at once rather than the last reading. Runner rows stay with their own `runnersAt`. The next
+ * meter's first write replaces the whole file. Never throws.
+ */
+export function markPcDown(file = statePath(FLEET_LOAD_STATE), down) {
+  try {
+    const f = JSON.parse(readFileSync(file, "utf8"));
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ ...f, pc: null, meterDown: down }));
+    renameSync(tmp, file);
+  } catch {}
+}
+
 export const PC_MINUTES_LOG = "pc-minutes.jsonl";
 export const PC_MINUTES_MAX_BYTES = 8 << 20; // ~40 days at ~150 bytes a minute; one old file kept
 
