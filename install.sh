@@ -159,7 +159,16 @@ else
   command -v git >/dev/null 2>&1 || die "'git' is required to clone ${REPO_URL}. Install Git or pass --from <local-dir>."
   if [ -d "${INSTALL_DIR}/.git" ]; then
     printf 'Updating existing Compute checkout in %s\n' "${INSTALL_DIR}"
-    git -C "${INSTALL_DIR}" pull --ff-only
+    if ! git -C "${INSTALL_DIR}" pull --ff-only; then
+      # the repository's history was rewritten (it was on 2026-12-21): a clean install follows the remote, and its old
+      # tip stays on a branch, so nothing is lost
+      [ -z "$(git -C "${INSTALL_DIR}" status --porcelain)" ] || die "Can't fast-forward ${INSTALL_DIR} and it has local changes: commit or discard them, then rerun"
+      git -C "${INSTALL_DIR}" fetch origin || die "git fetch failed in ${INSTALL_DIR}"
+      KEEP="pre-update-$(date +%Y%m%d%H%M%S)"
+      git -C "${INSTALL_DIR}" branch "${KEEP}" HEAD || die "could not keep the old tip in ${INSTALL_DIR}"
+      git -C "${INSTALL_DIR}" reset --hard "@{upstream}" || die "could not move ${INSTALL_DIR} to the remote's history"
+      printf 'The remote history was rewritten: moved to it; the old tip stays on branch %s\n' "${KEEP}"
+    fi
   else
     TMP_CLONE="$(mktemp -d "${TMPDIR:-/tmp}/compute-clone-XXXXXX")"
     trap 'rm -rf "${TMP_CLONE}"' EXIT

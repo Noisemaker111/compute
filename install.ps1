@@ -159,7 +159,20 @@ if ($From) {
   if (Test-Path -LiteralPath (Join-Path $installDir ".git") -PathType Container) {
     Write-Host "Updating existing Compute checkout in $installDir"
     & $gitCmd.Source -C $installDir pull --ff-only
-    if ($LASTEXITCODE -ne 0) { Fail "git pull failed in $installDir" }
+    if ($LASTEXITCODE -ne 0) {
+      # the repository's history was rewritten (it was on 2026-12-21): a clean install follows the remote, and its old
+      # tip stays on a branch, so nothing is lost
+      $dirty = & $gitCmd.Source -C $installDir status --porcelain
+      if ($dirty) { Fail "Can't fast-forward $installDir and it has local changes: commit or discard them, then rerun" }
+      & $gitCmd.Source -C $installDir fetch origin
+      if ($LASTEXITCODE -ne 0) { Fail "git fetch failed in $installDir" }
+      $keep = "pre-update-" + (Get-Date -Format "yyyyMMddHHmmss")
+      & $gitCmd.Source -C $installDir branch $keep HEAD
+      if ($LASTEXITCODE -ne 0) { Fail "could not keep the old tip in $installDir" }
+      & $gitCmd.Source -C $installDir reset --hard "@{upstream}"
+      if ($LASTEXITCODE -ne 0) { Fail "could not move $installDir to the remote's history" }
+      Write-Host "The remote history was rewritten: moved to it; the old tip stays on branch $keep"
+    }
   } else {
     $tmpClone = Join-Path ([System.IO.Path]::GetTempPath()) ("compute-clone-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmpClone | Out-Null

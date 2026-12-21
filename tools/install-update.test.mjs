@@ -1,0 +1,52 @@
+// install.sh updating an existing install after the repository's history was rewritten (2026-12-21): a plain
+// `git pull --ff-only` fails there, so every install cloned before the rewrite stopped updating.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_CONFIG_NOSYSTEM: "1" };
+const git = (cwd, ...a) => execFileSync("git", ["-c", "init.defaultBranch=main", ...a], { cwd, env, encoding: "utf8" }).trim();
+const shot = (work, text, msg) => {
+  mkdirSync(path.join(work, "tools"), { recursive: true });
+  writeFileSync(path.join(work, "tools", "compute.mjs"), text);
+  git(work, "add", "-A");
+  git(work, "commit", "-q", "-m", msg);
+  return git(work, "rev-parse", "HEAD");
+};
+
+test("an install cloned before a history rewrite follows the rewrite and keeps its old tip on a branch", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "install-update-"));
+  try {
+    const bare = path.join(root, "remote.git"), work = path.join(root, "work"), dir = path.join(root, "install"), bin = path.join(root, "bin");
+    git(root, "init", "-q", "--bare", bare);
+    git(root, "init", "-q", work);
+    const old = shot(work, "// old\n", "before");
+    git(work, "push", "-q", bare, "main");
+    const install = () => spawnSync("bash", [path.join(repoRoot, "install.sh"), "--repo", `file://${bare}`, "--dir", dir, "--bin-dir", bin, "--no-path"], { env, encoding: "utf8" });
+    assert.equal(install().status, 0);
+    assert.equal(git(dir, "rev-parse", "HEAD"), old);
+    // the rewrite: a history that shares nothing with the old one
+    git(work, "checkout", "-q", "--orphan", "rewritten");
+    const nu = shot(work, "// rewritten\n", "after");
+    git(work, "push", "-q", "--force", bare, "rewritten:main");
+    const r = install();
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git(dir, "rev-parse", "HEAD"), nu);
+    const kept = git(dir, "for-each-ref", "--format=%(objectname)", "refs/heads/pre-update-*");
+    assert.equal(kept, old);
+    // local changes are never thrown away: the update stops instead
+    git(work, "checkout", "-q", "--orphan", "again");
+    shot(work, "// again\n", "again");
+    git(work, "push", "-q", "--force", bare, "again:main");
+    writeFileSync(path.join(dir, "tools", "compute.mjs"), "// edited by hand\n");
+    assert.notEqual(install().status, 0);
+    assert.equal(git(dir, "rev-parse", "HEAD"), nu);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
