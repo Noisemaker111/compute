@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fleetLoadWriter, gameCpuPct, ownerGame, parseLoad, readFleetPc, sampleRunner } from "./fleet-load.mjs";
+import { fleetLoadWriter, gameCpuPct, ownerGame, parseLoad, pcMinuteLogger, readFleetPc, sampleRunner } from "./fleet-load.mjs";
 
 test("Jon's game is a known game exe no agent started; its share comes from the last closed minute", () => {
   const procs = new Map([[1, { name: "ROB RUN.exe", agent: false }], [2, { name: "node.exe", agent: true }]]);
@@ -51,6 +51,22 @@ test("the writer writes the PC on every call and samples runners at most once pe
     w.pc({ cpuPct: 35, cores: 24 });
     await w.sampleRunners();
     assert.equal(samples, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("one line per closed minute: whole-PC CPU, agent share and Jon's game, written once per minute", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-minutes-"));
+  try {
+    const file = path.join(dir, "pc-minutes.jsonl");
+    const meter = { cores: 24, ring: [], procs: new Map([[1, { name: "ROB RUN.exe", agent: false }]]) };
+    const log = pcMinuteLogger(meter, { file });
+    assert.equal(log(), null, "no closed minute yet");
+    meter.ring.push({ t0: 0, t1: 60_000, secs: 60, busyS: 720, agentS: 144, fam: { "rob run": [0, 360, 0] } });
+    assert.deepEqual(log(), { t: new Date(60_000).toISOString(), cpuPct: 50, agentPct: 10, game: "ROB RUN.exe", gamePct: 25 });
+    assert.equal(log(), null, "the same minute is not written twice");
+    assert.equal(readFileSync(file, "utf8").trim().split("\n").length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

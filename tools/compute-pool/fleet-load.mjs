@@ -18,7 +18,7 @@
 // for the morning digest. Reading two numbers must cost nothing on the PC, so the daemon (which already samples the
 // PC every 5 s for placement) writes them here instead of each reader spawning ssh or PowerShell.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { statePath } from "./state-dir.mjs";
@@ -162,4 +162,33 @@ export function readFleetPc(file = statePath(FLEET_LOAD_STATE), { now = Date.now
   } catch {
     return null;
   }
+}
+
+export const PC_MINUTES_LOG = "pc-minutes.jsonl";
+export const PC_MINUTES_MAX_BYTES = 8 << 20; // ~40 days at ~150 bytes a minute; one old file kept
+
+/**
+ * One line per closed PC-meter minute: { t, cpuPct, agentPct, game, gamePct }, so a window with Jon's game running is
+ * on record whenever it happens (the meter's own ring forgets after an hour). Returns a function the daemon calls on
+ * each tick; it writes only when a new minute has closed.
+ */
+export function pcMinuteLogger(meter, { file = statePath(PC_MINUTES_LOG), maxBytes = PC_MINUTES_MAX_BYTES, gameOf = ownerGame } = {}) {
+  let lastT0 = meter?.ring?.at?.(-1)?.t0 ?? null;
+  return () => {
+    const b = meter?.ring?.at?.(-1);
+    if (!b || b.t0 === lastT0 || !b.secs || !meter.cores) return null;
+    lastT0 = b.t0;
+    const pct = (s) => Math.round((s / (b.secs * meter.cores)) * 1000) / 10;
+    const game = gameOf(meter);
+    const g = game ? b.fam?.[String(game).toLowerCase().replace(/\.exe$/, "")] : null;
+    const row = { t: new Date(b.t1).toISOString(), cpuPct: pct(b.busyS), agentPct: pct(b.agentS), game, gamePct: g ? pct(g[0] + g[1]) : null };
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      try {
+        if (statSync(file).size > maxBytes) renameSync(file, `${file}.1`);
+      } catch {}
+      appendFileSync(file, JSON.stringify(row) + "\n");
+    } catch {} // a log must never stop the daemon
+    return row;
+  };
 }

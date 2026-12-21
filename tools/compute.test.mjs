@@ -110,7 +110,7 @@ test("CPU work goes off the local PC first (VPS, then Colab) and to the idle PC 
   assert.deepEqual(candidates[0].limits, { cores: null, ramGb: null, memHighPct: 75, slice: "compute-pool.slice", ioWeight: 50 });
   const busy = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ cpuPct: 70 }) });
   assert.deepEqual(busy.candidates.map((c) => c.place), ["vps", "colab:new"], "PC is busy: skipped entirely");
-  assert.ok(busy.notes.includes("pc: CPU 70% busy (>= 50%), PC is in use"));
+  assert.ok(busy.notes.some((n) => /^pc: CPU 70%: 0% left under the 70% whole-PC target/.test(n)), busy.notes.join("; "));
   const tight = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ ramFreeGb: 9 }) });
   assert.deepEqual(tight.candidates.map((c) => c.place), ["vps", "colab:new"], "under 8 GB to spare: not even as the last resort");
   assert.ok(tight.notes.some((n) => /pc: 9 GB RAM free < 2 GB \+ 8 GB reserved for desktop/.test(n)));
