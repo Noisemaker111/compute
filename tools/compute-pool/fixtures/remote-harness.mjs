@@ -1,4 +1,4 @@
-// Shared by remote.test.mjs and remote-differential.test.mjs: a throwaway git repo, one pool job through a real bash
+// Shared by remote.tests.mjs and remote-differential.test.mjs: a throwaway git repo, one pool job through a real bash
 // (the current remoteScript or the oracle), and what the client got back in a form two scripts can be compared on.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

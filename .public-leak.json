@@ -31,7 +31,7 @@
       "paths": [
         "scripts/latency.test.ts",
         "tools/compute.mjs",
-        "tools/compute.test.mjs",
+        "tools/compute.tests.mjs",
         "tools/compute-api/api.test.mjs",
         "tools/compute-pool/box-lease.test.mjs",
         "tools/compute-pool/capacity.mjs",

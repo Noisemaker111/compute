@@ -121,8 +121,10 @@ export function premise(text, where) {
     gate(fn) {
       if (!missing.length) return fn;
       return (name, ...rest) => {
+        // A split file (fixtures/part-test.mjs): only the part that owns this test reports it, once.
+        if (fn.mine && !fn.mine()) return;
         reportNotRun({ file, name, premise: words.join(","), missing });
-        return fn.skip(name, ...rest);
+        return (fn.unsplit ?? fn).skip(name, ...rest);
       };
     },
   };

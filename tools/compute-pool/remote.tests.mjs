@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test from "./fixtures/part-test.mjs"; // split: each remote-*of2.test.mjs stub runs its share of the tests
 import { AUTO_BACK_MAX_FILES, applyOutputs, extractOutputs, remoteScript, runOverSsh, shQuote } from "./remote.mjs";
 import { BASE, gitBash, makeRepo, readdirIf, returned, rm, run, sh, write } from "./fixtures/remote-harness.mjs";
 import { rmTree, settle } from "./fixtures/settle.mjs";

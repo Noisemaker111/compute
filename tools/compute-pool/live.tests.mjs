@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test from "./fixtures/part-test.mjs"; // split: each live-*of2.test.mjs stub runs its share of the tests
 import { fileURLToPath } from "node:url";
 import { ago, JobLive, jobLogFile, liveLine, psLines, readLiveJobs, resolveJob, tailJob } from "./live.mjs";
 import { MarkerStream, remoteScript, runOverSsh } from "./remote.mjs";

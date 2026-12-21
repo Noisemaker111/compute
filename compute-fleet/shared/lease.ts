@@ -5,7 +5,7 @@
 // checks them against the leases it holds. An exclusive place (a GPU, a warm Colab session) takes one lease. A
 // shared place (a CPU box) takes leases until their RAM or CPU cores add up to its capacity. A lease ends when its runner's
 // socket closes, so there is no timer, sweep or TTL. Erasable TypeScript only: Node 24 imports this file directly
-// in tools/compute.test.mjs.
+// in tools/compute.tests.mjs.
 
 export interface Candidate {
   place: string;

@@ -41,7 +41,7 @@ export function vpsFiles(tools = TOOLS) {
     ...readdirSync(path.join(tools, "compute-api")).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && f !== "docs.ts").sort().map((f) => `compute-api/${f}`),
     // Runtime pool modules and JSON seed data, including profile.mjs; tests and their environment bootstrap stay in the checkout.
     // Tests and benches are developer tools: they stay in the repo (a bench may import test fixtures).
-    ...readdirSync(path.join(tools, "compute-pool")).filter((f) => ((f.endsWith(".mjs") && !f.endsWith(".test.mjs") && !f.endsWith("-bench.mjs") && f !== "test-env.mjs") || f.endsWith(".json"))).sort().map((f) => `compute-pool/${f}`),
+    ...readdirSync(path.join(tools, "compute-pool")).filter((f) => ((f.endsWith(".mjs") && !f.endsWith(".test.mjs") && !f.endsWith(".tests.mjs") && !f.endsWith("-bench.mjs") && f !== "test-env.mjs") || f.endsWith(".json"))).sort().map((f) => `compute-pool/${f}`),
   ];
 }
 

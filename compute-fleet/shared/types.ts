@@ -935,7 +935,7 @@ export function defaultRoutingKeys(kind: "cpu" | "gpu", fleetKeys: string[]): st
 /**
  * The full order: owner's ranked keys first in order, then every unranked place in built-in order; when Owner's PC
  * is left last, unranked places (a machine that joined since) still go before it. Same rule as tools/compute-pool/place.mjs
- * mergeRoutingOrder (compute.test.mjs checks they agree).
+ * mergeRoutingOrder (compute.tests.mjs checks they agree).
  */
 export function mergeRoutingOrder(defaults: string[], order: string[]): string[] {
   const known = new Set(defaults);

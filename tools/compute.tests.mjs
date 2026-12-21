@@ -5,7 +5,7 @@ import http from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test from "./compute-pool/fixtures/part-test.mjs"; // split: each compute-*of3.test.mjs stub runs its share of the tests
 import { gunzipSync } from "node:zlib";
 import { choosePlace } from "../compute-fleet/shared/lease.ts";
 import { findVpsNode, localEntry, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, printStatus, releaseHereUnderLoad, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";

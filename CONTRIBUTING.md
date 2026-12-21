@@ -45,7 +45,7 @@ To run targeted suites during development:
 
 ```bash
 # Core Node tests (hermetic)
-COMPUTE_ALLOW_REAL_CLOUD=0 node --test tools/compute.test.mjs tools/compute-pool/*.test.mjs
+COMPUTE_ALLOW_REAL_CLOUD=0 node --test tools/*.test.mjs tools/compute-pool/*.test.mjs
 
 # Fleet Hub checks
 cd compute-fleet && bun run check
