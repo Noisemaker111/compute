@@ -10,9 +10,10 @@
 // --after: the same checks against the new homes (door-cutover.sh's last step).
 // Exit 0: every check answered and nothing running is unaccounted; 1: otherwise.
 //
-// --ark-home is the box OpenARK's test work moves to (the in-game proof with its headless Wine client and test maps,
-// Vigil's shadow, and on a dedicated box also parity's overflow). Default: the GCP door VM, inside GCP's $3/day cap.
-// A dedicated box is new spend: name its admin ssh alias only once the owner said yes.
+// --ark-home is the box OpenARK's test work moves to: the in-game proof with its headless Wine client and test maps,
+// parity and coverage, and Vigil's shadow. Default: the GCP door VM, inside GCP's $3/day cap. A dedicated box is new
+// spend: name its admin ssh alias only once the owner said yes. No test target ever goes to the live game host, which
+// runs the live maps: OpenARK refuses it (`openark ingame host` checks every target), and a busy test host queues.
 // 2026-12-21: OpenARK's in-game proof read its host from hosts.json `offbox`; the cutover dropped `offbox` and set no
 // `ingame`, which would have left `openark train` refusing every release after the move.
 import { spawnSync } from "node:child_process";
@@ -26,6 +27,8 @@ import { hubNodes, namesHost, retiringHosts } from "./retired-hosts.mjs";
 export const DOOR_HOME = "gcp-door";
 /** The ssh alias OpenARK's test host answers to after the move: the ark user on the ARK home. */
 export const ARK_ALIAS = "ark-test";
+/** The fleet telemetry prober's box (tokens-and-context tools/telemetry): `{ prober: { ssh, dir } }`, home-relative. */
+export const PROBER_CONFIG = ".local/share/fleet-telemetry/fleet.local.json";
 /** What OpenARK's in-game proof needs on its host (compute-2026-12-21 handoff, ask 67). */
 export const ARK_NEEDS = { freeGb: 40, ramGb: 15, wineMajor: 9 };
 
@@ -115,7 +118,6 @@ export function sortUnits(out, roles) {
  */
 export function cutoverRoles(o) {
   const arkHome = o.arkHome ?? DOOR_HOME;
-  const dedicated = arkHome !== DOOR_HOME;
   const oldArk = o.offbox ?? o.old;
   const isOld = (v) => Boolean(v) && namesHost(v, o.names ?? new Set([o.old]));
   return [
@@ -126,7 +128,8 @@ export function cutoverRoles(o) {
       to: DOOR_HOME,
       move: `compute gcp door up (the warm snapshot), door setup-runner, door seed in every repo; ~/.door/config.json runners [${DOOR_HOME}, boat:door-runner], machines.json door-runner ${DOOR_HOME}`,
       answers: (phase) => `ssh ${phase === "after" ? DOOR_HOME : o.old} finds ~/door and its seats file; ~/.door/config.json's first runner and machines.json door-runner name it`,
-      units: [/^run-u\d+\.scope$/],
+      // systemd-run scopes of after-land suites, and the headless browsers door and job tests start.
+      units: [/^run-u\d+\.scope$/, /^app-org\.chromium\.Chromium-\d+\.scope$/],
       async check(ctx, phase) {
         const host = phase === "after" ? DOOR_HOME : o.old;
         const r = await ctx.ssh(host, `test -d "$HOME/door" && echo door-dir; test -r "$HOME/door/.runner/seats" && echo "seats $(cat "$HOME/door/.runner/seats")"; echo probe-ok`);
@@ -161,19 +164,12 @@ export function cutoverRoles(o) {
       id: "openark-offbox",
       holds: ["openark-offbox"],
       what: "OpenARK's off-box host: parity, coverage and test-map overflow",
-      to: dedicated ? `${ARK_ALIAS} (the ark user on ${arkHome})` : "dropped: parity and coverage fall back to the game host when it has room (OpenARK's own design)",
-      move: dedicated ? `~/.openark/hosts.json offbox ${ARK_ALIAS}` : "~/.openark/hosts.json offbox dropped (doors only on the door VM: parity's load stays off it)",
-      answers: (phase) =>
-        phase === "after" && !dedicated
-          ? "~/.openark/hosts.json has no offbox and nothing there names the old box (the game host is not probed: compute's checks never ssh it)"
-          : `ssh ${phase === "after" ? ARK_ALIAS : oldArk} finds the ark binary and the ASE server tree`,
+      to: `${ARK_ALIAS} (the ark user on ${arkHome}), with the in-game proof; never the live game host, and a busy test host queues the run`,
+      move: `~/.openark/hosts.json offbox ${ARK_ALIAS}`,
+      answers: (phase) => `ssh ${phase === "after" ? ARK_ALIAS : oldArk} finds the ark binary and the ASE server tree, and ~/.openark/hosts.json offbox names it`,
       units: [],
       async check(ctx, phase) {
         const hj = ctx.json(".openark/hosts.json") ?? {};
-        if (phase === "after" && !dedicated) {
-          const left = Object.entries(hj).filter(([, v]) => isOld(v));
-          return { ok: !hj.offbox && !left.length, saw: `offbox ${hj.offbox ?? "(none)"}${left.length ? `; still names the old box: ${left.map(([k]) => k).join(", ")}` : ""}` };
-        }
         const host = phase === "after" ? ARK_ALIAS : hj.offbox ?? oldArk;
         const r = await ctx.ssh(host, `test -x /srv/ark/bin/ark && echo arkbin; test -x /srv/ark/server/ShooterGame/Binaries/Linux/ShooterGameServer && echo server; echo probe-ok`);
         const ok = (phase === "after" ? hj.offbox === ARK_ALIAS : isOld(hj.offbox)) && /arkbin/.test(r.out) && /server/.test(r.out);
@@ -186,7 +182,7 @@ export function cutoverRoles(o) {
       what: "OpenARK's in-game proof (ask 67) with its headless Wine ARK client and test maps: `openark train` refuses a release without it",
       to: `${ARK_ALIAS} (the ark user on ${arkHome})`,
       move: `/srv/ark copied from the old box to ${arkHome} (server tree, Wine client prefix, ark binary, toolchains, test-map, parity and proof data; build outputs and the three secret files stay behind); Wine 9 and xvfb from apt; ~/.openark/hosts.json ingame ${ARK_ALIAS}`,
-      answers: (phase) => `\`openark ingame host\` accepts ${phase === "after" ? ARK_ALIAS : "today's test host"} (never the live game host), and it has Wine ${ARK_NEEDS.wineMajor}, xvfb, bun, the server tree, the Wine client, the ark binary, the msvc target, ${ARK_NEEDS.freeGb} GB free and ${ARK_NEEDS.ramGb + 1} GB RAM`,
+      answers: (phase) => `\`openark ingame host\` accepts ${phase === "after" ? ARK_ALIAS : "today's test host"} and finds no test target (in-game, parity, coverage) on the live game host, and it has Wine ${ARK_NEEDS.wineMajor}, xvfb, bun, the server tree, the Wine client, the ark binary, the msvc target, ${ARK_NEEDS.freeGb} GB free and ${ARK_NEEDS.ramGb + 1} GB RAM`,
       prove: "bun tools/openark.ts ingame run --probe client-ping --worktree (in ~/Projects/OpenARK; cold Wine client ~730 s, it also leaves the client warm)",
       units: [/^ark-test-.*\.service$/, /^ark-hold-.*\.scope$/, /^winclient-.*\.service$/],
       async check(ctx, phase) {
@@ -215,6 +211,26 @@ export function cutoverRoles(o) {
         const admin = /admin (.*)/.exec(r.out)?.[1]?.trim();
         const ok = health === "ok" && /token/i.test(admin ?? "");
         return { ok, saw: /probe-ok/.test(r.out) ? `on ${host}: healthz ${health || "(nothing)"}, dashboard without token: ${admin || "(nothing)"}` : `${host} did not answer over ssh` };
+      },
+    },
+    {
+      id: "fleet-prober",
+      holds: ["fleet-prober"],
+      what: "the fleet telemetry prober: the outside watcher whose probes and outage history survive a PC reboot",
+      to: DOOR_HOME,
+      move: `~/fleet-prober (code and outage history) and its user unit copied to ${DOOR_HOME}, started there and stopped on the old box; fleet.local.json prober.ssh ${DOOR_HOME}`,
+      answers: (phase) => `on ${phase === "after" ? DOOR_HOME : o.old}, fleet-prober.service is active and wrote its probe store in the last 5 minutes; fleet.local.json prober.ssh names it`,
+      units: [/^fleet-prober\.service$/],
+      async check(ctx, phase) {
+        const cfg = ctx.json(PROBER_CONFIG)?.prober;
+        if (!cfg?.ssh) return { ok: true, saw: "no prober in fleet.local.json on this PC: nothing to move" };
+        const host = phase === "after" ? DOOR_HOME : o.old;
+        const dir = String(cfg.dir ?? "fleet-prober").replace(/[^\w./-]/g, "");
+        const r = await ctx.ssh(host, `printf 'active %s\\n' "$(systemctl --user is-active fleet-prober.service)"; find "$HOME/${dir}/data" -maxdepth 1 -name 'prober.sqlite*' -mmin -5 2>/dev/null | grep -q . && echo fresh; echo probe-ok`);
+        const active = /active (\S+)/.exec(r.out)?.[1];
+        const fresh = /fresh/.test(r.out);
+        const points = phase === "after" ? cfg.ssh === DOOR_HOME : isOld(cfg.ssh);
+        return { ok: points && active === "active" && fresh, saw: /probe-ok/.test(r.out) ? `prober.ssh ${cfg.ssh}; on ${host}: ${active ?? "?"}, store ${fresh ? "written in the last 5 min" : "NOT written in 5 min"}` : `${host} did not answer over ssh` };
       },
     },
     {

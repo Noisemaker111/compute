@@ -120,6 +120,16 @@ test("the in-game proof host is a hold: ingame, else offbox; moving it early fai
   assert.match(moved({})[0].why, /openark-ingame moved off it/, "the old cutover's end state: no test host at all");
 });
 
+test("the telemetry prober's box is a hold before the window and a pointer after it; its targets never count", () => {
+  const PROBER = ".local/share/fleet-telemetry/fleet.local.json";
+  const h = retiringHosts({ hosts: [{ ...HOSTS.hosts[1], holds: ["fleet-prober"] }] }, SSH, FLEET)[0];
+  assert.deepEqual(movedHolds(h, home({ [PROBER]: { prober: { ssh: "old-box" } } })), []);
+  assert.match(movedHolds(h, home({ [PROBER]: { prober: { ssh: "gcp-door" } } }))[0].why, /fleet-prober moved off it: .*prober\.ssh = gcp-door/);
+  const late = verdict({ ...GONE, [PROBER]: { prober: { ssh: "old-box", dir: "fleet-prober" }, targets: [{ address: "10.0.0.9" }] } }, at("2026-12-28T00:00:01Z"), { fleet: [{ ...FLEET[0], online: false }] });
+  assert.equal(late.failing, true);
+  assert.deepEqual(late.rows[0].pointers.map((p) => p.where.replace(/^.*fleet\.local\.json/, "fleet.local.json")), ["fleet.local.json prober.ssh"], "where it runs counts, what it watches does not");
+});
+
 test("the self-stop probe: timers and the marker are signs, an unreachable box is unknown", () => {
   assert.deepEqual(parseSelfStop("compute-worker-retire.timer\nprobe-ok\n"), ["compute-worker-retire.timer"]);
   assert.deepEqual(parseSelfStop("marker:/home/u/.compute-worker/retired\nprobe-ok"), ["marker:/home/u/.compute-worker/retired"]);

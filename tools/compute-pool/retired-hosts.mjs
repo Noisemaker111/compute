@@ -11,10 +11,11 @@
 //
 // `holds` (hosts.json): "door-runner" (~/.door/config.json's first runner), "door-runner-role" and "pool-box"
 // (machines.json roles),
-// "openark-offbox" (~/.openark/hosts.json offbox), "openark-ingame" (its ingame, else offbox). A box's names: its hosts.json alias, sshHost, IP, host id, instance
+// "openark-offbox" (~/.openark/hosts.json offbox), "openark-ingame" (its ingame, else offbox), "fleet-prober"
+// (~/.local/share/fleet-telemetry/fleet.local.json prober.ssh). A box's names: its hosts.json alias, sshHost, IP, host id, instance
 // name and fleet node id, every ~/.ssh/config alias whose HostName is its IP, and its fleet node's label. Pointers are
 // where placement and doors read a machine from: ~/.door/config.json and warm.json, machines.json roles,
-// ~/.openark/hosts.json, every ~/Projects/*/door.json, and the fleet hub's online nodes. hosts.json is the inventory and
+// ~/.openark/hosts.json, the telemetry prober's box, every ~/Projects/*/door.json, and the fleet hub's online nodes. hosts.json is the inventory and
 // machines.json `providers` the provider's API (how the box is cancelled), so neither counts.
 // 2026-12-21: the old pool box (paid to 12-29) was emptied 8 days early: its door-runner and pool-box roles and OpenARK's
 // offbox host moved, a paid GCP door VM ran, and a self-stop was armed. Jon: "It's free compute for a week".
@@ -24,6 +25,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
+/** tokens-and-context's fleet telemetry prober box, `{ prober: { ssh, dir } }` (home-relative). */
+export const PROBER_FILE = [".local", "share", "fleet-telemetry", "fleet.local.json"];
 export const EXIT_OPENS_H = 48;
 export const POINTERS_GONE_H = 24;
 const HOUR = 3_600_000;
@@ -90,6 +93,8 @@ export function pointerSources(home = os.homedir()) {
     { file: path.join(home, ".door", "warm.json"), pick: all },
     { file: path.join(home, ".compute-fleet", "machines.json"), pick: (j) => ({ roles: j?.roles ?? {} }) },
     { file: path.join(home, ".openark", "hosts.json"), pick: all },
+    // The fleet telemetry prober's box; only `prober` counts (its targets are what it watches, not where it runs).
+    { file: path.join(home, ...PROBER_FILE), pick: (j) => ({ prober: j?.prober ?? {} }) },
   ];
   const projects = path.join(home, "Projects");
   try {
@@ -109,6 +114,7 @@ export const HOLDS = {
   "openark-offbox": { file: [".openark", "hosts.json"], at: "offbox", value: (j) => j?.offbox },
   // OpenARK's in-game proof host: `ingame`, else `offbox` (tools/ingame/proof.ts testHost), so dropping `offbox` moves it too.
   "openark-ingame": { file: [".openark", "hosts.json"], at: "ingame (else offbox)", value: (j) => j?.ingame ?? j?.offbox },
+  "fleet-prober": { file: PROBER_FILE, at: "prober.ssh", value: (j) => j?.prober?.ssh },
 };
 
 /** Jobs the box should still hold but no longer points at: [{ host, why }]. `read(file)` -> parsed JSON (throws when missing). */

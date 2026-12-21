@@ -6,17 +6,19 @@
 #
 # --dry-run: any day, changes nothing. Prints the window, the steps, the copy the ARK move makes, and every role with its
 #   new home and answer check, each check run against what answers for it today (exit 1 if one does not).
-# --ark-home: where OpenARK's test work goes (default the GCP door VM, inside GCP's $3/day cap). A dedicated box is new
-#   spend: it must exist and the owner must have said yes before it is named here.
+# --ark-home: where OpenARK's test work goes (in-game proof, parity, coverage, Vigil's shadow; default the GCP door VM,
+#   inside GCP's $3/day cap). A dedicated box is new spend: it must exist and the owner must have said yes before it is
+#   named here. Never the live game host: OpenARK refuses it for every test target.
 #
 # 1. compute gcp door up: the VM from the warm snapshot (its ~/door clones, slots and caches), the ssh alias at its IP.
 # 2. door setup-runner, then door seed in every ~/Projects checkout whose trunk has a door.json (trunk moved since the
 #    snapshot, or GitHub rewrote its history).
 # 3. OpenARK's test host on the ARK home: an `ark` user (/srv/ark), Wine 9 and xvfb; /srv/ark copied from the old box
 #    (build outputs and the three secret files stay behind); Vigil's shadow stopped there and started here; the
-#    ark-test ssh alias (user ark on the ARK home).
+#    ark-test ssh alias (user ark on the ARK home). The fleet telemetry prober (code, outage history, user unit) moves
+#    to the door VM.
 # 4. ~/.door/config.json runners -> [gcp-door, boat:door-runner]; machines.json door-runner -> gcp-door, pool-box
-#    dropped; ~/.openark/hosts.json ingame -> ark-test (offbox -> ark-test on a dedicated box, else dropped); the old
+#    dropped; ~/.openark/hosts.json ingame and offbox -> ark-test; fleet.local.json prober.ssh -> gcp-door; the old
 #    box's fleet worker stopped (its `retired` marker keeps it stopped across reboots) and its Caddy stopped.
 # 5. cutover-roles.mjs --after (every role answers at its new home), then retired-hosts.mjs: both must pass.
 # 6. The in-game proof's cheapest real probe on the new test host (cold Wine client ~730 s; it leaves the client warm).
@@ -155,15 +157,47 @@ if [ "$ark_rc" != 0 ]; then
   ark_user_ctl "$old" enable --now vigild.service || say "could not restart vigild on $old"
 fi
 
+# The fleet telemetry prober (tokens-and-context): its code, outage history and user unit go to the door VM.
+prober_cfg="$HOME/.local/share/fleet-telemetry/fleet.local.json"
+prober_dir=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).prober;if(p&&p.ssh)process.stdout.write(String(p.dir||"fleet-prober").replace(/[^\w.\/-]/g,""))}catch{}' "$prober_cfg")
+prober_move() {
+  ssh -o BatchMode=yes "$old" 'systemctl --user disable --now fleet-prober.service'
+  ssh -o BatchMode=yes "$new" 'mkdir -p ~/.config/systemd/user'
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$old" "TO=ubuntu@$ip bash -s -- $prober_dir" <<'EOF'
+set -euo pipefail
+keys=(); for k in "$HOME"/.ssh/*; do [ -f "$k.pub" ] && keys+=(-i "$k"); done
+e="ssh ${keys[*]} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+rsync -a -e "$e" "$HOME/$1/" "$TO:$1/"
+rsync -a -e "$e" "$HOME/.config/systemd/user/fleet-prober.service" "$TO:.config/systemd/user/"
+EOF
+  # Its unit runs /usr/local/bin/bun; the door VM may keep bun elsewhere.
+  ssh -o BatchMode=yes "$new" 'set -e; [ -x /usr/local/bin/bun ] || sudo -n ln -sf "$(command -v bun || ls "$HOME/.bun/bin/bun")" /usr/local/bin/bun
+    sudo -n loginctl enable-linger "$(id -un)"; systemctl --user daemon-reload; systemctl --user enable --now fleet-prober.service; systemctl --user is-active fleet-prober.service'
+}
+prober_rc=0
+if [ -n "$prober_dir" ]; then
+  say "the fleet telemetry prober -> $new"
+  set +e
+  ( set -e; prober_move )
+  prober_rc=$?
+  set -e
+  if [ "$prober_rc" != 0 ]; then
+    fail=1
+    say "the prober move failed (exit $prober_rc): it stays on $old"
+    ssh -o BatchMode=yes "$old" 'systemctl --user enable --now fleet-prober.service' || say "could not restart the prober on $old"
+  fi
+fi
+
 say "4/6 roles"
-dedicated=; [ "$ark_home" != "$new" ] && dedicated=1
 node -e '
-  const fs = require("fs"), h = require("os").homedir(), [neu, ark, dedicated, arkMoved] = process.argv.slice(1);
+  const fs = require("fs"), h = require("os").homedir(), [neu, ark, arkMoved, proberMoved] = process.argv.slice(1);
   const rw = (f, edit) => { let j = {}; try { j = JSON.parse(fs.readFileSync(f, "utf8")); } catch {} edit(j); fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); };
   rw(`${h}/.door/config.json`, (j) => { j.runner = neu; j.runners = [neu, "boat:door-runner"]; });
   rw(`${h}/.compute-fleet/machines.json`, (j) => { j.roles = { ...(j.roles || {}), "door-runner": neu }; delete j.roles["pool-box"]; });
-  if (arkMoved === "1") rw(`${h}/.openark/hosts.json`, (j) => { j.ingame = ark; if (dedicated) j.offbox = ark; else delete j.offbox; });
-' "$new" "$ark" "$dedicated" "$([ "$ark_rc" = 0 ] && echo 1)"
+  // Parity and coverage go where the in-game proof goes: OpenARK never falls back to the live game host.
+  if (arkMoved === "1") rw(`${h}/.openark/hosts.json`, (j) => { j.ingame = ark; j.offbox = ark; });
+  if (proberMoved === "1") rw(`${h}/.local/share/fleet-telemetry/fleet.local.json`, (j) => { j.prober = { ...(j.prober || {}), ssh: neu }; });
+' "$new" "$ark" "$([ "$ark_rc" = 0 ] && echo 1)" "$([ -n "$prober_dir" ] && [ "$prober_rc" = 0 ] && echo 1)"
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$old" 'mkdir -p ~/.compute-worker && date -u +%FT%TZ > ~/.compute-worker/retired && systemctl --user stop compute-worker.service && echo "fleet worker stopped"' || say "could not stop the fleet worker on $old (stop it there: systemctl --user stop compute-worker)"
 # Nothing reaches it (the site's names resolve to the game host); stopping it proves the site does not need it.
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$old" 'sudo -n systemctl disable --now caddy && echo "caddy stopped"' || say "could not stop caddy on $old (stop it there: sudo systemctl disable --now caddy)"
