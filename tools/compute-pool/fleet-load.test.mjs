@@ -29,6 +29,18 @@ test("runner load: ssh runners by nproc + loadavg, an idle Boat box by its listi
   assert.equal(calls.filter(([bin]) => bin !== "ssh").length, 1, "one boat list, no boat ssh for an idle box");
 });
 
+test("a stopped Boat runner reads stopped, not missing: the listing asks for stopped boxes too", async () => {
+  const seen = [];
+  const run = async (bin, args) => {
+    seen.push(args.join(" "));
+    const all = [{ name: "door-runner", id: "bx_1", state: "stopped", vcpu: 4 }];
+    return { code: 0, out: JSON.stringify({ sandboxes: args.includes("--filter") ? all : [] }), err: "" };
+  };
+  const b = await sampleRunner("boat:door-runner", { run });
+  assert.deepEqual([b.state, b.cores, b.load1], ["stopped", 4, 0]);
+  assert.match(seen[0], /--filter rsp/);
+});
+
 test("the writer writes the PC on every call and samples runners at most once per interval", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fleet-load-"));
   try {

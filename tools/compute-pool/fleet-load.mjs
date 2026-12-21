@@ -101,10 +101,13 @@ export async function sampleRunner(spec, { run = runOut } = {}) {
     return l ? { name: spec, ...l, loadPct: Math.round((l.load1 / l.cores) * 100), state: "up", at, error: null } : { name: spec, cores: null, load1: null, loadPct: null, state: "unreachable", at, error: (r.err || `exit ${r.code}`).trim().slice(0, 160) };
   }
   const name = spec.slice(5);
-  const ls = await run(boatBin(), ["list", "--json"], 30_000);
+  // Stopped boxes too (the door's reachRunner does the same): plain `boat list` shows only running ones, so a stopped
+  // door-runner read "missing" here and Ops counted a runner the door would resume as gone.
+  const ls = await run(boatBin(), ["list", "--filter", "rsp", "--json"], 30_000);
   let box = null;
   try {
-    box = (JSON.parse(ls.out).sandboxes ?? []).find((s) => s.name === name) ?? null;
+    const named = (JSON.parse(ls.out).sandboxes ?? []).filter((s) => s.name === name);
+    box = named.find((s) => /^(?:ready|idle|running)$/.test(s.state)) ?? named[0] ?? null;
   } catch {}
   if (!box) return { name: spec, cores: null, load1: null, loadPct: null, state: "missing", at, error: (ls.err || "no sandbox by that name").trim().slice(0, 160) };
   if (box.state !== "running") return { name: spec, cores: box.vcpu ?? null, load1: 0, load5: 0, loadPct: 0, state: box.state, at, error: null };
