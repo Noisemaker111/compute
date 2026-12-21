@@ -727,7 +727,9 @@ test("a relay that still runs a job never idle-exits, however long its caller se
 });
 
 test("the daemon pings on schedule while a job prints steadily, and a busy relay's output answers the ping", async () => {
-  // A stand-in relay that counts PINGs, never answers one with a PONG, and prints a line every 10 ms for ~500 ms.
+  // A stand-in relay that counts PINGs, never answers one with a PONG, and prints a line every 10 ms for ~1.5 s.
+  // The ping timeout is 300 ms, 5x shorter than the job; it was 100 ms, and a door runner busy with 12 test files
+  // stalled the fake relay past it (the link went down, exit 255, 2026-12-21).
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ssh-mux-ping-"));
   const fake = path.join(tmpDir, "fake-relay.mjs");
   const src = `
@@ -739,7 +741,7 @@ test("the daemon pings on schedule while a job prints steadily, and a busy relay
         let i = 0;
         const t = setInterval(() => {
           writeFrames(process.stdout, FRAME.STDOUT, f.id, Buffer.from("line\\n"));
-          if (++i >= 50) {
+          if (++i >= 150) {
             clearInterval(t);
             writeFrames(process.stdout, FRAME.STDOUT, f.id, Buffer.from("PINGS " + pings + "\\n"));
             writeFrames(process.stdout, FRAME.EXIT, f.id, { code: 0 });
@@ -755,15 +757,15 @@ test("the daemon pings on schedule while a job prints steadily, and a busy relay
   writeFileSync(fake, src);
   const daemon = await createMuxDaemon({
     writeInfo: false,
-    keepaliveMs: 60,
-    pingTimeoutMs: 100, // far shorter than the job: an unanswered ping would tear the link down if output did not count
+    keepaliveMs: 100,
+    pingTimeoutMs: 300, // far shorter than the job: an unanswered ping would tear the link down if output did not count
     spawnRelay: () => spawn(process.execPath, [fake], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
   });
   try {
     const r = await muxExec({ host: "build-box", argv: ["talk"], daemonInfo: daemon.info });
     assert.equal(r.code, 0, "the link survived pings the busy relay never ponged");
     const pings = Number(/PINGS (\d+)/.exec(r.stdout.toString())?.[1]);
-    assert.ok(pings >= 4, `expected a ping about every 60 ms over ~500 ms of steady output, saw ${pings}`);
+    assert.ok(pings >= 4, `expected a ping about every 100 ms over ~1.5 s of steady output, saw ${pings}`);
   } finally {
     await daemon.close();
     rmTree(tmpDir);
