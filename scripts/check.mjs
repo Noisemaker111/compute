@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { needFor, parseNotRun } from "../tools/premise.mjs";
+import { junitFailuresIn } from "../tools/junit-failures.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IS_WIN = process.platform === "win32";
@@ -61,7 +62,7 @@ function whichCmd(name) {
  * Runs one stage. A failing check stage is recorded and the check goes on; a failing `setup` stage (a build or an
  * install the rest needs) stops it at once.
  */
-function run(label, cmd, args, cwd = root, env = undefined, { setup = false } = {}) {
+function run(label, cmd, args, cwd = root, env = undefined, { setup = false, junit = null } = {}) {
   console.log(`==> ${label}`);
   // A Windows .cmd shim needs cmd.exe; going through it explicitly keeps each argument quoted.
   if (IS_WIN && /\.cmd$/i.test(cmd)) [cmd, args] = ["cmd", ["/d", "/s", "/c", cmd, ...args]];
@@ -72,7 +73,8 @@ function run(label, cmd, args, cwd = root, env = undefined, { setup = false } = 
   } catch (e) {
     stages.push({ what: label, ms: performance.now() - t, ok: false });
     if (setup) throw e;
-    failed.push({ what: label, why: `exit ${e.status ?? e.signal ?? "?"}` });
+    // The failing tests by name, from the stage's JUnit report: the door keeps only an after-land run's last lines.
+    failed.push({ what: label, why: `exit ${e.status ?? e.signal ?? "?"}`, tests: junit ? junitFailuresIn(junit) : [] });
     console.error(`==> FAILED: ${label} (exit ${e.status ?? e.signal ?? "?"}); going on with the other stages`);
   }
 }
@@ -204,8 +206,10 @@ try {
     console.error(`==> Node test files not in package.json's test script, so they never run:\n  ${unlisted.join("\n  ")}\n  add them to "scripts.test"`);
     process.exit(1);
   }
-  run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", ...nodeTests], root, testEnv);
-  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker, pc-sandbox", bun, ["test", "--timeout", "60000", ...bunTests], root, testEnv);
+  const nodeJunit = path.join(testStateDir, "node-junit.xml");
+  run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", `--test-reporter-destination=${nodeJunit}`, ...nodeTests], root, testEnv, { junit: nodeJunit });
+  const bunJunit = path.join(testStateDir, "bun-junit.xml");
+  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker, pc-sandbox", bun, ["test", "--timeout", "60000", "--reporter=junit", `--reporter-outfile=${bunJunit}`, ...bunTests], root, testEnv, { junit: bunJunit });
   run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/pc-sandbox/fluid.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
   run("Tear concurrent models (compute-fleet leases & durable queue)", bun, ["run", "test:tear"], path.join(root, "compute-fleet"), testEnv);
   // The fleet's own check keeps its env (its tests set their own state); only the not-run report is added.
@@ -239,7 +243,12 @@ console.log(`\nStage times (${secs(performance.now() - tStart).trim()} in all):`
 for (const st of stages) console.log(`  ${secs(st.ms)}  ${st.ok ? "ok  " : "FAIL"}  ${st.what}`);
 if (failed.length) {
   console.log(`\nFAILED (${failed.length}):`);
-  for (const f of failed) console.log(`  - ${f.what}: ${f.why}`);
+  for (const f of failed) {
+    console.log(`  - ${f.what}: ${f.why}`);
+    const t = f.tests ?? [];
+    for (const name of t.slice(0, 12)) console.log(`      failed: ${name}`);
+    if (t.length > 12) console.log(`      ... and ${t.length - 12} more`);
+  }
   if (notRun.length) for (const n of notRun) console.log(`  - not run: ${n.what}: ${n.why}`);
   process.exit(1);
 }
