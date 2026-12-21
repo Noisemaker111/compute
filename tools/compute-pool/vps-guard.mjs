@@ -173,13 +173,11 @@ export function ioDelegated(uid = process.getuid?.(), root = CGROUP) {
 }
 
 export function poolSystemdArgs(limits, io = false) {
-  // Reset old runtime caps when no slider cap applies. Each cap covers the whole pool.
-  const quotaPct = limits.cores == null
-    ? (limits.cpuQuotaPct != null ? `${Math.round(limits.cpuQuotaPct)}%` : "")
-    : `${Math.round(limits.cores * 100)}%`;
+  // No CPU cap and no idle weight on the pool: both are reset (an empty assignment clears an older runtime value), and
+  // seats and placement are the only throttle. RAM stays bounded.
   const props = [
-    "CPUQuota=" + quotaPct,
-    "CPUWeight=" + limits.cpuWeight,
+    "CPUQuota=",
+    "CPUWeight=",
     "MemoryMax=" + (limits.ramGb == null ? "infinity" : limits.ramGb + "G"),
   ];
   if (limits.memHighPct != null) props.push("MemoryHigh=" + Math.round(limits.memHighPct) + "%");
@@ -244,23 +242,22 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length }) 
   };
 }
 
-/** Durable 70% CPU / 75% MemoryHigh / IOWeight=50 cgroup v2 slice + sshd protection for any Linux worker host (a fleet server, Boat, GCP). */
+/** Durable 75% MemoryHigh / IOWeight=50 cgroup v2 slices + sshd protection for any Linux worker host (a fleet server, Boat, GCP); no CPU cap (seats and placement are the throttle). */
 export function renderLinuxHostGuardUnits({ cores = os.cpus().length, io = true } = {}) {
   const ceil = linuxSliceCeiling({ cores });
   const sliceBody = (desc, withIo) => [
     "[Unit]", "Description=" + desc, "",
     "[Slice]",
-    "CPUQuota=" + ceil.cpuQuotaPct + "%",
     "MemoryHigh=" + ceil.memHighPct + "%",
     ...(withIo ? ["IOWeight=" + ceil.ioWeight] : []),
     "",
   ].join("\n");
   return {
     ["/etc/systemd/system/" + SSHD_UNIT + ".d/50-compute-guard.conf"]: ["[Service]", ...SSHD_PROPS, ""].join("\n"),
-    "/etc/systemd/system/compute.slice": sliceBody("Compute worker ceiling (30% host CPU headroom)", true),
-    ["/etc/systemd/system/" + POOL_SLICE]: sliceBody("Compute pool jobs (30% host CPU headroom)", true),
-    "/etc/systemd/user/compute.slice": sliceBody("Compute user worker ceiling (30% host CPU headroom)", io),
-    ["/etc/systemd/user/" + POOL_SLICE]: sliceBody("Compute user pool jobs (30% host CPU headroom)", io),
+    "/etc/systemd/system/compute.slice": sliceBody("Compute worker (RAM bounded, no CPU cap)", true),
+    ["/etc/systemd/system/" + POOL_SLICE]: sliceBody("Compute pool jobs (RAM bounded, no CPU cap)", true),
+    "/etc/systemd/user/compute.slice": sliceBody("Compute user worker (RAM bounded, no CPU cap)", io),
+    ["/etc/systemd/user/" + POOL_SLICE]: sliceBody("Compute user pool jobs (RAM bounded, no CPU cap)", io),
   };
 }
 

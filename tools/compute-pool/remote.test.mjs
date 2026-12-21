@@ -635,7 +635,7 @@ on_os_linux_cmd_flock_systemd_user.gate(test)("a process that left the job's pro
 on_bash.gate(test)("default-ceiling scope guards cpu/memory/io controllers, sets CG for reap, passes --working-directory, and fails loudly on bad rel cwd or silent scope death", async () => {
   const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
   try {
-    // 1. Only cpu + memory delegated (like some VPS kernels: no io) -> emits CPUQuota & MemoryHigh, omits IOWeight, sets CG & --working-directory.
+    // 1. Only cpu + memory delegated (like some VPS kernels: no io) -> emits MemoryHigh (no CPU cap), omits IOWeight, sets CG & --working-directory.
     const body = remoteScript({
       id: "cj-scope1",
       nonce: "sc1",
@@ -644,7 +644,7 @@ on_bash.gate(test)("default-ceiling scope guards cpu/memory/io controllers, sets
       base: sh(`${cache}/jobs`),
       cache: sh(cache),
     });
-    assert.match(body, /if grep -qw cpu "\$_cw_sc"/);
+    assert.doesNotMatch(body, /grep -qw cpu "\$_cw_sc"|CPUQuota=/, "no CPU cap in the default scope");
     assert.match(body, /if grep -qw memory "\$_cw_sc"/);
     assert.match(body, /if grep -qw io "\$_cw_sc"/);
     assert.match(body, /CG="\/sys\/fs\/cgroup\/user\.slice\/user-\$UID\.slice\/user@\$UID\.service\/app\.slice\/\$UNIT\.scope"/);
@@ -674,7 +674,7 @@ systemd-run() {
     const scopeLine = ok.out.find((l) => l.startsWith("SCOPE_ARGS:")) || "";
     assert.match(scopeLine, /--slice=app\.slice/);
     assert.match(scopeLine, /--working-directory=/);
-    assert.match(scopeLine, /CPUQuota=/);
+    assert.doesNotMatch(scopeLine, /CPUQuota=/);
     assert.match(scopeLine, /MemoryHigh=/);
     assert.doesNotMatch(scopeLine, /IOWeight=/);
 

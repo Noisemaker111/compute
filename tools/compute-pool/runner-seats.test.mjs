@@ -90,3 +90,17 @@ onLinux.gate(test)("a real job on a door runner holds its seat (by its superviso
   rmSync(dir, { recursive: true, force: true });
   rmSync(cache, { recursive: true, force: true });
 });
+
+test("seats replace the Linux throttles: a remote job sets no thread cap, no CPUQuota and no idle CPU weight", async () => {
+  const { vpsLimits } = await import("./place.mjs");
+  const s = remoteScript({ id: "cj-y", nonce: "n1", tarBytes: 0, cmd: "true" });
+  assert.doesNotMatch(s, /CARGO_BUILD_JOBS|RAYON_NUM_THREADS|MAKEFLAGS=.*-j/);
+  assert.doesNotMatch(s, /CPUQuota=\S|CPUWeight=\S/);
+  const l = vpsLimits({ cores: 8 }, null);
+  assert.equal(l.cpuQuotaPct, undefined);
+  assert.equal(l.cpuWeight, undefined);
+  const pooled = remoteScript({ id: "cj-z", nonce: "n1", tarBytes: 0, cmd: "true", limits: l });
+  // the pool slice's old runtime caps are reset (an empty assignment), never set
+  assert.doesNotMatch(pooled, /CPUQuota=[^' ]|CPUWeight=[^' ]/);
+  assert.match(pooled, /'CPUQuota=' 'CPUWeight='/);
+});

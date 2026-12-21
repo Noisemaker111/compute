@@ -185,17 +185,6 @@ export function parallelismEnv(cores = os.cpus().length, baseEnv = process.env, 
   return out;
 }
 
-/** POSIX shell snippet exporting the dialed threadCapPct caps on a remote Linux host (computed from its own nproc). */
-export function linuxParallelismSnippet(ratioPct = null) {
-  const pct = ratioPct ?? dialsForHost("cloud").threadCapPct;
-  if (pct >= 100) return ": # thread cap dial at 100% (uncapped)";
-  return [
-    `_cw_n=$(nproc 2>/dev/null || echo 2); _cw_j=$(( _cw_n * ${Math.round(pct)} / 100 )); [ "$_cw_j" -lt 1 ] && _cw_j=1`,
-    `for _cw_v in CARGO_BUILD_JOBS RAYON_NUM_THREADS OMP_NUM_THREADS ORT_NUM_THREADS CMAKE_BUILD_PARALLEL_LEVEL; do eval "_cw_cur=\\\${$_cw_v:-}"; case "$_cw_cur" in ''|*[!0-9]*) export "$_cw_v=$_cw_j";; *) [ "$_cw_cur" -gt "$_cw_j" ] && export "$_cw_v=$_cw_j";; esac; done`,
-    `case " \${MAKEFLAGS:-} " in *" -j"*) ;; *) export MAKEFLAGS="\${MAKEFLAGS:+\$MAKEFLAGS }-j$_cw_j";; esac`,
-  ].join("\n");
-}
-
 /** Windows Job Object hard RAM cap in MB (from dialed ramCapPct; 100 = uncapped -> 0). */
 export function winRamCapMb(totalBytes = os.totalmem(), pct = WIN_RAM_CAP_PCT) {
   if (pct >= 100) return 0;

@@ -107,7 +107,7 @@ test("CPU work goes off the local PC first (VPS, then Colab) and to the idle PC 
   assert.equal(candidates[2].capacityGb, 8, "24 cores: 4 jobs of 2 GB at once, the rest overflow");
   assert.match(candidates[2].why, /^every free remote place is full or down/);
   assert.equal(candidates[0].kind, "ssh");
-  assert.deepEqual(candidates[0].limits, { cores: null, cpuQuotaPct: 840, ramGb: null, memHighPct: 75, slice: "compute-pool.slice", cpuWeight: "idle", ioWeight: 50 });
+  assert.deepEqual(candidates[0].limits, { cores: null, ramGb: null, memHighPct: 75, slice: "compute-pool.slice", ioWeight: 50 });
   const busy = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ cpuPct: 70 }) });
   assert.deepEqual(busy.candidates.map((c) => c.place), ["vps", "colab:new"], "PC is busy: skipped entirely");
   assert.ok(busy.notes.includes("pc: CPU 70% busy (>= 50%), PC is in use"));
@@ -610,8 +610,8 @@ const gitBash = process.platform === "win32" ? path.join(process.env.ProgramFile
 
 on_bash.gate(test)("SSH jobs launch in the fluid pool slice with only explicit caps and delegated I/O weight", async () => {
   for (const [io, cores, ramGb, properties] of [
-    [false, null, null, "CPUQuota= CPUWeight=idle MemoryMax=infinity"],
-    [true, 4, 12, "CPUQuota=400% CPUWeight=idle MemoryMax=12G IOWeight=10"],
+    [false, null, null, "CPUQuota= CPUWeight= MemoryMax=infinity"],
+    [true, 4, 12, "CPUQuota= CPUWeight= MemoryMax=12G IOWeight=10"],
     [false, null, null, null],
   ]) {
     const calls = [];
@@ -2310,7 +2310,7 @@ test("VPS SSH and --here use the same pool slice and owner limits", () => {
     const withSliders = { ...snap, vpsNode: { limits: { ...snap.vpsNode.limits, ...slider } } };
     const ssh = buildCandidates(need, withSliders).candidates[0];
     const here = buildCandidates(need, { ...withSliders, onVps: true, here: true, vps: ks5({ cpuPct: 100, load1: 20 }) }).candidates[0];
-    assert.deepEqual(ssh.limits, { cores, ...(cores == null ? { cpuQuotaPct: 560 } : {}), ramGb, memHighPct: 75, slice: "compute-pool.slice", cpuWeight: "idle", ioWeight: 50 });
+    assert.deepEqual(ssh.limits, { cores, ramGb, memHighPct: 75, slice: "compute-pool.slice", ioWeight: 50 });
     assert.equal(ssh.kind, "ssh");
     assert.deepEqual(here.limits, ssh.limits);
     assert.equal(here.kind, "local");
@@ -2321,7 +2321,7 @@ test("VPS SSH and --here use the same pool slice and owner limits", () => {
   assert.equal(buildCandidates(need, { ...snap, pc: pc(), here: true }).candidates[0].limits, undefined);
 });
 
-test("busy on-VPS routing spills over first and runs locally in the idle-weight slice when no other place fits", async () => {
+test("busy on-VPS routing spills over first and runs locally in the pool slice (no idle weight, no CPU cap) when no other place fits", async () => {
   const { linuxScopeCommand } = await import("./compute-pool/supervise.mjs");
   const need = parseNeed("os=linux");
   const snap = { onVps: true, vps: ks5({ cpuPct: 100, load1: 32, psi: { cpu10: 25 } }), leases: [] };
@@ -2330,7 +2330,7 @@ test("busy on-VPS routing spills over first and runs locally in the idle-weight 
   assert.equal(fallback.capacityCores, undefined);
   const scope = linuxScopeCommand("smoke", ["true"], fallback.limits);
   assert.ok(scope.argv.includes("--slice=compute-pool.slice"));
-  assert.ok(scope.setup[1].includes("CPUWeight=idle"));
+  assert.ok(scope.setup[1].includes("CPUWeight=") && !scope.setup[1].includes("CPUWeight=idle"));
   assert.deepEqual(placesOf(buildCandidates(need, { ...snap, colab: colab() })), ["colab:new", "vps"]);
   assert.deepEqual(placesOf(buildCandidates(need, { ...snap, cloud: true })), []);
   const out = [];

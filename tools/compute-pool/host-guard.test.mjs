@@ -12,7 +12,6 @@ import {
   LINUX_IO_WEIGHT,
   LINUX_MEM_HIGH_PCT,
   linuxCpuQuotaPct,
-  linuxParallelismSnippet,
   linuxSliceCeiling,
   logGuardEvent,
   parallelismEnv,
@@ -68,19 +67,19 @@ test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   });
 
   const units = renderLinuxHostGuardUnits({ cores: 12, io: true });
-  assert.match(units["/etc/systemd/system/compute-pool.slice"], /^CPUQuota=840%$/m);
+  // No CPU cap on a fleet host's slices: on a door runner its seats are the throttle (runner-seats.mjs).
+  assert.doesNotMatch(units["/etc/systemd/system/compute-pool.slice"], /CPUQuota|CPUWeight/);
+  assert.doesNotMatch(units["/etc/systemd/system/compute.slice"], /CPUQuota|CPUWeight/);
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^MemoryHigh=75%$/m);
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^IOWeight=50$/m);
   assert.match(units["/etc/systemd/system/ssh.service.d/50-compute-guard.conf"], /^CPUWeight=10000$/m);
 });
 
-test("remoteScript injects <=60% parallelism caps and 70% systemd user scope ceiling on Linux remotes", () => {
+test("remoteScript keeps RAM and IO bounded on Linux remotes, with no thread or CPU cap (seats are the throttle)", () => {
   const s = remoteScript({ id: "cj-test01", nonce: "abcd", tarBytes: 0, cmd: "cargo test" });
-  assert.ok(s.includes("CARGO_BUILD_JOBS"), "remoteScript exports parallelism caps");
-  assert.ok(s.includes("RAYON_NUM_THREADS"));
+  assert.ok(!s.includes("CARGO_BUILD_JOBS"), "no thread cap");
   assert.ok(s.includes(`MemoryHigh=${LINUX_MEM_HIGH_PCT}%`));
   assert.ok(s.includes(`IOWeight=${LINUX_IO_WEIGHT}`));
-  assert.ok(s.includes(linuxParallelismSnippet().split("\n")[0]));
 });
 
 test("live host-load.json triggers fluid spillover at >= 70% CPU or >= 75% RAM and expires cleanly", (t) => {

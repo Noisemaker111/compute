@@ -27,14 +27,14 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), "supervise-test-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 const js = (code: string) => `"${NODE}" -e ${JSON.stringify(code).replace(/\$/g, "\\$")}`;
 
-test("Linux supervisor launches inside the fluid pool slice and applies explicit caps on that slice", () => {
-  const limits = { cores: null, ramGb: null, slice: "compute-pool.slice", cpuWeight: "idle", ioWeight: 10 };
+test("Linux supervisor launches inside the fluid pool slice with no CPU cap on that slice (RAM only)", () => {
+  const limits = { cores: null, ramGb: null, slice: "compute-pool.slice", ioWeight: 10 };
   const cmd = ["node", "-v"];
   const r = linuxScopeCommand("compute-sup-test", cmd, limits, true);
   expect(r.cgroup.replace(/\\/g, "/")).toEndWith("/compute.slice/compute-pool.slice/compute-sup-test.scope");
   expect(r.setup).toEqual([
     ["--user", "start", "compute-pool.slice"],
-    ["--user", "set-property", "--runtime", "compute-pool.slice", "CPUQuota=", "CPUWeight=idle", "MemoryMax=infinity", "IOWeight=10"],
+    ["--user", "set-property", "--runtime", "compute-pool.slice", "CPUQuota=", "CPUWeight=", "MemoryMax=infinity", "IOWeight=10"],
   ]);
   expect(r.argv).toEqual([
     "systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=compute-sup-test",
@@ -44,7 +44,8 @@ test("Linux supervisor launches inside the fluid pool slice and applies explicit
   expect(noIo.setup[1]).toEqual(r.setup[1].slice(0, -1));
   expect(noIo.argv).toEqual(r.argv);
   const capped = linuxScopeCommand("compute-sup-test", cmd, { ...limits, cores: 4, ramGb: 12 });
-  expect(capped.setup[1]).toEqual(["--user", "set-property", "--runtime", "compute-pool.slice", "CPUQuota=400%", "CPUWeight=idle", "MemoryMax=12G"]);
+  // An owner's core slider limits admission (the lease), never the slice: no CPU cap is set.
+  expect(capped.setup[1]).toEqual(["--user", "set-property", "--runtime", "compute-pool.slice", "CPUQuota=", "CPUWeight=", "MemoryMax=12G"]);
   expect(capped.argv).toEqual(r.argv);
   // No limits still names the slice (systemd's default app.slice), so the scope's cgroup path is known before it exists.
   const plain = linuxScopeCommand("compute-sup-test", cmd, null);

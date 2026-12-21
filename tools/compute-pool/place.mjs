@@ -37,7 +37,7 @@ import { GPU_APIS } from "./profile.mjs";
 import { hostShareVerdict } from "./host-share.mjs";
 import { dialsForHost, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
-import { POOL_CPU_WEIGHT, POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
+import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
 
 // Colab accelerators, cheapest first, with the VRAM each one has.
 export const COLAB_GPUS = [
@@ -84,11 +84,9 @@ export function vpsLimits(vps, slider, guardPolicy = null) {
   const explicitCores = slider?.explicitCores && slider.maxCores ? vpsCapacityCores(vps, slider) : null;
   return {
     cores: explicitCores != null ? (maxByCeiling != null ? Math.min(explicitCores, maxByCeiling) : explicitCores) : null,
-    ...(explicitCores == null && totalCores > 0 && capPct < 100 ? { cpuQuotaPct: Math.round(totalCores * capPct) } : {}),
     ramGb: slider?.explicitRamGb && slider.maxRamGb ? Math.floor(slider.maxRamGb) : null,
     ...(dials.ramCapPct < 100 ? { memHighPct: dials.ramCapPct } : {}),
     slice: POOL_SLICE,
-    cpuWeight: POOL_CPU_WEIGHT,
     ioWeight: POOL_IO_WEIGHT,
   };
 }
