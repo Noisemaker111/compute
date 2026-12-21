@@ -3,7 +3,7 @@ import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -753,7 +753,6 @@ test("the daemon pings on schedule while a job prints steadily, and a busy relay
     process.stdin.on("end", () => process.exit(0));
     writeFrames(process.stdout, FRAME.HELLO, 0, { v: 1, pid: process.pid });
   `;
-  const { writeFileSync } = await import("node:fs");
   writeFileSync(fake, src);
   const daemon = await createMuxDaemon({
     writeInfo: false,
@@ -763,7 +762,7 @@ test("the daemon pings on schedule while a job prints steadily, and a busy relay
   });
   try {
     const r = await muxExec({ host: "build-box", argv: ["talk"], daemonInfo: daemon.info });
-    assert.equal(r.code, 0, "the link survived pings the busy relay never ponged");
+    assert.equal(r.code, 0, `the link survived pings the busy relay never ponged: ${r.error ?? ""} ${r.stderr?.toString() ?? ""}`);
     const pings = Number(/PINGS (\d+)/.exec(r.stdout.toString())?.[1]);
     assert.ok(pings >= 4, `expected a ping about every 100 ms over ~1.5 s of steady output, saw ${pings}`);
   } finally {
