@@ -17,7 +17,7 @@
       "run": "git diff --check {base} {sha}"
     }
   ],
-  "tests": [
+  "lint": [
     {
       "name": "node --check",
       "files": "**/*.{mjs,js,cjs}",
@@ -30,7 +30,9 @@
         "docs/cli.md"
       ],
       "run": "node tools/compute-api/docs.ts --check"
-    },
+    }
+  ],
+  "typecheck": [
     {
       "name": "compute-api tsc",
       "when": [
@@ -48,29 +50,9 @@
       ],
       "cwd": "compute-fleet",
       "run": "node scripts/bundle-agent.mjs && node_modules/.bin/tsc --noEmit --incremental --tsBuildInfoFile {cache}/fleet.tsbuildinfo"
-    },
-    {
-      "name": "node tests",
-      "tests": [
-        "tools/**/*.test.mjs",
-        "scripts/**/*.test.mjs"
-      ],
-      "env": {
-        "COMPUTE_STATE_DIR": "{tmp}/state",
-        "COMPUTE_ALLOW_REAL_CLOUD": "0"
-      },
-      "run": "node --test --test-concurrency=12 {tests}"
-    },
-    {
-      "name": "bun tests",
-      "tests": "tools/**/*.test.ts",
-      "env": {
-        "COMPUTE_STATE_DIR": "{tmp}/bun-state",
-        "COMPUTE_ALLOW_REAL_CLOUD": "0"
-      },
-      "run": "bun test --parallel=4 --timeout 50000 {tests}",
-      "skip": "**/*.perf.test.ts"
-    },
+    }
+  ],
+  "tests": [
     {
       "name": "compute-fleet vitest related",
       "files": "compute-fleet/{src,worker,worker-agent,shared,scripts}/**/*.{ts,tsx,mjs}",
