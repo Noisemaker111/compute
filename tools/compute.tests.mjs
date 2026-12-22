@@ -437,7 +437,7 @@ test("stock Colab and GCP reject missing toolchains before placement, leaving Py
     gcp: { available: true },
     pc: pc({ cores: 16, cpuPct: 5 }),
   };
-  const cloud = ["colab:pool-warm", "colab:new", "gcp:new"];
+  const cloud = ["colab:pool-warm", "colab:new"];
   for (const [cmd, tool] of [
     ["bun test", "bun"], ["cargo test", "cargo"], ["go test", "go"], ["node --test", "node"], ["gradle", "java"],
     ["env CI=1 rustc --version", "rustc"], ["kache status", "kache"], ["watch-run run -- git status", "watch-run"],
@@ -447,7 +447,7 @@ test("stock Colab and GCP reject missing toolchains before placement, leaving Py
     for (const place of cloud) assert.ok(notes.includes(`${place}: it has no ${tool}`), cmd);
   }
   for (const cmd of ["python3 train.py", "python bench.py", "git status"]) {
-    assert.deepEqual(buildCandidates(need, { ...snap, cmd }).candidates.map((c) => c.place), ["colab:pool-warm", "colab:new", "pc", "gcp:new"], cmd);
+    assert.deepEqual(buildCandidates(need, { ...snap, cmd }).candidates.map((c) => c.place), ["colab:pool-warm", "colab:new", "pc"], cmd);
   }
   const active = buildCandidates(need, { ...snap, cmd: "cd app && bun test", pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Game" }] }) });
   assert.deepEqual(active.candidates, []);
@@ -1164,10 +1164,10 @@ test("parses Colab usage, sessions.json and the VPS probe", () => {
     gcp: { available: true },
   };
   const r48 = buildCandidates(parseNeed("cpu:48g"), colabSnap);
-  assert.deepEqual(r48.candidates.map((c) => c.place), ["colab:pool-hm", "colab:new", "gcp:new"]);
+  assert.deepEqual(r48.candidates.map((c) => c.place), ["colab:pool-hm", "colab:new"]);
   assert.ok(r48.notes.some((n) => /colab:pool-std: standard-RAM session/.test(n)), r48.notes.join("\n"));
   const r52 = buildCandidates(parseNeed("cpu:52g"), colabSnap);
-  assert.deepEqual(r52.candidates.map((c) => c.place), ["gcp:new"]);
+  assert.deepEqual(r52.candidates.map((c) => c.place), []);
   assert.ok(r52.notes.some((n) => /colab: high-RAM CPU sessions have ~51 GB RAM, need 52 GB/.test(n)), r52.notes.join("\n"));
   // A session whose runtime token expired is not warm any more (the CLI refreshes it on every use); one with no expiry is kept.
   const at = (iso) => ({ name: iso ?? "none", accelerator: "NONE", variant: "DEFAULT", token_expires_at: iso });
@@ -1365,23 +1365,20 @@ test("gcloud is found on PATH, then in the per-user SDK; the SDK's own Python is
   assert.equal(pinned.bin, "/x/gcloud");
 });
 
-test("GCP comes after Colab for GPU and (with the idle PC ahead of it) CPU work, never with --no-paid, and an extra provider comes after GCP", () => {
+test("GCP is permanently disabled in code even when routing puts it first, and an extra provider comes after the idle PC", () => {
   const gcp = { available: true };
-  const gpu = buildCandidates(parseNeed("gpu:24g"), { colab: colab(), gcp, pc: pc() });
-  assert.deepEqual(gpu.candidates.map((c) => c.place), ["colab:new", "gcp:new"]);
-  assert.equal(gpu.candidates[1].machine, "a2-ultragpu-1g"); // only the A100 80GB has 24+ GB among our quota
-  assert.equal(buildCandidates(parseNeed("gpu"), { colab: colab(), gcp, pc: pc() }).candidates[1].tier, "T4");
-  const cpu = buildCandidates(parseNeed("cpu"), { vps: vps(), colab: colab(), gcp, pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) });
-  assert.deepEqual(cpu.candidates.map((c) => c.place), ["vps", "colab:new", "gcp:new"]);
-  assert.match(cpu.candidates[2].why, /e2-standard-2, ~\$0\.0\d+\/h from free credit/);
-  const noPaid = buildCandidates(parseNeed("gpu"), { colab: colab(), gcp, pc: pc(), noPaid: true });
-  assert.deepEqual(noPaid.candidates.map((c) => c.place), ["colab:new"]);
-  assert.ok(noPaid.notes.includes("gcp: skipped (--no-paid)"));
+  const forceGcp = { routing: { cpuOrder: ["gcp"], gpuOrder: ["gcp"], disabled: [] } };
+  const gpu = buildCandidates(parseNeed("gpu:24g"), { colab: colab(), gcp, pc: pc(), ...forceGcp });
+  assert.deepEqual(gpu.candidates.map((c) => c.place), ["colab:new"]);
+  assert.ok(gpu.notes.some((n) => /^gcp: .*permanently disabled in code/i.test(n)));
+  const cpu = buildCandidates(parseNeed("cpu"), { vps: vps(), colab: colab(), gcp, pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }), ...forceGcp });
+  assert.deepEqual(cpu.candidates.map((c) => c.place), ["vps", "colab:new"]);
+  assert.ok(cpu.notes.some((n) => /^gcp: .*permanently disabled in code/i.test(n)));
   const extra = { id: "extra", candidates: () => ({ candidates: [{ place: "extra:new", exclusive: false, kind: "extra", why: "test" }], notes: [] }) };
   const withExtra = buildCandidates(parseNeed("cpu"), { vps: vps({ reachable: false }), colab: { available: false }, gcp, extraProviders: [extra], pc: pc({ ramFreeGb: 9 }) });
-  assert.deepEqual(withExtra.candidates.map((c) => c.place), ["gcp:new", "extra:new"], "a PC with under 8 GB to spare is never offered, and an extra provider comes after GCP");
+  assert.deepEqual(withExtra.candidates.map((c) => c.place), ["extra:new"], "a PC with under 8 GB to spare is never offered");
   const pcLast = buildCandidates(parseNeed("cpu"), { vps: vps({ reachable: false }), colab: { available: false }, gcp, extraProviders: [extra], pc: pc() });
-  assert.deepEqual(pcLast.candidates.map((c) => c.place), ["pc", "gcp:new", "extra:new"], "the idle PC goes before a GCP VM that must boot, and the extra provider comes last");
+  assert.deepEqual(pcLast.candidates.map((c) => c.place), ["pc", "extra:new"], "the idle PC runs and the extra provider comes last");
 });
 
 test("fleet machines take synced jobs only when their worker can unpack a workspace", () => {
@@ -1804,33 +1801,24 @@ function fakeGcloud({ billing = "billingAccounts/EXAMPLE-FREE-CREDIT", listed = 
   return { run, calls, vms: () => vms };
 }
 
-test("the spend guard refuses a job that could take the free credit below the floor, and a project off the credit account", async () => {
+test("openGcp is permanently disabled in code and never creates a VM or touches billing/quota/lock", async () => {
   const { openGcp, DEFAULT_GCP, creditGuard } = await import("./compute-pool/gcp.mjs");
   assert.equal(creditGuard({ creditUsd: 0, spentUsd: 0, floorUsd: 5, worstUsd: 1 }).ok, false);
   const testGcpCfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: "2026-12-07T10:00:00Z" };
-  const low = fakeGcloud();
+  const g = fakeGcloud();
   const off = (remainingUsd) => ({ status: "ok", remainingUsd, asOf: new Date().toISOString(), ageMs: 60_000, stale: false });
-  const r = await openGcp({ need: parseNeed("gpu:l4"), id: "cj-low", hours: 2, liveJobIds: null, pubKey: "ssh-ed25519 AAA", run: low.run, cfg: { ...testGcpCfg, creditUsd: 6 }, officialCredits: off(6) });
+  const r = await openGcp({ need: parseNeed("gpu:l4"), id: "cj-low", hours: 2, liveJobIds: null, pubKey: "ssh-ed25519 AAA", run: g.run, cfg: testGcpCfg, officialCredits: off(53.05) });
   assert.equal(r.ok, false);
-  assert.match(r.reason, /below the \$5 floor: \$6\.00 left.*this job could cost up to \$1\.\d\d/);
-  assert.ok(!low.calls.some((c) => c[2] === "create"), "no VM is created when the guard refuses");
-  const moved = fakeGcloud({ billing: "billingAccounts/PAID-ACCOUNT" });
-  const m = await openGcp({ need: parseNeed("cpu"), id: "cj-moved", hours: 1, liveJobIds: null, pubKey: "k", run: moved.run, cfg: testGcpCfg, officialCredits: off(53.05) });
-  assert.match(m.reason, /not on the free-credit billing account \(billingAccounts\/PAID-ACCOUNT\)/);
-  assert.ok(!moved.calls.some((c) => c[2] === "create"));
+  assert.match(r.reason, /permanently disabled in code/i);
+  assert.equal(g.calls.length, 0);
 });
 
-test("two GCP launches at once never both pass the $5 floor: the second reads the spend after the first VM exists (tla-scratch gcp-credit.tla.ts)", async () => {
-  const { openGcp, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
-  // Room above the floor for one e2-standard-2 at its 2 h cap (~$0.09), not two.
-  const cfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 5.15, creditAsOf: new Date(Date.now() - 60_000).toISOString() };
+test("createVm is permanently disabled in code and never creates a VM", async () => {
+  const { createVm, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
   const g = fakeGcloud();
-  const open = (id) => openGcp({ need: parseNeed("cpu"), id, hours: 2, liveJobIds: null, pubKey: "k", run: g.run, cfg, officialCredits: { status: "ok", remainingUsd: 5.15, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } });
-  // Before: both listed no pool VM and read the same spend, both passed the guard, and both created a VM.
-  const [a, b] = await Promise.all([open("cj-aaa111"), open("cj-bbb222")]);
-  assert.equal([a, b].filter((r) => r.ok).length, 1, `${a.reason} | ${b.reason}`);
-  assert.match([a, b].find((r) => !r.ok).reason, /below the \$5 floor/);
-  assert.equal(g.calls.filter((c) => c[2] === "create").length, 1, "two VMs were created on one spend reading");
+  const c = await createVm({ name: "pool-x", spec: { machine: "e2-standard-2", vcpu: 2, ramGb: 8 }, cfg: { ...DEFAULT_GCP, project: "p" }, hours: 1, labels: {}, pubKey: "k", run: g.run });
+  assert.equal(c.ok, false);
+  assert.equal(g.calls.length, 0);
 });
 
 test("a GCP launch takes the hub's budget place too (another machine's launch), and a hub that cannot be reached refuses it", async () => {
@@ -1858,28 +1846,13 @@ test("a GCP launch takes the hub's budget place too (another machine's launch), 
   local.release();
 });
 
-test("opening a GCP VM sweeps stopped pool VMs whose job lost its lease, then makes a capped self-deleting Spot VM, trying zones in turn", async () => {
+test("opening a GCP VM refuses unconditionally while GCP is disabled in code", async () => {
   const { openGcp, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
-  const g = fakeGcloud({
-    createFails: 1,
-    listed: [
-      { name: "pool-dead", zone: "zones/us-central1-a", status: "TERMINATED", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-dead" } },
-      { name: "pool-live", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/e2-standard-2", labels: { "compute-pool": "1", job: "cj-live" } },
-      { name: "model-server-dec", zone: "zones/us-east4-c", status: "RUNNING", machineType: "zones/z/machineTypes/g2-standard-16", labels: {} },
-    ],
-  });
-  const log = [];
-  const r = await openGcp({ need: parseNeed("cpu"), id: "cj-abc123", hours: 1.5, liveJobIds: new Set(["cj-live"]), pubKey: "ssh-ed25519 AAA pool", run: g.run, cfg: { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: new Date(Date.now() - 3.6e6).toISOString() }, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false }, log: (l) => log.push(l) });
-  assert.equal(r.ok, true, r.reason);
-  assert.deepEqual(r.vm, { name: "pool-abc123", zone: "us-central1-b", ip: "10.9.8.7" });
-  const deletes = g.calls.filter((c) => c[2] === "delete").map((c) => c[3]);
-  assert.deepEqual(deletes, ["pool-dead"], "only the powered-off orphan goes; another job's VM and non-pool VMs stay");
-  const creates = g.calls.filter((c) => c[2] === "create");
-  assert.equal(creates.length, 2, "the stocked-out zone is skipped for the next");
-  const args = creates[1];
-  for (const want of ["--provisioning-model=SPOT", "--instance-termination-action=DELETE", "--max-run-duration=5400s", "--machine-type=e2-standard-2", "--project=example-compute-proj"]) assert.ok(args.includes(want), want);
-  assert.ok(args.some((a) => a.startsWith("--labels=") && a.includes("compute-pool=1") && a.includes("job=cj-abc123")));
-  assert.ok(log.some((l) => /held for running pool VMs/.test(l)), "the other pool VM's worst case is held back from the credit");
+  const g = fakeGcloud({ createFails: 1 });
+  const r = await openGcp({ need: parseNeed("cpu"), id: "cj-abc123", hours: 1.5, liveJobIds: new Set(["cj-live"]), pubKey: "ssh-ed25519 AAA pool", run: g.run, cfg: { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: new Date(Date.now() - 3.6e6).toISOString() }, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /permanently disabled in code/i);
+  assert.equal(g.calls.length, 0);
 });
 
 test("a GCP VM still running a job is never swept as an orphan, whatever the hub's lease list says", async () => {
@@ -1916,188 +1889,43 @@ const fakeSsh = process.platform === "win32" && !existsSync(gitBash) ? null : (h
   "fake-ssh",
 ];
 
-on_bash.gate(test)("a GPU job Colab refuses overflows to a GCP Spot VM: workspace in, output live, --out back, VM deleted, receipt logged", async () => {
-  const { runJob, openVms } = await import("./compute-pool/job.mjs");
-  const { readUsage } = await import("./compute-pool/cost.mjs");
-  const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-gcpjob-"));
-  const home = mkdtempSync(path.join(os.tmpdir(), "compute-gcphome-"));
-  writeFileSync(path.join(cwd, "in.txt"), "from the caller\n");
+on_bash.gate(test)("GCP is never picked or started by runJob even when Colab fails, gcp is available, and routing puts gcp first", async () => {
+  const { runJob, EXIT_POOL } = await import("./compute-pool/job.mjs");
   const { DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
   const testGcpCfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: "2026-12-07T10:00:00Z" };
   const g = fakeGcloud();
-  const out = [];
+  const err = [];
   const r = await runJob(
-      {
-        need: parseNeed("gpu"),
-        cmdParts: ["cat in.txt; echo on-gcp; echo result > out.txt"],
-        outs: ["out.txt"],
-        sync: true,
-        cwd,
-        label: "gcp-test",
-        sink: { out: (l) => out.push(l), err: () => {} },
-        colabStart: async () => ({ ok: false, tried: [{ tier: "T4", message: "503 unavailable" }], settled: Promise.resolve() }),
-        gcp: { run: g.run, transport: fakeSsh(home), pubKey: "ssh-ed25519 AAA pool", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } },
-      },
-      { colab: colab(), gcp: { available: true }, pc: null },
-    );
-  try {
-    assert.equal(r.code, 0);
-    assert.match(r.place, /^gcp:pool-[0-9a-f]+ \(T4\)$/);
-    assert.ok(out.some((l) => l.includes("from the caller")) && out.some((l) => l.includes("on-gcp")));
-    assert.deepEqual(r.files, ["out.txt"]);
-    assert.equal(readFileSync(path.join(cwd, "out.txt"), "utf8").trim(), "result");
-    assert.equal(g.calls.filter((c) => c[2] === "delete").length, 1, "the VM is deleted when the job ends");
-    assert.equal(g.vms().length, 0);
-    assert.equal(openVms.size, 0);
-    assert.match(r.receipt.text, /free credit \(GCP Spot T4\)/);
-    const row = readUsage().at(-1);
-    assert.equal(row.place, r.place);
-    assert.ok(row.usd > 0);
-    assert.equal(row.usd, r.receipt.usd, "usage preserves small amounts until display");
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-on_bash.gate(test)("a GCP VM is deleted when its job fails to start and when the job is stopped mid-run", async () => {
-  const { runJob, EXIT_POOL } = await import("./compute-pool/job.mjs");
-  const home = mkdtempSync(path.join(os.tmpdir(), "compute-gcphome-"));
-  const sink = { out: () => {}, err: () => {} };
-  const { DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
-  const testGcpCfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: "2026-12-07T10:00:00Z" };
-  try {
-    const bad = fakeGcloud();
-    const r1 = await runJob(
-      { need: parseNeed("cpu"), cmdParts: ["true"], outs: [], sync: false, cwd: os.tmpdir(), sink, gcp: { run: bad.run, transport: fakeSsh(home, { readyFails: true }), pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } } },
-      { gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false } },
-    );
-    assert.equal(r1.code, EXIT_POOL);
-    assert.equal(bad.calls.filter((c) => c[2] === "delete").length, 1);
-    assert.equal(bad.vms().length, 0);
-
-    const stopped = fakeGcloud();
-    const ac = new AbortController();
-    setTimeout(() => ac.abort(), 1500);
-    const r2 = await runJob(
-      { need: parseNeed("cpu"), cmdParts: ["sleep 4"], outs: [], sync: false, cwd: os.tmpdir(), signal: ac.signal, sink, gcp: { run: stopped.run, transport: fakeSsh(home), pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } } },
-      { gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false } },
-    );
-    assert.equal(r2.code, 130);
-    assert.equal(stopped.calls.filter((c) => c[2] === "delete").length, 1);
-    assert.equal(stopped.vms().length, 0);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-/**
- * A stand-in for the GCP metadata server's instance/preempted long-poll: each request is held, as Google holds a
- * wait_for_change request, and `reclaim()` answers the first one TRUE (a Spot preemption notice). Later ones stay held.
- */
-async function fakePreemptServer() {
-  const held = [];
-  let reclaimed = false;
-  const server = http.createServer((req, res) => {
-    held.push(res);
-    if (reclaimed && held.length === 1) res.end("TRUE");
-  });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  return {
-    url: `http://127.0.0.1:${server.address().port}/computeMetadata/v1/instance/preempted`,
-    requests: () => held.length,
-    reclaim() {
-      if (reclaimed) return;
-      reclaimed = true;
-      held[0]?.end("TRUE");
+    {
+      need: parseNeed("gpu"),
+      cmdParts: ["echo should-never-run-on-gcp"],
+      outs: [],
+      sync: false,
+      cwd: os.tmpdir(),
+      sink: { out: () => {}, err: (l) => err.push(l) },
+      colabStart: async () => ({ ok: false, tried: [{ tier: "T4", message: "503 unavailable" }], settled: Promise.resolve() }),
+      gcp: { run: g.run, pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } },
     },
-    close: () => new Promise((r) => (server.closeAllConnections(), server.close(r))),
-  };
-}
+    { colab: colab(), gcp: { available: true }, pc: null, routing: { cpuOrder: ["gcp"], gpuOrder: ["gcp"], disabled: [] } },
+  );
+  assert.equal(r.code, EXIT_POOL);
+  assert.equal(g.calls.length, 0, "gcloud must never be invoked");
+  assert.ok(err.some((l) => /permanently disabled in code/i.test(l)), err.join("\n"));
 
-on_bash.gate(test)("a Spot VM Google reclaims mid-run is a 69 marked preempted, not the command's exit; its VM is still deleted", async () => {
-  const { runJob, EXIT_POOL } = await import("./compute-pool/job.mjs");
-  const { DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
-  const testGcpCfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: "2026-12-07T10:00:00Z" };
-  const home = mkdtempSync(path.join(os.tmpdir(), "compute-gcphome-"));
-  const meta = await fakePreemptServer();
-  try {
-    // 1. The notice from the metadata server, while the command runs: the run stops at once, the job is not failed.
-    const g = fakeGcloud();
-    const out = [];
-    const r = await runJob(
-      {
-        need: parseNeed("cpu"), cmdParts: ["echo started; exec tail -f /dev/null"], outs: [], sync: false, cwd: os.tmpdir(),
-        sink: { out: (l) => (out.push(l), /started/.test(l) && meta.reclaim()), err: () => {} },
-        gcp: { run: g.run, transport: fakeSsh(home), pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false }, preemptUrl: meta.url },
-      },
-      { gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false } },
-    );
-    assert.equal(r.code, EXIT_POOL);
-    assert.match(r.preempted?.place ?? "", /^gcp:pool-[0-9a-f]+$/);
-    assert.match(r.preempted.how, /into the job/);
-    assert.equal(r.preempted.zone, testGcpCfg.zones[0]);
-    assert.ok(out.some((l) => l.includes("started")));
-    assert.equal(g.calls.filter((c) => c[2] === "delete").length, 1, "the reclaimed VM is deleted like any other");
-    assert.equal(g.vms().length, 0);
-
-    // 2. The connection breaks first (no exit marker): GCP's own preempted operation on the VM says what happened.
-    const gone = fakeGcloud({ preempted: () => true });
-    const r2 = await runJob(
-      { need: parseNeed("cpu"), cmdParts: ["true"], outs: [], sync: false, cwd: os.tmpdir(), sink: { out: () => {}, err: () => {} }, gcp: { run: gone.run, transport: fakeSsh(home, { jobDies: true }), pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } } },
-      { gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false } },
-    );
-    assert.equal(r2.code, EXIT_POOL);
-    assert.equal(r2.preempted?.how, "before the job started");
-    assert.ok(gone.calls.some((c) => c[1] === "operations" && c.some((a) => a.includes("compute.instances.preempted"))));
-
-    // 3. The same broken connection with no reclaim on record stays what it was: the place could not run it.
-    const broken = fakeGcloud();
-    const r3 = await runJob(
-      { need: parseNeed("cpu"), cmdParts: ["true"], outs: [], sync: false, cwd: os.tmpdir(), sink: { out: () => {}, err: () => {} }, gcp: { run: broken.run, transport: fakeSsh(home, { jobDies: true }), pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } } },
-      { gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false } },
-    );
-    assert.equal(r3.code, EXIT_POOL);
-    assert.equal(r3.preempted, undefined);
-  } finally {
-    await meta.close();
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-on_bash.gate(test)("a reclaimed Spot VM's job is placed again (its zone tried last) and the caller gets the command's own exit code", async () => {
-  const { DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
-  const testGcpCfg = { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: "2026-12-07T10:00:00Z" };
-  const home = mkdtempSync(path.join(os.tmpdir(), "compute-gcphome-"));
-  const flag = sh(path.join(home, "ran-once"));
-  const meta = await fakePreemptServer();
-  const g = fakeGcloud();
-  const notices = [];
-  const write = process.stderr.write;
-  process.stderr.write = (s, ...rest) => (/compute: /.test(String(s)) ? (notices.push(String(s)), true) : write.call(process.stderr, s, ...rest));
-  try {
-    // The first run is reclaimed after it starts; the second runs to the end and exits 3.
-    const cmd = `if [ -f ${flag} ]; then echo started; exit 3; fi; touch ${flag}; echo started; exec tail -f /dev/null`;
-    const result = await runWithRetry(parseRunArgs(["--no-sync", "--no-wait", "--need", "cpu", "--", cmd]), {
-      history: false,
-      sink: { out: (l) => /started/.test(l) && meta.reclaim(), err: () => {} },
-      gcp: { run: g.run, transport: fakeSsh(home), pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false }, preemptUrl: meta.url },
-    }, () => ({ gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false }, fleetNodes: [] }));
-    assert.equal(result.code, 3, "the caller sees the command's exit code, not the pool's 69");
-    const creates = g.calls.filter((c) => c[2] === "create");
-    assert.equal(creates.length, 2, "a second Spot VM for the rerun");
-    const zone = (c) => c.find((a) => a.startsWith("--zone=")).slice(7);
-    assert.equal(zone(creates[0]), testGcpCfg.zones[0]);
-    assert.equal(zone(creates[1]), testGcpCfg.zones[1], "the zone that reclaimed the first VM is tried last");
-    assert.equal(g.vms().length, 0, "both VMs deleted");
-    const lines = notices.join("").split("\n").filter((l) => /reclaimed/.test(l));
-    assert.equal(lines.length, 1, notices.join(""));
-    assert.match(lines[0], /^compute: gcp:pool-[0-9a-f]+ was reclaimed by Google \(Spot preemption\) .*; rerunning the job from the start$/);
-  } finally {
-    process.stderr.write = write;
-    await meta.close();
-    rmSync(home, { recursive: true, force: true });
-  }
+  const rCpu = await runJob(
+    {
+      need: parseNeed("cpu"),
+      cmdParts: ["echo should-never-run-on-gcp"],
+      outs: [],
+      sync: false,
+      cwd: os.tmpdir(),
+      sink: { out: () => {}, err: () => {} },
+      gcp: { run: g.run, pubKey: "k", project: "example-compute-proj", cfg: testGcpCfg, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } },
+    },
+    { gcp: { available: true }, colab: { available: false }, pc: null, vps: { reachable: false }, routing: { cpuOrder: ["gcp"], gpuOrder: ["gcp"], disabled: [] } },
+  );
+  assert.equal(rCpu.code, EXIT_POOL);
+  assert.equal(g.calls.length, 0, "gcloud must never be invoked for CPU either");
 });
 
 test("receipts: VPS and PC are free, Colab in CU by tier, GCP in free-credit dollars; the ledger sums by provider", async () => {
@@ -2277,7 +2105,7 @@ test("boat billing JSON parses into the guard's numbers", async () => {
 test("CPU overflow order: VPS, then prepaid Boat, then Colab, then GCP; Boat never takes GPU work and drops out when its guard refuses", () => {
   const snap = { vps: vps(), vpsNode, fleetNodes: [vpsNode], boat: { available: true, billing: boatBilling() }, colab: colab(), gcp: { available: true }, pc: null, now: Date.parse("2026-12-08T04:00:00Z") };
   const order = buildCandidates(parseNeed("cpu"), snap).candidates.map((c) => c.place);
-  assert.deepEqual(order, ["vps", "boat:new", "colab:new", "gcp:new"]);
+  assert.deepEqual(order, ["vps", "boat:new", "colab:new"]);
   assert.match(buildCandidates(parseNeed("cpu"), snap).candidates.find((c) => c.place === "boat:new").why, /large VM \(8 vCPU, 16 GB\).*\$0 extra/, "Boat's why names the prepaid VM it would start");
   assert.ok(!buildCandidates(parseNeed("gpu"), snap).candidates.some((c) => c.kind === "boat"));
   const expired = buildCandidates(parseNeed("cpu"), { ...snap, now: Date.parse("2030-06-02T00:00:00Z") });
@@ -2332,7 +2160,7 @@ test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU w
   const laptop = { ...vpsNode, id: "laptop-1", label: "laptop", hardware: { hostname: "laptop" }, telemetry: { ramFreeGb: 10 }, limits: { enabled: true, maxRamGb: 8 } };
   const snap = { vps: vps(), vpsNode, fleetNodes: [vpsNode, laptop], boat: { available: true, billing: boatBilling() }, colab: colab(), gcp: { available: true }, pc: pc({ cores: 24, cpuPct: 5 }), sync: false, now: Date.parse("2026-12-08T04:00:00Z") };
   const cpu = parseNeed("cpu");
-  assert.deepEqual(buildCandidates(cpu, snap).candidates.map((c) => c.place), ["vps", "boat:new", "fleet:laptop-1", "colab:new", "pc", "gcp:new"], "built-in CPU order: VPS, Boat, fleet, Colab, the idle PC, then GCP");
+  assert.deepEqual(buildCandidates(cpu, snap).candidates.map((c) => c.place), ["vps", "boat:new", "fleet:laptop-1", "colab:new", "pc"], "built-in CPU order: VPS, Boat, fleet, Colab, then the idle PC (GCP removed)");
   // Every remote place down: the idle PC is all that's left.
   const down = { ...snap, vps: vps({ reachable: false }), fleetNodes: [], boat: { available: false }, colab: { available: false }, gcp: { available: false } };
   assert.deepEqual(buildCandidates(cpu, down).candidates.map((c) => c.place), ["pc"]);
@@ -2688,7 +2516,6 @@ on_bash.gate(test)("a remote exit 127 learns the missing executable before retry
   assert.equal(result.place, "pc");
   assert.equal(b.calls.filter(([action]) => action === "new").length, 1);
   assert.ok(err.some((line) => line.includes("bun: command not found")));
-  assert.ok(err.some((line) => line.includes("gcp:new: it has no bun")));
   assert.ok(out.some((line) => /\d+\.\d+\.\d+/.test(line)));
 });
 
@@ -2936,7 +2763,7 @@ test("warm Boat VM placement: ordered before boat:new, still offered at 0 starts
 
   // Built-in CPU order puts the VPS first; behind it, warm VMs appear ahead of boat:new; stopped and legacy VMs are skipped.
   const r = buildCandidates(parseNeed("cpu"), baseSnap);
-  assert.deepEqual(r.candidates.map((c) => c.place), ["vps", "boat:bx_warm1", "boat:bx_warm2", "boat:new", "colab:new", "gcp:new"]);
+  assert.deepEqual(r.candidates.map((c) => c.place), ["vps", "boat:bx_warm1", "boat:bx_warm2", "boat:new", "colab:new"]);
   const warm1 = r.candidates.find((c) => c.place === "boat:bx_warm1");
   assert.equal(warm1.exclusive, true);
   assert.equal(warm1.warm, true);
@@ -2953,7 +2780,7 @@ test("warm Boat VM placement: ordered before boat:new, still offered at 0 starts
     ...baseSnap,
     boat: { available: true, billing: boatBilling({ startsLeftToday: 0, startsLimitDay: 200, nextStartUsd: 0.03, canStart: false, planHoursLeft: 529.4 }), sandboxes },
   });
-  assert.deepEqual(dailyOut.candidates.map((c) => c.place), ["vps", "boat:bx_warm1", "boat:bx_warm2", "colab:new", "gcp:new"], "warm VMs are still offered (behind the VPS) when new starts are blocked");
+  assert.deepEqual(dailyOut.candidates.map((c) => c.place), ["vps", "boat:bx_warm1", "boat:bx_warm2", "colab:new"], "warm VMs are still offered (behind the VPS) when new starts are blocked");
   assert.ok(!dailyOut.candidates.some((c) => c.place === "boat:new"));
 
   // Minute burst limit also still offers warm Boat VMs.
@@ -3716,13 +3543,13 @@ test("the shared TypeScript merge and place.mjs's copy agree (dashboard shows th
 
 test("GPU: a friend's PC with its GPU slider up joins the pool; ranked #1 it goes ahead of Colab and GCP", () => {
   const def = buildCandidates(parseNeed("gpu"), gpuSnap(friend()));
-  assert.deepEqual(places(def), ["colab:new", "fleet:friend-pc-1a2b", "gcp:new"], "built-in GPU order: Colab, fleet, GCP");
+  assert.deepEqual(places(def), ["colab:new", "fleet:friend-pc-1a2b"], "built-in GPU order: Colab, fleet (GCP removed)");
   const fc = def.candidates.find((c) => c.place === "fleet:friend-pc-1a2b");
   assert.equal(fc.exclusive, true);
   assert.equal(fc.gpu, true);
   assert.match(fc.why, /RTX 4080, 16\.0 GB VRAM allowed/);
   const first = buildCandidates(parseNeed("gpu"), gpuSnap(friend(), { cpuOrder: [], gpuOrder: ["fleet:friend-pc-1a2b"], disabled: [] }));
-  assert.deepEqual(places(first), ["fleet:friend-pc-1a2b", "colab:new", "gcp:new"]);
+  assert.deepEqual(places(first), ["fleet:friend-pc-1a2b", "colab:new"]);
 });
 
 test("GPU: Gaming / Off, GPU slider 0%, too hot, or a game up skips the friend's PC with a clear reason and falls to #2", () => {
@@ -3741,7 +3568,7 @@ test("GPU: Gaming / Off, GPU slider 0%, too hot, or a game up skips the friend's
       assert.equal(places(r)[0], "fleet:friend-pc-1a2b");
       continue;
     }
-    assert.deepEqual(places(r), ["gcp:new", "colab:new"], String(why));
+    assert.deepEqual(places(r), ["colab:new"], String(why));
     assert.ok(r.notes.some((x) => why.test(x)), `${why} in ${r.notes.join(" | ")}`);
   }
   const small = buildCandidates(parseNeed("gpu:8g"), gpuSnap(friend({ maxGpuPct: 25 }), routing));

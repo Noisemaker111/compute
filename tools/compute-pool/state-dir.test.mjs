@@ -225,7 +225,9 @@ test("COMPUTE_ALLOW_REAL_CLOUD=0 blocks gcloudRun, boatRun, colabRun, unmocked S
   );
 
   const union = { repos: [], tools: { bun: { repos: ["compute"] } } };
-  await assertBlockedFast("unmocked bakeGcp", () => bakeGcp({ union, log: () => {} }), "gcloud");
+  const gcpDisabled = await bakeGcp({ union, log: () => {} });
+  assert.equal(gcpDisabled.ok, false);
+  assert.match(gcpDisabled.reason, /permanently disabled in code/i);
   await assertBlockedFast("unmocked bakeBoat", () => bakeBoat({ union, log: () => {} }), "boat");
   await assertBlockedFast("unmocked sshExec", () => sshExec("t3", "true"), "ssh");
   await assertBlockedFast("unmocked boatExec", () => boatExec(["billing", "--json"]), "boat");
@@ -286,7 +288,7 @@ test("mocked runners, transports, and custom ssh-mux relays still succeed under 
     log: () => {},
   });
   assert.equal(gcpRes.ok, false);
-  assert.match(gcpRes.reason, /floor/);
+  assert.match(gcpRes.reason, /permanently disabled in code/i);
 
   // Custom transport mock on runOverSsh succeeds under COMPUTE_ALLOW_REAL_CLOUD=0
   const bash = process.platform === "win32" ? windowsBash() : "bash";

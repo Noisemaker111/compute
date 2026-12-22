@@ -104,12 +104,12 @@ test("tonight's real numbers: old flat-rate guess gave $85.19; new official hub 
   const w = warnings({ rows }, TONIGHT_NOW).join("\n");
   assert.match(w, /\$7\.38 real money/);
 
-  // Every GCP start path refuses with tonight's real $0.00 reading:
+  // Every GCP start path refuses unconditionally (even if credit were reported):
   const cfg = { ...DEFAULT_GCP, project: "example-compute-proj", dailyCapUsd: 4.43, doorRunner: {} };
   const guard = checkGcpStartGuards({ cfg, official, proposedStandingUsdDay: 1.43, worstUsd: 0.06, now: TONIGHT_NOW });
   assert.equal(guard.ok, false);
-  assert.equal(guard.blockedBy, "credit");
-  assert.match(guard.reason, /\$0\.00.*refusing to start so real money is not charged/);
+  assert.equal(guard.blockedBy, "disabled");
+  assert.match(guard.reason, /permanently disabled in code/i);
 
   // Door runner (Dec 27 cutover) MUST refuse without calling gcloud create/start/address:
   const gcloudCalls = [];
@@ -119,12 +119,69 @@ test("tonight's real numbers: old flat-rate guess gave $85.19; new official hub 
   };
   await assert.rejects(
     doorVmUp({ cfg, run: fakeRun, officialCredits: official, now: TONIGHT_NOW, log: () => {} }),
-    /refused to start door-runner:.*\$0\.00/,
+    /refused to start door-runner:.*permanently disabled in code/i,
   );
-  assert.ok(!gcloudCalls.some((c) => c[2] === "create" || c[2] === "start"), "no IP/VM create or start when credit is $0");
+  assert.ok(!gcloudCalls.some((c) => c[2] === "create" || c[2] === "start"), "no IP/VM create or start");
 
   const started = await startDoorVm({ d: DOOR_VM_DEFAULTS, cfg, run: fakeRun, officialCredits: official, now: TONIGHT_NOW, log: () => {} });
   assert.equal(started, false);
+});
+
+test("tonight's 62-min skewed Pub/Sub readings (03:32Z gross $172.24 vs 04:34Z net $18.85) never fabricate $6.61 credit", () => {
+  const skewed = parseHubGcpCredits(
+    {
+      version: 1,
+      accounts: [
+        {
+          id: "grant-2027-12-07-100",
+          label: "Google Developer Program credit · expires Dec 7, 2027",
+          windows: [{ id: "balance", kind: "other", label: "$6.61 of $100 left · as of Dec 21, 10:32 PM", usedPercent: 93.39 }],
+        },
+      ],
+    },
+    {
+      now: Date.parse("2026-12-22T04:48:00Z"),
+      enrichment: {
+        asOf: "2026-12-22T03:32:24.004Z",
+        grossPublishedAt: "2026-12-22T03:32:24.004Z",
+        netPublishedAt: "2026-12-22T04:34:37.485Z",
+        skewMs: 62 * 60_000 + 13_481,
+        grossUsd: 172.24,
+        realSpendUsd: 18.85,
+      },
+    },
+  );
+  assert.equal(skewed.status, "unknown");
+  assert.equal(skewed.remainingUsd, null);
+  assert.match(skewed.reason, /skewed by 62m/);
+
+  // Same-timestamp reading with realSpendUsd > 0 MUST force remainingUsd: 0 even if payload claims $6.61 left.
+  const billed = parseHubGcpCredits(
+    {
+      version: 1,
+      accounts: [
+        {
+          id: "grant-2027-12-07-100",
+          label: "Google Developer Program credit · expires Dec 7, 2027",
+          windows: [{ id: "balance", kind: "other", label: "$6.61 of $100 left · as of Dec 21, 11:34 PM", usedPercent: 93.39 }],
+        },
+      ],
+    },
+    {
+      now: Date.parse("2026-12-22T04:48:00Z"),
+      enrichment: {
+        asOf: "2026-12-22T04:34:37.485Z",
+        grossPublishedAt: "2026-12-22T04:34:37.485Z",
+        netPublishedAt: "2026-12-22T04:34:37.485Z",
+        skewMs: 0,
+        grossUsd: 178.85,
+        realSpendUsd: 18.85,
+      },
+    },
+  );
+  assert.equal(billed.status, "ok");
+  assert.equal(billed.remainingUsd, 0);
+  assert.equal(billed.realSpendUsd, 18.85);
 });
 
 test("missing or unreachable customize hub reading says 'unknown' everywhere and refuses every GCP start", async () => {
@@ -175,7 +232,7 @@ test("missing or unreachable customize hub reading says 'unknown' everywhere and
     officialCredits: unreachable,
   });
   assert.equal(r.ok, false);
-  assert.match(r.reason, /unknown.*refusing to start/i);
+  assert.match(r.reason, /permanently disabled in code/i);
   assert.ok(!calls.some((c) => c[2] === "create"));
 });
 
@@ -216,73 +273,40 @@ test("stale customize hub reading (>24h old or hub-flagged) says 'unknown (stale
   assert.equal(staleByNote.status, "stale");
   assert.equal(staleByNote.remainingUsd, null);
 
-  // Guard and doorVmKeeper both refuse stale readings:
+  // Guard refuses unconditionally and doorVmKeeper returns null when GCP is disabled in code:
   const cfg = { ...DEFAULT_GCP, project: "p", dailyCapUsd: 4.43, doorRunner: {} };
   const g = checkGcpStartGuards({ cfg, official: staleByAge, proposedStandingUsdDay: 1.43, worstUsd: 0.06, now: TONIGHT_NOW });
   assert.equal(g.ok, false);
-  assert.equal(g.blockedBy, "credit");
-  assert.match(g.reason, /stale.*refusing to start/i);
-
-  const restCalls = [];
-  const tick = doorVmKeeper({
-    cfg,
-    run: async () => ({ ok: true, out: "tok", err: "" }),
-    fetchImpl: async (url, { method }) => {
-      restCalls.push(`${method} ${url.split("/").slice(-2).join("/")}`);
-      return { ok: true, status: 200, json: async () => ({ status: "TERMINATED", lastStopTimestamp: "t" }) };
-    },
-    fetchOfficial: async () => staleByAge,
-    log: () => {},
-    now: () => TONIGHT_NOW,
-  });
-  const res = await tick();
-  assert.equal(res.started, false);
-  assert.match(res.refused, /stale/i);
-  assert.deepEqual(restCalls, ["GET instances/door-runner"], "must never POST /start when credit reading is stale");
+  assert.equal(g.blockedBy, "disabled");
+  assert.equal(creditGuard({ official: staleByAge, floorUsd: 5, worstUsd: 0.06, now: TONIGHT_NOW }).ok, false);
+  assert.equal(doorVmKeeper({ cfg, run: async () => ({ ok: true, out: "tok", err: "" }), fetchImpl: async () => { throw new Error("should never fetch"); }, fetchOfficial: async () => staleByAge, log: () => {}, now: () => TONIGHT_NOW }), null);
 });
 
-test("planted dailyCapUsd breach: $4.43/day cap allows door ($2.64) + 1 worker ($1.43), refuses a second worker or pool overrun", () => {
+test("dailyCapGuard math: $4.43/day cap allows door ($2.64) + 1 worker ($1.43), refuses a second worker or overrun; checkGcpStartGuards stays disabled", () => {
   const freshCredit = { status: "ok", remainingUsd: 80, asOf: new Date(TONIGHT_NOW - 600_000).toISOString(), ageMs: 600_000, stale: false };
   const cfg = { ...DEFAULT_GCP, dailyCapUsd: 4.43, floorUsd: 5 };
   const doorVm = { name: "door-runner", status: "RUNNING", labels: { "door-runner": "1" }, usdH: { total: 2.64 / 24 } };
   const workerVm = { name: "t3-worker", status: "RUNNING", labels: { "t3-worker": "1" }, usdH: { total: 1.43 / 24 } };
 
-  // Door + 1 worker = $4.07/day <= $4.43 -> ALLOWED
-  const ok1 = checkGcpStartGuards({ cfg, official: freshCredit, vms: [doorVm], proposedStandingUsdDay: 1.43, worstUsd: 0.06, now: TONIGHT_NOW });
-  assert.equal(ok1.ok, true, ok1.reason);
+  // Hard kill-switch always overrides even a fresh credit reading:
+  const killed = checkGcpStartGuards({ cfg, official: freshCredit, vms: [doorVm], proposedStandingUsdDay: 1.43, worstUsd: 0.06, now: TONIGHT_NOW });
+  assert.equal(killed.ok, false);
+  assert.equal(killed.blockedBy, "disabled");
 
-  // Planted breach: adding a 2nd worker VM (+$1.43/day -> $5.50/day > $4.43/day) -> REFUSED
-  const breachWorker = checkGcpStartGuards({ cfg, official: freshCredit, vms: [doorVm, workerVm], proposedStandingUsdDay: 1.43, worstUsd: 0.06, now: TONIGHT_NOW });
+  // Underlying guard math stays intact:
+  assert.equal(dailyCapGuard({ capUsd: 4.43, vms: [doorVm], proposedStandingUsdDay: 1.43, worstUsd: 0.06 }).ok, true);
+  const breachWorker = dailyCapGuard({ capUsd: 4.43, vms: [doorVm, workerVm], proposedStandingUsdDay: 1.43, worstUsd: 0.06 });
   assert.equal(breachWorker.ok, false);
-  assert.equal(breachWorker.blockedBy, "daily-cap");
   assert.match(breachWorker.reason, /over GCP's \$4\.43\/day cap/);
 
-  // Planted breach: credit below floor ($5.50 left, $1.00 worst-case start) -> REFUSED
-  const breachFloor = checkGcpStartGuards({
-    cfg,
-    official: { ...freshCredit, remainingUsd: 5.5 },
-    vms: [],
-    worstUsd: 1.0,
-    now: TONIGHT_NOW,
-  });
+  const breachFloor = creditGuard({ official: { ...freshCredit, remainingUsd: 5.5 }, floorUsd: 5, worstUsd: 1.0, now: TONIGHT_NOW });
   assert.equal(breachFloor.ok, false);
-  assert.equal(breachFloor.blockedBy, "credit");
   assert.match(breachFloor.reason, /below the \$5 floor/);
 
-  // Planted breach: unbilled spend since official asOf erodes credit below floor ($10 left - $5.50 unbilled = $4.50 < $5 floor) -> REFUSED
-  const breachUnbilled = checkGcpStartGuards({
-    cfg,
-    official: { ...freshCredit, remainingUsd: 10.0 },
-    vms: [],
-    unbilledUsd: 5.5,
-    worstUsd: 0.06,
-    now: TONIGHT_NOW,
-  });
+  const breachUnbilled = creditGuard({ official: { ...freshCredit, remainingUsd: 10.0 }, spentUsd: 5.5, floorUsd: 5, worstUsd: 0.06, now: TONIGHT_NOW });
   assert.equal(breachUnbilled.ok, false);
-  assert.equal(breachUnbilled.blockedBy, "credit");
   assert.match(breachUnbilled.reason, /below the \$5 floor/);
 
-  // doorVmUsdDay sanity: door ($2.64) fits inside $4.43 cap
   const doorDay = doorVmUsdDay(DOOR_VM_DEFAULTS, { core: { c3d: 0.00707 }, ramGb: { c3d: 0.000951 }, diskGbMonth: { "pd-balanced": 0.1 }, ip: { spotVmH: 0.0025 } });
   assert.equal(dailyCapGuard({ capUsd: 4.43, vms: [], proposedStandingUsdDay: doorDay }).ok, true);
 });

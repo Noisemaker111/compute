@@ -575,98 +575,21 @@ describe("bake runners", () => {
     expect(out).toContain("/opt/compute-env/verify.ts");
   });
 
-  test("bake gcp --apply: spend guard, e2-standard-4 Spot VM, verify, stop, image create, save cpuImage, delete VM + leftover disk", async () => {
-    // Its own facts folder: the probed facts it saves must not stand in for the golden image's seed in later tests.
-    process.env.COMPUTE_FACTS_DIR = mkdtempSync(path.join(tmp, "facts-"));
-    try {
-    const g = fakeGcp({ leftoverDisk: true });
-    const sshCalls: { ip: string; command: string; input?: string }[] = [];
-    const sshRun: GcpSshRunner = async (ip, command, o = {}) => {
-      sshCalls.push({ ip, command, input: o.input });
-      if (command.includes("compute-pool/booted")) return { ok: true, code: 0, out: "4\n15 GB RAM", err: "" };
-      if (o.input === PROBE_SH) return { ok: true, code: 0, out: "os linux\nsystemdUser 1\njdk 21 /usr/lib/jvm/java-21-openjdk-amd64/bin/java\n", err: "" };
-      return { ok: true, code: 0, out: "17/17 tools pass\nENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0", err: "" };
-    };
-    const cfgFile = path.join(tmp, "gcp-bake-ok.json");
-    writeFileSync(cfgFile, JSON.stringify({ project: testGcpBase.project, billingAccount: testGcpBase.billingAccount, creditUsd: 50, creditAsOf: testGcpBase.creditAsOf, cpuImage: "old-image" }));
-    const freshOfficial = { status: "ok", remainingUsd: 50, asOf: new Date().toISOString(), ageMs: 60_000, stale: false };
-    const res = await bakeGcp({
-      union,
-      env: sampleEnv,
-      cfg: loadGcpConfig(cfgFile),
-      officialCredits: freshOfficial,
-      configFile: cfgFile,
-      run: g.run,
-      sshRun,
-      pubKey: "ssh-ed25519 AAA test",
-      now,
-      log: () => {},
-    });
-    expect(res).toMatchObject({ ok: true, image: GCP_GOLDEN_IMAGE_DEFAULT, project: testGcpBase.project });
-    const createCall = g.calls.find((c) => c[2] === "create")!;
-    expect(createCall).toEqual(expect.arrayContaining(["--machine-type=e2-standard-4", "--provisioning-model=SPOT", "--image-family=ubuntu-2404-lts-amd64", "--image-project=ubuntu-os-cloud"]));
-    expect(sshCalls.length).toBe(3);
-    expect(sshCalls[1].input).toContain("ENV_VERIFY ok=1");
-    expect(sshCalls[2].input).toBe(PROBE_SH);
-    // Facts keyed by the image id: the image's own JDKs and systemd, not a hand-typed list.
-    const baked = factsFor("gcp", { gcpImage: GCP_GOLDEN_IMAGE_DEFAULT });
-    expect(baked.jdks.map((j: { major: number }) => j.major)).toEqual([21]);
-    expect(baked.systemdUser).toBe(true);
-    expect(g.calls.some((c) => c.slice(0, 3).join(" ") === "compute instances stop")).toBe(true);
-    const imgCall = g.calls.find((c) => c.slice(0, 3).join(" ") === "compute images create")!;
-    expect(imgCall).toEqual(expect.arrayContaining([GCP_GOLDEN_IMAGE_DEFAULT, `--source-disk=${res.vm!.name}`, `--source-disk-zone=${res.vm!.zone}`, "--force"]));
-    expect(JSON.parse(readFileSync(cfgFile, "utf8")).cpuImage).toBe(GCP_GOLDEN_IMAGE_DEFAULT);
-    expect(g.vms()).toEqual([]);
-    expect(g.diskGone()).toBe(true);
-    expect(g.calls.some((c) => c.slice(0, 3).join(" ") === "compute disks delete")).toBe(true);
-    } finally {
-      delete process.env.COMPUTE_FACTS_DIR;
-    }
-  });
-
-  test("bake gcp --apply: spend guard refuses before creating any VM", async () => {
+  test("bake gcp --apply: permanently disabled in code and never creates any VM", async () => {
     const g = fakeGcp();
     const res = await bakeGcp({
       union,
-      cfg: { ...testGcpBase, creditUsd: 4, floorUsd: 5 },
-      officialCredits: { status: "ok", remainingUsd: 4, asOf: new Date().toISOString(), ageMs: 60_000, stale: false },
+      env: sampleEnv,
+      cfg: { ...testGcpBase, creditUsd: 50, floorUsd: 5 },
+      officialCredits: { status: "ok", remainingUsd: 50, asOf: new Date().toISOString(), ageMs: 60_000, stale: false },
       run: g.run,
       pubKey: "ssh-ed25519 AAA test",
       now,
       log: () => {},
     });
     expect(res.ok).toBe(false);
-    expect(res.reason).toMatch(/floor/);
-    expect(g.calls.some((c) => c[2] === "create")).toBe(false);
-  });
-
-  test("bake gcp --apply: verify failure or image failure saves no cpuImage and still deletes VM + disk", async () => {
-    const cfgFile = path.join(tmp, "gcp-bake-fail.json");
-    writeFileSync(cfgFile, JSON.stringify({ project: testGcpBase.project, billingAccount: testGcpBase.billingAccount, creditUsd: 50, creditAsOf: testGcpBase.creditAsOf }));
-    const g1 = fakeGcp({ leftoverDisk: true });
-    const badVerify: GcpSshRunner = async (_ip, command) =>
-      command.includes("compute-pool/booted")
-        ? { ok: true, code: 0, out: "4\n15 GB RAM", err: "" }
-        : { ok: false, code: 1, out: "ENV_VERIFY ok=0\nTOOLCHAINS_VERIFY bad=2", err: "" };
-    const freshOfficial = { status: "ok", remainingUsd: 50, asOf: new Date().toISOString(), ageMs: 60_000, stale: false };
-    const r1 = await bakeGcp({ union, env: sampleEnv, cfg: loadGcpConfig(cfgFile), officialCredits: freshOfficial, configFile: cfgFile, run: g1.run, sshRun: badVerify, pubKey: "ssh-ed25519 AAA", now, log: () => {} });
-    expect(r1.ok).toBe(false);
-    expect(g1.calls.some((c) => c.slice(0, 3).join(" ") === "compute images create")).toBe(false);
-    expect(JSON.parse(readFileSync(cfgFile, "utf8")).cpuImage).toBeUndefined();
-    expect(g1.vms()).toEqual([]);
-    expect(g1.diskGone()).toBe(true);
-
-    const g2 = fakeGcp({ imageFails: true, leftoverDisk: true });
-    const okVerify: GcpSshRunner = async (_ip, command) =>
-      command.includes("compute-pool/booted")
-        ? { ok: true, code: 0, out: "4\n15 GB RAM", err: "" }
-        : { ok: true, code: 0, out: "ENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0", err: "" };
-    const r2 = await bakeGcp({ union, env: sampleEnv, cfg: loadGcpConfig(cfgFile), officialCredits: freshOfficial, configFile: cfgFile, run: g2.run, sshRun: okVerify, pubKey: "ssh-ed25519 AAA", now, log: () => {} });
-    expect(r2.ok).toBe(false);
-    expect(r2.reason).toMatch(/images create/);
-    expect(JSON.parse(readFileSync(cfgFile, "utf8")).cpuImage).toBeUndefined();
-    expect(g2.vms()).toEqual([]);
-    expect(g2.diskGone()).toBe(true);
+    expect(res.reason).toMatch(/permanently disabled in code/i);
+    expect(g.calls.length).toBe(0);
   });
 });
 
@@ -719,22 +642,19 @@ describe("GCP golden image placement & createVm", () => {
     }
   });
 
-  test("createVm boots --image=<cpuImage> --image-project=<project> for CPU jobs when configured, and stock or GPU otherwise", async () => {
+  test("cpuImageArgs resolves image flags and createVm refuses unconditionally while GCP is disabled", async () => {
     const calls: string[][] = [];
     const run = async (args: string[]) => {
       calls.push(args);
-      return { ok: true, code: 0, out: JSON.stringify([{ name: args[3], zone: "zones/us-central1-a", networkInterfaces: [{ accessConfigs: [{ natIP: "1.2.3.4" }] }] }]), err: "" };
+      return { ok: true, code: 0, out: "[]", err: "" };
     };
     const cfg = { ...DEFAULT_GCP, project: "example-compute-proj", cpuImage: "compute-dev-v1" };
     expect(cpuImageArgs(cfg, { env: {} })).toEqual(["--image=compute-dev-v1", "--image-project=example-compute-proj"]);
     expect(cpuImageArgs(DEFAULT_GCP, { env: {} })).toEqual(["--image-family=ubuntu-2404-lts-amd64", "--image-project=ubuntu-os-cloud"]);
 
-    await createVm({ name: "pool-cpu", spec: { machine: "e2-standard-4", family: "e2", vcpu: 4, ramGb: 16 }, cfg, hours: 1, labels: { "compute-pool": "1" }, pubKey: "ssh-ed25519 AAA", run });
-    expect(calls[0]).toEqual(expect.arrayContaining(["--image=compute-dev-v1", "--image-project=example-compute-proj"]));
-    expect(calls[0]).not.toContain("--image-family=ubuntu-2404-lts-amd64");
-
-    await createVm({ name: "pool-gpu", spec: { tier: "T4", machine: "n1-standard-4", family: "n1", vcpu: 4, ramGb: 15, accel: "nvidia-tesla-t4" }, cfg, hours: 1, labels: { "compute-pool": "1" }, pubKey: "ssh-ed25519 AAA", run });
-    expect(calls[1]).toEqual(expect.arrayContaining(["--image-family=pytorch-2-9-cu129-ubuntu-2404-nvidia-580", "--image-project=deeplearning-platform-release"]));
+    const c = await createVm({ name: "pool-cpu", spec: { machine: "e2-standard-4", family: "e2", vcpu: 4, ramGb: 16 }, cfg, hours: 1, labels: { "compute-pool": "1" }, pubKey: "ssh-ed25519 AAA", run });
+    expect(c.ok).toBe(false);
+    expect(calls.length).toBe(0);
   });
 
   test("OCI image (compute-dev:latest) & env/verify.ts --json gate: parses verdicts, rejects failing pins, and gates CLI oci", async () => {

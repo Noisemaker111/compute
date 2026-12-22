@@ -68,7 +68,7 @@ test("GCP worker VM pricing & create args: c3d-standard-4 Spot is ~$1.43/day 24/
   assert.ok(args.includes("--source-snapshot=t3-worker-warm"));
 });
 
-test("GCP worker driver refuses to start at $0 credit, unknown credit, stale credit, or past dailyCapUsd", async () => {
+test("GCP worker driver is permanently disabled in code regardless of credit or dailyCapUsd", async () => {
   const host = { ...WORKER_HOST_DEFAULTS, id: "gcp-w1", driver: "gcp" };
   const cfg = { project: "p", dailyCapUsd: 4.43, floorUsd: 5 };
   const calls = [];
@@ -77,68 +77,17 @@ test("GCP worker driver refuses to start at $0 credit, unknown credit, stale cre
     return { ok: true, out: "[]", err: "" };
   };
 
-  // 1. Tonight's real $0.00 reading -> REFUSED
-  const zero = await workerHostUp(host, {
-    gcpCfg: cfg,
-    prices: PRICES,
-    runGcloud,
-    officialCredits: { status: "ok", remainingUsd: 0, asOf: new Date(NOW - 600_000).toISOString(), ageMs: 600_000, stale: false },
-    now: NOW,
-  });
-  assert.equal(zero.ok, false);
-  assert.equal(zero.blockedBy, "credit");
-  assert.match(zero.reason, /\$0\.00.*refusing to start/i);
-
-  // 2. Missing / unknown hub reading -> REFUSED
-  const missing = await workerHostUp(host, {
-    gcpCfg: cfg,
-    prices: PRICES,
-    runGcloud,
-    officialCredits: { status: "unknown", remainingUsd: null, reason: "hub unreachable" },
-    now: NOW,
-  });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.blockedBy, "credit");
-
-  // 3. Stale hub reading -> REFUSED
-  const stale = await workerHostUp(host, {
-    gcpCfg: cfg,
-    prices: PRICES,
-    runGcloud,
-    officialCredits: { status: "stale", remainingUsd: null, asOf: new Date(NOW - 48 * 3_600_000).toISOString(), ageMs: 48 * 3_600_000, stale: true },
-    now: NOW,
-  });
-  assert.equal(stale.ok, false);
-  assert.equal(stale.blockedBy, "credit");
-
-  // 4. Planted dailyCapUsd breach (existing standing VMs already at $3.50/day + $1.43 worker > $4.43) -> REFUSED
-  const runOverCap = async (args) => {
-    if (args[2] === "list") {
-      return {
-        ok: true,
-        out: JSON.stringify([
-          { name: "door-runner", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/c3d-standard-8", labels: { "door-runner": "1" }, scheduling: { provisioningModel: "SPOT" } },
-          { name: "other-vm", zone: "zones/us-central1-a", status: "RUNNING", machineType: "zones/z/machineTypes/c3d-standard-8", labels: {}, scheduling: { provisioningModel: "SPOT" } },
-        ]),
-        err: "",
-      };
-    }
-    calls.push(args);
-    return { ok: true, out: "[]", err: "" };
-  };
-  const overCap = await workerHostUp(host, {
-    gcpCfg: cfg,
-    prices: PRICES,
-    runGcloud: runOverCap,
-    officialCredits: { status: "ok", remainingUsd: 80, asOf: new Date(NOW - 600_000).toISOString(), ageMs: 600_000, stale: false },
-    now: NOW,
-  });
-  assert.equal(overCap.ok, false);
-  assert.equal(overCap.blockedBy, "daily-cap");
-  assert.match(overCap.reason, /over GCP's \$4\.43\/day cap/);
-
-  // Zero create or start calls ever executed across all 4 refusals
-  assert.ok(!calls.some((c) => c[2] === "create" || c[2] === "start"), `unexpected mutate calls: ${JSON.stringify(calls)}`);
+  for (const officialCredits of [
+    { status: "ok", remainingUsd: 0, asOf: new Date(NOW - 600_000).toISOString(), ageMs: 600_000, stale: false },
+    { status: "unknown", remainingUsd: null, reason: "hub unreachable" },
+    { status: "ok", remainingUsd: 80, asOf: new Date(NOW - 600_000).toISOString(), ageMs: 600_000, stale: false },
+  ]) {
+    const r = await workerHostUp(host, { gcpCfg: cfg, prices: PRICES, runGcloud, officialCredits, now: NOW });
+    assert.equal(r.ok, false);
+    assert.equal(r.blockedBy, "disabled");
+    assert.match(r.reason, /permanently disabled in code/i);
+  }
+  assert.equal(calls.length, 0, "never calls gcloud for GCP worker starts");
 });
 
 test("Boat worker driver refuses wallet/overage mode and starts/stops cleanly inside prepaid plan hours", async () => {

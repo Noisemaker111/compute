@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import os from "node:os";
 import path from "node:path";
 import { BOAT_TYPES, boatGuard, boatRun, readBilling } from "./boat.mjs";
-import { checkGcpStartGuards, cpuImageArgs, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
+import { checkGcpStartGuards, cpuImageArgs, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
 import { fetchOfficialGcpCredits } from "./gcp-credits.mjs";
 import { statePath } from "./state-dir.mjs";
 
@@ -228,6 +228,9 @@ export async function workerHostUp(host, {
   if (!host) return { ok: false, reason: "no worker host configured (~/.compute-fleet/t3-workers.json)" };
 
   if (host.driver === "gcp") {
+    if (GCP_EXECUTION_DISABLED) {
+      return { ok: false, blockedBy: "disabled", reason: `refused to start GCP worker ${host.gcp?.name ?? ""}: ${GCP_EXECUTION_DISABLED_REASON}` };
+    }
     if (!gcpCfg?.project) return { ok: false, reason: "GCP project not configured in gcp.json" };
     const official = officialCredits !== undefined ? officialCredits : await fetchOfficial({ cfg: gcpCfg, now });
     const vms = await listVms({ run: runGcloud, project: gcpCfg.project }).catch(() => []);

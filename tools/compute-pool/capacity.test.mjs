@@ -214,7 +214,7 @@ test("placement: with the ledger Boat comes first and says why; the owner's rout
   const plain = buildCandidates(parseNeed("cpu"), { ...snap, costOrder: null });
   assert.equal(plain.candidates[0].place, "vps");
   assert.doesNotMatch(plain.candidates[0].why, /cost order/);
-  assert.deepEqual(orderedPlaceKeys(parseNeed("cpu"), {}), ["vps", "boat", "colab", "pc", "gcp"]);
+  assert.deepEqual(orderedPlaceKeys(parseNeed("cpu"), {}), ["vps", "boat", "colab", "pc"]);
 });
 
 test("vpsFirstIn follows the cost order when the owner ranked nothing", () => {
@@ -233,7 +233,7 @@ test("GPU: the RTX 3070 sits between Colab and GCP only while the broker answers
   const order = costOrder(LAPSING, { now: NOW });
   const base = { colab: { available: true, sessions: [] }, gcp: { available: true }, fleetNodes: [], leases: [], costOrder: order };
   const ok = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu({ holder: null, ownerGame: null }) });
-  assert.deepEqual(ok.candidates.map((c) => c.place), ["colab:new", "pc:gpu", "gcp:new"]);
+  assert.deepEqual(ok.candidates.map((c) => c.place), ["colab:new", "pc:gpu"]);
   assert.match(ok.candidates[1].why, /broker shows no game/);
   const game = buildCandidates(parseNeed("gpu"), { ...base, pc: pcWithGpu({ holder: null, ownerGame: { name: "ARK" } }) });
   assert.equal(game.candidates.some((c) => c.place === "pc:gpu"), false);

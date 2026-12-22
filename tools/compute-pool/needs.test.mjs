@@ -180,7 +180,7 @@ test("placement: allowed tools provision instead of refusing; systemd=user still
     fleetNodes: [poolBoxNode],
     facts: { boat: seeds["boat-snapshot:*"], gcp: seeds["gcp-image:compute-dev-v1"], colab: seeds.colab },
   });
-  assert.deepEqual(fluid.candidates.map((c) => c.place), ["boat:new", "fleet:worker-east", "colab:new", "gcp:new"]);
+  assert.deepEqual(fluid.candidates.map((c) => c.place), ["boat:new", "fleet:worker-east", "colab:new"]);
   for (const c of fluid.candidates) {
     assert.equal(c.provision?.[0]?.key, "java=17", c.place);
     assert.ok(c.provisionS > 0, c.place);
@@ -198,7 +198,7 @@ test("placement: allowed tools provision instead of refusing; systemd=user still
   assert.equal(narrowed.candidates[0].provision, undefined, "game-host already has java 17");
   assert.equal(narrowed.candidates[1].provision?.[0]?.key, "java=17", "pool-box has systemd=user and will provision java 17");
   assert.ok(narrowed.notes.some((n) => /^boat:new: lacks systemd user$/.test(n)), narrowed.notes.join("\n"));
-  assert.ok(narrowed.notes.some((n) => /^gcp:new: lacks systemd user \(never probed\)$/.test(n)), narrowed.notes.join("\n"));
+  assert.ok(narrowed.notes.some((n) => /^gcp: .*permanently disabled in code/i.test(n)), narrowed.notes.join("\n"));
   assert.ok(narrowed.notes.some((n) => /^colab:new: lacks systemd user$/.test(n)), narrowed.notes.join("\n"));
 
   // A job with no declared needs places as before, facts or not.

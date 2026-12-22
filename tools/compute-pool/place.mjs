@@ -29,7 +29,7 @@
 import { rankKeys } from "./cost-order.mjs";
 import { BOAT_TYPES, boatGuard, boatWarmGuard, isWarmSandboxNearExpiry, isWarmSandboxReady, parseWarmName, typeFor } from "./boat.mjs";
 import { colabBackoff, isColabWarmBusy } from "./colab.mjs";
-import { FALLBACK_PRICES, hourlyUsd, machineFor } from "./gcp.mjs";
+import { FALLBACK_PRICES, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, hourlyUsd, machineFor } from "./gcp.mjs";
 import { orderByFit } from "./fit.mjs";
 import { crossMissing, missingTool, neverStarts, predictSeconds } from "./history.mjs";
 import { applyNeedToken, hasDeclaredNeeds, needsMissing } from "./needs.mjs";
@@ -219,17 +219,22 @@ export function orderedPlaceKeys(need, snap = {}, candidateKeys = []) {
   // CPU: the always-on Linux host first (22 ms away, one persistent connection, build caches that outlive a job;
   // measured 2026-12-12: 1.8 s of overhead a job against 3.9 s on a warm Boat VM, and 3x faster cargo runs), Boat as the
   // elastic overflow, the idle PC before a GCP VM (minutes to boot, real credit). GPU: the PC only when asked, so last.
-  let defaults = need?.gpu ? ["colab", ...fleetKeys, "gcp"] : ["vps", "boat", ...fleetKeys, "colab", "pc", "gcp"];
+  let defaults = need?.gpu
+    ? ["colab", ...fleetKeys, ...(GCP_EXECUTION_DISABLED ? [] : ["gcp"])]
+    : ["vps", "boat", ...fleetKeys, "colab", "pc", ...(GCP_EXECUTION_DISABLED ? [] : ["gcp"])];
   for (const p of snap.extraProviders || []) defaults.push(p.id);
   if (need?.gpu) defaults.push("pc");
-  for (const key of candidateKeys) if (!defaults.includes(key)) defaults.splice(need?.gpu ? defaults.length - 1 : defaults.length, 0, key);
+  for (const key of candidateKeys) {
+    if (GCP_EXECUTION_DISABLED && key === "gcp") continue;
+    if (!defaults.includes(key)) defaults.splice(need?.gpu ? defaults.length - 1 : defaults.length, 0, key);
+  }
   // With a capacity ledger (snap.costOrder, cost-order.mjs), the built-in order is the cost order: lapsing capacity
   // first, scarce credit late, the PC last for CPU. The owner's own order below still wins.
   const facts = snap.costOrder?.[need?.gpu ? "gpu" : "cpu"];
   if (facts) defaults = rankKeys(defaults, facts).keys;
   const order = mergeRoutingOrder(defaults, need?.gpu ? r.gpuOrder : r.cpuOrder);
   // A host closed to pool work (game-host.mjs, hosts.json poolWork: false) is never first, so nothing defers to it.
-  return order.filter((k) => !off.has(k) && !snap.closedPlaces?.[k]);
+  return order.filter((k) => !(GCP_EXECUTION_DISABLED && k === "gcp") && !off.has(k) && !snap.closedPlaces?.[k]);
 }
 
 /** Ordered, enabled CPU place keys from hub data alone (`routing`, `fleetNodes`, `vpsNode`). */
@@ -247,7 +252,8 @@ export function applyRouting(need, snap, candidates, notes) {
   const kept = [];
   for (const c of candidates) {
     const key = routingKeyOf(c.place);
-    if (off.has(key)) notes.push(`${c.place}: disabled in Compute routing priority`);
+    if (GCP_EXECUTION_DISABLED && key === "gcp") notes.push(`${c.place}: ${GCP_EXECUTION_DISABLED_REASON}`);
+    else if (off.has(key)) notes.push(`${c.place}: disabled in Compute routing priority`);
     else kept.push(c);
   }
   const order = orderedPlaceKeys(need, snap, kept.map((c) => routingKeyOf(c.place)));
@@ -874,7 +880,8 @@ function buildRaw(need, snap) {
 
   const gcp = snap.gcp;
   const gcpSkip = capabilitySkip(need, { ...gcp, capabilities: { gpuApi: "cuda", ...gcp?.capabilities } }, "linux");
-  if (gcpSkip) notes.push(`gcp: ${gcpSkip}`);
+  if (GCP_EXECUTION_DISABLED) notes.push(`gcp: ${GCP_EXECUTION_DISABLED_REASON}`);
+  else if (gcpSkip) notes.push(`gcp: ${gcpSkip}`);
   else if (snap.noPaid) notes.push("gcp: skipped (--no-paid)");
   else if (gcp?.available) {
     const leasedPlaces = new Set((snap.leases || []).map((l) => l.place));

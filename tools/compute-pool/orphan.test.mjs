@@ -121,10 +121,15 @@ test("--need quiet only takes a machine to itself; with no route to one it fails
   assert.deepEqual(quiet.candidates, []);
   assert.deepEqual(quiet.queueTargets, [], "nor does the FleetHub queue send it to a shared machine");
   assert.ok(quiet.notes.some((n) => /^vps: shared with other work/.test(n)), quiet.notes.join("\n"));
-  assert.match(quietMissing(parseNeed("cpu:16g,quiet"), quiet.notes), /no route from here to a machine of its own \(.*gcp: gcloud not installed on this machine/);
-  // From the PC, where GCP is reachable, the same need lands on a VM of its own.
-  const fromPc = buildCandidates(parseNeed("cpu:16g,quiet"), { vps, gcp: { available: true }, colab: { available: false }, boat: { available: false } });
-  assert.ok(fromPc.candidates.length && fromPc.candidates.every((c) => QUIET_KINDS.has(c.kind)), JSON.stringify(fromPc.candidates.map((c) => c.place)));
+  assert.match(quietMissing(parseNeed("cpu:16g,quiet"), quiet.notes), /no route from here to a machine of its own \(.*gcp: Google Cloud compute is permanently disabled in code/);
+  // With Boat reachable, a quiet job lands on a VM of its own (never GCP while disabled in code).
+  const fromPc = buildCandidates(parseNeed("cpu:8g,quiet"), {
+    vps,
+    gcp: { available: true },
+    colab: { available: false },
+    boat: { available: true, billing: { planEnd: "2030-06-01T14:30:00Z", planHoursLeft: 100, walletUsd: 0, keepGoing: false, nextStartUsd: 0, canStart: true, types: { small: true, default: true, large: true } } },
+  });
+  assert.ok(fromPc.candidates.length && fromPc.candidates.every((c) => QUIET_KINDS.has(c.kind) && c.kind !== "gcp"), JSON.stringify(fromPc.candidates.map((c) => c.place)));
   // `compute why` says it both ways: a quiet job ran alone, and a job on a shared box names the word for timing.
   const why = (d) => formatWhy({ id: "cj-1", ts: "t", cmd: "bench", hist: { n: 0, sig: "bench" }, ms: 1000, exit: 0, ...d }).join("\n");
   assert.match(why({ need: "cpu:16g,quiet", chosen: "gcp:pool-1 (e2-highmem-4)" }), /need quiet: only a machine the job has to itself/);

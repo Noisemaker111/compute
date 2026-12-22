@@ -17,7 +17,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkGcpStartGuards, cpuImageArgs, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
+import { checkGcpStartGuards, cpuImageArgs, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
 import { fetchOfficialGcpCredits } from "./gcp-credits.mjs";
 
 export const DOOR_VM_DEFAULTS = {
@@ -71,6 +71,7 @@ export async function doorVmState({ d, cfg, run = gcloudRun }) {
 export async function doorVmUp({ cfg = loadGcpConfig(), run = gcloudRun, log = console.log, officialCredits, fetchOfficial = fetchOfficialGcpCredits, prices = loadPrices(), now = Date.now() } = {}) {
   const d = doorVmConfig(cfg);
   if (!d) throw new Error("gcp.json has no doorRunner (set { \"doorRunner\": {} } for the defaults)");
+  if (GCP_EXECUTION_DISABLED) throw new Error(`refused to start ${d.name}: ${GCP_EXECUTION_DISABLED_REASON}`);
   const official = officialCredits !== undefined ? officialCredits : await fetchOfficial({ cfg, now });
   const vms = await listVms({ run, project: cfg.project }).catch(() => []);
   const alreadyRunning = vms.some((v) => v.name === d.name && v.status === "RUNNING");
@@ -138,6 +139,10 @@ export async function doorVmDown({ cfg = loadGcpConfig(), run = gcloudRun, log =
 }
 
 export async function startDoorVm({ d, cfg, run = gcloudRun, log = console.log, officialCredits, fetchOfficial = fetchOfficialGcpCredits, prices = loadPrices(), now = Date.now() }) {
+  if (GCP_EXECUTION_DISABLED) {
+    log(`start ${d.name} refused: ${GCP_EXECUTION_DISABLED_REASON}`);
+    return false;
+  }
   const official = officialCredits !== undefined ? officialCredits : await fetchOfficial({ cfg, now });
   const usdDay = doorVmUsdDay(d, prices);
   const verdict = checkGcpStartGuards({ cfg, official, proposedStandingUsdDay: usdDay, worstUsd: usdDay / 24, now });
@@ -159,6 +164,7 @@ export const sshBlock = (d, ip) => `Host ${d.sshAlias}\n    HostName ${ip}\n    
  * null when no door VM is configured. `run`, `fetchImpl`, and `fetchOfficial` are test seams.
  */
 export function doorVmKeeper({ cfg = loadGcpConfig(), run = gcloudRun, fetchImpl = fetch, log = (l) => console.error(`compute-daemon: ${l}`), now = Date.now, fetchOfficial = fetchOfficialGcpCredits, prices = loadPrices() } = {}) {
+  if (GCP_EXECUTION_DISABLED) return null;
   const d = doorVmConfig(cfg);
   if (!d || !cfg.project) return null;
   let token = null;

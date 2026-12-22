@@ -240,10 +240,10 @@ test("(h) cpuRoutingOrder is the single order applyRouting applies, for several 
     assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b), JSON.stringify(routing));
     for (const k of routing?.disabled ?? []) assert.ok(!helperOrder.includes(k), `${k} disabled but in ${JSON.stringify(helperOrder)}`);
   }
-  // Built-in order, exactly.
+  // Built-in order, exactly (GCP permanently removed).
   assert.deepEqual(
     cpuRoutingOrder({ routing: null, fleetNodes: [vpsNode, friendNode], vpsNode }),
-    ["vps", "boat", "fleet:friend-1", "colab", "pc", "gcp"],
+    ["vps", "boat", "fleet:friend-1", "colab", "pc"],
   );
 });
 

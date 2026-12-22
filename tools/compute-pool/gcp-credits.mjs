@@ -114,12 +114,17 @@ export function readHubStateEnrichment(file = DEFAULT_GCP_CREDITS_STATE_FILE()) 
     const times = readings.map((r) => Date.parse(r.publishedAt)).filter(Number.isFinite);
     if (times.length < 2) return null;
     const asOfMs = Math.min(...times);
+    const newestMs = Math.max(...times);
+    const skewMs = newestMs - asOfMs;
     // Gross budget has higher costUsd; after-promotion budget has lower costUsd (real money spent past credits).
     const sorted = [...readings].sort((a, b) => Number(a.costUsd) - Number(b.costUsd));
     const net = sorted[0];
     const gross = sorted.at(-1);
     return {
       asOf: new Date(asOfMs).toISOString(),
+      grossPublishedAt: typeof gross?.publishedAt === "string" ? gross.publishedAt : null,
+      netPublishedAt: typeof net?.publishedAt === "string" ? net.publishedAt : null,
+      skewMs,
       grossUsd: Number.isFinite(Number(gross?.costUsd)) ? r2(Number(gross.costUsd)) : null,
       realSpendUsd: Number.isFinite(Number(net?.costUsd)) ? r2(Number(net.costUsd)) : null,
       lastPullAt: typeof raw.lastPullAt === "string" ? raw.lastPullAt : null,
@@ -250,7 +255,17 @@ export function parseHubGcpCredits(payload, { now = Date.now(), maxAgeMs = GCP_C
     return unknownReading("hub reading had no parseable timestamp", { source, asOfLabel });
   }
 
-  const totalRemaining = r2(grants.reduce((s, g) => s + g.remainingUsd, 0));
+  // Never subtract a newer net reading from an older gross reading (which fabricates phantom remaining credit).
+  if (enrichment?.skewMs > 5 * 60_000) {
+    return unknownReading(
+      `gross (${enrichment.grossPublishedAt ?? "?"}) and net (${enrichment.netPublishedAt ?? "?"}) billing readings are skewed by ${Math.round(enrichment.skewMs / 60_000)}m`,
+      { source, asOf: enrichment.asOf, asOfLabel, realSpendUsd: enrichment.realSpendUsd ?? null },
+    );
+  }
+
+  const realSpendUsd = enrichment?.realSpendUsd ?? null;
+  const rawRemaining = r2(grants.reduce((s, g) => s + g.remainingUsd, 0));
+  const totalRemaining = realSpendUsd != null && realSpendUsd > 0 ? 0 : rawRemaining;
   const totalOriginal = r2(grants.reduce((s, g) => s + g.originalUsd, 0));
   const ageMs = Math.max(0, now - asOfMs);
   const stale = hubFlaggedStale || ageMs > maxAgeMs;
@@ -261,16 +276,18 @@ export function parseHubGcpCredits(payload, { now = Date.now(), maxAgeMs = GCP_C
     lastReadingUsd: totalRemaining,
     totalUsd: totalOriginal,
     usedUsd: r2(Math.max(0, totalOriginal - totalRemaining)),
-    realSpendUsd: enrichment?.realSpendUsd ?? null,
+    realSpendUsd,
     asOf: new Date(asOfMs).toISOString(),
     asOfLabel,
     ageMs,
     stale,
-    grants,
+    grants: totalRemaining === 0 ? grants.map((g) => ({ ...g, remainingUsd: 0 })) : grants,
     source,
     reason: stale
       ? `official billing reading ($${totalRemaining.toFixed(2)}) is stale (${formatCreditAge(ageMs)}, limit ${Math.round(maxAgeMs / 3_600_000)}h)`
-      : "official Google billing figure",
+      : realSpendUsd != null && realSpendUsd > 0
+        ? `real money billed ($${realSpendUsd.toFixed(2)} past credits); $0.00 free credit left`
+        : "official Google billing figure",
   };
 }
 

@@ -59,7 +59,7 @@ test("Colab 503 capacity backoff skips colab:new immediately and busy lock preve
     gcp: { available: true },
   };
   const r1 = buildCandidates(parseNeed("cpu"), snap);
-  assert.deepEqual(r1.candidates.map((c) => c.place), ["gcp:new"]);
+  assert.deepEqual(r1.candidates.map((c) => c.place), []);
   assert.ok(r1.notes.some((n) => /busy with another SSH job/.test(n)), r1.notes.join("\n"));
   assert.ok(r1.notes.some((n) => /in capacity backoff/.test(n)), r1.notes.join("\n"));
 
@@ -120,7 +120,7 @@ test("a warm Colab session or GCP VM a job runs on is never reaped, not even ove
   assert.deepEqual(deleted, ["pool-idle"], "only the idle one over the cap goes; the busy one stays");
 });
 
-test("GCP warm CPU Spot VM reuses instantly on CPU jobs, never on GPU, respects idle expiry and orphan sweep", async (t) => {
+test("GCP warm CPU Spot VMs are never offered for placement while GCP is disabled in code", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "vm-gcp-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "gcp-warm.json");
@@ -128,22 +128,14 @@ test("GCP warm CPU Spot VM reuses instantly on CPU jobs, never on GPU, respects 
   const vm = { name: "pool-warm1", zone: "us-central1-a", project: "test-proj", ip: "34.1.2.3", machine: "e2-standard-2" };
   touchGcpWarm(vm, { spec: { machine: "e2-standard-2", ramGb: 8, vcpu: 2 }, usdH: 0.045 }, { file, now });
 
-  const live = liveWarmGcpVms({ now, file });
-  assert.equal(live.length, 1);
+  assert.deepEqual(liveWarmGcpVms({ now, file }), []);
 
-  // CPU job gets warm GCP VM BEFORE gcp:new; GPU job ignores warm CPU VM.
-  const snap = { now, vps: { reachable: false }, pc: null, boat: { available: false }, colab: { available: false }, gcp: { available: true, warmVms: live } };
+  const snap = { now, vps: { reachable: false }, pc: null, boat: { available: false }, colab: { available: false }, gcp: { available: true, warmVms: [vm] }, routing: { cpuOrder: ["gcp"], gpuOrder: ["gcp"], disabled: [] } };
   const cpuPick = buildCandidates(parseNeed("cpu"), snap);
-  assert.equal(cpuPick.candidates[0].place, "gcp:pool-warm1");
-  assert.equal(cpuPick.candidates[0].warm, true);
-  assert.equal(cpuPick.candidates[1].place, "gcp:new");
-
+  assert.deepEqual(cpuPick.candidates, []);
+  assert.ok(cpuPick.notes.some((n) => /permanently disabled in code/i.test(n)));
   const gpuPick = buildCandidates(parseNeed("gpu"), snap);
-  assert.deepEqual(gpuPick.candidates.map((c) => c.place), ["gcp:new"]);
-
-  // Busy warm VM is hidden from second concurrent job.
-  markGcpWarmBusy("pool-warm1", "cj-busy", { file, now });
-  assert.equal(liveWarmGcpVms({ now, file }).length, 0);
+  assert.deepEqual(gpuPick.candidates, []);
 
   // Fresh warm VM is preserved by sweepOrphans; expired idle VM is deleted!
   touchGcpWarm(vm, { spec: { machine: "e2-standard-2", ramGb: 8, vcpu: 2 } }, { file, now });

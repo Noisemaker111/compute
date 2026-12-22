@@ -25,7 +25,7 @@ import { TOOLCHAINS, toolchains } from "./capabilities.mjs";
 // @ts-ignore plain .mjs modules without declarations
 import { ensurePoolKey, POOL_KEY } from "./colab.mjs";
 // @ts-ignore plain .mjs modules without declarations
-import { activeGcpCpuImage, deleteVm, GCP_GOLDEN_IMAGE_DEFAULT, GCP_IMAGE_NAME_RE, gcpSshArgs, gcloudRun, loadGcpConfig, openGcp, readyCommand, saveGcpConfig } from "./gcp.mjs";
+import { activeGcpCpuImage, deleteVm, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, GCP_GOLDEN_IMAGE_DEFAULT, GCP_IMAGE_NAME_RE, gcpSshArgs, gcloudRun, loadGcpConfig, openGcp, readyCommand, saveGcpConfig } from "./gcp.mjs";
 // @ts-ignore plain .mjs module
 import { assertCloudAllowed } from "./state-dir.mjs";
 // @ts-ignore plain .mjs module
@@ -1261,6 +1261,9 @@ export async function bakeGcp({
   now?: number;
   log?: (s: string) => void;
 }) {
+  if (GCP_EXECUTION_DISABLED) {
+    return { ok: false, reason: GCP_EXECUTION_DISABLED_REASON };
+  }
   if (!GCP_IMAGE_NAME_RE.test(image)) {
     return { ok: false, reason: `invalid GCP image name "${image}": must start with a lowercase letter and match ${GCP_IMAGE_NAME_RE}` };
   }

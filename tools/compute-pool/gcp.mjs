@@ -452,11 +452,18 @@ export function dailyCapGuard({ capUsd, vms = [], proposedStandingUsdDay = 0, po
   return day > capUsd ? { ok: false, reason: `over GCP's $${capUsd}/day cap: ${parts}`, dayUsd: r2(day) } : { ok: true, reason: `within GCP's $${capUsd}/day cap (${parts})`, dayUsd: r2(day) };
 }
 
+/** Hard kill-switch: Google Cloud execution is permanently disabled in code so no routing setting or caller can start VMs. */
+export const GCP_EXECUTION_DISABLED = true;
+export const GCP_EXECUTION_DISABLED_REASON = "Google Cloud compute is permanently disabled in code (no free credit; owner stopped all GCP spend)";
+
 /**
  * Single authoritative pre-start guard for EVERY GCP VM launch (pool jobs, door-runner, cloud T3 worker):
- * checks the official customize-hub credit reading first (refuses $0, missing, stale, or below floor), then dailyCapUsd.
+ * permanently refuses when GCP_EXECUTION_DISABLED is true; otherwise checks official credit reading + dailyCapUsd.
  */
 export function checkGcpStartGuards({ cfg = {}, official, vms = [], poolDayUsd = 0, reservedUsd = 0, unbilledUsd = 0, proposedStandingUsdDay = 0, worstUsd = 0, now = Date.now() }) {
+  if (GCP_EXECUTION_DISABLED) {
+    return { ok: false, blockedBy: "disabled", reason: GCP_EXECUTION_DISABLED_REASON, credit: null, daily: null };
+  }
   const credit = creditGuard({
     official,
     spentUsd: reservedUsd + unbilledUsd,
@@ -596,6 +603,9 @@ mkdir -p /var/lib/compute-pool && touch /var/lib/compute-pool/booted
  * vm: { name, zone, ip }.
  */
 export async function createVm({ name, spec, cfg, hours, labels, pubKey, image, run = gcloudRun, signal, log = () => {}, prices = FALLBACK_PRICES }) {
+  if (GCP_EXECUTION_DISABLED) {
+    return { ok: false, tried: [{ zone: "-", message: GCP_EXECUTION_DISABLED_REASON }] };
+  }
   const dir = mkdtempSync(path.join(os.tmpdir(), "compute-gcp-"));
   const tried = [];
   try {
@@ -774,6 +784,7 @@ export function forgetGcpWarm(name, { file = gcpWarmStateFile() } = {}) {
 
 /** Active warm CPU GCP VMs eligible for instant 0s-boot reuse (excludes busy, expired, or expired-idle VMs). */
 export function liveWarmGcpVms({ leases = null, now = Date.now(), file = gcpWarmStateFile(), idleS = GCP_WARM_IDLE_S, maxAgeS = GCP_WARM_MAX_AGE_S } = {}) {
+  if (GCP_EXECUTION_DISABLED) return [];
   if (process.env.COMPUTE_GCP_WARM === "0") return [];
   const st = readGcpWarm(file);
   const out = [];
@@ -910,6 +921,7 @@ export function gcpBudgetLock({ hubCfg = null, jobId = "", open, hubDown = () =>
  * Returns { ok, vm?, usdH?, spec?, reason }.
  */
 export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [], budgetLock = gcpBudgetLock(), officialCredits, fetchOfficial = fetchOfficialGcpCredits }) {
+  if (GCP_EXECUTION_DISABLED) return { ok: false, reason: GCP_EXECUTION_DISABLED_REASON };
   if (!cfg.project) return { ok: false, reason: "GCP project is not configured (run `compute init --gcp-project <id>` or set COMPUTE_GCP_PROJECT)" };
   const spec = machineFor(need);
   if (!spec) return { ok: false, reason: need.gpu ? `no GCP GPU we have quota for matches "${need.text}" (T4, L4, A100 80GB)` : `no e2 machine has ${need.ramGb} GB RAM` };

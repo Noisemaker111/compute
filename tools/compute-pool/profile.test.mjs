@@ -63,7 +63,8 @@ test("placement filters OS, GPU API, and live verification and allows an adverti
   };
   const r = buildCandidates(parseNeed("os=windows,gpu=vulkan,env-verified"), snap);
   assert.deepEqual(r.candidates.map((c) => c.place), ["fleet:match"]);
-  for (const note of ["fleet wrong-os: runs linux, needs windows", "fleet wrong-gpu: does not advertise gpu=vulkan", "fleet unverified: environment verification has not passed", "colab: runs linux, needs windows", "gcp: runs linux, needs windows"]) assert.ok(r.notes.includes(note));
+  for (const note of ["fleet wrong-os: runs linux, needs windows", "fleet wrong-gpu: does not advertise gpu=vulkan", "fleet unverified: environment verification has not passed", "colab: runs linux, needs windows"]) assert.ok(r.notes.includes(note));
+  assert.ok(r.notes.some((n) => /^gcp: .*permanently disabled in code/i.test(n)));
   const cross = buildCandidates(parseNeed("os=windows,cross=WinSDK"), {
     fleetNodes: [fleet("cross", "linux", { crossTargets: ["WinSDK"] })], boat: { available: true },
   });

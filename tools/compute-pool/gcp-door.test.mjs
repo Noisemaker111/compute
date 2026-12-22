@@ -34,13 +34,11 @@ function fakeGcp(statuses) {
   return { calls, fetchImpl, run };
 }
 
-test("the keeper starts the VM when a preemption stopped it (with fresh credit), and leaves a running one alone", async () => {
-  const g = fakeGcp(["RUNNING", "TERMINATED"]);
+test("the keeper is permanently disabled in code even when a door VM is configured and credit is reported", () => {
+  const g = fakeGcp(["TERMINATED"]);
   const freshOfficial = async () => ({ status: "ok", remainingUsd: 80, asOf: new Date().toISOString(), ageMs: 60_000, stale: false });
-  const tick = doorVmKeeper({ cfg, run: g.run, fetchImpl: g.fetchImpl, fetchOfficial: freshOfficial, log: () => {} });
-  assert.deepEqual(await tick(), { status: "RUNNING", started: false });
-  assert.deepEqual(await tick(), { status: "TERMINATED", started: true });
-  assert.deepEqual(g.calls, ["GET instances/door-runner", "GET instances/door-runner", "POST door-runner/start"]);
+  assert.equal(doorVmKeeper({ cfg, run: g.run, fetchImpl: g.fetchImpl, fetchOfficial: freshOfficial, log: () => {} }), null);
+  assert.deepEqual(g.calls, []);
 });
 
 test("no door VM configured: no keeper", () => {
