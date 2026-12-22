@@ -84,6 +84,7 @@ export function computeGuardCap({
   cores = 24,
   game = null,
   guardCpuOneCorePct = 0,
+  guardLimitCpuPct = null,
   prevCpuPct = null,
   targetPct = PC_TARGET_PCT,
   gameFloorPct = GUARD_GAME_FLOOR_PCT,
@@ -113,14 +114,22 @@ export function computeGuardCap({
 
   const c = Math.max(1, Number(cores) || 1);
   const whole = clamp(Number(pcCpuPct), 0, 100);
-  const guardShare = Number.isFinite(Number(guardCpuOneCorePct)) && Number(guardCpuOneCorePct) > 0
+  const prevValid = prevCpuPct != null && Number.isFinite(Number(prevCpuPct));
+  const rawGuardShare = Number.isFinite(Number(guardCpuOneCorePct)) && Number(guardCpuOneCorePct) > 0
     ? clamp(Number(guardCpuOneCorePct) / c, 0, whole)
     : 0;
+  // Clamp reported guard share to the cap that was active during that telemetry sample (guardLimitCpuPct, when known),
+  // never to a newer not-yet-applied prevCpuPct: prevents double-drops after a cap change while still correcting legacy
+  // win-supervise emit_tick() wall-time skew (~15% overshoot above the active cap).
+  const activeCap = guardLimitCpuPct != null && Number.isFinite(Number(guardLimitCpuPct))
+    ? clamp(Number(guardLimitCpuPct), 5, 100)
+    : null;
+  const guardShare = activeCap != null ? Math.min(rawGuardShare, activeCap) : rawGuardShare;
   const otherPct = Math.round(Math.max(0, whole - guardShare));
   const rawPct = clamp(Math.round(targetPct - otherPct), floor, ceil);
 
   let cpuPct = rawPct;
-  if (prevCpuPct != null && Number.isFinite(Number(prevCpuPct))) {
+  if (prevValid) {
     const prev = clamp(Math.round(Number(prevCpuPct)), 5, 100);
     if (rawPct > prev) {
       if (rawPct - prev <= raiseDeadband) cpuPct = prev;
@@ -187,6 +196,7 @@ export function createGuardCapController({ dir = statePath(GUARD_DIR_NAME), env 
         cores,
         game,
         guardCpuOneCorePct: snap?.fresh ? (snap.cpuPctOneCore ?? 0) : 0,
+        guardLimitCpuPct: snap?.fresh ? (snap.limitCpuPct ?? null) : null,
         prevCpuPct: existing?.cpuPct ?? null,
       });
       const ramMb = Number.isFinite(Number(existing?.ramMb)) ? Number(existing.ramMb) : 0;

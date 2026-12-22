@@ -59,6 +59,16 @@ test("computeGuardCap holds whole-PC CPU under 70%, drops immediately on spikes,
   // Missing CPU reading fails safe to floor, never uncapped
   assert.equal(computeGuardCap({ pcCpuPct: null, cores: 24, game: "ShooterGame.exe" }).cpuPct, GUARD_GAME_FLOOR_PCT);
   assert.equal(computeGuardCap({ pcCpuPct: null, cores: 24, game: null }).cpuPct, GUARD_IDLE_FLOOR_PCT);
+
+  // Over-reported guard CPU (legacy emit_tick wall skew) clamps to the cap active during that sample (guardLimitCpuPct),
+  // so otherPct is never underestimated, and never double-drops against a newer not-yet-applied prevCpuPct.
+  const skewed = computeGuardCap({ pcCpuPct: 79, cores: 24, game: null, guardCpuOneCorePct: 1445, guardLimitCpuPct: 53, prevCpuPct: 53 });
+  assert.equal(skewed.guardCpuPct, 53);
+  assert.equal(skewed.otherPct, 26);
+  assert.equal(skewed.cpuPct, 44);
+  const noDoubleDrop = computeGuardCap({ pcCpuPct: 90, cores: 24, game: "ShooterGame.exe", guardCpuOneCorePct: 960, guardLimitCpuPct: 100, prevCpuPct: 20 });
+  assert.equal(noDoubleDrop.guardCpuPct, 40);
+  assert.equal(noDoubleDrop.cpuPct, 20);
 });
 
 test("createGuardCapController writes limits.json atomically, preserves ramMb, and skips stale/absent guard dirs", () => {

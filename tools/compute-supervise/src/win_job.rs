@@ -2458,6 +2458,7 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
     let mut peak_commit = 0.0f64;
     let mut seen_total: u32 = 0;
     let mut last_cpu_100ns: i64 = 0;
+    let mut last_acct_at: Option<Instant> = None;
     let mut last_tick = Instant::now() - Duration::from_millis(10_000);
 
     fn emit_tick(
@@ -2468,17 +2469,21 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
         cur_affinity: usize,
         suspended: bool,
         last_cpu_100ns: &mut i64,
+        last_acct_at: &mut Option<Instant>,
         peak_commit: &mut f64,
         seen_total: &mut u32,
         since: Instant,
     ) {
+        let acct_now = Instant::now();
         let acct: JobObjectBasicAndIoAccountingInformation =
             query_job(job, JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION);
         if acct.total_processes > *seen_total {
             *seen_total = acct.total_processes;
         }
         let cpu_100ns = acct.total_user_time.saturating_add(acct.total_kernel_time);
-        let wall_s = since.elapsed().as_secs_f64().max(0.001);
+        // Measure wall time between consecutive job accounting reads, not after emit_tick() process enumeration.
+        let wall_s = last_acct_at.map_or_else(|| since.elapsed(), |t| acct_now.duration_since(t)).as_secs_f64().max(0.001);
+        *last_acct_at = Some(acct_now);
         let cpu_pct = ((cpu_100ns - *last_cpu_100ns) as f64 / 10_000_000.0) / wall_s * 100.0;
         *last_cpu_100ns = cpu_100ns;
         let file_due = sink.tele.is_some() && sink.file_tick_at.map_or(true, |t| t.elapsed() >= TELE_TICK_EVERY);
@@ -2584,7 +2589,7 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
                 sink.emit(&serde_json::json!({"type":"killpid","pid":pid,"ok":ok}).to_string());
             }
             Ok(GuardCtrl::Tick) => {
-                emit_tick(&mut sink, job, cur_cpu, cur_ram, cur_affinity, suspended, &mut last_cpu_100ns, &mut peak_commit, &mut seen_total, last_tick);
+                emit_tick(&mut sink, job, cur_cpu, cur_ram, cur_affinity, suspended, &mut last_cpu_100ns, &mut last_acct_at, &mut peak_commit, &mut seen_total, last_tick);
                 last_tick = Instant::now();
             }
             Ok(GuardCtrl::Kill) => {
@@ -2625,7 +2630,7 @@ pub fn run_guard(opts: GuardOptions) -> i32 {
                     }
                 }
             }
-            emit_tick(&mut sink, job, cur_cpu, cur_ram, cur_affinity, suspended, &mut last_cpu_100ns, &mut peak_commit, &mut seen_total, last_tick);
+            emit_tick(&mut sink, job, cur_cpu, cur_ram, cur_affinity, suspended, &mut last_cpu_100ns, &mut last_acct_at, &mut peak_commit, &mut seen_total, last_tick);
             last_tick = Instant::now();
         }
     }
