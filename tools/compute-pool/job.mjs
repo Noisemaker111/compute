@@ -754,6 +754,7 @@ async function runJobLive(opts, snap, id, live) {
           pubKey: opts.gcp?.pubKey ?? (ensurePoolKey(), readFileSync(`${POOL_KEY}.pub`, "utf8")),
           run: opts.gcp?.run ?? gcloudRun,
           ...(opts.gcp?.cfg ? { cfg: opts.gcp.cfg } : opts.gcp?.project ? { cfg: { ...loadGcpConfig(), project: opts.gcp.project } } : {}),
+          ...(opts.gcp?.officialCredits !== undefined ? { officialCredits: opts.gcp.officialCredits } : {}),
           signal: ac.signal,
           log: p.info,
           avoidZones: opts.gcpAvoidZones ?? [],

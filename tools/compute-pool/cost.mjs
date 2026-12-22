@@ -186,25 +186,22 @@ export function costLines({ vps, colab, gcp, boat, cloudflare, pc, gcpPrices, ro
   const m = priceList(gcpPrices).gcp.machines.map((x) => `${x.gpu ?? x.machine} $${x.usdH.toFixed(x.usdH < 0.1 ? 3 : 2)}`).join(", ");
   // Every VM, disk, IP and bucket rented, with $/h and accrued $ (gcp.mjs gcpInventoryLines).
   if (gcp?.available) L.push(...gcpInventoryLines(gcp, { now }));
-  // What the inventory cannot meter (Vertex AI, the Gemini API, other projects on the billing account), from the
-  // capacity ledger's console reads (capacity.mjs gcpBalance): stated, never silently left out.
-  const gcpBal = gcp?.available && capacity ? gcpBalance(gcp, capacity.gcp?.anchors ?? [], now) : null;
-  if (gcpBal) L.push(...gcpBalanceLines(gcpBal).map((l) => `  ${l}`));
-  const ledgerGrants = (capacity?.rows ?? []).filter((r) => r.provider === "gcp" && r.expiresAt).map((r) => ({ usd: r.remaining ?? 0, expires: r.expiresAt })).sort((a, b) => Date.parse(a.expires) - Date.parse(b.expires));
-  if (gcp?.available && gcp.remainingUsd != null) {
-    const grants = Array.isArray(gcp.grants) && gcp.grants.length ? gcp.grants : ledgerGrants.length ? ledgerGrants : GCP_CREDIT_GRANTS;
+  // Official GCP credit from the customize hub (/api/usage/gcp-credits), with reading age — never a flat-rate guess.
+  const gcpBal = gcp?.available ? gcpBalance(gcp, [], now) : null;
+  if (gcpBal) L.push(...gcpBalanceLines(gcpBal, now).map((l) => `  ${l}`));
+  const ledgerGrants = (capacity?.rows ?? []).filter((r) => r.provider === "gcp" && r.expiresAt && r.remaining != null).map((r) => ({ usd: r.remaining ?? 0, expires: r.expiresAt })).sort((a, b) => Date.parse(a.expires) - Date.parse(b.expires));
+  if (gcp?.available && gcpBal?.status === "ok" && gcpBal.remainingUsd > 0) {
+    const grants = gcpBal.grants?.length ? gcpBal.grants.filter((x) => x.expiresAt).map((x) => ({ usd: x.remainingUsd, expires: x.expiresAt })) : ledgerGrants.length ? ledgerGrants : GCP_CREDIT_GRANTS;
     if (grants.length) {
-      const usable = Math.max(0, gcp.remainingUsd - (gcp.floorUsd ?? 0));
+      const usable = Math.max(0, gcpBal.remainingUsd - (gcp.floorUsd ?? 0));
       const last = grants.at(-1).expires;
       const next = grants.find((g) => Date.parse(g.expires) > now);
-      // The account's pace between console reads counts Vertex AI and the Gemini API too; pool VMs alone undercount it.
-      const account = gcpBal?.accountBurnPerDay;
-      const p = expiringPace({ left: usable, deadline: last, used7d: account != null ? account * 7 : d7.gcp?.usd ?? 0, now });
+      const p = expiringPace({ left: usable, deadline: last, used7d: d7.gcp?.usd ?? 0, now });
       L.push(
         paceLine(p, {
           expired: "every recorded GCP credit grant has expired",
           line: (d) =>
-            `$${usable.toFixed(2)} above the $${gcp.floorUsd ?? 0} floor / ${d} d = $${p.needPerDay.toFixed(2)}/day to use before ${day(last)}${next && next.expires !== last ? ` (next $${next.usd.toFixed(2)} expires ${day(next.expires)})` : ""}; actual pace $${p.actualPerDay.toFixed(2)}/day${account != null ? ` (between console reads; pool jobs alone $${((d7.gcp?.usd ?? 0) / 7).toFixed(2)})` : " (7 d of pool jobs)"}`,
+            `$${usable.toFixed(2)} above the $${gcp.floorUsd ?? 0} floor / ${d} d = $${p.needPerDay.toFixed(2)}/day to use before ${day(last)}${next && next.expires !== last ? ` (next $${next.usd.toFixed(2)} expires ${day(next.expires)})` : ""}; pool jobs 7 d pace $${p.actualPerDay.toFixed(2)}/day`,
         }),
       );
     }

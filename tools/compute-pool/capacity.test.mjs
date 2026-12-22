@@ -54,25 +54,35 @@ test("Boat: the plan period's own burn (VMs idling between jobs too) forecasts t
   assert.equal(forecastLapse(pack, NOW), 0, "a pack with no expiry never lapses");
 });
 
-test("GCP: two console reads measure what the inventory never meters; spend comes off the soonest-expiring grant", () => {
-  const anchors = [{ usd: 152.92, asOf: "2026-12-09T03:55:40.257Z" }, { usd: 107.18, asOf: "2026-12-14T04:30:00.000Z", meteredSincePrev: 10.19 }];
-  const gcp = { available: true, creditUsd: 107.18, creditAsOf: "2026-12-14T04:30:00.000Z", spentUsd: 0.14 };
-  const b = gcpBalance(gcp, anchors, NOW);
-  assert.equal(b.meteredLeft, 107.04);
-  // $45.74 drawn, $10.19 metered: $35.55 over 5.02 days.
-  assert.ok(Math.abs(b.unmeteredPerDay - 7.08) < 0.02, String(b.unmeteredPerDay));
-  assert.ok(b.estimate < b.meteredLeft && b.estimate > 106.5, String(b.estimate));
-  const ledger = { rows: [
-    { id: "gcp-credit-100", provider: "gcp", granted: 100, remaining: 100, remainingAtAnchor: 100, expiresAt: "2027-12-07T00:00:00Z" },
-    { id: "gcp-credit-40", provider: "gcp", granted: 40, remaining: 7.18, remainingAtAnchor: 7.18, expiresAt: "2027-12-06T00:00:00Z" },
-  ], gcp: { anchors } };
-  const rows = gcpRows(gcp, ledger, { now: NOW });
-  const g40 = rows.find((r) => r.id === "gcp-credit-40");
-  const g100 = rows.find((r) => r.id === "gcp-credit-100");
-  assert.equal(g100.remaining, 100, "the later grant is untouched while the earlier one has money");
-  assert.ok(g40.remaining < 7.18 && g40.remaining > 6.5, String(g40.remaining));
-  assert.ok(Math.abs(g40.remaining + g100.remaining - b.estimate) < 0.02);
-  assert.equal(rows.every((r) => forecastLapse(r, NOW) === 0), true, "at ~$9/day nothing lapses before Dec 2027");
+test("GCP: official customize-hub billing figure replaces the old flat-rate guess; missing or stale reports unknown", () => {
+  const official = {
+    status: "ok",
+    remainingUsd: 107.04,
+    totalUsd: 140,
+    usedUsd: 32.96,
+    realSpendUsd: 0,
+    asOf: "2026-12-14T04:30:00.000Z",
+    ageMs: 3_600_000,
+    stale: false,
+    grants: [
+      { id: "grant-2027-12-06-40", name: "Google Developer Program credit", originalUsd: 40, remainingUsd: 7.04, expiresAt: "2027-12-06T00:00:00.000Z" },
+      { id: "grant-2027-12-07-100", name: "Google Developer Program credit", originalUsd: 100, remainingUsd: 100, expiresAt: "2027-12-07T00:00:00.000Z" },
+    ],
+  };
+  const gcp = { available: true, creditUsd: 107.18, creditAsOf: "2026-12-14T04:30:00.000Z", spentUsd: 0.14, officialCredits: official };
+  const b = gcpBalance(gcp, [], NOW);
+  assert.equal(b.status, "ok");
+  assert.equal(b.remainingUsd, 107.04);
+  const rows = gcpRows(gcp, { rows: [] }, { now: NOW });
+  const g40 = rows.find((r) => r.id.includes("2027-12-06"));
+  const g100 = rows.find((r) => r.id.includes("2027-12-07"));
+  assert.equal(g100.remaining, 100);
+  assert.equal(g40.remaining, 7.04);
+  assert.equal(rows.every((r) => forecastLapse(r, NOW) === 0 || r.remaining > 0), true);
+  // Missing official reading MUST say unknown, never extrapolate from legacy creditUsd:
+  const missing = gcpBalance({ available: true, creditUsd: 89.76, creditAsOf: "2026-12-20T06:14:20.000Z" }, [], NOW);
+  assert.equal(missing.status, "unknown");
+  assert.equal(missing.remainingUsd, null);
 });
 
 test("hosts: a cancelled host paid into the future lapses unless the pool can reach it; an active one renews", () => {
@@ -147,15 +157,13 @@ test("refresh keeps the pool's burn when no job ledger was read (a placement bil
   assert.equal(existsSync(path.join(path.dirname(file), "none.json")), false);
 });
 
-test("compute credits text: table, GCP's not-counted line and use-it-or-lose-it", (t) => {
+test("compute credits text: table, official GCP billing line with age and use-it-or-lose-it", (t) => {
   const file = tmpFile(t);
-  recordGcpAnchor({ usd: 152.92, asOf: "2026-12-09T03:55:40.257Z" }, { file });
-  recordGcpAnchor({ usd: 107.18, asOf: "2026-12-14T04:30:00.000Z", meteredSincePrev: 10.19 }, { file });
-  const l = refreshCapacity({ boat: BILLING, gcp: { available: true, creditUsd: 107.18, creditAsOf: "2026-12-14T04:30:00.000Z", spentUsd: 0.14 }, colab: { balanceCu: 2082.44 } }, { file, now: NOW });
+  const official = { status: "ok", remainingUsd: 107.04, totalUsd: 160, usedUsd: 52.96, realSpendUsd: 0, asOf: "2026-12-14T04:30:00.000Z", ageMs: 3_600_000, stale: false, grants: [] };
+  const l = refreshCapacity({ boat: BILLING, gcp: { available: true, officialCredits: official }, colab: { balanceCu: 2082.44 } }, { file, now: NOW });
   const text = creditLines(l, NOW).join("\n");
   assert.match(text, /boat-plan +473\/556 plan h +ends Jan 7 2027/);
-  assert.match(text, /GCP credit: \$107\.18 at the console read .* = \$107\.04/);
-  assert.match(text, /not counting Vertex AI, the Gemini API and other projects/);
+  assert.match(text, /GCP credit: \$107\.04 left \(official billing via customize hub, as of 2026-12-14 04:30Z, 1h ago\)/);
   assert.match(text, /Boat: ~1\d\d plan h lapse Jan 7 2027 at current pace/);
   assert.match(text, /`colab usage` shows one balance, not the grants/);
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).rows.map((r) => r.id).sort(), ["boat-pack", "boat-plan", "colab-cu", "gcp-credit"]);

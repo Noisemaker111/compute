@@ -49,7 +49,7 @@ const [
   { deleteSandboxDetached, findBoat, listSandboxes, probeBoat, readBilling },
   { costLines, priceList, probeCloudflare, readUsage, summarizeUsage, withBills },
   {
-    applyGcpEvent, cachedGcpStatus, deleteVmDetached, findGcloud, gcpDownRow, gcpHubPayload, gcpInventoryLines, gcpUpRow, listVms, liveWarmGcpVms, loadGcpConfig, loadPrices,
+    applyGcpEvent, cachedGcpStatus, checkGcpStartGuards, deleteVmDetached, findGcloud, gcpDownRow, gcpHubPayload, gcpInventoryLines, gcpUpRow, listVms, liveWarmGcpVms, loadGcpConfig, loadPrices,
     probeGcpLive, readGcpStatus, refreshPrices, saveGcpConfig, sweepOrphans, writeGcpStatus,
   },
   { EXIT_POOL, EXIT_YIELD, expandEach, openBoats, openVms, runJob, runMap, timedGitSnapshot },
@@ -81,6 +81,7 @@ const [
   { resolve: resolveEntry, SUBCOMMAND_WORDS },
   { hostShareLines, hostShareVerdict, hostSplitBetween, movedOff, passwdLogins, readHostUsage },
   { readClosedPlaces },
+  { fetchOfficialGcpCredits, officialCreditSummary },
 ] = await Promise.all([
   import("./compute-pool/colab.mjs"),
   import("./compute-pool/gpu-broker-client.mjs"),
@@ -117,6 +118,7 @@ const [
   import("./compute-api/spec.ts"),
   import("./compute-pool/host-share.mjs"),
   import("./compute-pool/game-host.mjs"),
+  import("./compute-pool/gcp-credits.mjs"),
 ]);
 mark("imports");
 
@@ -2001,6 +2003,24 @@ async function gcpCommand(args, jsonMode) {
     console.log(`Swept ${gone.length} orphan pool VM(s); ${left.length} VM(s) now in ${cfg.project}${left.length ? `: ${left.map((v) => `${v.name} (${v.status})`).join(", ")}` : ""}`);
     return 0;
   }
+  if (sub === "guard") {
+    const vmDayArg = args.find((a) => a.startsWith("--vm-day="))?.slice(9) ?? (args.includes("--vm-day") ? args[args.indexOf("--vm-day") + 1] : null);
+    const proposedStandingUsdDay = vmDayArg != null ? Number(vmDayArg) || 0 : 0;
+    const worstArg = args.find((a) => a.startsWith("--worst="))?.slice(8) ?? (args.includes("--worst") ? args[args.indexOf("--worst") + 1] : null);
+    const worstUsd = worstArg != null ? Number(worstArg) || 0 : (proposedStandingUsdDay > 0 ? proposedStandingUsdDay / 24 : 0.1);
+    const [official, vms] = await Promise.all([
+      fetchOfficialGcpCredits({ cfg }),
+      findGcloud() && cfg.project ? listVms({ project: cfg.project }).catch(() => []) : Promise.resolve([]),
+    ]);
+    const verdict = checkGcpStartGuards({ cfg, official, vms, proposedStandingUsdDay, worstUsd });
+    const out = { ok: verdict.ok, blockedBy: verdict.blockedBy, reason: verdict.reason, dailyCapUsd: cfg.dailyCapUsd ?? 0, floorUsd: cfg.floorUsd, proposedStandingUsdDay, worstUsd, official };
+    if (jsonMode) console.log(JSON.stringify(out, null, 2));
+    else {
+      console.log(officialCreditSummary(official));
+      console.log(`GCP spend guard (dailyCapUsd $${cfg.dailyCapUsd ?? 0}, floor $${cfg.floorUsd}): ${verdict.ok ? "ALLOWED" : "REFUSED"} — ${verdict.reason}`);
+    }
+    return verdict.ok ? 0 : EXIT_POOL;
+  }
   if (sub === "door") {
     const { doorVmConfig, doorVmDown, doorVmState, doorVmUp, doorVmUsdDay, sshBlock } = await import("./compute-pool/gcp-door.mjs");
     const verb = args.filter((a) => !a.startsWith("--"))[1] ?? "status";
@@ -2020,7 +2040,7 @@ async function gcpCommand(args, jsonMode) {
     return s.status === "RUNNING" || s.status === "PROVISIONING" || s.status === "STAGING" || verb === "status" ? 0 : EXIT_POOL;
   }
   if (!["status", "ps", "sync"].includes(sub)) {
-    console.error(`compute gcp: unknown "${sub}" (status | ps [--fast] | sync [--no-push] | record | credit <usd> | prices | sweep | door [up|down|status])`);
+    console.error(`compute gcp: unknown "${sub}" (status | ps [--fast] | sync [--no-push] | guard [--vm-day <usd>] | record | credit <usd> | prices | sweep | door [up|down|status])`);
     return 2;
   }
   // ps, sync and status all read the project live and refresh gcp-status.json; sync also updates the hub's dashboard.
@@ -2036,7 +2056,7 @@ async function gcpCommand(args, jsonMode) {
   }
   if (sub === "status") {
     console.log(`GCP ${g.project}: billing ${g.billingEnabled ? "on" : "OFF"}, ${g.onCreditAccount ? "on the free-credit account" : `NOT on the free-credit account (${g.billingAccount})`}`);
-    console.log(`  credit $${g.creditUsd.toFixed(2)} recorded ${g.creditAsOf}${g.creditRecorded ? "" : " (built-in default; `compute gcp credit <usd>` records a fresh one)"}; jobs refused below the $${g.floorUsd} floor; each pool VM deletes itself after ${g.maxHours} h`);
+    console.log(`  ${officialCreditSummary(g.officialCredits)}; dailyCapUsd $${cfg.dailyCapUsd ?? 0}; jobs refused below the $${g.floorUsd} floor; each pool VM deletes itself after ${g.maxHours} h`);
     console.log(`  quota: GPUs ${g.gpuQuota ? `${g.gpuQuota.used}/${g.gpuQuota.limit}` : "?"}, vCPUs ${g.cpuQuota ? `${g.cpuQuota.used}/${g.cpuQuota.limit}` : "?"}`);
   }
   for (const l of gcpInventoryLines(g)) console.log(l);

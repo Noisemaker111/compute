@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import os from "node:os";
 import path from "node:path";
 import { BOAT_HOUR_USD, BOAT_TYPES } from "./boat.mjs";
+import { formatCreditAge, officialCreditSummary } from "./gcp-credits.mjs";
 import { statePath } from "./state-dir.mjs";
 
 export const capacityFile = () => process.env.COMPUTE_CAPACITY_FILE || statePath("capacity.json");
@@ -216,56 +217,79 @@ export function colabRows(colab, { now = Date.now(), burn7d = null } = {}) {
 }
 
 /**
- * GCP's free credit. The inventory meters VMs, disks, IPs, buckets and egress of the pool's project since the last
- * console read (`compute gcp credit`); Vertex AI, the Gemini API and other projects on the same billing account draw on
- * the same credit and have no API without a billing export. So the balance is: the last console read, minus metered
- * spend since, minus the unmetered rate the last two console reads showed (an estimate, named as such).
+ * GCP's free credit, read ONLY from the official Cloud Billing budget figure served by the customize hub
+ * (/api/usage/gcp-credits). Never extrapolates unseen Vertex AI / Gemini burn from an old manual console read:
+ * when the official figure is missing or stale, status is "unknown" or "stale" and remainingUsd is null.
  */
-export function gcpBalance(gcp, anchors = [], now = Date.now()) {
-  const a = anchors.at(-1);
-  const metered = gcp?.spentUsd ?? gcp?.spentAtProbeUsd ?? null;
-  const anchorUsd = gcp?.creditUsd ?? a?.usd ?? null;
-  const asOf = gcp?.creditAsOf ?? a?.asOf ?? null;
-  if (anchorUsd == null) return null;
-  const prev = anchors.length >= 2 ? anchors.at(-2) : null;
-  const cur = anchors.length >= 1 && (!asOf || Math.abs(Date.parse(anchors.at(-1).asOf) - Date.parse(asOf)) < 60e3) ? anchors.at(-1) : null;
-  let unmeteredPerDay = null;
-  if (prev && cur && cur.meteredSincePrev != null) {
-    const days = (Date.parse(cur.asOf) - Date.parse(prev.asOf)) / DAY;
-    if (days > 0.25) unmeteredPerDay = Math.max(0, (prev.usd - cur.usd - cur.meteredSincePrev) / days);
+export function gcpBalance(gcp, _anchors = [], now = Date.now()) {
+  const off = gcp?.officialCredits;
+  if (!off || typeof off !== "object") {
+    return {
+      status: "unknown",
+      remainingUsd: null,
+      lastReadingUsd: null,
+      realSpendUsd: null,
+      asOf: null,
+      ageMs: null,
+      stale: false,
+      grants: [],
+      source: "customize hub /api/usage/gcp-credits",
+      reason: "no official billing reading from customize hub (/api/usage/gcp-credits)",
+    };
   }
-  const sinceDays = asOf ? Math.max(0, (now - Date.parse(asOf)) / DAY) : 0;
-  const meteredLeft = anchorUsd - (metered ?? 0);
-  const unmetered = unmeteredPerDay == null ? null : unmeteredPerDay * sinceDays;
+  const asOfMs = off.asOf ? Date.parse(off.asOf) : NaN;
+  const ageMs = Number.isFinite(asOfMs) ? Math.max(0, now - asOfMs) : (off.ageMs ?? null);
+  const stale = off.status === "stale" || Boolean(off.stale);
+  const ok = off.status === "ok" && !stale && typeof off.remainingUsd === "number" && Number.isFinite(off.remainingUsd);
   return {
-    anchorUsd,
-    anchorAsOf: asOf,
-    meteredUsd: metered,
-    meteredLeft: r2(meteredLeft),
-    unmeteredPerDay: r2(unmeteredPerDay),
-    unmeteredEst: r2(unmetered),
-    estimate: r2(meteredLeft - (unmetered ?? 0)),
-    accountBurnPerDay: prev && cur ? r2((prev.usd - cur.usd) / ((Date.parse(cur.asOf) - Date.parse(prev.asOf)) / DAY)) : null,
+    status: ok ? "ok" : stale ? "stale" : "unknown",
+    remainingUsd: ok ? r2(off.remainingUsd) : null,
+    lastReadingUsd: off.lastReadingUsd ?? (typeof off.remainingUsd === "number" ? r2(off.remainingUsd) : null),
+    totalUsd: off.totalUsd ?? null,
+    usedUsd: off.usedUsd ?? null,
+    realSpendUsd: off.realSpendUsd ?? null,
+    asOf: off.asOf ?? null,
+    asOfLabel: off.asOfLabel ?? null,
+    ageMs,
+    stale,
+    grants: Array.isArray(off.grants) ? off.grants : [],
+    source: off.source || "customize hub /api/usage/gcp-credits",
+    reason: off.reason || (ok ? "official Google billing figure" : stale ? "official billing reading is stale" : "official billing reading unavailable"),
   };
 }
 
-/** GCP rows: one per credit grant (manual rows `gcp-credit-*` with their balance at the last console read), drawn soonest-expiring first. */
-export function gcpRows(gcp, ledger, { now = Date.now(), burn7d = null } = {}) {
-  const bal = gcpBalance(gcp, ledger.gcp?.anchors ?? [], now);
-  if (!bal) return [];
-  const grants = ledger.rows.filter((r) => r.provider === "gcp" && r.id.startsWith("gcp-credit-")).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
-  const common = { provider: "gcp", kind: "usd", unit: "$", burnPerDay7d: burn7d == null ? undefined : r2(burn7d), accountBurnPerDay: bal.accountBurnPerDay, accountBurnFrom: "console reads", cashPerUnit: 1, source: "GCP inventory since the last console read", asOf: iso(now), balance: bal };
-  if (!grants.length) return [{ id: "gcp-credit", ...common, remaining: bal.estimate, expiresAt: null }];
-  // Whatever was spent since the grants were last read comes off the grant that expires first (Google applies
-  // credits that way): a newer console read lower than the grants' sum, plus metered spend since it.
-  const grantsTotal = grants.reduce((s, g) => s + (g.remainingAtAnchor ?? g.remaining ?? 0), 0);
-  let spend = Math.max(0, grantsTotal - bal.estimate);
-  return grants.map((g) => {
-    const atAnchor = g.remainingAtAnchor ?? g.remaining ?? 0;
-    const take = Math.min(atAnchor, spend);
-    spend -= take;
-    return { ...common, id: g.id, granted: g.granted, grantedAt: g.grantedAt, expiresAt: g.expiresAt, remainingAtAnchor: r2(atAnchor), remaining: r2(atAnchor - take) };
-  });
+/** GCP rows: official credit balance from the customize hub (/api/usage/gcp-credits). Unknown/stale emits remaining: null. */
+export function gcpRows(gcp, _ledger, { now = Date.now(), burn7d = null } = {}) {
+  const bal = gcpBalance(gcp, [], now);
+  const common = {
+    provider: "gcp",
+    kind: "usd",
+    unit: "$",
+    burnPerDay7d: burn7d == null ? undefined : r2(burn7d),
+    cashPerUnit: 1,
+    source: bal.status === "ok"
+      ? `official billing (${formatCreditAge(bal.ageMs)})`
+      : bal.status === "stale"
+        ? `unknown (stale, ${formatCreditAge(bal.ageMs)})`
+        : "unknown (hub unavailable)",
+    asOf: bal.asOf ?? iso(now),
+    ageMs: bal.ageMs,
+    status: bal.status,
+    balance: bal,
+  };
+  if (bal.status !== "ok") {
+    return [{ id: "gcp-credit", ...common, remaining: null, expiresAt: null }];
+  }
+  if (!bal.grants.length) {
+    return [{ id: "gcp-credit", ...common, granted: bal.totalUsd, remaining: bal.remainingUsd, expiresAt: null }];
+  }
+  return bal.grants.map((g) => ({
+    id: g.id.startsWith("gcp-credit") ? g.id : `gcp-credit-${g.id}`,
+    ...common,
+    granted: g.originalUsd,
+    remaining: r2(g.remainingUsd),
+    expiresAt: g.expiresAt ?? null,
+  }));
 }
 
 /**
@@ -395,11 +419,11 @@ export function refreshCapacity(src = {}, { file = capacityFile(), now = Date.no
   const boatBilling = src.boat?.available === false ? null : (src.boat?.billing ?? (src.boat?.planHoursLeft != null ? src.boat : null));
   if (boatBilling) fresh.push(...boatRows(boatBilling, { now, burn7d: burn.boat }));
   if (src.colab) fresh.push(...colabRows(src.colab, { now, burn7d: burn.colab }));
-  if (src.gcp?.available || src.gcp?.creditUsd != null) fresh.push(...gcpRows(src.gcp, ledger, { now, burn7d: burn.gcp }));
+  if (src.gcp?.available || src.gcp?.officialCredits != null || src.gcp?.creditUsd != null) fresh.push(...gcpRows(src.gcp, ledger, { now, burn7d: burn.gcp }));
   if (src.hosts) fresh.push(...hostRows(src.hosts, { now, nextRenewal: src.nextRenewal, enrolled: src.enrolled }));
   if (src.cloudflare) fresh.push(...cloudflareRows(src.cloudflare, { now }));
   if (src.ai?.pools) fresh.push(...aiRows(src.ai, { now }));
-  const replace = [...(src.hosts ? ["host-"] : []), ...(src.ai?.pools ? ["ai-"] : [])];
+  const replace = [...(src.gcp ? ["gcp-credit"] : []), ...(src.hosts ? ["host-"] : []), ...(src.ai?.pools ? ["ai-"] : [])];
   ledger = withForecasts(mergeRows(ledger, fresh, now, { replace }), now);
   if (save) {
     try {
@@ -496,6 +520,16 @@ export function warnings(ledger, now = Date.now()) {
       W.push(`Cloudflare: ~$${r.overUsd.toFixed(2)} Durable Object rows overage this cycle${top ? `; ${top[0]} read ${top[1]} B of them` : ""}`);
       continue;
     }
+    if (r.provider === "gcp" && r.balance) {
+      if (r.balance.status !== "ok") {
+        W.push(officialCreditSummary(r.balance, now));
+        continue;
+      }
+      if (r.balance.realSpendUsd > 0) {
+        W.push(`GCP: credit is $${Number(r.balance.remainingUsd ?? 0).toFixed(2)} and $${r.balance.realSpendUsd.toFixed(2)} real money has been billed past credit (new GCP starts refused)`);
+        continue;
+      }
+    }
     if (lapse > 0 && end != null) {
       const days = Math.max(0, (end - now) / DAY);
       const need = days > 0 ? r.remaining / days : null;
@@ -518,7 +552,7 @@ export function creditLines(ledger, now = Date.now()) {
     const end = deadlineOf(r);
     const when = r.cancelAt ? `ends ${day(Date.parse(r.cancelAt))}` : end != null ? `${r.kind === "tokens" ? "resets" : "lapses"} ${day(end)}` : r.renewsAt ? `renews ${day(Date.parse(r.renewsAt))}` : "-";
     const pace = r.accountBurnPerDay != null ? `${num(r.accountBurnPerDay)}${r.burnPerDay7d != null ? ` (pool ${num(r.burnPerDay7d)})` : ""}` : r.burnPerDay7d != null ? `${num(r.burnPerDay7d)} (pool)` : "-";
-    const left = r.remaining == null ? "?" : `${num(r.remaining)}${r.granted != null && r.kind !== "tokens" ? `/${num(r.granted)}` : ""} ${r.unit}`;
+    const left = r.remaining == null ? "unknown" : `${num(r.remaining)}${r.granted != null && r.kind !== "tokens" ? `/${num(r.granted)}` : ""} ${r.unit}`;
     const lapse = forecastLapse(r, now);
     const age = r.asOf ? `${String(r.source ?? "").slice(0, 40)}, ${r.asOf.slice(5, 16).replace("T", " ")}` : String(r.source ?? "");
     rows.push([rowName(r), left, when, pace, lapse > 0 ? num(lapse) : "0", r.cashPerUnit != null ? `$${r.cashPerUnit < 0.1 ? r.cashPerUnit.toFixed(3) : r.cashPerUnit.toFixed(2)}` : "-", age]);
@@ -526,7 +560,7 @@ export function creditLines(ledger, now = Date.now()) {
   const w = head.map((_, c) => Math.max(...rows.map((r) => String(r[c]).length)));
   for (const r of rows) L.push(r.map((cell, c) => (c === r.length - 1 ? cell : String(cell).padEnd(w[c]))).join("  ").trimEnd());
   const g = ledger.rows.find((r) => r.provider === "gcp" && r.balance)?.balance;
-  if (g) L.push("", ...gcpBalanceLines(g));
+  if (g) L.push("", ...gcpBalanceLines(g, now));
   const colab = ledger.rows.find((r) => r.id === "colab-cu");
   if (colab?.expiresNote) L.push(`Colab: ${colab.expiresNote}`);
   const W = warnings(ledger, now);
@@ -535,15 +569,10 @@ export function creditLines(ledger, now = Date.now()) {
   return L;
 }
 
-/** GCP's balance, with what the inventory cannot see stated, not hidden. */
-export function gcpBalanceLines(g) {
-  const L = [`GCP credit: ${usd(g.anchorUsd)} at the console read ${g.anchorAsOf ? g.anchorAsOf.slice(0, 16).replace("T", " ") : "?"}Z - ${usd(g.meteredUsd ?? 0)} metered since (pool VMs, disks, IPs, buckets, egress) = ${usd(g.meteredLeft)}`];
-  L.push(
-    g.unmeteredPerDay != null
-      ? `  not counting Vertex AI, the Gemini API and other projects on the billing account since that read (no billing export): they drew ~${usd(g.unmeteredPerDay)}/day between the last two console reads, so ~${usd(g.estimate)} is the likelier balance now`
-      : "  not counting Vertex AI, the Gemini API and other projects on the billing account since that read (no billing export); a second `compute gcp credit <usd>` read measures their rate",
-  );
-  return L;
+/** GCP's official credit balance from the customize hub, with reading age; never guesses unseen spend. */
+export function gcpBalanceLines(g, now = Date.now()) {
+  if (!g) return [];
+  return [officialCreditSummary(g, now)];
 }
 
 /** One line for `compute status`: the biggest use-it-or-lose-it items. */

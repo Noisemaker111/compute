@@ -275,6 +275,7 @@ test("mocked runners, transports, and custom ssh-mux relays still succeed under 
   const gcpRes = await bakeGcp({
     union,
     cfg: { project: "p", billingAccount: "billingAccounts/x", creditUsd: 4, creditAsOf: "2026-12-07T00:00:00Z", floorUsd: 5, maxHours: 1, region: "us-central1", zones: ["us-central1-a"] },
+    officialCredits: { status: "ok", remainingUsd: 4, asOf: new Date().toISOString(), ageMs: 60_000, stale: false },
     pubKey: "ssh-ed25519 AAA mock",
     run: async (args) => {
       if (args[0] === "billing") return { ok: true, code: 0, out: JSON.stringify({ billingEnabled: true, billingAccountName: "billingAccounts/x" }), err: "" };

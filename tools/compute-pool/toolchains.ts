@@ -1238,6 +1238,7 @@ export async function bakeGcp({
   env = null,
   payloads = {},
   cfg = loadGcpConfig(),
+  officialCredits,
   configFile,
   run = gcloudRun as GcpRunner,
   sshRun = gcpSshExec,
@@ -1251,6 +1252,7 @@ export async function bakeGcp({
   env?: EnvManifest | null;
   payloads?: BakeOpts["payloads"];
   cfg?: Record<string, any>;
+  officialCredits?: Record<string, any>;
   configFile?: string;
   run?: GcpRunner;
   sshRun?: GcpSshRunner;
@@ -1267,7 +1269,7 @@ export async function bakeGcp({
   const keyFile = keyPath ?? POOL_KEY.replace(/\\/g, "/");
   const keyPub = pubKey ?? (ensurePoolKey(), readFileSync(`${POOL_KEY}.pub`, "utf8"));
   // ramGb: 12 selects e2-standard-4 (16 GB RAM); image: null forces stock Ubuntu 24.04 as the clean base.
-  const opened = await openGcp({ need: { gpu: false, ramGb: 12, text: "cpu:12g" }, id, hours: 1, liveJobIds: null, pubKey: keyPub, image: null, run, cfg, log });
+  const opened = await openGcp({ need: { gpu: false, ramGb: 12, text: "cpu:12g" }, id, hours: 1, liveJobIds: null, pubKey: keyPub, image: null, run, cfg, log, ...(officialCredits !== undefined ? { officialCredits } : {}) });
   if (!opened.ok) return { ok: false, reason: opened.reason };
   const { vm, project } = opened as { ok: true; vm: { name: string; zone: string; ip: string }; project: string };
   const knownHostsDir = mkdtempSync(path.join(os.tmpdir(), "compute-bake-gcp-"));

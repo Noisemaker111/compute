@@ -48,15 +48,22 @@ export function placeFacts(ledger, { now = Date.now(), gpu = false, enrolledHost
       ? { cls: "lapsing", usdH: 0, deadline: Date.parse(colab.expiresAt), why: `~${n1(lapse)} Colab CU forecast to lapse: free to use` }
       : { cls: "paid", usdH, why: `Colab CU from the monthly plan, on pace (~$${usdH.toFixed(3)}/h at the pay-as-you-go price)` };
   }
-  const grants = rows.filter((r) => r.provider === "gcp" && r.remaining != null);
+  const gcpAll = rows.filter((r) => r.provider === "gcp");
+  const grants = gcpAll.filter((r) => r.remaining != null);
   if (grants.length) {
     const lapse = grants.reduce((s, g) => s + forecastLapse(g, now), 0);
     const left = grants.reduce((s, g) => s + (g.remaining ?? 0), 0);
     const last = Math.max(...grants.map((g) => Date.parse(g.expiresAt) || 0));
     const usdH = gpu ? UNITS_PER_H.gcpGpu : UNITS_PER_H.gcpCpu;
-    facts.gcp = lapse > 0
-      ? { cls: "lapsing", usdH: 0, deadline: Math.min(...grants.map((g) => Date.parse(g.expiresAt) || Infinity)), why: `~$${lapse.toFixed(2)} GCP credit forecast to lapse: free to use` }
-      : { cls: "scarce", usdH, why: `$${left.toFixed(2)} GCP credit${last ? ` lasts to ${new Date(last).getUTCFullYear()}` : ""} and nothing lapses: every $ used is gone (~$${usdH.toFixed(2)}/h)` };
+    if (left <= 0) {
+      facts.gcp = { cls: "last", usdH: Infinity, why: "$0.00 GCP free credit left (new GCP starts refused)" };
+    } else {
+      facts.gcp = lapse > 0
+        ? { cls: "lapsing", usdH: 0, deadline: Math.min(...grants.map((g) => Date.parse(g.expiresAt) || Infinity)), why: `~$${lapse.toFixed(2)} GCP credit forecast to lapse: free to use` }
+        : { cls: "scarce", usdH, why: `$${left.toFixed(2)} GCP credit${last ? ` lasts to ${new Date(last).getUTCFullYear()}` : ""} and nothing lapses: every $ used is gone (~$${usdH.toFixed(2)}/h)` };
+    }
+  } else if (gcpAll.length) {
+    facts.gcp = { cls: "last", usdH: Infinity, why: "GCP free credit is unknown or stale (new GCP starts refused)" };
   }
   if (gpu) facts.pc = { cls: "owner", usdH: 0, why: "the RTX 3070, while the GPU broker shows no game: $0/h, before GCP's scarce credit" };
   else facts.pc = { cls: "last", usdH: 0, why: "the owner's PC: always last for CPU work" };

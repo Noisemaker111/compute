@@ -25,6 +25,7 @@ import { assertCloudAllowed, statePath } from "./state-dir.mjs";
 import { openLease } from "./hub.mjs";
 import { localLock, withLocalLock } from "./local-lock.mjs";
 import { warmDrops } from "./warm-cap.mjs";
+import { fetchOfficialGcpCredits, formatCreditAge, gcpCreditMaxAgeMs, officialCreditSummary } from "./gcp-credits.mjs";
 
 export const gcpConfigFile = () => process.env.COMPUTE_GCP_CONFIG || statePath("gcp.json");
 export const gcpPricesFile = () => statePath("gcp-prices.json");
@@ -367,8 +368,64 @@ export function spendFromAudit(entries, listed, { since, now = Date.now(), price
   return { usd: vms.reduce((s, v) => s + v.usd, 0), vms };
 }
 
-/** The spend guard. Returns { ok, reason, remainingUsd, worstUsd }. */
-export function creditGuard({ creditUsd, spentUsd, floorUsd, worstUsd }) {
+/**
+ * The spend guard. When `official` (from the customize hub `/api/usage/gcp-credits`) is supplied — which every live
+ * start path MUST supply — missing, unreachable, stale, $0, or below-floor readings all refuse so real money is never
+ * charged. Returns { ok, reason, remainingUsd, worstUsd }.
+ */
+export function creditGuard({ official, creditUsd, spentUsd = 0, floorUsd = 5, worstUsd = 0, now = Date.now(), maxAgeMs }) {
+  if (official !== undefined) {
+    if (!official || official.status === "unknown") {
+      return {
+        ok: false,
+        reason: `GCP free credit is unknown (${official?.reason || "customize hub /api/usage/gcp-credits unavailable"}) — refusing to start anything on Google`,
+        remainingUsd: null,
+        worstUsd,
+      };
+    }
+    const asOfMs = official.asOf ? Date.parse(official.asOf) : NaN;
+    const ageMs = Number.isFinite(asOfMs) ? Math.max(0, now - asOfMs) : (official.ageMs ?? null);
+    const stale = official.status === "stale" || Boolean(official.stale) || (maxAgeMs > 0 && (ageMs == null || ageMs > maxAgeMs));
+    if (stale) {
+      return {
+        ok: false,
+        reason: `GCP free credit reading is stale (${formatCreditAge(ageMs)}) — refusing to start anything on Google`,
+        remainingUsd: null,
+        worstUsd,
+      };
+    }
+    if (typeof official.remainingUsd !== "number" || !Number.isFinite(official.remainingUsd)) {
+      return {
+        ok: false,
+        reason: "GCP free credit balance is unknown — refusing to start anything on Google",
+        remainingUsd: null,
+        worstUsd,
+      };
+    }
+    const remainingUsd = official.remainingUsd - spentUsd;
+    if (!(official.remainingUsd > 0)) {
+      return {
+        ok: false,
+        reason: `GCP free credit is $${official.remainingUsd.toFixed(2)} (official billing, ${formatCreditAge(ageMs)}) — refusing to start so real money is not charged`,
+        remainingUsd,
+        worstUsd,
+      };
+    }
+    if (remainingUsd - worstUsd < floorUsd) {
+      return {
+        ok: false,
+        reason: `free credit would fall below the $${floorUsd} floor: $${remainingUsd.toFixed(2)} left (official billing, ${formatCreditAge(ageMs)}), this job could cost up to $${worstUsd.toFixed(2)}`,
+        remainingUsd,
+        worstUsd,
+      };
+    }
+    return {
+      ok: true,
+      reason: `$${remainingUsd.toFixed(2)} free credit left (official billing, ${formatCreditAge(ageMs)}), job capped at $${worstUsd.toFixed(2)}`,
+      remainingUsd,
+      worstUsd,
+    };
+  }
   const remainingUsd = creditUsd - spentUsd;
   if (!(creditUsd > 0)) return { ok: false, reason: "no free GCP credit recorded (`compute gcp credit <usd>` after reading the Billing console)", remainingUsd, worstUsd };
   if (remainingUsd - worstUsd < floorUsd)
@@ -383,16 +440,42 @@ export function creditGuard({ creditUsd, spentUsd, floorUsd, worstUsd }) {
 
 /**
  * The owner's GCP day cap (gcp.json `dailyCapUsd`; unset or 0 = none): standing VMs (running, no compute-pool label: the
- * door runner) at a full day of their live rate, plus pool VMs' spend over the last 24 h, the running ones' holds and
- * this job's worst case. Returns { ok, reason }. 2026-12-21: the Spot door runner took ~$2.48 of a $3/day cap, and
- * nothing in code stopped pool jobs from spending past it.
+ * door runner, cloud T3 worker) at a full day of their live rate, plus any proposed standing VM being started, plus pool
+ * VMs' spend over the last 24 h, the running ones' holds and this job's worst case. Returns { ok, reason, dayUsd }.
  */
-export function dailyCapGuard({ capUsd, vms = [], poolDayUsd = 0, reservedUsd = 0, worstUsd = 0 }) {
-  if (!(capUsd > 0)) return { ok: true, reason: "no GCP day cap set" };
+export function dailyCapGuard({ capUsd, vms = [], proposedStandingUsdDay = 0, poolDayUsd = 0, reservedUsd = 0, worstUsd = 0 }) {
+  if (!(capUsd > 0)) return { ok: true, reason: "no GCP day cap set", dayUsd: 0 };
   const standing = vms.filter((v) => v.labels?.["compute-pool"] !== "1" && BILLING_STATES.has(v.status) && v.usdH).reduce((s, v) => s + v.usdH.total * 24, 0);
-  const day = standing + poolDayUsd + reservedUsd + worstUsd;
-  const parts = `$${standing.toFixed(2)}/day standing VMs, $${poolDayUsd.toFixed(2)} pool spend in the last 24 h, $${reservedUsd.toFixed(2)} held, this job up to $${worstUsd.toFixed(2)}`;
-  return day > capUsd ? { ok: false, reason: `over GCP's $${capUsd}/day cap: ${parts}` } : { ok: true, reason: `within GCP's $${capUsd}/day cap (${parts})` };
+  const day = standing + proposedStandingUsdDay + poolDayUsd + reservedUsd + worstUsd;
+  const proposedPart = proposedStandingUsdDay > 0 ? `, $${proposedStandingUsdDay.toFixed(2)}/day proposed VM` : "";
+  const parts = `$${standing.toFixed(2)}/day standing VMs${proposedPart}, $${poolDayUsd.toFixed(2)} pool spend in the last 24 h, $${reservedUsd.toFixed(2)} held, this job up to $${worstUsd.toFixed(2)}`;
+  return day > capUsd ? { ok: false, reason: `over GCP's $${capUsd}/day cap: ${parts}`, dayUsd: r2(day) } : { ok: true, reason: `within GCP's $${capUsd}/day cap (${parts})`, dayUsd: r2(day) };
+}
+
+/**
+ * Single authoritative pre-start guard for EVERY GCP VM launch (pool jobs, door-runner, cloud T3 worker):
+ * checks the official customize-hub credit reading first (refuses $0, missing, stale, or below floor), then dailyCapUsd.
+ */
+export function checkGcpStartGuards({ cfg = {}, official, vms = [], poolDayUsd = 0, reservedUsd = 0, proposedStandingUsdDay = 0, worstUsd = 0, now = Date.now() }) {
+  const credit = creditGuard({
+    official,
+    spentUsd: reservedUsd,
+    floorUsd: cfg.floorUsd ?? 5,
+    worstUsd,
+    now,
+    maxAgeMs: gcpCreditMaxAgeMs(cfg),
+  });
+  if (!credit.ok) return { ok: false, blockedBy: "credit", reason: credit.reason, credit, daily: null };
+  const daily = dailyCapGuard({
+    capUsd: cfg.dailyCapUsd ?? 0,
+    vms,
+    proposedStandingUsdDay,
+    poolDayUsd,
+    reservedUsd,
+    worstUsd,
+  });
+  if (!daily.ok) return { ok: false, blockedBy: "daily-cap", reason: daily.reason, credit, daily };
+  return { ok: true, blockedBy: null, reason: `${credit.reason}; ${daily.reason}`, credit, daily };
 }
 
 /** VMs in the project: [{ name, zone, status, machine, created, labels, ip }]. */
@@ -826,7 +909,7 @@ export function gcpBudgetLock({ hubCfg = null, jobId = "", open, hubDown = () =>
  * budgetLock: ({ signal, onWait }) => Promise<{ release() }> (gcpBudgetLock; default: this machine's lock only).
  * Returns { ok, vm?, usdH?, spec?, reason }.
  */
-export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [], budgetLock = gcpBudgetLock() }) {
+export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(), pubKey, image, run = gcloudRun, cfg = loadGcpConfig(), prices = loadPrices(), signal, log = () => {}, avoidZones = [], budgetLock = gcpBudgetLock(), officialCredits, fetchOfficial = fetchOfficialGcpCredits }) {
   if (!cfg.project) return { ok: false, reason: "GCP project is not configured (run `compute init --gcp-project <id>` or set COMPUTE_GCP_PROJECT)" };
   const spec = machineFor(need);
   if (!spec) return { ok: false, reason: need.gpu ? `no GCP GPU we have quota for matches "${need.text}" (T4, L4, A100 80GB)` : `no e2 machine has ${need.ramGb} GB RAM` };
@@ -852,23 +935,24 @@ export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(
   }
   try {
     // Read under the lock: every VM an earlier launch made is listed now, held back at its own cap.
-    const vms = await listVms({ run, project: cfg.project, signal });
+    const [vms, official] = await Promise.all([
+      listVms({ run, project: cfg.project, signal }),
+      officialCredits !== undefined ? Promise.resolve(officialCredits) : fetchOfficial({ cfg, signal }),
+    ]);
     const dayAgo = new Date(Date.now() - 864e5).toISOString();
     const entries = await readAudit({ run, cfg: { ...cfg, creditAsOf: cfg.creditAsOf && cfg.creditAsOf < dayAgo ? cfg.creditAsOf : dayAgo }, signal });
-    const spend = spendFromAudit(entries, vms, { since: cfg.creditAsOf, prices });
     const diskGb = spec.tier ? 150 : 20;
     const usdH = hourlyUsd(spec, prices, diskGb);
     // Pool VMs still running may bill up to their own cap: hold that back too.
     const reserved = vms.filter((v) => v.labels?.["compute-pool"] === "1").reduce((s, v) => s + (specOfMachine(v.machine) ? hourlyUsd(specOfMachine(v.machine), prices, 20) : 5) * cfg.maxHours, 0);
-    const guard = creditGuard({ creditUsd: cfg.creditUsd, spentUsd: spend.usd + reserved, floorUsd: cfg.floorUsd, worstUsd: usdH * hours });
     const poolDayUsd = spendFromAudit(entries, vms, { since: dayAgo, prices }).vms.filter((v) => v.name.startsWith("pool-")).reduce((s, v) => s + v.usd, 0);
-    const day = guard.ok ? dailyCapGuard({ capUsd: cfg.dailyCapUsd, vms, poolDayUsd, reservedUsd: reserved, worstUsd: usdH * hours }) : guard;
-    log(`gcp: ${day.ok ? "" : "refused: "}${day.reason} (spent ~$${spend.usd.toFixed(2)} since ${cfg.creditAsOf.slice(0, 10)}${reserved ? `, $${reserved.toFixed(2)} held for running pool VMs` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s)`);
-    if (!day.ok) return { ok: false, reason: day.reason };
+    const verdict = checkGcpStartGuards({ cfg, official, vms, poolDayUsd, reservedUsd: reserved, worstUsd: usdH * hours });
+    log(`gcp: ${verdict.ok ? "" : "refused: "}${verdict.reason}${reserved ? ` ($${reserved.toFixed(2)} held for running pool VMs)` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    if (!verdict.ok) return { ok: false, reason: verdict.reason };
     const name = `pool-${id.replace(/^cj-/, "")}`;
     const c = await createVm({ name, spec, cfg: avoidZones.length ? { ...cfg, zones: zonesAvoiding(cfg.zones, avoidZones) } : cfg, hours, pubKey, image, run, signal, log, prices, labels: { "compute-pool": "1", job: id, host } });
     if (!c.ok) return { ok: false, reason: `no zone had a Spot ${spec.machine}${spec.tier ? ` + ${spec.tier}` : ""} (${c.tried.map((t) => `${t.zone}: ${t.message.slice(0, 50)}`).join("; ")})`, tried: c.tried };
-    return { ok: true, vm: c.vm, usdH: c.usdH, spec, hours, project: cfg.project, reason: guard.reason };
+    return { ok: true, vm: c.vm, usdH: c.usdH, spec, hours, project: cfg.project, reason: verdict.reason };
   } finally {
     lock.release();
   }
@@ -1153,6 +1237,8 @@ export function buildInventory(raw, { cfg, prices = FALLBACK_PRICES, now = Date.
     creditUsd: cfg.creditUsd,
     creditAsOf: cfg.creditAsOf,
     creditRecorded: Boolean(cfg.recorded),
+    officialCredits: raw.officialCredits ?? null,
+    creditMaxAgeMs: gcpCreditMaxAgeMs(cfg),
     floorUsd: cfg.floorUsd,
     maxHours: cfg.maxHours,
     spentAtProbeUsd: r4(spentAtProbeUsd),
@@ -1186,18 +1272,37 @@ export function liveGcpStatus(inv, now = Date.now()) {
   const otherH = (inv.burnParts?.disks ?? 0) + (inv.burnParts?.ips ?? 0) + (inv.burnParts?.storage ?? 0);
   const spentUsd = inv.spentAtProbeUsd + vmBurnt + (otherH * Math.max(0, now - t0)) / 3.6e6;
   const burnUsdH = vms.filter((v) => v.running && !v.pastCap).reduce((s, v) => s + v.usdH.total, 0) + otherH;
-  const remainingUsd = inv.creditUsd - spentUsd;
-  const usableUsd = Math.max(0, remainingUsd - (inv.floorUsd ?? 0));
+  // Official credit balance comes from the customize hub (/api/usage/gcp-credits), never extrapolated from a stale manual read.
+  let officialCredits = inv.officialCredits ?? null;
+  if (officialCredits && officialCredits.asOf) {
+    const asOfMs = Date.parse(officialCredits.asOf);
+    if (Number.isFinite(asOfMs)) {
+      const ageMs = Math.max(0, now - asOfMs);
+      const maxAgeMs = inv.creditMaxAgeMs || gcpCreditMaxAgeMs();
+      const stale = officialCredits.status === "stale" || Boolean(officialCredits.stale) || ageMs > maxAgeMs;
+      officialCredits = {
+        ...officialCredits,
+        ageMs,
+        stale,
+        status: officialCredits.status === "unknown" ? "unknown" : stale ? "stale" : "ok",
+        remainingUsd: stale || officialCredits.status === "unknown" ? null : officialCredits.remainingUsd,
+      };
+    }
+  }
+  const hasOfficial = officialCredits?.status === "ok" && typeof officialCredits.remainingUsd === "number";
+  const remainingUsd = officialCredits ? (hasOfficial ? officialCredits.remainingUsd : null) : (inv.creditUsd - spentUsd);
+  const usableUsd = remainingUsd != null ? Math.max(0, remainingUsd - (inv.floorUsd ?? 0)) : 0;
   return {
     ...inv,
+    officialCredits,
     vms,
     now: new Date(now).toISOString(),
     ageS: Math.max(0, Math.round((now - t0) / 1000)),
     spentUsd: r4(spentUsd),
-    remainingUsd: r2(remainingUsd),
+    remainingUsd: remainingUsd != null ? r2(remainingUsd) : null,
     usableUsd: r2(usableUsd),
     burnUsdH: r4(burnUsdH),
-    hoursToFloor: burnUsdH > 0 ? Math.round((usableUsd / burnUsdH) * 10) / 10 : null,
+    hoursToFloor: remainingUsd != null && burnUsdH > 0 ? Math.round((usableUsd / burnUsdH) * 10) / 10 : null,
   };
 }
 
@@ -1236,7 +1341,7 @@ async function readProject(api, project, { since, errors, label = "" }) {
  * list is unreachable. A watched project whose VM list fails (deleted, 403, 404) is skipped and named in skippedProjects;
  * other lists that fail land in errors[].
  */
-export async function gcpInventory({ run = gcloudRun, gc = findGcloud(), fetchImpl = fetch, cfg = loadGcpConfig(), prices = loadPrices(), rows, now, signal } = {}) {
+export async function gcpInventory({ run = gcloudRun, gc = findGcloud(), fetchImpl = fetch, cfg = loadGcpConfig(), prices = loadPrices(), rows, now, signal, officialCredits, fetchOfficial = fetchOfficialGcpCredits } = {}) {
   if (!cfg.project) return { available: false, error: "GCP project not configured (run `compute init --gcp-project <id>`)" };
   if (!gc && run === gcloudRun) return { available: false, error: "gcloud not installed on this machine" };
   const t0 = performance.now();
@@ -1246,10 +1351,12 @@ export async function gcpInventory({ run = gcloudRun, gc = findGcloud(), fetchIm
     const errors = [];
     const soft = (what, p, fallback) => p.catch((e) => (errors.push(`${what}: ${e.message}`), fallback));
     const watch = [...new Set(cfg.watchProjects || [])].filter((p) => p && p !== cfg.project);
-    const [main, billing, project, ...watched] = await Promise.all([
+    const officialP = officialCredits !== undefined ? Promise.resolve(officialCredits) : fetchOfficial({ cfg, fetchImpl, now: now ?? Date.now(), signal });
+    const [main, billing, project, official, ...watched] = await Promise.all([
       readProject(api, cfg.project, { since: cfg.creditAsOf, errors }),
       soft("billing", api.call(`https://cloudbilling.googleapis.com/v1/projects/${cfg.project}/billingInfo`), {}),
       soft("quotas", api.call(`${C}?fields=quotas`), {}),
+      officialP,
       // A watched project's other errors only count once its VM list loaded; a deleted one is one skip, not ten errors.
       ...watch.map(async (p) => {
         const own = [];
@@ -1267,6 +1374,7 @@ export async function gcpInventory({ run = gcloudRun, gc = findGcloud(), fetchIm
         ...main,
         billing,
         quotas: project.quotas,
+        officialCredits: official,
         watched: watched.filter((w) => !w.skipped),
         skipped: watched.filter((w) => w.skipped).map((w) => ({ project: w.project, why: w.skipped })),
         rows: rows ?? readUsageRows(),
@@ -1489,8 +1597,14 @@ export function gcpInventoryLines(inv, { now = Date.now() } = {}) {
   if (!inv.available) return [`GCP: ${inv.error || "unavailable"}`];
   const L = [];
   const gpuQuotaText = inv.gpuQuota ? ` | GPU quota ${inv.gpuQuota.used}/${inv.gpuQuota.limit}${inv.gpuQuota.limit === 0 ? " (0 GPUs approved)" : ""}` : "";
+  const off = inv.officialCredits;
+  const creditPart = off
+    ? (off.status === "ok" && typeof off.remainingUsd === "number"
+        ? `${money(off.remainingUsd)} credit left (${formatCreditAge(off.ageMs)}; ${money(inv.usableUsd)} above the $${inv.floorUsd} floor)`
+        : `credit unknown (${off.status === "stale" ? `stale, ${formatCreditAge(off.ageMs)}` : (off.reason || "hub unavailable")}; starts refused)`)
+    : `${money(inv.remainingUsd)} of ${money(inv.creditUsd)} credit left (${money(inv.usableUsd)} above the $${inv.floorUsd} floor)`;
   L.push(
-    `GCP ${inv.project}: ${money(inv.remainingUsd)} of ${money(inv.creditUsd)} credit left (${money(inv.usableUsd)} above the $${inv.floorUsd} floor)${gpuQuotaText} | burning ${money(inv.burnUsdH)}/h${inv.hoursToFloor != null ? ` (~${inv.hoursToFloor} h to the floor)` : ""}${inv.onCreditAccount ? "" : " | NOT on the free-credit billing account"}`,
+    `GCP ${inv.project}: ${creditPart}${gpuQuotaText} | burning ${money(inv.burnUsdH)}/h${inv.hoursToFloor != null ? ` (~${inv.hoursToFloor} h to the floor)` : ""}${inv.onCreditAccount ? "" : " | NOT on the free-credit billing account"}`,
   );
   if (inv.cached) L.push(`  from the ${localTime(inv.probedAt, now)} read (${dur(inv.ageS)} old; uptime and $ rolled forward)`);
   if (inv.watchedProjects?.length) L.push(`  also reading ${inv.watchedProjects.join(", ")} (older project${inv.watchedProjects.length > 1 ? "s" : ""}, read-only; spend counts against the same credit)`);

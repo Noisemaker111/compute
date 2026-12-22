@@ -17,7 +17,8 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gcloudRun, hourlyUsd, loadGcpConfig, loadPrices, specOfMachine, cpuImageArgs } from "./gcp.mjs";
+import { checkGcpStartGuards, cpuImageArgs, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
+import { fetchOfficialGcpCredits } from "./gcp-credits.mjs";
 
 export const DOOR_VM_DEFAULTS = {
   name: "door-runner",
@@ -66,10 +67,25 @@ export async function doorVmState({ d, cfg, run = gcloudRun }) {
   return { status: j.status, ip: j.networkInterfaces?.[0]?.accessConfigs?.[0]?.natIP ?? null, lastStart: j.lastStartTimestamp, lastStop: j.lastStopTimestamp };
 }
 
-/** Reserve (or read) the static IP; then create the VM if missing, or start it if stopped. Idempotent. */
-export async function doorVmUp({ cfg = loadGcpConfig(), run = gcloudRun, log = console.log } = {}) {
+/** Reserve (or read) the static IP; then create the VM if missing, or start it if stopped. Idempotent. Refuses past credit/daily-cap guards. */
+export async function doorVmUp({ cfg = loadGcpConfig(), run = gcloudRun, log = console.log, officialCredits, fetchOfficial = fetchOfficialGcpCredits, prices = loadPrices(), now = Date.now() } = {}) {
   const d = doorVmConfig(cfg);
   if (!d) throw new Error("gcp.json has no doorRunner (set { \"doorRunner\": {} } for the defaults)");
+  const official = officialCredits !== undefined ? officialCredits : await fetchOfficial({ cfg, now });
+  const vms = await listVms({ run, project: cfg.project }).catch(() => []);
+  const alreadyRunning = vms.some((v) => v.name === d.name && v.status === "RUNNING");
+  const usdDay = doorVmUsdDay(d, prices);
+  const verdict = checkGcpStartGuards({
+    cfg,
+    official,
+    vms,
+    proposedStandingUsdDay: alreadyRunning ? 0 : usdDay,
+    worstUsd: usdDay / 24,
+    now,
+  });
+  if (!verdict.ok) {
+    throw new Error(`refused to start ${d.name}: ${verdict.reason}`);
+  }
   const addr = ["compute", "addresses", "describe", d.address, `--region=${region(d.zone)}`, `--project=${cfg.project}`, "--format=value(address)"];
   let a = await run(addr);
   if (!a.ok) {
@@ -89,7 +105,7 @@ export async function doorVmUp({ cfg = loadGcpConfig(), run = gcloudRun, log = c
     if (!c.ok) throw new Error(`create ${d.name}: ${c.err.split(/\r?\n/).pop()}`);
     log(`created ${d.name} in ${d.zone} (${d.machine} Spot, stops on preemption) from ${fromSnapshot ? `the warm snapshot ${d.snapshot}` : "the golden image (cold: copy the old runner's ~/door, then door seed)"}`);
   } else if (DOOR_VM_STOPPED.has(s.status)) {
-    await startDoorVm({ d, cfg, run, log });
+    await startDoorVm({ d, cfg, run, log, officialCredits: official, prices, now });
   }
   s = await doorVmState({ d, cfg, run });
   return { ...s, ip, d };
@@ -121,7 +137,14 @@ export async function doorVmDown({ cfg = loadGcpConfig(), run = gcloudRun, log =
   return { status: "MISSING", d };
 }
 
-export async function startDoorVm({ d, cfg, run = gcloudRun, log = console.log }) {
+export async function startDoorVm({ d, cfg, run = gcloudRun, log = console.log, officialCredits, fetchOfficial = fetchOfficialGcpCredits, prices = loadPrices(), now = Date.now() }) {
+  const official = officialCredits !== undefined ? officialCredits : await fetchOfficial({ cfg, now });
+  const usdDay = doorVmUsdDay(d, prices);
+  const verdict = checkGcpStartGuards({ cfg, official, proposedStandingUsdDay: usdDay, worstUsd: usdDay / 24, now });
+  if (!verdict.ok) {
+    log(`start ${d.name} refused by spend guard: ${verdict.reason}`);
+    return false;
+  }
   const r = await run(["compute", "instances", "start", d.name, `--zone=${d.zone}`, `--project=${cfg.project}`, "--async"]);
   log(r.ok ? `started ${d.name} (was stopped)` : `start ${d.name} refused: ${r.err.split(/\r?\n/).pop()}`);
   return r.ok;
@@ -132,9 +155,10 @@ export const sshBlock = (d, ip) => `Host ${d.sshAlias}\n    HostName ${ip}\n    
 
 /**
  * One daemon tick: read the VM's state over REST (one access token per ~45 min, the only gcloud spawn) and start it when
- * Google stopped it. Returns { status, started } or null when no door VM is configured. `run` and `fetchImpl` are test seams.
+ * Google stopped it — ONLY if the official credit + daily-cap spend guards pass. Returns { status, started, refused? } or
+ * null when no door VM is configured. `run`, `fetchImpl`, and `fetchOfficial` are test seams.
  */
-export function doorVmKeeper({ cfg = loadGcpConfig(), run = gcloudRun, fetchImpl = fetch, log = (l) => console.error(`compute-daemon: ${l}`), now = Date.now } = {}) {
+export function doorVmKeeper({ cfg = loadGcpConfig(), run = gcloudRun, fetchImpl = fetch, log = (l) => console.error(`compute-daemon: ${l}`), now = Date.now, fetchOfficial = fetchOfficialGcpCredits, prices = loadPrices() } = {}) {
   const d = doorVmConfig(cfg);
   if (!d || !cfg.project) return null;
   let token = null;
@@ -160,6 +184,15 @@ export function doorVmKeeper({ cfg = loadGcpConfig(), run = gcloudRun, fetchImpl
     try {
       const vm = await call(base);
       if (!DOOR_VM_STOPPED.has(vm.status)) return { status: vm.status, started: false };
+      const liveCfg = loadGcpConfig();
+      const effectiveCfg = cfg.project ? { ...liveCfg, ...cfg } : liveCfg;
+      const official = await fetchOfficial({ cfg: effectiveCfg, fetchImpl, now: now() });
+      const usdDay = doorVmUsdDay(d, prices);
+      const verdict = checkGcpStartGuards({ cfg: effectiveCfg, official, proposedStandingUsdDay: usdDay, worstUsd: usdDay / 24, now: now() });
+      if (!verdict.ok) {
+        log(`door vm ${d.name} was ${vm.status}, NOT started (${verdict.reason})`);
+        return { status: vm.status, started: false, refused: verdict.reason };
+      }
       await call(`${base}/start`, "POST");
       log(`door vm ${d.name} was ${vm.status} (preempted at ${vm.lastStopTimestamp ?? "?"}); asked GCP to start it`);
       return { status: vm.status, started: true };

@@ -61,6 +61,7 @@ if [ -n "$dry" ]; then
   ' "${TMPDIR:-/tmp}/door-cutover-check.json" "$old"
   say "steps: 1 the GCP door VM (~224 s from the snapshot), 2 setup-runner and seeds (~100 s + 1-2 min), 3 Vigil shadow (24 MB) and telemetry prober directly to $new (no ark-test VM/alias, no 38 GB copy), 4 roles, 5 answer checks and retired-hosts"
   node "$here/tools/compute.mjs" gcp door status 2>/dev/null | sed 's/^/door-cutover: door VM now: /' || true
+  node "$here/tools/compute.mjs" gcp guard --vm-day 2.64 2>&1 | sed 's/^/door-cutover: GCP spend guard: /' || say "GCP spend guard REFUSES starting $new right now (no free credit or over dailyCapUsd)"
   echo
   exec node "$here/tools/compute-pool/cutover-roles.mjs" "$old"
 fi

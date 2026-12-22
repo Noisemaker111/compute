@@ -55,6 +55,8 @@ export interface HostRecord {
   fleetNodeId?: string;
   /** false closes the host to routed pool jobs (game-host.mjs), e.g. a box running live game servers; pins still run. */
   poolWork?: boolean;
+  /** Roles a retiring host must keep until its exit window opens (retired-hosts.mjs). */
+  holds?: string[];
   credsPath?: string;
   consoleUrl?: string;
   cancelHint?: string;
@@ -65,7 +67,7 @@ export interface HostRecord {
 const REQUIRED_KEYS = ["alias", "name", "provider", "status", "ip", "hostId", "plan", "region", "monthlyUsd", "updatedAt"] as const;
 const OPTIONAL_KEYS = [
   "instanceName", "orderId", "billedCardLast4", "startedAt", "renewalDay", "cancelDate",
-  "sshHost", "fleetNodeId", "poolWork", "credsPath", "consoleUrl", "cancelHint", "notes",
+  "sshHost", "fleetNodeId", "poolWork", "holds", "credsPath", "consoleUrl", "cancelHint", "notes",
 ] as const;
 const KNOWN_KEYS = new Set<string>([...REQUIRED_KEYS, ...OPTIONAL_KEYS]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;

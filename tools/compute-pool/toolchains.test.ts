@@ -589,10 +589,12 @@ describe("bake runners", () => {
     };
     const cfgFile = path.join(tmp, "gcp-bake-ok.json");
     writeFileSync(cfgFile, JSON.stringify({ project: testGcpBase.project, billingAccount: testGcpBase.billingAccount, creditUsd: 50, creditAsOf: testGcpBase.creditAsOf, cpuImage: "old-image" }));
+    const freshOfficial = { status: "ok", remainingUsd: 50, asOf: new Date().toISOString(), ageMs: 60_000, stale: false };
     const res = await bakeGcp({
       union,
       env: sampleEnv,
       cfg: loadGcpConfig(cfgFile),
+      officialCredits: freshOfficial,
       configFile: cfgFile,
       run: g.run,
       sshRun,
@@ -627,6 +629,7 @@ describe("bake runners", () => {
     const res = await bakeGcp({
       union,
       cfg: { ...testGcpBase, creditUsd: 4, floorUsd: 5 },
+      officialCredits: { status: "ok", remainingUsd: 4, asOf: new Date().toISOString(), ageMs: 60_000, stale: false },
       run: g.run,
       pubKey: "ssh-ed25519 AAA test",
       now,
@@ -645,7 +648,8 @@ describe("bake runners", () => {
       command.includes("compute-pool/booted")
         ? { ok: true, code: 0, out: "4\n15 GB RAM", err: "" }
         : { ok: false, code: 1, out: "ENV_VERIFY ok=0\nTOOLCHAINS_VERIFY bad=2", err: "" };
-    const r1 = await bakeGcp({ union, env: sampleEnv, cfg: loadGcpConfig(cfgFile), configFile: cfgFile, run: g1.run, sshRun: badVerify, pubKey: "ssh-ed25519 AAA", now, log: () => {} });
+    const freshOfficial = { status: "ok", remainingUsd: 50, asOf: new Date().toISOString(), ageMs: 60_000, stale: false };
+    const r1 = await bakeGcp({ union, env: sampleEnv, cfg: loadGcpConfig(cfgFile), officialCredits: freshOfficial, configFile: cfgFile, run: g1.run, sshRun: badVerify, pubKey: "ssh-ed25519 AAA", now, log: () => {} });
     expect(r1.ok).toBe(false);
     expect(g1.calls.some((c) => c.slice(0, 3).join(" ") === "compute images create")).toBe(false);
     expect(JSON.parse(readFileSync(cfgFile, "utf8")).cpuImage).toBeUndefined();
@@ -657,7 +661,7 @@ describe("bake runners", () => {
       command.includes("compute-pool/booted")
         ? { ok: true, code: 0, out: "4\n15 GB RAM", err: "" }
         : { ok: true, code: 0, out: "ENV_VERIFY ok=1\nTOOLCHAINS_VERIFY bad=0", err: "" };
-    const r2 = await bakeGcp({ union, env: sampleEnv, cfg: loadGcpConfig(cfgFile), configFile: cfgFile, run: g2.run, sshRun: okVerify, pubKey: "ssh-ed25519 AAA", now, log: () => {} });
+    const r2 = await bakeGcp({ union, env: sampleEnv, cfg: loadGcpConfig(cfgFile), officialCredits: freshOfficial, configFile: cfgFile, run: g2.run, sshRun: okVerify, pubKey: "ssh-ed25519 AAA", now, log: () => {} });
     expect(r2.ok).toBe(false);
     expect(r2.reason).toMatch(/images create/);
     expect(JSON.parse(readFileSync(cfgFile, "utf8")).cpuImage).toBeUndefined();
