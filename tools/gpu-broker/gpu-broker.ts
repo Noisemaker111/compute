@@ -15,14 +15,19 @@
 //      wins at once: urgent yield to every loaded tenant, the Tier 1 job's process tree is stopped, and when the last of
 //      the owner's games exits, parked tenants get resume. Seen through `pc-probe watch` (watch.cs): a snapshot on every
 //      foreground-window change, and a kernel wait on each game PID for its exit.
-//   1  POST /acquire {jobId,label,pid,summary?,resource?,graceMs?}: 409 when a game is active or another job holds the
-//      card; otherwise every loaded tenant gets POST yieldUrl {reason:"job:<label>",summary,urgent:false,graceMs} and the
-//      lease is granted when they answered. Calling /acquire again with the same jobId moves the watched pid (compute run
-//      leases first, then points it at the command it spawned). The lease ends on POST /release {jobId} or the instant the
-//      watched pid exits (crash without /release included); then parked tenants get POST resumeUrl
-//      {reason:"card-free",previousHolder:label}. An acquire that ends without a grant (410 requester exited, 503 a tenant
-//      would not unload) resumes at once every tenant it had yielded. The granted lease (pid + creation time) is
-//      persisted: a restarted broker restores it while that process still runs and resumes nothing until it exits.
+//   1  POST /acquire {jobId,label,pid,summary?,resource?,graceMs?,wait?,timeoutMs?}: without wait, returns 409 when a game
+//      is active, another job holds the card, or a queued waiter is ahead; with wait:true, parks in a strict FIFO queue
+//      (optional one-shot timeoutMs -> 408 wait-timeout) and wakes on release, holder exit, or owner-game exit with zero
+//      polling timers and no tenant resume/yield ping-pong between queued jobs. Otherwise every loaded tenant gets POST
+//      yieldUrl {reason:"job:<label>",summary,urgent:false,graceMs} and the lease is granted when they answered. Calling
+//      /acquire again with the same jobId moves the watched pid (compute run leases first, then points it at the command
+//      it spawned). The lease ends on POST /release {jobId} or the instant the watched pid exits (crash without /release
+//      included); if waiters are queued the next live waiter gets the card directly, else parked tenants get POST
+//      resumeUrl {reason:"card-free",previousHolder:label}. Waiters whose client disconnects (499) or whose pid exits
+//      (410) are dropped cleanly without blocking the queue. An acquire that ends without a grant (410 requester exited,
+//      499 client disconnected, 503 a tenant would not unload) resumes at once every tenant it had yielded unless a live
+//      waiter is taking the parked card. The granted lease (pid + creation time) is persisted: a restarted broker restores
+//      it while that process still runs and resumes nothing until it exits.
 //   2  POST /tenants/register {id,resource,tier:"resident",vramGb,yieldUrl,resumeUrl,statusUrl}, DELETE /tenants/:id.
 //      Persisted; at boot each tenant's statusUrl is probed once, and a tenant this broker had parked is resumed if the
 //      card is free (so a broker restart never leaves a model unloaded). A resume answered busy (409/423/429/503: VRAM
@@ -162,6 +167,24 @@ export type Tenant = {
 };
 /** `created` is the watched pid's creation time (Unix ms from pc-probe, 0 unknown): with the pid it names the process across a broker restart. */
 export type Lease = { tier: 1; id: string; label: string; pid: number; created: number; summary: string | null; since: string; graceMs: number; granted: boolean; revoked: string | null };
+export type AcquireRequest = { jobId?: string; label?: string; pid?: number; summary?: string; resource?: string; graceMs?: number; wait?: boolean; timeoutMs?: number };
+export type AcquireResult = { status: number; body: unknown };
+export type PublicWaiter = { position: number; jobId: string; label: string; pid: number; summary: string | null; since: string; timeoutMs: number | null };
+type Waiter = {
+  id: string;
+  label: string;
+  pid: number;
+  created: number;
+  summary: string | null;
+  graceMs: number;
+  since: string;
+  timeoutMs: number | null;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+  done: boolean;
+  resolve: (r: AcquireResult) => void;
+};
 /** Does the card read free enough to load the given tenants? Production: nvidia-smi VRAM; tests inject their own. */
 export type CardProbe = (tenants: Tenant[]) => Promise<{ free: boolean; why: string }>;
 type OwnerGame = Game & { since: string };
@@ -262,6 +285,10 @@ export class GpuBroker {
   /** In-flight resume calls (direct or retried), so a new Tier 0 game or Tier 1 acquire can wait for them and re-yield. */
   private activeResumes = new Set<Promise<unknown>>();
   private resumingTenants = new Set<Tenant>();
+  /** Strict FIFO queue of Tier 1 acquire requests waiting with `wait: true`. */
+  private waiters: Waiter[] = [];
+  private drainingQueue = false;
+  private lastHolderLabel = "";
   private stopped = false;
 
   constructor(o: BrokerOptions) {
@@ -337,8 +364,17 @@ export class GpuBroker {
     this.stopped = true;
     this.cancelResumeSettle();
     this.retry.kick?.();
+    this.failAllWaiters({ status: 503, body: { ok: false, reason: "broker-stopping", error: "gpu-broker stopped" } });
     this.server?.stop(true);
     this.watcher.close();
+  }
+
+  private needsWatch(pid: number) {
+    return this.holder?.pid === pid || this.ownerGames.has(pid) || this.retry.foreign.has(pid) || this.waiters.some((w) => w.pid === pid);
+  }
+
+  private unwatchIfUnused(pid: number) {
+    if (!this.needsWatch(pid)) this.watcher.unwatch(pid);
   }
 
   /** Boot, first process table: a persisted lease whose pid (with the same creation time) still runs is restored and its
@@ -407,7 +443,7 @@ export class GpuBroker {
     if (this.holder) {
       const h = this.clearHolder()!;
       h.revoked = `The PC owner started ${names}`;
-      this.watcher.unwatch(h.pid);
+      this.unwatchIfUnused(h.pid);
       this.log(`tier 0: stopping tier 1 job ${h.label} (pid ${h.pid} tree)`);
       this.revokedLeases.set(h.id, { revoked: h.revoked, cut: this.killTree(h.pid) === true });
     }
@@ -433,17 +469,18 @@ export class GpuBroker {
     const tExit = performance.now();
     this.retry.foreign.delete(pid);
     this.retry.kick?.(); // any watched exit (a foreign GPU holder included) is a reason to look at the card again
+    this.dropWaitersByPid(pid);
     const g = this.ownerGames.get(pid);
     if (g) {
       this.ownerGames.delete(pid);
       this.log(`tier 0: ${g.name} (pid ${pid}) exited`);
-      if (this.cardFree()) void this.scheduleResumeAll(`owner:${g.name}`, tExit);
+      if (this.cardFree()) void this.afterCardFree(`owner:${g.name}`, tExit);
       return;
     }
     if (this.holder && this.holder.pid === pid) {
       const h = this.clearHolder()!;
       this.log(`tier 1: ${h.label} (pid ${pid}) exited; lease ended without /release`);
-      if (this.cardFree()) void this.scheduleResumeAll(h.label, tExit);
+      if (this.cardFree()) void this.afterCardFree(h.label, tExit);
     }
   }
 
@@ -584,7 +621,7 @@ export class GpuBroker {
     this.retry.loop = this.resumeRetryLoop().finally(() => {
       this.retry.loop = null;
       this.retry.kick = null;
-      for (const pid of this.retry.foreign) if (pid !== this.holder?.pid && !this.ownerGames.has(pid)) this.watcher.unwatch(pid);
+      for (const pid of this.retry.foreign) this.unwatchIfUnused(pid);
       this.retry.foreign.clear();
     });
   }
@@ -642,43 +679,164 @@ export class GpuBroker {
     }
   }
 
-  // ----- Tier 1 -----
+  // ----- Tier 1 & FIFO wait queue -----
   private revokedLeases = new Map<string, { revoked: string; cut: boolean }>();
 
-  async acquire(b: { jobId?: string; label?: string; pid?: number; summary?: string; resource?: string; graceMs?: number }): Promise<{ status: number; body: unknown }> {
-    const t0 = performance.now();
-    if (!b.jobId || typeof b.pid !== "number" || !(b.pid > 0)) return { status: 400, body: { ok: false, reason: "bad-request", error: "need jobId and pid" } };
-    if (b.resource && b.resource !== RESOURCE) return { status: 400, body: { ok: false, reason: "bad-request", error: `only ${RESOURCE}` } };
-    if (this.holder?.id === b.jobId && this.holder.granted) {
-      // Same job again: move the watched pid (compute run leases with its own pid, then names the command it spawned).
-      const h = this.holder;
-      if (h.pid !== b.pid) {
-        const procs = await this.watcher.snap();
-        if (this.holder !== h) return { status: 410, body: { ok: false, reason: "holder-exited", error: `lease ${h.id} ended meanwhile` } };
-        this.watcher.unwatch(h.pid);
-        h.pid = b.pid;
-        h.created = procs.find((p) => p.pid === b.pid)?.created ?? 0;
-        this.watcher.watch(b.pid);
-        this.save();
-        this.log(`tier 1: ${h.label} now watching pid ${b.pid}`);
+  private publicWaiters(): PublicWaiter[] {
+    return this.waiters.map((w, i) => ({
+      position: i + 1,
+      jobId: w.id,
+      label: w.label,
+      pid: w.pid,
+      summary: w.summary,
+      since: w.since,
+      timeoutMs: w.timeoutMs,
+    }));
+  }
+
+  private removeWaiter(w: Waiter, o: { keepWatch?: boolean } = {}): boolean {
+    if (w.done) return false;
+    w.done = true;
+    const idx = this.waiters.indexOf(w);
+    if (idx >= 0) this.waiters.splice(idx, 1);
+    if (w.timer) {
+      clearTimeout(w.timer);
+      w.timer = undefined;
+    }
+    if (w.signal && w.onAbort) {
+      w.signal.removeEventListener("abort", w.onAbort);
+      w.onAbort = undefined;
+    }
+    if (!o.keepWatch) this.unwatchIfUnused(w.pid);
+    return true;
+  }
+
+  private dropWaitersByPid(pid: number) {
+    const dead = this.waiters.filter((w) => w.pid === pid);
+    for (const w of dead) {
+      if (!this.removeWaiter(w)) continue;
+      this.log(`tier 1: queued waiter ${w.label} (pid ${pid}) exited; removed from queue (${this.waiters.length} still waiting)`);
+      w.resolve({ status: 410, body: { ok: false, reason: "holder-exited", error: `pid ${pid} exited while waiting` } });
+    }
+  }
+
+  private failAllWaiters(res: AcquireResult) {
+    const body = res.body && typeof res.body === "object" ? (res.body as Record<string, unknown>) : null;
+    for (const w of [...this.waiters]) {
+      if (!this.removeWaiter(w)) continue;
+      w.resolve({ status: res.status, body: body ? { ...body } : res.body });
+    }
+  }
+
+  private enqueueWaiter(
+    req: { id: string; label: string; pid: number; created: number; summary: string | null; graceMs: number; timeoutMs: number | null },
+    signal?: AbortSignal,
+  ): Promise<AcquireResult> {
+    if (signal?.aborted) {
+      return Promise.resolve({ status: 499, body: { ok: false, reason: "client-disconnected", error: "client disconnected before queueing" } });
+    }
+    const tQueued = performance.now();
+    return new Promise<AcquireResult>((resolve) => {
+      const waiter: Waiter = {
+        ...req,
+        since: now(),
+        signal,
+        done: false,
+        resolve,
+      };
+      if (signal) {
+        waiter.onAbort = () => {
+          if (!this.removeWaiter(waiter)) return;
+          this.log(`tier 1: queued waiter ${waiter.label} (pid ${waiter.pid}) disconnected; removed from queue (${this.waiters.length} still waiting)`);
+          waiter.resolve({ status: 499, body: { ok: false, reason: "client-disconnected", error: "client disconnected while waiting" } });
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
       }
-      return { status: 200, body: { ok: true, lease: h, repointed: true } };
+      if (waiter.timeoutMs !== null && waiter.timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          if (!this.removeWaiter(waiter)) return;
+          const waitedMs = Math.round(performance.now() - tQueued);
+          this.log(`tier 1: queued waiter ${waiter.label} (pid ${waiter.pid}) timed out after ${waitedMs} ms (${this.waiters.length} still waiting)`);
+          waiter.resolve({ status: 408, body: { ok: false, reason: "wait-timeout", waitedMs, error: `timed out waiting for GPU after ${waitedMs} ms` } });
+        }, waiter.timeoutMs);
+      }
+      this.waiters.push(waiter);
+      this.watcher.watch(waiter.pid);
+      this.log(`tier 1: queued ${waiter.label} (pid ${waiter.pid}) at position ${this.waiters.length}`);
+    });
+  }
+
+  private afterCardFree(previousHolder: string, tFreed = performance.now()): Promise<string[]> {
+    this.lastHolderLabel = previousHolder;
+    if (this.stopped || !this.cardFree()) return Promise.resolve([]);
+    if (this.waiters.length > 0 || this.drainingQueue) {
+      if (!this.drainingQueue) {
+        this.log(`card free after ${previousHolder}; waking next queued GPU waiter (${this.waiters[0].label}, ${this.waiters.length} waiting)`);
+        this.drainQueue();
+      }
+      return Promise.resolve([]);
     }
-    // A fresh look before deciding: the owner may have started a game since the last foreground change.
-    const procs = await this.watcher.snap();
-    const badPid = checkLeasePid(procs, b.pid);
-    if (badPid) return { status: 400, body: { ok: false, reason: "bad-request", error: badPid } };
-    if (this.ownerGames.size) {
-      const g = [...this.ownerGames.values()][0];
-      return { status: 409, body: { ok: false, reason: "owner-game", game: { pid: g.pid, name: g.name, since: g.since } } };
+    return this.scheduleResumeAll(previousHolder, tFreed);
+  }
+
+  private drainQueue() {
+    if (this.stopped || this.drainingQueue || !this.cardFree() || this.waiters.length === 0) return;
+    this.drainingQueue = true;
+    void this.runDrainQueue();
+  }
+
+  private async runDrainQueue() {
+    try {
+      while (!this.stopped && this.cardFree() && this.waiters.length > 0) {
+        const next = this.waiters[0];
+        if (next.done) {
+          this.waiters.shift();
+          continue;
+        }
+        // Fresh look before granting: the owner may have started a game right as the previous holder ended.
+        const procs = await this.watcher.snap();
+        if (this.stopped) return;
+        if (!this.cardFree()) return; // owner game took the card during snap(); waiter stays at #1
+        if (next.done || this.waiters[0] !== next) continue; // waiter exited / disconnected / timed out during snap()
+        const badPid = checkLeasePid(procs, next.pid);
+        if (badPid) {
+          this.removeWaiter(next);
+          next.resolve({ status: 400, body: { ok: false, reason: "bad-request", error: badPid } });
+          continue;
+        }
+        this.removeWaiter(next, { keepWatch: true });
+        next.created = procs.find((p) => p.pid === next.pid)?.created ?? next.created;
+        const lease: Lease = {
+          tier: 1,
+          id: next.id,
+          label: next.label,
+          pid: next.pid,
+          created: next.created,
+          summary: next.summary,
+          since: now(),
+          graceMs: next.graceMs,
+          granted: false,
+          revoked: null,
+        };
+        this.log(`tier 1: dequeued ${next.label} (pid ${next.pid}); ${this.waiters.length} still waiting`);
+        const res = await this.grantLease(lease, { t0: performance.now(), signal: next.signal });
+        next.resolve(res);
+        if ((res.status === 410 || res.status === 499) && this.cardFree() && this.waiters.length > 0) continue;
+        if (res.status === 503 && this.cardFree() && this.waiters.length > 0) this.failAllWaiters(res);
+        return;
+      }
+      if (!this.stopped && this.cardFree() && this.waiters.length === 0) {
+        void this.scheduleResumeAll(this.lastHolderLabel || "queue-empty");
+      }
+    } finally {
+      this.drainingQueue = false;
+      if (!this.stopped && this.cardFree() && this.waiters.length > 0) this.drainQueue();
     }
-    if (this.holder) return { status: 409, body: { ok: false, reason: "held", holder: this.publicHolder() } };
-    const label = b.label || b.jobId;
-    const graceMs = Math.max(0, Number(b.graceMs ?? 15_000));
-    const created = procs.find((p) => p.pid === b.pid)?.created ?? 0;
-    const lease: Lease = { tier: 1, id: b.jobId, label, pid: b.pid, created, summary: b.summary ?? null, since: now(), graceMs, granted: false, revoked: null };
-    this.holder = lease; // reserved now, so a second acquire during the yield gets 409
-    this.watcher.watch(b.pid);
+  }
+
+  private async grantLease(lease: Lease, o: { t0: number; signal?: AbortSignal }): Promise<AcquireResult> {
+    this.holder = lease; // reserved now, so another acquire during the yield sees the card as held
+    this.watcher.watch(lease.pid);
     this.cancelResumeSettle();
     this.retry.kick?.(); // a pending resume retry stops: the card is this job's
     // Wait for any resume (direct or retried) already on the wire so that tenant is yielded below instead of loading onto our card.
@@ -688,27 +846,100 @@ export class GpuBroker {
       await Promise.all(pending);
     }
     const loaded = [...this.tenants.values()].filter((t) => !t.parked);
-    const results = await Promise.all(loaded.map((t) => this.yieldTenant(t, { reason: `job:${label}`, summary: lease.summary, urgent: false, graceMs })));
-    /** Not granted after all: put back every tenant this acquire unloaded (unless the owner's game now holds the card). */
-    const abort = async (status: number, body: Record<string, unknown>) => {
+    const results = await Promise.all(loaded.map((t) => this.yieldTenant(t, { reason: `job:${lease.label}`, summary: lease.summary, urgent: false, graceMs: lease.graceMs })));
+    /** Not granted after all: put back every tenant this acquire unloaded unless a queued waiter or the owner's game holds the card. */
+    const abort = async (status: number, body: Record<string, unknown>): Promise<AcquireResult> => {
       if (this.holder === lease) this.holder = null;
-      if (!lease.revoked) this.watcher.unwatch(b.pid);
+      if (!lease.revoked) this.unwatchIfUnused(lease.pid);
+      if ((status === 410 || status === 499) && this.cardFree() && this.waiters.length > 0) {
+        this.log(`tier 1: ${lease.label} not granted (${status}); handing parked card directly to queued waiter ${this.waiters[0].label}`);
+        if (!this.drainingQueue) this.drainQueue();
+        return { status, body: { ok: false, ...body, resumed: [] } };
+      }
       const back = loaded.filter((t, i) => results[i] === "parked" && t.parked && this.tenants.get(t.id) === t);
-      const ok = this.cardFree() ? await Promise.all(back.map((t) => this.resume(t, label))) : [];
+      const ok = this.cardFree() ? await Promise.all(back.map((t) => this.resume(t, lease.label))) : [];
       const resumed = back.filter((_, i) => ok[i]).map((t) => t.id);
-      if (resumed.length) this.log(`tier 1: ${label} not granted (${status}); resumed ${resumed.join(", ")} it had yielded`);
-      return { status, body: { ok: false, ...body, resumed } };
+      if (resumed.length) this.log(`tier 1: ${lease.label} not granted (${status}); resumed ${resumed.join(", ")} it had yielded`);
+      const result: AcquireResult = { status, body: { ok: false, ...body, resumed } };
+      if (status === 503 && this.cardFree() && this.waiters.length > 0 && !this.drainingQueue) {
+        this.failAllWaiters(result);
+      }
+      return result;
     };
     if (lease.revoked) return abort(409, { reason: "owner-game", error: lease.revoked });
-    if (this.holder !== lease) return abort(410, { reason: "holder-exited", error: `pid ${b.pid} exited before the lease was granted` });
+    if (this.holder !== lease) return abort(410, { reason: "holder-exited", error: `pid ${lease.pid} exited before the lease was granted` });
+    if (o.signal?.aborted) return abort(499, { reason: "client-disconnected", error: "client disconnected before the lease was granted" });
     const refused = loaded.filter((_, i) => results[i] === "refused");
     if (refused.length) return abort(503, { reason: "yield-failed", tenants: refused.map((t) => ({ id: t.id, error: t.lastError })) });
     lease.granted = true;
     this.save();
-    this.metrics.lastYieldToGrantMs = Math.round(performance.now() - t0);
+    this.metrics.lastYieldToGrantMs = Math.round(performance.now() - o.t0);
     const yielded = loaded.filter((_, i) => results[i] === "parked").map((t) => t.id);
-    this.log(`tier 1: granted ${label} (pid ${b.pid}) in ${this.metrics.lastYieldToGrantMs} ms${yielded.length ? `; yielded ${yielded.join(", ")}` : ""}`);
+    this.log(`tier 1: granted ${lease.label} (pid ${lease.pid}) in ${this.metrics.lastYieldToGrantMs} ms${yielded.length ? `; yielded ${yielded.join(", ")}` : ""}`);
     return { status: 200, body: { ok: true, lease, yielded, ms: this.metrics.lastYieldToGrantMs } };
+  }
+
+  async acquire(b: AcquireRequest, signal?: AbortSignal): Promise<AcquireResult> {
+    const t0 = performance.now();
+    if (!b.jobId || typeof b.pid !== "number" || !(b.pid > 0)) return { status: 400, body: { ok: false, reason: "bad-request", error: "need jobId and pid" } };
+    if (b.resource && b.resource !== RESOURCE) return { status: 400, body: { ok: false, reason: "bad-request", error: `only ${RESOURCE}` } };
+    const wait = b.wait === true;
+    let timeoutMs: number | null = null;
+    if (wait && b.timeoutMs !== undefined) {
+      if (typeof b.timeoutMs !== "number" || !Number.isFinite(b.timeoutMs) || b.timeoutMs < 0) {
+        return { status: 400, body: { ok: false, reason: "bad-request", error: "timeoutMs must be a non-negative finite number" } };
+      }
+      timeoutMs = b.timeoutMs;
+    }
+    if (this.holder?.id === b.jobId && this.holder.granted) {
+      // Same job again: move the watched pid (compute run leases with its own pid, then names the command it spawned).
+      const h = this.holder;
+      if (h.pid !== b.pid) {
+        const procs = await this.watcher.snap();
+        if (this.holder !== h) return { status: 410, body: { ok: false, reason: "holder-exited", error: `lease ${h.id} ended meanwhile` } };
+        const prevPid = h.pid;
+        h.pid = b.pid;
+        h.created = procs.find((p) => p.pid === b.pid)?.created ?? 0;
+        this.watcher.watch(b.pid);
+        this.unwatchIfUnused(prevPid);
+        this.save();
+        this.log(`tier 1: ${h.label} now watching pid ${b.pid}`);
+      }
+      return { status: 200, body: { ok: true, lease: h, repointed: true } };
+    }
+    if (this.waiters.some((w) => w.id === b.jobId)) {
+      return { status: 409, body: { ok: false, reason: "already-queued", error: `jobId ${b.jobId} is already waiting in the queue` } };
+    }
+    // A fresh look before deciding: the owner may have started a game since the last foreground change.
+    const procs = await this.watcher.snap();
+    const badPid = checkLeasePid(procs, b.pid);
+    if (badPid) return { status: 400, body: { ok: false, reason: "bad-request", error: badPid } };
+    if (this.waiters.some((w) => w.id === b.jobId)) {
+      return { status: 409, body: { ok: false, reason: "already-queued", error: `jobId ${b.jobId} is already waiting in the queue` } };
+    }
+    if (signal?.aborted) {
+      return { status: 499, body: { ok: false, reason: "client-disconnected", error: "client disconnected before acquiring" } };
+    }
+    const label = b.label || b.jobId;
+    const graceMs = Math.max(0, Number(b.graceMs ?? 15_000));
+    const created = procs.find((p) => p.pid === b.pid)?.created ?? 0;
+    const busy = this.ownerGames.size > 0 || this.holder !== null || this.drainingQueue || this.waiters.length > 0;
+    if (busy) {
+      if (!wait) {
+        if (this.ownerGames.size) {
+          const g = [...this.ownerGames.values()][0];
+          return { status: 409, body: { ok: false, reason: "owner-game", game: { pid: g.pid, name: g.name, since: g.since } } };
+        }
+        if (this.holder) return { status: 409, body: { ok: false, reason: "held", holder: this.publicHolder() } };
+        return { status: 409, body: { ok: false, reason: "queued", queueDepth: this.waiters.length, waiters: this.publicWaiters() } };
+      }
+      if (timeoutMs === 0) {
+        return { status: 408, body: { ok: false, reason: "wait-timeout", waitedMs: 0, error: "timed out waiting for GPU" } };
+      }
+      return this.enqueueWaiter({ id: b.jobId, label, pid: b.pid, created, summary: b.summary ?? null, graceMs, timeoutMs }, signal);
+    }
+    const lease: Lease = { tier: 1, id: b.jobId, label, pid: b.pid, created, summary: b.summary ?? null, since: now(), graceMs, granted: false, revoked: null };
+    return this.grantLease(lease, { t0, signal });
   }
 
   async release(b: { jobId?: string }): Promise<{ status: number; body: unknown }> {
@@ -719,9 +950,9 @@ export class GpuBroker {
     }
     if (!this.holder || this.holder.id !== b.jobId) return { status: 404, body: { ok: false, reason: "not-held" } };
     const h = this.clearHolder()!;
-    this.watcher.unwatch(h.pid);
+    this.unwatchIfUnused(h.pid);
     this.log(`tier 1: ${h.label} released`);
-    const resumed = this.cardFree() ? await this.scheduleResumeAll(h.label) : [];
+    const resumed = this.cardFree() ? await this.afterCardFree(h.label) : [];
     return { status: 200, body: { ok: true, revoked: null, resumed } };
   }
 
@@ -776,12 +1007,15 @@ export class GpuBroker {
 
   status() {
     const tenants = [...this.tenants.values()];
+    const waiters = this.publicWaiters();
     return {
       ok: true,
       resource: RESOURCE,
       pid: process.pid,
       url: this.url,
       holder: this.publicHolder(),
+      queueDepth: waiters.length,
+      waiters,
       tenants,
       parked: tenants.filter((t) => t.parked).map((t) => ({ id: t.id, reason: t.parked!.reason, summary: t.parked!.summary, since: t.parked!.since, resumePending: !!t.resumePending })),
       agentGames: this.agentGames,
@@ -801,9 +1035,11 @@ export class GpuBroker {
     try {
       if (req.method === "GET" && u.pathname === "/status") return json(200, this.status());
       if (req.method === "POST" && u.pathname === "/acquire") {
-        const b = (await body()) as Parameters<GpuBroker["acquire"]>[0];
+        const b = (await body()) as AcquireRequest;
         if (typeof b.pid === "number" && b.pid === process.pid) return json(400, { ok: false, reason: "bad-request", error: "pid is the broker" });
-        const r = await this.acquire(b);
+        // Parked FIFO waiters stay open past Bun's default 10 s idle timeout until an event wakes them or they abort.
+        if (b.wait === true) this.server?.timeout(req, 0);
+        const r = await this.acquire(b, req.signal);
         return json(r.status, r.body);
       }
       if (req.method === "POST" && u.pathname === "/release") {
@@ -945,6 +1181,9 @@ export async function main(argv: string[]): Promise<number> {
       const h = s.holder;
       const at = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", second: "2-digit" });
       console.log(`gpu-broker on ${s.url} (pid ${s.pid}): ${h ? `held by tier ${h.tier} ${h.label} (pid ${h.pid}) since ${at(h.since)}` : "card free"}`);
+      if (s.waiters?.length) {
+        console.log(`  queue (${s.queueDepth} waiting): ${s.waiters.map((w) => `#${w.position} ${w.label} (pid ${w.pid}) since ${at(w.since)}`).join("; ")}`);
+      }
       for (const t of s.tenants) console.log(`  tenant ${t.id}${t.vramGb ? ` ${t.vramGb} GB` : ""}: ${t.parked ? `parked (${t.parked.reason}) since ${at(t.parked.since)}${t.resumePending ? `, resume pending (answered ${t.lastResumeStatus}; retried when the card reads free)` : ""}` : "loaded"}${t.lastError ? `  [${t.lastError}]` : ""}`);
       const m = s.metrics;
       console.log(`  last yield->grant ${m.lastYieldToGrantMs ?? "-"} ms, exit->resume ${m.lastExitToResumeMs ?? "-"} ms, urgent yield ${m.lastUrgentYieldMs ?? "-"} ms, busy->retried resume ${m.lastRetryResumeMs ?? "-"} ms`);

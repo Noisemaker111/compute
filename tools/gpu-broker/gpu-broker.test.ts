@@ -8,8 +8,9 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import os from "node:os";
 import path from "node:path";
 import { AgentMemory, classify, type Proc } from "./games.ts";
-import { GpuBroker, PROBE_EXE, ProbeWatcher, YIELD_SLACK_MS } from "./gpu-broker.ts";
+import { GpuBroker, PROBE_EXE, ProbeWatcher, type Watcher, YIELD_SLACK_MS } from "./gpu-broker.ts";
 import { premise } from "../premise.mjs";
+import net from "node:net";
 
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock. The real-window tests wait on the broker seeing a pid (rescanUntil fails at once if it exits).
 setDefaultTimeout(30_000);
@@ -705,5 +706,389 @@ onDesktop.gate(describe)("broker on real Windows", () => {
     expect(res.body.previousHolder).toBe("run2");
     expect(q.of("resume").length).toBe(1);
     await b.stop();
+  });
+
+  // Helper: wait until a broker condition becomes true (used only in tests to observe async HTTP enqueue ordering).
+  async function until(ok: () => boolean, label: string, maxMs = 5000) {
+    const end = performance.now() + maxMs;
+    while (!ok()) {
+      if (performance.now() > end) throw new Error(`timed out waiting for ${label}`);
+      await Bun.sleep(10);
+    }
+  }
+
+  test("10. FIFO wait queue: strict order, GET /status queueDepth & waiters, non-wait 409 preserved, zero tenant ping-pong", async () => {
+    const q = mockTenant();
+    live.push(q);
+    const b = await startBroker(path.join(tmp("gb-q-fifo-"), "t.json"));
+    await api(b, "POST", "/tenants/register", q.reg);
+    const jobA = sleeper();
+    const jobB = sleeper();
+    const jobC = sleeper();
+    const jobD = sleeper();
+    expect((await api(b, "POST", "/acquire", { jobId: "job-a", label: "job-a", pid: jobA.pid })).status).toBe(200);
+    expect(q.of("yield").length).toBe(1);
+
+    const grantedOrder: string[] = [];
+    const waitB = api(b, "POST", "/acquire", { jobId: "job-b", label: "dxvk-b", pid: jobB.pid, summary: "wait b", wait: true }).then((r) => {
+      grantedOrder.push("job-b");
+      return r;
+    });
+    await until(() => (b.status() as any).queueDepth === 1, "job-b queued");
+    const waitC = api(b, "POST", "/acquire", { jobId: "job-c", label: "dxvk-c", pid: jobC.pid, summary: "wait c", wait: true }).then((r) => {
+      grantedOrder.push("job-c");
+      return r;
+    });
+    await until(() => (b.status() as any).queueDepth === 2, "job-c queued");
+
+    const st = (await api(b, "GET", "/status")).body;
+    expect(st.queueDepth).toBe(2);
+    expect(st.waiters.map((w: any) => [w.position, w.jobId, w.label, w.pid, w.summary])).toEqual([
+      [1, "job-b", "dxvk-b", jobB.pid, "wait b"],
+      [2, "job-c", "dxvk-c", jobC.pid, "wait c"],
+    ]);
+
+    // Existing non-wait 409 contract stays unchanged.
+    const rD = await api(b, "POST", "/acquire", { jobId: "job-d", label: "no-wait", pid: jobD.pid });
+    expect(rD.status).toBe(409);
+    expect(rD.body.reason).toBe("held");
+    expect(rD.body.holder.id).toBe("job-a");
+
+    // Releasing A hands directly to B without resuming/re-yielding model-server.
+    const relA = await api(b, "POST", "/release", { jobId: "job-a" });
+    expect(relA.status).toBe(200);
+    expect(relA.body.resumed).toEqual([]);
+    const resB = await waitB;
+    expect(resB.status).toBe(200);
+    expect(resB.body.lease.id).toBe("job-b");
+    expect(resB.body.yielded).toEqual([]);
+
+    const st2 = (await api(b, "GET", "/status")).body;
+    expect(st2.holder.id).toBe("job-b");
+    expect(st2.queueDepth).toBe(1);
+    expect(st2.waiters.map((w: any) => [w.position, w.jobId])).toEqual([[1, "job-c"]]);
+
+    // Verify `compute gpu status` text output surfaces the queue (async spawn so the test broker's event loop keeps serving).
+    const cli = spawn(process.execPath, [path.join(import.meta.dir, "gpu-broker.ts"), "status", "--port", String(new URL(b.url).port)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let cliOut = "";
+    cli.stdout!.on("data", (c) => (cliOut += c));
+    await exited(cli);
+    expect(cli.exitCode).toBe(0);
+    expect(cliOut).toContain("queue (1 waiting)");
+    expect(cliOut).toContain("#1 dxvk-c");
+
+    // Releasing B hands directly to C.
+    const relB = await api(b, "POST", "/release", { jobId: "job-b" });
+    expect(relB.body.resumed).toEqual([]);
+    const resC = await waitC;
+    expect(resC.status).toBe(200);
+    expect(resC.body.lease.id).toBe("job-c");
+    expect(grantedOrder).toEqual(["job-b", "job-c"]);
+    expect(q.of("yield").length).toBe(1);
+    expect(q.of("resume").length).toBe(0);
+
+    // Releasing C empties the queue and resumes model-server once.
+    const relC = await api(b, "POST", "/release", { jobId: "job-c" });
+    expect(relC.body.resumed).toEqual(["model-server"]);
+    const st3 = (await api(b, "GET", "/status")).body;
+    expect(st3.queueDepth).toBe(0);
+    expect(st3.waiters).toEqual([]);
+    expect(q.of("resume").length).toBe(1);
+    for (const j of [jobA, jobB, jobC, jobD]) j.kill();
+    await b.stop();
+  });
+
+  test("10b. FIFO wait queue: holder PID exit without /release wakes queued waiter immediately", async () => {
+    const q = mockTenant();
+    live.push(q);
+    const b = await startBroker(path.join(tmp("gb-q-exit-"), "t.json"));
+    await api(b, "POST", "/tenants/register", q.reg);
+    const jobA = sleeper();
+    const jobB = sleeper();
+    expect((await api(b, "POST", "/acquire", { jobId: "job-a", label: "job-a", pid: jobA.pid })).status).toBe(200);
+    const waitB = api(b, "POST", "/acquire", { jobId: "job-b", label: "job-b", pid: jobB.pid, wait: true });
+    await until(() => (b.status() as any).queueDepth === 1, "job-b queued");
+
+    const tKill = performance.now();
+    jobA.kill();
+    const resB = await waitB;
+    const wakeMs = performance.now() - tKill;
+    expect(resB.status).toBe(200);
+    expect(resB.body.lease.id).toBe("job-b");
+    expect(wakeMs).toBeLessThan(2000);
+    expect(q.of("yield").length).toBe(1);
+    expect(q.of("resume").length).toBe(0);
+    expect((await api(b, "GET", "/status")).body.queueDepth).toBe(0);
+
+    await api(b, "POST", "/release", { jobId: "job-b" });
+    await q.nth("resume", 1);
+    jobB.kill();
+    await b.stop();
+  });
+
+  test("10c. FIFO wait queue: waiter HTTP abort, raw socket disconnect, PID exit, and timeoutMs drop cleanly without blocking next waiter", async () => {
+    const b = await startBroker(path.join(tmp("gb-q-drop-"), "t.json"));
+    const jobA = sleeper();
+    const jobB = sleeper();
+    const jobC = sleeper();
+    const jobD = sleeper();
+    const jobE = sleeper();
+    const jobF = sleeper();
+    expect((await api(b, "POST", "/acquire", { jobId: "job-a", label: "job-a", pid: jobA.pid })).status).toBe(200);
+
+    // Waiter B: AbortController HTTP disconnect
+    const acB = new AbortController();
+    const waitB = fetch(`${b.url}/acquire`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jobId: "job-b", label: "job-b", pid: jobB.pid, wait: true }),
+      signal: acB.signal,
+    }).catch((e) => ({ aborted: true, err: e.name }));
+    await until(() => (b.status() as any).queueDepth === 1, "B queued");
+
+    // Waiter C: exits its watched PID while waiting
+    const waitC = api(b, "POST", "/acquire", { jobId: "job-c", label: "job-c", pid: jobC.pid, wait: true });
+    await until(() => (b.status() as any).queueDepth === 2, "C queued");
+
+    // Waiter D: times out via timeoutMs
+    const waitD = api(b, "POST", "/acquire", { jobId: "job-d", label: "job-d", pid: jobD.pid, wait: true, timeoutMs: 120 });
+    await until(() => (b.status() as any).queueDepth === 3, "D queued");
+
+    // Waiter E: healthy waiter that must still receive the card
+    const waitE = api(b, "POST", "/acquire", { jobId: "job-e", label: "job-e", pid: jobE.pid, wait: true });
+    await until(() => (b.status() as any).queueDepth === 4, "E queued");
+
+    // Waiter F: raw TCP socket destroyed mid-wait
+    const port = Number(new URL(b.url).port);
+    const sock = net.connect(port, "127.0.0.1");
+    await new Promise<void>((r) => sock.once("connect", () => r()));
+    const rawBody = JSON.stringify({ jobId: "job-f", label: "job-f", pid: jobF.pid, wait: true });
+    sock.write(`POST /acquire HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(rawBody)}\r\nConnection: close\r\n\r\n${rawBody}`);
+    await until(() => (b.status() as any).queueDepth === 5, "F queued");
+
+    acB.abort();
+    expect(await waitB).toMatchObject({ aborted: true });
+    await until(() => !(b.status() as any).waiters.some((w: any) => w.jobId === "job-b"), "B dropped");
+
+    jobC.kill();
+    const resC = await waitC;
+    expect(resC.status).toBe(410);
+    expect(resC.body.reason).toBe("holder-exited");
+
+    const resD = await waitD;
+    expect(resD.status).toBe(408);
+    expect(resD.body.reason).toBe("wait-timeout");
+
+    sock.destroy();
+    await until(() => !(b.status() as any).waiters.some((w: any) => w.jobId === "job-f"), "F dropped");
+
+    const st = (await api(b, "GET", "/status")).body;
+    expect(st.queueDepth).toBe(1);
+    expect(st.waiters.map((w: any) => [w.position, w.jobId])).toEqual([[1, "job-e"]]);
+
+    // Release A -> E takes the card cleanly.
+    await api(b, "POST", "/release", { jobId: "job-a" });
+    const resE = await waitE;
+    expect(resE.status).toBe(200);
+    expect(resE.body.lease.id).toBe("job-e");
+    expect((await api(b, "GET", "/status")).body.queueDepth).toBe(0);
+
+    for (const j of [jobA, jobB, jobC, jobD, jobE, jobF]) j.kill();
+    await b.stop();
+  });
+});
+
+// Deterministic in-memory watcher so Tier-0 preemption and async snap races run anywhere without opening OS windows.
+class FakeQueueWatcher implements Watcher {
+  private procCbs: Array<(p: Proc[], why: string) => void> = [];
+  private exitCbs: Array<(pid: number) => void> = [];
+  procs: Proc[] = [
+    P(4, 0, "System"),
+    P(100, 4, "explorer.exe", { visible: true, path: "C:\\Windows\\explorer.exe" }),
+    ...[5001, 5002, 5003, 5004].map((pid) => P(pid, 100, `job-${pid}.exe`)),
+  ];
+  watched = new Set<number>();
+  snapGate: Promise<void> | null = null;
+  onSnapStart: (() => void) | null = null;
+  onProcs(cb: (p: Proc[], why: string) => void) {
+    this.procCbs.push(cb);
+  }
+  onExit(cb: (pid: number) => void) {
+    this.exitCbs.push(cb);
+  }
+  async snap(): Promise<Proc[]> {
+    this.onSnapStart?.();
+    if (this.snapGate) await this.snapGate;
+    const copy = this.procs.map((p) => ({ ...p }));
+    for (const cb of this.procCbs) cb(copy, "snap");
+    return copy;
+  }
+  watch(pid: number) {
+    this.watched.add(pid);
+  }
+  unwatch(pid: number) {
+    this.watched.delete(pid);
+  }
+  close() {
+    this.watched.clear();
+  }
+  startOwnerGame(pid: number, name = "FakeOwner.exe") {
+    this.procs.push(P(pid, 100, name, { visible: true, path: `C:\\Steam\\steamapps\\common\\FakeOwner\\${name}` }));
+    const copy = this.procs.map((p) => ({ ...p }));
+    for (const cb of this.procCbs) cb(copy, "fg");
+  }
+  exitPid(pid: number) {
+    this.procs = this.procs.filter((p) => p.pid !== pid);
+    if (this.watched.delete(pid)) for (const cb of this.exitCbs) cb(pid);
+  }
+}
+
+describe("FIFO wait queue (deterministic watcher)", () => {
+  async function startFake(o: Partial<ConstructorParameters<typeof GpuBroker>[0]> = {}) {
+    const watcher = new FakeQueueWatcher();
+    const killed: number[] = [];
+    const b = new GpuBroker({ port: 0, stateFile: path.join(tmp("gb-fq-"), "t.json"), logFile: null, watcher, killTree: (pid) => { killed.push(pid); return true; }, ...o });
+    await b.start();
+    live.push(b);
+    return { b, watcher, killed };
+  }
+  async function until(ok: () => boolean, label: string, maxMs = 2000) {
+    const end = performance.now() + maxMs;
+    while (!ok()) {
+      if (performance.now() > end) throw new Error(`timed out waiting for ${label}`);
+      await Bun.sleep(5);
+    }
+  }
+
+  test("Tier-0 owner game preempts holder and keeps waiters parked until game exits, then grants FIFO", async () => {
+    const q = mockTenant();
+    live.push(q);
+    const { b, watcher, killed } = await startFake();
+    await api(b, "POST", "/tenants/register", q.reg);
+
+    expect((await api(b, "POST", "/acquire", { jobId: "a", label: "a", pid: 5001 })).status).toBe(200);
+    const granted: string[] = [];
+    const waitB = api(b, "POST", "/acquire", { jobId: "b", label: "b", pid: 5002, wait: true }).then((r) => (granted.push("b"), r));
+    await until(() => (b.status() as any).queueDepth === 1, "B queued");
+
+    // Owner launches a game: A is killed, Tier 0 owns the card, B remains queued (NOT granted).
+    watcher.startOwnerGame(9001, "FakeOwner.exe");
+    expect(killed).toContain(5001);
+    expect((b.status() as any).holder).toMatchObject({ tier: 0, pid: 9001 });
+    expect((b.status() as any).queueDepth).toBe(1);
+    expect(granted).toEqual([]);
+
+    // Waiter C arrives while owner plays: queued at #2; non-wait D still gets 409 owner-game.
+    const waitC = api(b, "POST", "/acquire", { jobId: "c", label: "c", pid: 5003, wait: true }).then((r) => (granted.push("c"), r));
+    await until(() => (b.status() as any).queueDepth === 2, "C queued");
+    const rD = await api(b, "POST", "/acquire", { jobId: "d", label: "d", pid: 5004 });
+    expect(rD.status).toBe(409);
+    expect(rD.body.reason).toBe("owner-game");
+
+    // Owner closes game: B is granted first (strict FIFO), tenant stays parked without ping-pong.
+    watcher.exitPid(9001);
+    const resB = await waitB;
+    expect(resB.status).toBe(200);
+    expect(resB.body.lease.id).toBe("b");
+    expect(granted).toEqual(["b"]);
+    expect((b.status() as any).queueDepth).toBe(1);
+    expect((b.status() as any).waiters[0].jobId).toBe("c");
+    expect(q.of("resume").length).toBe(0);
+
+    // B releases -> C is granted; C releases -> tenant resumes.
+    await api(b, "POST", "/release", { jobId: "b" });
+    const resC = await waitC;
+    expect(resC.status).toBe(200);
+    expect(resC.body.lease.id).toBe("c");
+    expect(granted).toEqual(["b", "c"]);
+    await api(b, "POST", "/release", { jobId: "c" });
+    expect(q.of("resume").length).toBe(1);
+    await b.stop();
+  });
+
+  test("no-barge: during release snap handoff, non-wait gets 409 and new waiter queues behind #1", async () => {
+    const { b, watcher } = await startFake();
+    expect((await api(b, "POST", "/acquire", { jobId: "a", label: "a", pid: 5001 })).status).toBe(200);
+    const waitB = api(b, "POST", "/acquire", { jobId: "b", label: "b", pid: 5002, wait: true });
+    await until(() => (b.status() as any).queueDepth === 1, "B queued");
+
+    let openSnap!: () => void;
+    let enteredSnap!: () => void;
+    const snapEntered = new Promise<void>((r) => (enteredSnap = r));
+    watcher.snapGate = new Promise<void>((r) => (openSnap = r));
+    watcher.onSnapStart = () => enteredSnap();
+
+    const relA = api(b, "POST", "/release", { jobId: "a" });
+    await snapEntered; // drainQueue is mid-snap right now; holder is null!
+
+    // Non-wait caller must NOT barge in during the snap window.
+    watcher.snapGate = null; // allow the incoming acquire's own snap? Wait: keep gated only for drain?
+    // Test directly via b.acquire after snapGate opens won't hit the window, so keep snapGate open ONLY after assertions on drainQueue:
+    let openSecond!: () => void;
+    watcher.snapGate = new Promise<void>((r) => (openSecond = r));
+    const barge = api(b, "POST", "/acquire", { jobId: "x", label: "x", pid: 5004 });
+    const waitC = api(b, "POST", "/acquire", { jobId: "c", label: "c", pid: 5003, wait: true });
+    openSecond(); // lets barge and waitC finish their snap while drainQueue is still blocked on openSnap
+    const rBarge = await barge;
+    expect(rBarge.status).toBe(409);
+    expect(rBarge.body.reason).toBe("queued");
+    await until(() => (b.status() as any).queueDepth === 2, "C queued behind B");
+    expect((b.status() as any).waiters.map((w: any) => w.jobId)).toEqual(["b", "c"]);
+
+    watcher.onSnapStart = null;
+    watcher.snapGate = null;
+    openSnap();
+    await relA;
+    expect((await waitB).status).toBe(200);
+    expect((b.status() as any).holder.id).toBe("b");
+    expect((b.status() as any).waiters.map((w: any) => w.jobId)).toEqual(["c"]);
+    await api(b, "POST", "/release", { jobId: "b" });
+    expect((await waitC).status).toBe(200);
+    await b.stop();
+  });
+
+  test("waiter exiting mid-yield (410) hands straight to next waiter; yield-failed (503) fails remaining waiters instead of stranding them", async () => {
+    let openYield!: () => void;
+    const yieldGate = new Promise<void>((r) => (openYield = r));
+    const q = mockTenant("model-server", { yieldGate });
+    live.push(q);
+    const { b, watcher } = await startFake();
+    await api(b, "POST", "/tenants/register", q.reg);
+
+    // B starts yielding; C queues behind B; B exits before yield finishes -> C takes over with zero resume.
+    const acqB = api(b, "POST", "/acquire", { jobId: "b", label: "b", pid: 5002, wait: true });
+    await q.nth("yield", 1);
+    const waitC = api(b, "POST", "/acquire", { jobId: "c", label: "c", pid: 5003, wait: true });
+    await until(() => (b.status() as any).queueDepth === 1, "C queued during B's yield");
+    watcher.exitPid(5002);
+    openYield();
+    const resB = await acqB;
+    expect(resB.status).toBe(410);
+    const resC = await waitC;
+    expect(resC.status).toBe(200);
+    expect(resC.body.lease.id).toBe("c");
+    expect(q.of("resume").length).toBe(0);
+    await api(b, "POST", "/release", { jobId: "c" });
+    expect(q.of("resume").length).toBe(1);
+    await b.stop();
+
+    // 503 yield-failed: A holds (no tenants), then refusing tenant registers while parked? Better: register stuck tenant while A holds!
+    const stuck = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy", { status: 503 }) });
+    live.push(stuck);
+    const f2 = await startFake();
+    expect((await api(f2.b, "POST", "/acquire", { jobId: "a", label: "a", pid: 5001 })).status).toBe(200);
+    await api(f2.b, "POST", "/tenants/register", { id: "stuck", yieldUrl: `http://127.0.0.1:${stuck.port}/y`, resumeUrl: `http://127.0.0.1:${stuck.port}/r` });
+    const wB = api(f2.b, "POST", "/acquire", { jobId: "b", label: "b", pid: 5002, graceMs: 0, wait: true });
+    const wC = api(f2.b, "POST", "/acquire", { jobId: "c", label: "c", pid: 5003, graceMs: 0, wait: true });
+    await until(() => (f2.b.status() as any).queueDepth === 2, "B and C queued");
+    await api(f2.b, "POST", "/release", { jobId: "a" });
+    const [rB, rC] = await Promise.all([wB, wC]);
+    expect(rB.status).toBe(503);
+    expect(rB.body.reason).toBe("yield-failed");
+    expect(rC.status).toBe(503);
+    expect(rC.body.reason).toBe("yield-failed");
+    expect((f2.b.status() as any).queueDepth).toBe(0);
+    expect((f2.b.status() as any).holder).toBeNull();
+    await f2.b.stop();
   });
 });
