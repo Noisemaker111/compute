@@ -81,13 +81,22 @@ export const FLEET_MAX_WORKSPACE = 64e6;
 export const EXIT_YIELD = 75;
 export const PC_GPU_MAX_TEMP_C = 80;
 
-/** Why a running job on the local PC must give it back now, or null. `pc` is the PC snapshot (probePc); heat only counts for pc:gpu. */
-export function yieldReason(pc, maxTempC = PC_GPU_MAX_TEMP_C, { gpu = true } = {}) {
-  if (pc?.activeGames?.length) return `game started (${pc.activeGames.map((g) => g.name).join(", ")})`;
-  if (!gpu) return null;
-  const t = Number(pc?.gpu?.tempC);
-  if (Number.isFinite(t) && t > maxTempC) return `GPU at ${t} C (limit ${maxTempC} C)`;
-  return null;
+/**
+ * Why a running job on the local PC must give it back now, or null. `pc` is the PC snapshot (probePc).
+ * GPU jobs always yield to an active game or hot card. CPU jobs keep running while a game is open if measured room
+ * holds under the 70% whole-PC target (the game counted at its >= 35% floor) and desktop frames stay smooth; they
+ * yield immediately if room runs out or the PC reading is unavailable while a game is open.
+ */
+export function yieldReason(pc, maxTempC = PC_GPU_MAX_TEMP_C, { gpu = true, cores = 1 } = {}) {
+  if (gpu) {
+    if (pc?.activeGames?.length) return `game started (${pc.activeGames.map((g) => g.name).join(", ")})`;
+    const t = Number(pc?.gpu?.tempC);
+    if (Number.isFinite(t) && t > maxTempC) return `GPU at ${t} C (limit ${maxTempC} C)`;
+    return null;
+  }
+  if (!pc?.activeGames?.length) return null;
+  const pressure = pcPressure(pc, null, cores);
+  return pressure ? `game active (${pc.activeGames.map((g) => g.name).join(", ")}): ${pressure}` : null;
 }
 
 const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
@@ -831,7 +840,7 @@ async function runJobLive(opts, snap, id, live) {
           if (busy || ac.signal.aborted || yieldAc.signal.aborted) return;
           busy = true;
           try {
-            const why = yieldReason(await opts.probePc(), Number(process.env.COMPUTE_GPU_MAX_TEMP_C) || PC_GPU_MAX_TEMP_C, { gpu: onGpu });
+            const why = yieldReason(await opts.probePc(), Number(process.env.COMPUTE_GPU_MAX_TEMP_C) || PC_GPU_MAX_TEMP_C, { gpu: onGpu, cores: need.cores || 1 });
             if (why && watch && !ac.signal.aborted) {
               yieldRequest = why;
               yieldAc.abort();

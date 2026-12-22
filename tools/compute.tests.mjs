@@ -114,9 +114,13 @@ test("CPU work goes off the local PC first (VPS, then Colab) and to the idle PC 
   const tight = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ ramFreeGb: 9 }) });
   assert.deepEqual(tight.candidates.map((c) => c.place), ["vps", "colab:new"], "under 8 GB to spare: not even as the last resort");
   assert.ok(tight.notes.some((n) => /pc: 9 GB RAM free < 2 GB \+ 8 GB reserved for desktop/.test(n)));
-  const gaming = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ activeGames: [{ name: "Marathon" }] }) });
-  assert.deepEqual(gaming.candidates.map((c) => c.place), ["vps", "colab:new"]);
-  assert.ok(gaming.notes.includes("pc: a game is active (Marathon)"));
+  // With a game open and measured room (24c, CPU 15% + game floor 35% = 50% <= 70%), a 1-core CPU job still fits;
+  // when gaming pushes over the 70% target (e.g. CPU 50% + game floor 35% -> 0% left), the PC is skipped.
+  const gamingWithRoom = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ cores: 24, cpuPct: 15, activeGames: [{ name: "Marathon" }] }) });
+  assert.deepEqual(gamingWithRoom.candidates.map((c) => c.place), ["vps", "colab:new", "pc"]);
+  const gamingOverTarget = buildCandidates(parseNeed("cpu"), { vps: vps(), vpsNode, fleetNodes: [vpsNode], colab: colab(), pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) });
+  assert.deepEqual(gamingOverTarget.candidates.map((c) => c.place), ["vps", "colab:new"]);
+  assert.ok(gamingOverTarget.notes.some((n) => /the game counted at >= 35%/.test(n)), gamingOverTarget.notes.join("; "));
 });
 
 test("six parallel CPU jobs fill the VPS to its RAM capacity first, then spill to prepaid Boat VMs; with Boat refusing, they fill the VPS, then Colab; the owner's idle PC takes none while an off-PC place has room (the hub's take, one at a time)", () => {
@@ -170,16 +174,26 @@ test("the 3070 answers at once when busy or while the owner plays, naming what h
   const busy = buildCandidates(parseNeed("rtx3070"), { pc: pc({ gpu: { name: "RTX 3070", utilPct: 52, vramUsedMb: 7000, vramTotalMb: 8192 }, heavyLocal: [{ name: "sample-model", ramGb: 20.5 }] }) });
   assert.equal(busy.candidates.length, 0);
   assert.match(busy.notes[0], /busy.*sample-model/);
-  const gaming = buildCandidates(parseNeed("local"), { pc: pc({ activeGames: [{ name: "Marathon" }] }) });
-  assert.equal(gaming.candidates.length, 0);
-  assert.match(gaming.notes[0], /game is active \(Marathon\)/);
+  const gamingGpu = buildCandidates(parseNeed("rtx3070"), { pc: pc({ activeGames: [{ name: "Marathon" }] }) });
+  assert.equal(gamingGpu.candidates.length, 0);
+  assert.match(gamingGpu.notes[0], /game is active \(Marathon\)/);
+  // A 1-core local CPU job runs while a game is open when measured room holds; over target it stays off the PC.
+  const localWithRoom = buildCandidates(parseNeed("local"), { pc: pc({ cores: 24, cpuPct: 15, activeGames: [{ name: "Marathon" }] }) });
+  assert.deepEqual(localWithRoom.candidates.map((c) => c.place), ["pc"]);
+  const hereWithRoom = buildCandidates(parseNeed("cpu"), { here: true, pc: pc({ cores: 24, cpuPct: 15, activeGames: [{ name: "Marathon" }] }) });
+  assert.deepEqual(hereWithRoom.candidates.map((c) => c.place), ["pc"]);
+  const localOverTarget = buildCandidates(parseNeed("local"), { pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) });
+  assert.equal(localOverTarget.candidates.length, 0);
+  assert.match(localOverTarget.notes[0], /the game counted at >= 35%/);
   const free = buildCandidates(parseNeed("rtx3070"), { pc: pc() });
   assert.deepEqual(free.candidates.map((c) => [c.place, c.exclusive]), [["pc:gpu", true]]);
 });
 
-test("nobody plays → CPU fallback to the PC; the owner plays → the PC is never offered", () => {
-  const gaming = buildCandidates(parseNeed("cpu"), { vps: vps({ ramAvailGb: 1 }), colab: { available: false }, pc: pc({ activeGames: [{ name: "Marathon" }] }) });
-  assert.equal(gaming.candidates.length, 0);
+test("while the owner plays: CPU fallback fits when measured room holds, and skips the PC when over the 70% target", () => {
+  const room = buildCandidates(parseNeed("cpu"), { vps: vps({ ramAvailGb: 1 }), colab: { available: false }, pc: pc({ cores: 24, cpuPct: 15, activeGames: [{ name: "Marathon" }] }) });
+  assert.deepEqual(room.candidates.map((c) => c.place), ["pc"]);
+  const tight = buildCandidates(parseNeed("cpu"), { vps: vps({ ramAvailGb: 1 }), colab: { available: false }, pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) });
+  assert.equal(tight.candidates.length, 0);
 });
 
 // ---- CLI flags ----
@@ -435,9 +449,9 @@ test("stock Colab and GCP reject missing toolchains before placement, leaving Py
   for (const cmd of ["python3 train.py", "python bench.py", "git status"]) {
     assert.deepEqual(buildCandidates(need, { ...snap, cmd }).candidates.map((c) => c.place), ["colab:pool-warm", "colab:new", "pc", "gcp:new"], cmd);
   }
-  const active = buildCandidates(need, { ...snap, cmd: "cd app && bun test", pc: pc({ activeGames: [{ name: "Game" }] }) });
+  const active = buildCandidates(need, { ...snap, cmd: "cd app && bun test", pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Game" }] }) });
   assert.deepEqual(active.candidates, []);
-  assert.ok(active.notes.includes("pc: a game is active (Game)"));
+  assert.ok(active.notes.some((n) => /the game counted at >= 35%/.test(n)), active.notes.join("; "));
   // Over the ~70% whole-PC target (pc-budget.mjs) the PC takes nothing.
   const busy = buildCandidates(need, { ...snap, cmd: "bun test", pc: pc({ cpuPct: 75 }) });
   assert.deepEqual(busy.candidates, []);
@@ -1261,7 +1275,9 @@ test("a job on the RTX 3070 gives the card back mid-run when the owner starts a 
   assert.equal(yieldReason({ activeGames: [{ name: "ShooterGame" }], gpu: { tempC: 60 } }), "game started (ShooterGame)");
   assert.match(yieldReason({ activeGames: [], gpu: { tempC: 84 } }), /GPU at 84 C/);
   assert.equal(yieldReason({ activeGames: [], gpu: { tempC: 84 } }, 80, { gpu: false }), null, "heat only stops GPU jobs");
-  assert.equal(yieldReason({ activeGames: [{ name: "Marathon" }] }, 80, { gpu: false }), "game started (Marathon)");
+  assert.equal(yieldReason({ activeGames: [{ name: "Marathon" }], cores: 24, cpuPct: 15 }, 80, { gpu: false }), null, "CPU job keeps running while a game has measured room");
+  assert.match(yieldReason({ activeGames: [{ name: "Marathon" }], cores: 24, cpuPct: 50 }, 80, { gpu: false }), /game active \(Marathon\).*>= 35%/);
+  assert.match(yieldReason({ activeGames: [{ name: "Marathon" }] }, 80, { gpu: false }), /no live whole-PC CPU reading/, "unmeasured CPU while gaming fails closed");
   const snap = { pc: pc({ local: true, activeGames: [], gpu: { name: "RTX 3070", utilPct: 2, vramUsedMb: 800, vramTotalMb: 8192, tempC: 50 } }) };
   let probes = 0;
   const t0 = performance.now();
@@ -1355,7 +1371,7 @@ test("GCP comes after Colab for GPU and (with the idle PC ahead of it) CPU work,
   assert.deepEqual(gpu.candidates.map((c) => c.place), ["colab:new", "gcp:new"]);
   assert.equal(gpu.candidates[1].machine, "a2-ultragpu-1g"); // only the A100 80GB has 24+ GB among our quota
   assert.equal(buildCandidates(parseNeed("gpu"), { colab: colab(), gcp, pc: pc() }).candidates[1].tier, "T4");
-  const cpu = buildCandidates(parseNeed("cpu"), { vps: vps(), colab: colab(), gcp, pc: pc({ activeGames: [{ name: "Marathon" }] }) });
+  const cpu = buildCandidates(parseNeed("cpu"), { vps: vps(), colab: colab(), gcp, pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) });
   assert.deepEqual(cpu.candidates.map((c) => c.place), ["vps", "colab:new", "gcp:new"]);
   assert.match(cpu.candidates[2].why, /e2-standard-2, ~\$0\.0\d+\/h from free credit/);
   const noPaid = buildCandidates(parseNeed("gpu"), { colab: colab(), gcp, pc: pc(), noPaid: true });
@@ -2319,8 +2335,9 @@ test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU w
   // Every remote place down: the idle PC is all that's left.
   const down = { ...snap, vps: vps({ reachable: false }), fleetNodes: [], boat: { available: false }, colab: { available: false }, gcp: { available: false } };
   assert.deepEqual(buildCandidates(cpu, down).candidates.map((c) => c.place), ["pc"]);
-  // ...but never while he plays or while the PC is busy.
-  assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ activeGames: [{ name: "Marathon" }] }) }).candidates, []);
+  // ...but never when gaming pushes it over the 70% target or while the PC is busy.
+  assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) }).candidates, []);
+  assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ cores: 24, cpuPct: 15, activeGames: [{ name: "Marathon" }] }) }).candidates.map((c) => c.place), ["pc"]);
   assert.deepEqual(buildCandidates(cpu, { ...down, pc: pc({ cpuPct: 70 }) }).candidates, []); // at the 70% whole-PC target
   // --here and --need local run on the PC first, as before.
   assert.deepEqual(buildCandidates(cpu, { ...snap, here: true }).candidates.map((c) => c.place), ["pc"]);

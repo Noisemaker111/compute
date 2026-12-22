@@ -143,10 +143,10 @@ test("a Linux place without the cross toolchain is skipped with a reason; vps wi
   assert.ok(without.notes.some((n) => /^vps: it has no cargo-xwin/.test(n)), without.notes.join("\n"));
   const withIt = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: capable }));
   assert.deepEqual(withIt.candidates.map((c) => c.place), ["vps", "pc"]);
-  // A game on the PC and no capable Linux place: nothing can take it, so the job is refused with the reasons.
-  const gaming = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: vpsProbe({}, []), pc: idlePc({ activeGames: [{ name: "ShooterGame" }] }) }));
+  // A game pushing the PC over the 70% target with no capable Linux place: nothing can take it, so the job is refused.
+  const gaming = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: vpsProbe({}, []), pc: idlePc({ cpuPct: 50, activeGames: [{ name: "ShooterGame" }] }) }));
   assert.deepEqual(gaming.candidates, []);
-  assert.ok(gaming.notes.some((n) => /pc: a game is active/.test(n)));
+  assert.ok(gaming.notes.some((n) => /the game counted at >= 35%/.test(n)), gaming.notes.join("\n"));
   // A Linux fleet machine is skipped too; a Windows one runs the command as typed.
   const node = (id, platform) => ({ id, label: id, online: true, caps: [], hardware: { hostname: id, platform, cores: 8, ramTotalGb: 32 }, limits: { enabled: true, maxRamGb: 16 }, telemetry: { ramFreeGb: 20 } });
   const fleet = buildCandidates(parseNeed("cpu"), snap({ cross: needs, caps: capable, pc: null, fleetNodes: [node("lin", "linux"), node("win", "win32")] }));
@@ -163,7 +163,7 @@ test("runJob places a Windows caller's cargo build only where it can be cross-bu
   const job = (caps, s = snap()) => runJob({ need: parseNeed("cpu"), cmdParts: ["cargo build --manifest-path installer/Cargo.toml"], outs: [], sync: false, cwd: os.tmpdir(), dryRun: true, history: { rows: [], caps }, hostTriple: MSVC, sink, decisionsFile: path.join(os.tmpdir(), `ct-dec-${process.pid}.jsonl`) }, s);
   assert.equal((await job(capable)).place, "vps");
   assert.equal((await job(vpsProbe({}, []))).place, "pc");
-  assert.equal((await job(vpsProbe({}, []), snap({ pc: idlePc({ activeGames: [{ name: "ShooterGame" }] }) }))).code, 69);
+  assert.equal((await job(vpsProbe({}, []), snap({ pc: idlePc({ cpuPct: 50, activeGames: [{ name: "ShooterGame" }] }) }))).code, 69);
   // A test runs natively on Linux whatever the probe says.
   const t = await runJob({ need: parseNeed("cpu"), cmdParts: ["cargo test --lib"], outs: [], sync: false, cwd: os.tmpdir(), dryRun: true, history: { rows: [], caps: vpsProbe({}, []) }, hostTriple: MSVC, sink }, snap());
   assert.equal(t.place, "vps");

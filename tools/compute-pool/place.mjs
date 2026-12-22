@@ -2,11 +2,12 @@
 //
 // CPU order: off the owner's PC first, always: the VPS (skipped once its game host share is full, host-share.mjs; a
 // busy local VPS can fall back to its idle-weight slice last), a Boat.dev VM from prepaid plan hours (boat.mjs), other
-// fleet nodes, Colab CPU, the owner's PC when it is idle (no game, CPU under half busy, 8 GB RAM to spare; up to one
-// job per 6 cores), and only then a GCP Spot VM from free credit and any extra provider adapter (snap.extraProviders).
-// `--here`, `--need local` and Windows-only commands (history.mjs missingTool drops every Linux place) still run on the
-// PC. While a game is active, the PC is never offered, and a PC job already running stops (job.mjs yieldReason) so the
-// game gets the machine.
+// fleet nodes, Colab CPU, the owner's PC when it has measured room (whole-PC CPU under ~70% with any open game counted
+// at >= 35% floor, smooth frames, 8 GB RAM to spare; up to one job per 6 cores), and only then a GCP Spot VM from free
+// credit and any extra provider adapter (snap.extraProviders). `--here`, `--need local` and Windows-only commands
+// (history.mjs missingTool drops every Linux place) still run on the PC when measured room holds — even while a game is
+// open, without waiting for the PC to go idle. GPU jobs still yield whenever a game is active, and a running PC CPU job
+// yields (job.mjs yieldReason) if a game pushes the PC over target or drops frames.
 // GPU order: a warm pool Colab session, a new one, a fleet machine whose owner's Give-app sliders allow a GPU job right
 // now, then GCP (gcp.mjs); the local GPU only when the job asks for it (`local`, `rtx3070`).
 // With a capacity ledger (snap.costOrder, cost-order.mjs) that built-in order is computed instead: capacity forecast to
@@ -106,8 +107,9 @@ export function pcPressure(pc, guardPolicy = null, cores = 1) {
   if (s?.dwm?.live && s.dwm.dropped > 0) return `the desktop dropped ${s.dwm.dropped} frames`;
   const dials = dialsForHost("pc", guardPolicy);
   // The one CPU rule for the PC (pc-budget.mjs): the job must fit under the ~70% whole-PC target, a game counted at its
-  // floor. Without a CPU reading the PC is not judged busy here (callers that need room ask pcOverTarget themselves).
-  if (pc?.cpuPct != null) {
+  // floor. While a game is open, an unknown CPU reading fails closed so the game stays protected; otherwise a missing
+  // reading is not judged busy here.
+  if (pc?.cpuPct != null || pc?.activeGames?.length || pc?.game) {
     const over = pcOverTarget(pc, cores);
     if (over) return over;
   }
@@ -520,13 +522,21 @@ function candidateOs(c, snap) {
   return c.os ?? "linux";
 }
 
-/** --here: only the machine this runs on (still never while a game is active). */
+/** --here: only the machine this runs on. GPU jobs yield to active games; CPU jobs run whenever measured room holds. */
 function hereCandidate(need, snap) {
   const pc = snap.pc;
   if (pc?.local) {
     const incompatible = capabilitySkip(need.os === "linux" ? { ...need, os: "any" } : need, pcCapabilities(pc), nodeOs(pc) ?? "windows");
     if (incompatible) return { candidates: [], notes: [`pc: ${incompatible}`] };
-    if (pc.activeGames?.length) return { candidates: [], notes: [`pc: a game is active (${pc.activeGames.map((g) => g.name).join(", ")}); --here never starts a job on this PC while it runs, drop --here to run it elsewhere now`] };
+    if (pc.activeGames?.length) {
+      if (need.gpu) {
+        return { candidates: [], notes: [`pc: a game is active (${pc.activeGames.map((g) => g.name).join(", ")}); GPU jobs yield to the game, drop --here to run it elsewhere now`] };
+      }
+      const pressure = pcPressure(pc, null, need.cores || 1);
+      if (pressure) {
+        return { candidates: [], notes: [`pc: ${pressure}; drop --here to run it elsewhere now`] };
+      }
+    }
     return { candidates: [{ place: need.gpu ? "pc:gpu" : "pc", exclusive: Boolean(need.gpu), ramGb: need.ramGb, kind: "local", why: "--here" }], notes: [] };
   }
   const incompatible = capabilitySkip(need, snap.vpsNode, snap.onVps ? "linux" : process.platform);
@@ -549,14 +559,16 @@ function buildRaw(need, snap) {
   if (need.local) {
     if (!pc?.local) { if (!pcDeferred) notes.push("pc: this command is not running on the local PC"); }
     else if (pcSkip) notes.push(`pc: ${pcSkip}`);
-    else if (gaming) notes.push(`pc: a game is active (${pc.activeGames.map((g) => g.name).join(", ")})`);
+    else if (need.gpu && gaming) notes.push(`pc: a game is active (${pc.activeGames.map((g) => g.name).join(", ")})`);
+    else if (!need.gpu && gaming && pcPressure(pc, null, need.cores || 1)) notes.push(`pc: ${pcPressure(pc, null, need.cores || 1)}`);
     else if (need.diskGb > 0 && (pc.diskFreeGb ?? 0) < need.diskGb) notes.push(`pc: only ${pc.diskFreeGb ?? 0} GB disk free, need ${need.diskGb} GB`);
     else if (need.gpu) {
       const r = pcGpuCheck(pc, need);
       if (r.candidate) out.push(r.candidate);
       else notes.push(`pc: ${r.note}`);
     } else {
-      out.push({ place: "pc", exclusive: false, ramGb: need.ramGb, capacityGb: Math.max(0, Math.floor(pc.ramFreeGb ?? 0)), kind: "local", why: `PC asked for, ${pc.ramFreeGb} GB RAM free, no game` });
+      const gameNote = gaming ? `playing ${pc.activeGames.map((g) => g.name).join(", ")} with measured room` : "no game";
+      out.push({ place: "pc", exclusive: false, ramGb: need.ramGb, capacityGb: Math.max(0, Math.floor(pc.ramFreeGb ?? 0)), kind: "local", why: `PC asked for, ${pc.ramFreeGb} GB RAM free, ${gameNote}` });
     }
     return { candidates: out, notes };
   }
@@ -569,7 +581,6 @@ function buildRaw(need, snap) {
       // Cores the job used before, against cores idle now minus what other pool jobs here already hold.
       const idleCores = pc.cores != null ? pc.cores * (1 - (pc.cpuPct ?? 0) / 100) - leasedPcCores(snap.leases) - PC_CORES_KEPT : null;
       if (pcSkip) notes.push(`pc: ${pcSkip}`);
-      else if (gaming) notes.push(`pc: a game is active (${pc.activeGames.map((g) => g.name).join(", ")})`);
       else if (pressure) notes.push(`pc: ${pressure}`);
       else if (need.diskGb > 0 && (pc.diskFreeGb ?? 0) < need.diskGb) notes.push(`pc: only ${pc.diskFreeGb ?? 0} GB disk free, need ${need.diskGb} GB`);
       else if (ramFree < need.ramGb + PC_HEADROOM_GB) notes.push(`pc: ${ramFree} GB RAM free < ${need.ramGb} GB + ${PC_HEADROOM_GB} GB reserved for desktop`);
@@ -579,6 +590,7 @@ function buildRaw(need, snap) {
         const slots = Math.max(1, Math.floor((pc.cores ?? PC_CORES_PER_JOB) / PC_CORES_PER_JOB));
         const capacityGb = Math.min(Math.floor(ramFree - PC_HEADROOM_GB), slots * need.ramGb);
         const vram = vramNote(pc);
+        const gameNote = gaming ? `playing ${pc.activeGames.map((g) => g.name).join(", ")} within 70% target` : "no game";
         pcLast = {
           place: "pc",
           exclusive: false,
@@ -588,7 +600,7 @@ function buildRaw(need, snap) {
           // hub never saw (hub down) is otherwise counted by nothing.
           pcSlots: slots,
           kind: "local",
-          why: `every free remote place is full or down; local PC is idle (no game${pc.cpuPct != null ? `, CPU ${pc.cpuPct}%` : ""}, ${ramFree} GB RAM free${vram ? `, ${vram}` : ""}); up to ${slots} jobs at once; yields if a game starts`,
+          why: `every free remote place is full or down; local PC has room (${gameNote}${pc.cpuPct != null ? `, CPU ${pc.cpuPct}%` : ""}, ${ramFree} GB RAM free${vram ? `, ${vram}` : ""}); up to ${slots} jobs at once; yields if over target`,
         };
       }
     }
