@@ -39,6 +39,7 @@ export const HELPERS = {
       "tools/compute-supervise/src/main.rs",
       "tools/compute-supervise/src/b64.rs",
       "tools/compute-supervise/src/direct.rs",
+      "tools/compute-supervise/src/rotating_log.rs",
       "tools/compute-supervise/src/sieve.rs",
       "tools/compute-supervise/src/stack.rs",
       "tools/compute-supervise/src/symbol.rs",
