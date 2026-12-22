@@ -3,10 +3,11 @@
 //
 // Nothing here runs on a clock: each line on stdin asks for one answer, and the daemon asks on its existing 1 s tick.
 // One answer is one JSON line:
-//   {"t":<unix ms>,"sys":[idle,kernel,user],"up":[[pid,ppid,"name",createdMs,cpu,ws],...],"gone":[pid,...]}
+//   {"t":<unix ms>,"sys":[idle,kernel,user],"up":[[pid,ppid,"name",createdMs,cpu,ws,readBytes,writeBytes],...],"gone":[pid,...]}
 //   sys   GetSystemTimes, summed over every logical CPU, in 100 ns (kernel includes idle), so busy = kernel + user - idle.
-//   up    processes that are new since the last answer or whose CPU moved: cpu = user + kernel time in 100 ns over the
-//         process's life, ws = working set bytes. The first answer lists every process.
+//   up    processes that are new since the last answer or whose CPU or I/O moved: cpu = user + kernel time in 100 ns
+//         over the process's life, ws = working set bytes, readBytes/writeBytes = ReadTransferCount/WriteTransferCount.
+//         The first answer lists every process.
 //   gone  pids listed before that are no longer running (or whose pid now names a newer process, which is in `up`).
 // The table comes from one NtQuerySystemInformation(SystemProcessInformation) call: every process's times, parent, image
 // name and working set without opening any process (~1 ms for 400 processes), so protected games are never touched.
@@ -48,11 +49,12 @@ static class Procs
     const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
     const long UNIX_EPOCH_FT = 116444736000000000L;
 
-    struct Seen { public long Created, Cpu; }
+    struct Seen { public long Created, Cpu, ReadB, WriteB; }
 
-    // Field offsets from the struct above (Marshal.OffsetOf), so each entry reads 8 fields instead of marshalling 256 bytes.
+    // Field offsets from the struct above (Marshal.OffsetOf), so each entry reads 10 fields instead of marshalling 256 bytes.
     static readonly int O_CREATE = Off("CreateTime"), O_USER = Off("UserTime"), O_KERNEL = Off("KernelTime"), O_NAMELEN = Off("NameLength"),
-        O_NAMEBUF = Off("NameBuffer"), O_PID = Off("UniqueProcessId"), O_PPID = Off("InheritedFromUniqueProcessId"), O_WS = Off("WorkingSetSize");
+        O_NAMEBUF = Off("NameBuffer"), O_PID = Off("UniqueProcessId"), O_PPID = Off("InheritedFromUniqueProcessId"), O_WS = Off("WorkingSetSize"),
+        O_READ = Off("ReadTransferCount"), O_WRITE = Off("WriteTransferCount");
     static int Off(string f) { return Marshal.OffsetOf(typeof(SYSTEM_PROCESS_INFORMATION), f).ToInt32(); }
 
     public static int Run()
@@ -102,17 +104,20 @@ static class Procs
                             now.Add(pid);
                             long created = Marshal.ReadInt64(p, O_CREATE);
                             long cpu = Marshal.ReadInt64(p, O_USER) + Marshal.ReadInt64(p, O_KERNEL);
+                            long readB = Math.Max(0L, Marshal.ReadInt64(p, O_READ));
+                            long writeB = Math.Max(0L, Marshal.ReadInt64(p, O_WRITE));
                             Seen was;
-                            if (!seen.TryGetValue(pid, out was) || was.Created != created || was.Cpu != cpu)
+                            if (!seen.TryGetValue(pid, out was) || was.Created != created || was.Cpu != cpu || was.ReadB != readB || was.WriteB != writeB)
                             {
-                                seen[pid] = new Seen { Created = created, Cpu = cpu };
+                                seen[pid] = new Seen { Created = created, Cpu = cpu, ReadB = readB, WriteB = writeB };
                                 IntPtr nameBuf = Marshal.ReadIntPtr(p, O_NAMEBUF);
                                 string name = nameBuf == IntPtr.Zero ? (pid == 4 ? "System" : "") : Marshal.PtrToStringUni(nameBuf, (ushort)Marshal.ReadInt16(p, O_NAMELEN) / 2);
                                 long createdMs = created > UNIX_EPOCH_FT ? (created - UNIX_EPOCH_FT) / 10000 : 0;
                                 if (!first) sb.Append(',');
                                 first = false;
                                 sb.Append('[').Append(pid).Append(',').Append(Marshal.ReadIntPtr(p, O_PPID).ToInt64()).Append(",\"").Append(Esc(name)).Append("\",")
-                                  .Append(createdMs).Append(',').Append(cpu).Append(',').Append((ulong)Marshal.ReadInt64(p, O_WS)).Append(']');
+                                  .Append(createdMs).Append(',').Append(cpu).Append(',').Append((ulong)Marshal.ReadInt64(p, O_WS))
+                                  .Append(',').Append(readB).Append(',').Append(writeB).Append(']');
                             }
                         }
                         if (next == 0) break;

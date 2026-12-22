@@ -75,17 +75,22 @@ export class PcMeter {
   apply(msg) {
     const baseline = this.sys == null;
     const born = [];
-    const add = new Map(); // pid -> CPU 100 ns this tick
-    for (const [pid, ppid, name, created, cpu, ws] of msg.up ?? []) {
+    const add = new Map(); // pid -> [cpu 100 ns, readBytes, writeBytes] this tick
+    for (const [pid, ppid, name, created, cpu, ws, readB = 0, writeB = 0] of msg.up ?? []) {
       const was = this.procs.get(pid);
       if (was && was.created === created) {
-        if (cpu >= was.cpu) add.set(pid, cpu - was.cpu);
+        const dCpu = cpu >= was.cpu ? cpu - was.cpu : 0;
+        const dRead = readB >= (was.readB ?? 0) ? readB - (was.readB ?? 0) : 0;
+        const dWrite = writeB >= (was.writeB ?? 0) ? writeB - (was.writeB ?? 0) : 0;
+        if (dCpu || dRead || dWrite) add.set(pid, [dCpu, dRead, dWrite]);
         was.cpu = cpu;
         was.ws = ws;
+        was.readB = readB;
+        was.writeB = writeB;
       } else {
-        this.procs.set(pid, { ppid, name, created, cpu, ws, agent: null });
+        this.procs.set(pid, { ppid, name, created, cpu, ws, readB, writeB, agent: null });
         born.push(pid);
-        if (!baseline) add.set(pid, cpu); // born since the last tick: its whole life is this tick's
+        if (!baseline && (cpu || readB || writeB)) add.set(pid, [cpu, readB, writeB]); // born since the last tick: its whole life is this tick's
       }
     }
     for (const pid of born) this.#classify(pid, true);
@@ -104,16 +109,16 @@ export class PcMeter {
     b.t1 = msg.t;
     b.secs += dtS;
     b.busyS += busy;
-    const tickFam = {};
-    for (const [pid, d] of add) {
-      if (!d) continue;
+    for (const [pid, [d, dr, dw]] of add) {
+      if (!d && !dr && !dw) continue;
       const p = this.procs.get(pid);
       const s = d / 1e7;
-      const f = (b.fam[familyOf(p.name)] ??= [0, 0, 0]);
+      const f = (b.fam[familyOf(p.name)] ??= [0, 0, 0, 0, 0]);
       f[p.agent ? 0 : 1] += s;
+      f[3] = (f[3] ?? 0) + dr;
+      f[4] = (f[4] ?? 0) + dw;
       if (p.agent) b.agentS += s;
       else b.otherS += s;
-      tickFam[familyOf(p.name)] = true;
     }
     // Peak RAM per family: the most its live processes held at one tick this minute (families that used CPU).
     const ws = {};
@@ -143,14 +148,19 @@ export class PcMeter {
 }
 
 const r3 = (x) => Math.round(x * 1000) / 1000;
-/** A bucket as kept and served: core-seconds rounded, families with under 10 ms of CPU dropped. */
+const BYTES_TO_GIB_DAY = (bytes, secs) => (secs > 0 ? Math.round(((bytes * 86400) / secs / (1024 ** 3)) * 10) / 10 : 0);
+/** A bucket as kept and served: core-seconds rounded, families with under 10 ms CPU and under 1 MiB I/O dropped. */
 function roundBucket(b) {
   const fam = {};
-  for (const [k, [a, o, ws]] of Object.entries(b.fam)) if (a + o >= 0.01) fam[k] = [r3(a), r3(o), ws];
+  for (const [k, [a, o, ws, rb = 0, wb = 0]] of Object.entries(b.fam)) {
+    if (a + o >= 0.01 || rb + wb >= 1_048_576) {
+      fam[k] = rb > 0 || wb > 0 ? [r3(a), r3(o), ws, rb, wb] : [r3(a), r3(o), ws];
+    }
+  }
   return { t0: b.t0, t1: b.t1, secs: r3(b.secs), busyS: r3(b.busyS), agentS: r3(b.agentS), otherS: r3(b.otherS), unseenS: r3(b.unseenS ?? 0), fam };
 }
 
-/** The hour view as data: averages over the buckets, top families, and per-minute CPU % for the sparkline. */
+/** The hour view as data: averages over the buckets, top families, per-minute CPU %, and per-family I/O (GiB/day). */
 export function pcHourReport(hist, { top = 12 } = {}) {
   const buckets = [...(hist?.ring ?? []), ...(hist?.open && hist.open.secs > 0 ? [hist.open] : [])];
   if (!buckets.length) return null;
@@ -159,25 +169,48 @@ export function pcHourReport(hist, { top = 12 } = {}) {
   const sum = (k) => buckets.reduce((s, b) => s + (b[k] ?? 0), 0);
   const fam = new Map();
   for (const b of buckets)
-    for (const [k, [a, o, ws]] of Object.entries(b.fam)) {
-      const f = fam.get(k) ?? { name: k, agentS: 0, otherS: 0, peakWs: 0 };
+    for (const [k, [a, o, ws, rb = 0, wb = 0]] of Object.entries(b.fam)) {
+      const f = fam.get(k) ?? { name: k, agentS: 0, otherS: 0, peakWs: 0, readB: 0, writeB: 0 };
       f.agentS += a;
       f.otherS += o;
       f.peakWs = Math.max(f.peakWs, ws);
+      f.readB += rb;
+      f.writeB += wb;
       fam.set(k, f);
     }
   const unseen = sum("unseenS");
-  const families = [...fam.values(), ...(unseen > 0 ? [{ name: UNSEEN, agentS: 0, otherS: unseen, peakWs: 0 }] : [])]
-    .map((f) => ({ ...f, cores: secs > 0 ? (f.agentS + f.otherS) / secs : 0 }))
+  const allFamilies = [...fam.values()]
+    .map((f) => ({
+      ...f,
+      cores: secs > 0 ? (f.agentS + f.otherS) / secs : 0,
+      readGBd: BYTES_TO_GIB_DAY(f.readB, secs),
+      writeGBd: BYTES_TO_GIB_DAY(f.writeB, secs),
+    }))
+    .sort((p, q) => q.cores - p.cores);
+  const families = [
+    ...allFamilies,
+    ...(unseen > 0 ? [{ name: UNSEEN, agentS: 0, otherS: unseen, peakWs: 0, readB: 0, writeB: 0, readGBd: 0, writeGBd: 0, cores: secs > 0 ? unseen / secs : 0 }] : []),
+  ]
     .sort((p, q) => q.cores - p.cores)
     .slice(0, top);
   const per = (s) => (secs > 0 ? s / secs : null);
   return {
     cores, secs, from: buckets[0].t0, to: buckets.at(-1).t1,
     busyCores: per(sum("busyS")), agentCores: per(sum("agentS")), otherCores: per(sum("otherS")), unseenCores: per(unseen),
-    minutes: buckets.map((b) => ({ t: b.t0, pct: b.secs > 0 && cores ? (100 * b.busyS) / b.secs / cores : null, agentPct: b.secs > 0 && cores ? (100 * b.agentS) / b.secs / cores : null })),
+    minutes: buckets.map((b) => ({
+      t: b.t0,
+      secs: b.secs,
+      pct: b.secs > 0 && cores ? (100 * b.busyS) / b.secs / cores : null,
+      agentPct: b.secs > 0 && cores ? (100 * b.agentS) / b.secs / cores : null,
+      famIo: Object.fromEntries(
+        Object.entries(b.fam)
+          .filter(([, entry]) => (entry[3] ?? 0) + (entry[4] ?? 0) > 0)
+          .map(([k, entry]) => [k, [entry[3] ?? 0, entry[4] ?? 0]]),
+      ),
+    })),
     peakMinutePct: Math.max(...buckets.map((b) => (b.secs > 0 && cores ? (100 * b.busyS) / b.secs / cores : 0))),
     families,
+    allFamilies,
   };
 }
 
@@ -205,25 +238,79 @@ export function formatPcHour(r, { label = "pc" } = {}) {
 }
 
 /**
- * The PC-saturation check (`compute top --check`), on real load: FAIL when, in the last `window` minutes, this PC spent
- * `minBad` or more minutes at `busyPct`+ CPU with agent work above the ceiling one compute job gets here (`ceilingPct`,
- * the Job Object cap), while the remote machines had `minIdle` or more idle cores right now. Agent work under the
- * ceiling is what a queued, clamped PC job may use; above it, work that could have queued or moved ran raw on the PC.
- * Returns { ok, bad, lines } (bad: the offending minutes), or null with no meter data.
+ * Always-on helper I/O ceilings (GiB/day) enforced by `saturationVerdict` (`compute top --check`).
+ * Post-fix steady-state: ettin-serve ~33 GB/d read, cli-proxy-api ~0-5 GB/d write (Windows counts loopback HTTP as writes).
  */
-export function saturationVerdict(r, { remoteIdleCores, ceilingPct, window = 15, busyPct = 90, minBad = 3, minIdle = 6 } = {}) {
+export const HELPER_IO_CEILINGS_GBD = {
+  "ettin-serve": { read: 100, write: 25 },
+  "cli-proxy-api": { read: 25, write: 25 },
+  "tagger_daemon": { read: 100, write: 25 },
+  "python": { read: 150, write: 50 },
+};
+
+/**
+ * The PC-saturation & helper-I/O check (`compute top --check`), on real load: FAIL when either:
+ *   1. in the last `window` minutes, this PC spent `minBad` or more minutes at `busyPct`+ CPU with agent work above the
+ *      ceiling (`ceilingPct`) while remote machines had `minIdle` or more idle cores right now, OR
+ *   2. any always-on helper family exceeded its sustained read/write GiB/day ceiling over the recent window (regardless
+ *      of PC CPU % or remote idle cores).
+ * Returns { ok, bad, ioBad, lines } naming the offending minutes/families, or null with no meter data.
+ */
+export function saturationVerdict(r, { remoteIdleCores, ceilingPct, window = 15, busyPct = 90, minBad = 3, minIdle = 6, helperCeilings = HELPER_IO_CEILINGS_GBD, minIoSecs = 60 } = {}) {
   if (!r?.minutes?.length) return null;
   const recent = r.minutes.slice(-window).filter((m) => m.pct != null);
   const bad = recent.filter((m) => m.pct >= busyPct && m.agentPct > ceilingPct);
   const idle = Number(remoteIdleCores) || 0;
-  const ok = !(bad.length >= minBad && idle >= minIdle);
+  const cpuFail = bad.length >= minBad && idle >= minIdle;
+
+  // Sustained helper I/O over the recent window (from minute famIo when present, else report totals).
+  const ioBad = [];
+  const ioMinutes = recent.filter((m) => m.famIo && (m.secs ?? 0) > 0);
+  if (ioMinutes.length > 0) {
+    const ioSecs = ioMinutes.reduce((s, m) => s + m.secs, 0);
+    if (ioSecs >= minIoSecs) {
+      const totals = new Map();
+      for (const m of ioMinutes) {
+        for (const [name, [rb, wb]] of Object.entries(m.famIo)) {
+          const cur = totals.get(name) ?? [0, 0];
+          cur[0] += rb;
+          cur[1] += wb;
+          totals.set(name, cur);
+        }
+      }
+      for (const [name, [rb, wb]] of totals) {
+        const cap = helperCeilings[name];
+        if (!cap) continue;
+        const readGBd = BYTES_TO_GIB_DAY(rb, ioSecs);
+        const writeGBd = BYTES_TO_GIB_DAY(wb, ioSecs);
+        if (cap.read != null && readGBd > cap.read) ioBad.push({ name, kind: "read", rateGBd: readGBd, limitGBd: cap.read });
+        if (cap.write != null && writeGBd > cap.write) ioBad.push({ name, kind: "write", rateGBd: writeGBd, limitGBd: cap.write });
+      }
+    }
+  } else if ((r.secs ?? 0) >= minIoSecs) {
+    for (const f of r.allFamilies ?? r.families ?? []) {
+      const cap = helperCeilings[f.name];
+      if (!cap) continue;
+      if (cap.read != null && (f.readGBd ?? 0) > cap.read) ioBad.push({ name: f.name, kind: "read", rateGBd: f.readGBd, limitGBd: cap.read });
+      if (cap.write != null && (f.writeGBd ?? 0) > cap.write) ioBad.push({ name: f.name, kind: "write", rateGBd: f.writeGBd, limitGBd: cap.write });
+    }
+  }
+
+  const ok = !(cpuFail || ioBad.length > 0);
   const hhmm = (t) => new Date(t).toISOString().slice(11, 16);
   const lines = [
-    `${ok ? "PASS" : "FAIL"}: last ${recent.length} min on this PC, ${bad.length} minute(s) at >= ${busyPct}% CPU with agent work above the ${ceilingPct}% ceiling; remote machines have ${idle.toFixed(1)} idle cores now`,
+    `${ok ? "PASS" : "FAIL"}: last ${recent.length} min on this PC, ${bad.length} minute(s) at >= ${busyPct}% CPU with agent work above the ${ceilingPct}% ceiling (remote idle ${idle.toFixed(1)} cores); ${ioBad.length} helper I/O breach(es)`,
     ...bad.map((m) => `  ${hhmm(m.t)} UTC  CPU ${Math.round(m.pct)}%  agent ${Math.round(m.agentPct)}%`),
   ];
-  if (!ok) lines.push(`  agent work ran on the PC past its ceiling while ${idle.toFixed(1)} remote cores sat idle: \`compute top\` names the families`);
-  return { ok, bad, lines };
+  if (cpuFail) {
+    const culprits = (r.allFamilies ?? r.families ?? []).filter((f) => f.agentS > 0).sort((a, b) => b.agentS - a.agentS).slice(0, 4).map((f) => f.name);
+    const named = culprits.length ? ` (top agent culprits: ${culprits.join(", ")})` : "";
+    lines.push(`  agent work ran on the PC past its ceiling while ${idle.toFixed(1)} remote cores sat idle${named}`);
+  }
+  for (const b of ioBad) {
+    lines.push(`  helper I/O culprit: ${b.name} ${b.kind} ${b.rateGBd} GB/day (limit ${b.limitGBd} GB/day)`);
+  }
+  return { ok, bad, ioBad, lines };
 }
 
 // ---------- the daemon's life on the PC: start / stop / status / install (the GPU broker's pattern) ----------

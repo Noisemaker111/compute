@@ -251,7 +251,22 @@ export function pcMinuteLogger(meter, { file = statePath(PC_MINUTES_LOG), maxByt
     const famS = Object.entries(b.fam ?? {}).map(([k, f]) => [k, Math.round((f[0] + f[1]) * 10) / 10]);
     const def = famS.find(([k]) => k === "msmpeng");
     const top = Object.fromEntries(famS.sort((x, y) => y[1] - x[1]).slice(0, 5));
-    const row = { t: new Date(b.t1).toISOString(), cpuPct: pct(b.busyS), agentPct: pct(b.agentS), game, gamePct: g ? pct(g[0] + g[1]) : null, defenderPct: def ? pct(def[1]) : 0, top };
+    const ioRows = Object.entries(b.fam ?? {})
+      .map(([k, f]) => [k, f[3] ?? 0, f[4] ?? 0])
+      .filter(([, rb, wb]) => rb + wb > 0)
+      .sort((x, y) => (y[1] + y[2]) - (x[1] + x[2]))
+      .slice(0, 3);
+    const toGBd = (bytes) => Math.round(((bytes * 86400) / b.secs / (1024 ** 3)) * 10) / 10;
+    const row = {
+      t: new Date(b.t1).toISOString(),
+      cpuPct: pct(b.busyS),
+      agentPct: pct(b.agentS),
+      game,
+      gamePct: g ? pct(g[0] + g[1]) : null,
+      defenderPct: def ? pct(def[1]) : 0,
+      top,
+      ...(ioRows.length ? { topIo: Object.fromEntries(ioRows.map(([k, rb, wb]) => [k, { rGBd: toGBd(rb), wGBd: toGBd(wb) }])) } : {}),
+    };
     try {
       mkdirSync(path.dirname(file), { recursive: true });
       try {

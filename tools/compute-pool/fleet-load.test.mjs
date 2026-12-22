@@ -114,6 +114,10 @@ test("one line per closed minute: whole-PC CPU, agent share and Jon's game, writ
     });
     assert.equal(log(), null, "the same minute is not written twice");
     assert.equal(readFileSync(file, "utf8").trim().split("\n").length, 1);
+    // When I/O bytes are present (elems 3, 4), topIo logs the top families in GiB/day.
+    const GiB = 1024 ** 3;
+    meter.ring.push({ t0: 60_000, t1: 120_000, secs: 60, busyS: 100, agentS: 0, fam: { "ettin-serve": [0, 8, 1e8, Math.round((1259.3 * GiB * 60) / 86400), 0] } });
+    assert.deepEqual(log().topIo, { "ettin-serve": { rGBd: 1259.3, wGBd: 0 } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
