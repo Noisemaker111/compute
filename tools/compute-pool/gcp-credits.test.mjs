@@ -269,6 +269,19 @@ test("planted dailyCapUsd breach: $4.43/day cap allows door ($2.64) + 1 worker (
   assert.equal(breachFloor.blockedBy, "credit");
   assert.match(breachFloor.reason, /below the \$5 floor/);
 
+  // Planted breach: unbilled spend since official asOf erodes credit below floor ($10 left - $5.50 unbilled = $4.50 < $5 floor) -> REFUSED
+  const breachUnbilled = checkGcpStartGuards({
+    cfg,
+    official: { ...freshCredit, remainingUsd: 10.0 },
+    vms: [],
+    unbilledUsd: 5.5,
+    worstUsd: 0.06,
+    now: TONIGHT_NOW,
+  });
+  assert.equal(breachUnbilled.ok, false);
+  assert.equal(breachUnbilled.blockedBy, "credit");
+  assert.match(breachUnbilled.reason, /below the \$5 floor/);
+
   // doorVmUsdDay sanity: door ($2.64) fits inside $4.43 cap
   const doorDay = doorVmUsdDay(DOOR_VM_DEFAULTS, { core: { c3d: 0.00707 }, ramGb: { c3d: 0.000951 }, diskGbMonth: { "pd-balanced": 0.1 }, ip: { spotVmH: 0.0025 } });
   assert.equal(dailyCapGuard({ capUsd: 4.43, vms: [], proposedStandingUsdDay: doorDay }).ok, true);

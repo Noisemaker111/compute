@@ -456,10 +456,10 @@ export function dailyCapGuard({ capUsd, vms = [], proposedStandingUsdDay = 0, po
  * Single authoritative pre-start guard for EVERY GCP VM launch (pool jobs, door-runner, cloud T3 worker):
  * checks the official customize-hub credit reading first (refuses $0, missing, stale, or below floor), then dailyCapUsd.
  */
-export function checkGcpStartGuards({ cfg = {}, official, vms = [], poolDayUsd = 0, reservedUsd = 0, proposedStandingUsdDay = 0, worstUsd = 0, now = Date.now() }) {
+export function checkGcpStartGuards({ cfg = {}, official, vms = [], poolDayUsd = 0, reservedUsd = 0, unbilledUsd = 0, proposedStandingUsdDay = 0, worstUsd = 0, now = Date.now() }) {
   const credit = creditGuard({
     official,
-    spentUsd: reservedUsd,
+    spentUsd: reservedUsd + unbilledUsd,
     floorUsd: cfg.floorUsd ?? 5,
     worstUsd,
     now,
@@ -940,13 +940,15 @@ export async function openGcp({ need, id, hours, liveJobIds, host = os.hostname(
       officialCredits !== undefined ? Promise.resolve(officialCredits) : fetchOfficial({ cfg, signal }),
     ]);
     const dayAgo = new Date(Date.now() - 864e5).toISOString();
-    const entries = await readAudit({ run, cfg: { ...cfg, creditAsOf: cfg.creditAsOf && cfg.creditAsOf < dayAgo ? cfg.creditAsOf : dayAgo }, signal });
+    const auditSince = official?.asOf && official.asOf < dayAgo ? official.asOf : dayAgo;
+    const entries = await readAudit({ run, cfg: { ...cfg, creditAsOf: auditSince }, signal });
     const diskGb = spec.tier ? 150 : 20;
     const usdH = hourlyUsd(spec, prices, diskGb);
     // Pool VMs still running may bill up to their own cap: hold that back too.
     const reserved = vms.filter((v) => v.labels?.["compute-pool"] === "1").reduce((s, v) => s + (specOfMachine(v.machine) ? hourlyUsd(specOfMachine(v.machine), prices, 20) : 5) * cfg.maxHours, 0);
     const poolDayUsd = spendFromAudit(entries, vms, { since: dayAgo, prices }).vms.filter((v) => v.name.startsWith("pool-")).reduce((s, v) => s + v.usd, 0);
-    const verdict = checkGcpStartGuards({ cfg, official, vms, poolDayUsd, reservedUsd: reserved, worstUsd: usdH * hours });
+    const unbilledUsd = official?.asOf ? spendFromAudit(entries, vms, { since: official.asOf, prices }).total : 0;
+    const verdict = checkGcpStartGuards({ cfg, official, vms, poolDayUsd, reservedUsd: reserved, unbilledUsd, worstUsd: usdH * hours });
     log(`gcp: ${verdict.ok ? "" : "refused: "}${verdict.reason}${reserved ? ` ($${reserved.toFixed(2)} held for running pool VMs)` : ""}; checked in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
     if (!verdict.ok) return { ok: false, reason: verdict.reason };
     const name = `pool-${id.replace(/^cj-/, "")}`;
