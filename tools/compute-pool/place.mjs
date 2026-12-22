@@ -711,6 +711,10 @@ function buildRaw(need, snap) {
       return (b.telemetry?.ramFreeGb ?? 0) - (a.telemetry?.ramFreeGb ?? 0);
     });
     for (const n of sortedFleet) {
+      if (n.caps?.includes("door-runner") || n.role === "door-runner" || snap.doorRunnerNodeIds?.includes(n.id)) {
+        notes.push(`fleet ${n.label}: serving doors (doors only; pool jobs stay off the active door runner)`);
+        continue;
+      }
       const paused = capabilitySkip(need, n) ?? fleetPaused(n);
       if (paused) {
         notes.push(`fleet ${n.label}: ${paused}`);

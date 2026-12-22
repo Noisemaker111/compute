@@ -1645,7 +1645,71 @@ export async function releaseGpuBroker({ jobId }, { url = resolveGpuBrokerUrl() 
 
 let nextLocalJobNum = 1;
 
-async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
+export function syncDoorRunnerCap(opts = {}) {
+  const blocked = Boolean(doorRunnerJobBlock({ ...opts, isAlive: () => false }));
+  const idx = CAPS.indexOf(DOOR_RUNNER_CAP);
+  if (blocked && idx < 0) CAPS.push(DOOR_RUNNER_CAP);
+  else if (!blocked && idx >= 0) CAPS.splice(idx, 1);
+  return blocked;
+}
+
+export const DOOR_RUNNER_CAP = "door-runner";
+const pidAliveDefault = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+};
+
+/**
+ * Keeps pool job scopes (cw-*-job-*) off a runner serving doors (tokens-and-context tools/door, ~/door/.runner/seats).
+ * Matches runner-seats.mjs: default `seats` offers 0 job seats (doors only), so every job yields with exit 75
+ * (requeued elsewhere); even when DOOR_JOB_SEATS > 0, active door seat locks block new pool jobs.
+ */
+export function doorRunnerJobBlock({
+  doorRunnerDir = null,
+  env = process.env,
+  isAlive = pidAliveDefault,
+  readdir = readdirSync,
+  readFile = readFileSync,
+  exists = existsSync,
+} = {}) {
+  if (env?.COMPUTE_JOBS_ON_DOOR_RUNNER === "1") return null;
+  if (!doorRunnerDir && !env?.DOOR_RUNNER_DIR && env?.COMPUTE_ALLOW_REAL_CLOUD === "0") return null;
+  const dir = doorRunnerDir || env?.DOOR_RUNNER_DIR || path.join(os.homedir(), "door", ".runner");
+  const seatsFile = path.join(dir, "seats");
+  if (!exists(seatsFile)) return null;
+  let raw = "";
+  try {
+    raw = String(readFile(seatsFile, "utf8")).trim();
+  } catch {
+    return null;
+  }
+  const first = raw.split(/\s+/)[0];
+  const offered = Number(first);
+  if (!Number.isFinite(offered) || offered <= 0) {
+    return { reason: `door runner: doors only (${first || 0} job seats offered in seats), so compute places this job on another box` };
+  }
+  let doors = 0;
+  try {
+    for (const name of readdir(dir)) {
+      if (!/^\d+\.lock$/.test(name)) continue;
+      let pid = 0;
+      try {
+        pid = Number(String(readFile(path.join(dir, name, "pid"), "utf8")).trim());
+      } catch {}
+      if (!pid || isAlive(pid)) doors++;
+    }
+  } catch {}
+  if (doors > 0) {
+    return { reason: `door runner: ${doors} door seat(s) active, so compute places this job on another box` };
+  }
+  return null;
+}
+
+export async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
   const { jobId, name = "job", kind = "cpu", cmd, rel = "", outs = [], serviceLease = false, localPort = null, remotePort = null } = msg;
   const send = (obj) => {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
@@ -1706,6 +1770,15 @@ async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
     const reason = `Refused by node limits: ${allow.reason}`;
     send({ type: "job_error", jobId, message: reason });
     emitExit(125, reason, "pool");
+    return;
+  }
+
+  const doorBlock = doorRunnerJobBlock({ doorRunnerDir: opts?.doorRunnerDir ?? null });
+  if (doorBlock) {
+    const reason = doorBlock.reason;
+    send({ type: "job_chunk", jobId, stream: "stderr", data: `compute: ${reason}; requeueing (exit ${EXIT_PREEMPTED})\n` });
+    send({ type: "job_error", jobId, message: reason });
+    emitExit(EXIT_PREEMPTED, reason, "yield");
     return;
   }
 
@@ -2335,6 +2408,7 @@ async function main() {
       const connectedAtMs = Date.now();
       const deltaEncoder = new TelemetryDeltaEncoder();
       const [telemetry, facts] = await Promise.all([collectTelemetry(), factsProbe().catch(() => null)]);
+      syncDoorRunnerCap();
       ws.send(JSON.stringify(buildHelloMessage({
         nodeId,
         label,

@@ -917,6 +917,24 @@ function readHostSshByNode() {
   }
 }
 
+/** Fleet node ids whose hosts.json entry holds the active `door-runner` role (pool jobs stay off them even before worker restart). */
+function readDoorRunnerNodeIds() {
+  if (isRealCloudBlocked()) return [];
+  try {
+    const f = process.env.COMPUTE_HOSTS_FILE || path.join(fleetStateDir(), "hosts.json");
+    if (!existsSync(f)) return [];
+    const raw = JSON.parse(readFileSync(f, "utf8"));
+    const hosts = Array.isArray(raw) ? raw : raw?.hosts;
+    const today = new Date().toISOString().slice(0, 10);
+    return (hosts ?? [])
+      .filter((h) => h?.fleetNodeId && Array.isArray(h.holds) && h.holds.includes("door-runner") &&
+        h.status !== "retired" && !(h.status === "cancelled" && (!h.cancelDate || h.cancelDate <= today)))
+      .map((h) => h.fleetNodeId);
+  } catch {
+    return [];
+  }
+}
+
 export async function placementSnapshot(need, opts = {}) {
   const { here = false, cloud = false, tier, exclude, probes } = opts ?? {};
   const P = {
@@ -1005,7 +1023,8 @@ export async function placementSnapshot(need, opts = {}) {
   const fleetNodes = fleet?.nodes ?? [];
   const vpsNode = findVpsNode(fleetNodes);
   const hostSshByNode = readHostSshByNode();
-  const base = { vps, fleetNodes, vpsNode, hostSshByNode, leases: fleet?.leases ?? [], colab, gcp, onVps: IS_VPS, routing: fleet?.routing ?? null, boxHop: hop, costOrder: orderFor(fleetNodes), closedPlaces };
+  const doorRunnerNodeIds = readDoorRunnerNodeIds();
+  const base = { vps, fleetNodes, vpsNode, hostSshByNode, doorRunnerNodeIds, leases: fleet?.leases ?? [], colab, gcp, onVps: IS_VPS, routing: fleet?.routing ?? null, boxHop: hop, costOrder: orderFor(fleetNodes), closedPlaces };
   if (opts.inputFile) return { ...base, boat: noInputTransport, pc: null };
   const first = cpuRoutingOrder({ routing: base.routing, fleetNodes, vpsNode, costOrder: base.costOrder, closedPlaces })[0];
   if (tier !== "full" && !shareFull(vps) && first === "vps" && vps?.reachable && !excluded.has("vps")) {

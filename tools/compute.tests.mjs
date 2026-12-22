@@ -1229,6 +1229,31 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   assert.ok(winOnly.notes.some((n) => /vps:.*Windows-only/.test(n)), winOnly.notes.join("\n"));
 });
 
+test("placement keeps heavy pool jobs off the active door runner (by cap, role, or hosts.json door-runner fleetNodeId)", () => {
+  const mkNode = (over = {}) => ({
+    id: "dev-box-door", label: "door-host", online: true, caps: ["workspace"],
+    hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 386 },
+    limits: { enabled: true, maxCores: 12, maxRamGb: 42 }, telemetry: { cpuPct: 5, ramFreeGb: 44, diskFreeGb: 200 },
+    ...over,
+  });
+  const base = { vps: { reachable: false }, pc: null, colab: { available: false }, gcp: { available: false }, boat: { available: false } };
+  // Control: an ordinary Linux fleet node is eligible.
+  const plain = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode()] });
+  assert.deepEqual(plain.candidates.map((c) => c.place), ["fleet:dev-box-door"]);
+  // Excluded when worker advertises door-runner cap.
+  const byCap = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode({ caps: ["workspace", "door-runner"] })] });
+  assert.deepEqual(byCap.candidates, []);
+  assert.match(byCap.notes.join("\n"), /serving doors/i);
+  // Excluded when hub tags node with role door-runner.
+  const byRole = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode({ role: "door-runner" })] });
+  assert.deepEqual(byRole.candidates, []);
+  assert.match(byRole.notes.join("\n"), /serving doors/i);
+  // Excluded when hosts.json says its fleetNodeId holds door-runner (even before the worker restarts).
+  const byHost = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode()], doorRunnerNodeIds: ["dev-box-door"] });
+  assert.deepEqual(byHost.candidates, []);
+  assert.match(byHost.notes.join("\n"), /serving doors/i);
+});
+
 test("a job on the RTX 3070 gives the card back mid-run when the owner starts a game or the card runs hot", async () => {
   const { runJob, yieldReason, EXIT_YIELD } = await import("./compute-pool/job.mjs");
   const { parseNeed } = await import("./compute-pool/place.mjs");

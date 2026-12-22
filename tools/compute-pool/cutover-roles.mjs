@@ -1,21 +1,20 @@
 // cutover-roles — every job a retiring box does, where door-cutover.sh moves it, and a check that it answers there. One
 // table, so the dry run, the move and the after-check read the same rows.
 //
-//   node tools/compute-pool/cutover-roles.mjs <old ssh alias> [--ark-home <ssh alias>] [--after] [--json]
+//   node tools/compute-pool/cutover-roles.mjs <old ssh alias> [--after] [--json]
 //
 // Dry run (default): each role with its new home and its answer check, and the check run against whatever answers for
 // the role today (read-only: ssh probes, DNS, HTTPS GETs), so a check that cannot see a live answer fails now, not inside
 // the exit window. It also lists every service running or failed on the old box: one running that no role accounts for
-// fails the dry run (a job with no new home), and every hosts.json `holds` entry must have a row.
+// fails the dry run (a job with no new home), and every hosts.json `holds` entry must have a row. It also prints the
+// dormant users on the box (t3, qwen4, robrun) and what each holds.
 // --after: the same checks against the new homes (door-cutover.sh's last step).
 // Exit 0: every check answered and nothing running is unaccounted; 1: otherwise.
 //
-// --ark-home is the box OpenARK's test work moves to: the in-game proof with its headless Wine client and test maps,
-// parity and coverage, and Vigil's shadow. Default: the GCP door VM, inside GCP's $3/day cap. A dedicated box is new
-// spend: name its admin ssh alias only once the owner said yes. No test target ever goes to the live game host, which
-// runs the live maps: OpenARK refuses it (`openark ingame host` checks every target), and a busy test host queues.
-// 2026-12-21: OpenARK's in-game proof read its host from hosts.json `offbox`; the cutover dropped `offbox` and set no
-// `ingame`, which would have left `openark train` refusing every release after the move.
+// Ask 75 / Jon's call (2026-12-21): Jon turned down a dedicated ARK test box and removed the remote ARK test machine
+// (the 2 real-game checks run locally on Jon's PC when idle). There is no ark-test GCP VM (0 instances) and no ark-test
+// ssh alias/home: `openark-ingame` is dropped, `vigil-shadow` (24 MB) moves directly to gcp-door, and `openark-offbox`
+// is reported and left for now (no 38 GB /srv/ark copy; never falls back to the live game host).
 import { spawnSync } from "node:child_process";
 import { promises as dnsp } from "node:dns";
 import { existsSync, readFileSync } from "node:fs";
@@ -25,12 +24,16 @@ import { pathToFileURL } from "node:url";
 import { hubNodes, namesHost, retiringHosts } from "./retired-hosts.mjs";
 
 export const DOOR_HOME = "gcp-door";
-/** The ssh alias OpenARK's test host answers to after the move: the ark user on the ARK home. */
-export const ARK_ALIAS = "ark-test";
 /** The fleet telemetry prober's box (tokens-and-context tools/telemetry): `{ prober: { ssh, dir } }`, home-relative. */
 export const PROBER_CONFIG = ".local/share/fleet-telemetry/fleet.local.json";
-/** What OpenARK's in-game proof needs on its host (compute-2026-12-21 handoff, ask 67). */
+/** What a legacy remote ARK test host needed (kept for judgeArkProbe callers; ask 75 dropped the role). */
 export const ARK_NEEDS = { freeGb: 40, ramGb: 15, wineMajor: 9 };
+/** Dormant users on the retiring box (uid 993/994/995) audited 2026-12-21: none holds active work or unique unbacked code. */
+export const LEGACY_USERS = [
+  { user: "t3", uid: 993, home: "/srv/t3", holds: "dormant Dec 6-10 VPS agent host (t3.service failed, compute-agent/worker inactive, idle 13 d kache-engine; Projects/modding-accelerator clean on origin/lead/fast-pr-checks, 0 unpushed; Projects/mmt-before non-git dir)", disposition: "retires with the box" },
+  { user: "qwen4", uid: 994, home: "/srv/qwen4", holds: "empty Dec 6-9 scratch home (dotfiles, .cache, .kache-ipc, .ssh, idle 12 d kache-engine; no Projects, no units)", disposition: "retires with the box" },
+  { user: "robrun", uid: 995, home: "/srv/robrun", holds: "Dec 1-5 ROB RUN offline experiment (Steam, steamcmd, .wine, goldberg, enet-bridge, robrun-offline at cd508409, 86 commits — backed up on the PC archive; idle 12 d kache-engine)", disposition: "retires with the box" },
+];
 
 /** The read-only probe that a box can run OpenARK's test work: `key value` lines, then probe-ok. */
 export const ARK_PROBE = [
@@ -112,12 +115,11 @@ export function sortUnits(out, roles) {
 }
 
 /**
- * The roles. `o`: { old (admin ssh alias), names (the old box's names, lowercase Set), ip, fleetNodeId, arkHome, offbox
+ * The roles. `o`: { old (admin ssh alias), names (the old box's names, lowercase Set), ip, fleetNodeId, offbox
  * (OpenARK's offbox alias today) }. Each row: id, holds (hosts.json `holds` it answers for), what, to, move, answers,
- * units (the old box's units it accounts for), check(ctx, phase) -> { ok, saw }, prove (a slower real proof, run last).
+ * units (the old box's units it accounts for), check(ctx, phase) -> { ok, saw }.
  */
 export function cutoverRoles(o) {
-  const arkHome = o.arkHome ?? DOOR_HOME;
   const oldArk = o.offbox ?? o.old;
   const isOld = (v) => Boolean(v) && namesHost(v, o.names ?? new Set([o.old]));
   return [
@@ -163,54 +165,76 @@ export function cutoverRoles(o) {
     {
       id: "openark-offbox",
       holds: ["openark-offbox"],
-      what: "OpenARK's off-box host: parity, coverage and test-map overflow",
-      to: `${ARK_ALIAS} (the ark user on ${arkHome}), with the in-game proof; never the live game host, and a busy test host queues the run`,
-      move: `~/.openark/hosts.json offbox ${ARK_ALIAS}`,
-      answers: (phase) => `ssh ${phase === "after" ? ARK_ALIAS : oldArk} finds the ark binary and the ASE server tree, and ~/.openark/hosts.json offbox names it`,
+      what: "OpenARK's off-box host: parity, coverage and test-map overflow (last parity run Dec 21 08:26Z; 3 idle Dec 7 bench/genprof procs)",
+      to: "report & leave for now (ask 75: no ark-test GCP VM or alias, no 38 GB /srv/ark copy; never the live game host)",
+      move: "left as-is on the retiring box until OpenARK/Jon drop or relocate offbox before Dec 27-28; never silently repointed to the live game host",
+      answers: (phase) => (phase === "after" ? "~/.openark/hosts.json offbox is dropped or relocated off the retiring box and never names the live game host" : `ssh ${oldArk} finds the ark binary and the ASE server tree, and ~/.openark/hosts.json offbox names it`),
       units: [],
       async check(ctx, phase) {
         const hj = ctx.json(".openark/hosts.json") ?? {};
-        const host = phase === "after" ? ARK_ALIAS : hj.offbox ?? oldArk;
+        if (phase === "after") {
+          const liveGame = ctx.json(".compute-fleet/machines.json")?.roles?.["game-host"];
+          const onOld = hj.offbox && isOld(hj.offbox);
+          const onGame = hj.offbox && liveGame && String(hj.offbox).toLowerCase().includes(String(liveGame).toLowerCase());
+          const ok = !onOld && !onGame;
+          return { ok, saw: `offbox ${hj.offbox ?? "(none, dropped)"}${onOld ? " (STILL ON RETIRING BOX: OpenARK must drop or move it before Dec 28)" : onGame ? " (REFUSED: points at live game host)" : ""}` };
+        }
+        const host = hj.offbox ?? oldArk;
         const r = await ctx.ssh(host, `test -x /srv/ark/bin/ark && echo arkbin; test -x /srv/ark/server/ShooterGame/Binaries/Linux/ShooterGameServer && echo server; echo probe-ok`);
-        const ok = (phase === "after" ? hj.offbox === ARK_ALIAS : isOld(hj.offbox)) && /arkbin/.test(r.out) && /server/.test(r.out);
-        return { ok, saw: `offbox ${hj.offbox ?? "(none)"}; on ${host}: ${/probe-ok/.test(r.out) ? `ark binary ${/arkbin/.test(r.out) ? "yes" : "NO"}, server tree ${/server/.test(r.out) ? "yes" : "NO"}` : "no ssh answer"}` };
+        const ok = isOld(hj.offbox) && /arkbin/.test(r.out) && /server/.test(r.out);
+        return { ok, saw: `offbox ${hj.offbox ?? "(none)"}; on ${host}: ${/probe-ok/.test(r.out) ? `ark binary ${/arkbin/.test(r.out) ? "yes" : "NO"}, server tree ${/server/.test(r.out) ? "yes" : "NO"}` : "no ssh answer"}; leave for now (ask 75: last parity run Dec 21 08:26Z; 3 idle Dec 7 bench/genprof procs)` };
       },
     },
     {
       id: "openark-ingame",
       holds: ["openark-ingame"],
-      what: "OpenARK's in-game proof (ask 67) with its headless Wine ARK client and test maps: `openark train` refuses a release without it",
-      to: `${ARK_ALIAS} (the ark user on ${arkHome})`,
-      move: `/srv/ark copied from the old box to ${arkHome} (server tree, Wine client prefix, ark binary, toolchains, test-map, parity and proof data; build outputs and the three secret files stay behind); Wine 9 and xvfb from apt; ~/.openark/hosts.json ingame ${ARK_ALIAS}`,
-      answers: (phase) => `\`openark ingame host\` accepts ${phase === "after" ? ARK_ALIAS : "today's test host"} and finds no test target (in-game, parity, coverage) on the live game host, and it has Wine ${ARK_NEEDS.wineMajor}, xvfb, bun, the server tree, the Wine client, the ark binary, the msvc target, ${ARK_NEEDS.freeGb} GB free and ${ARK_NEEDS.ramGb + 1} GB RAM`,
-      prove: "bun tools/openark.ts ingame run --probe client-ping --worktree (in ~/Projects/OpenARK; cold Wine client ~730 s, it also leaves the client warm)",
+      what: "OpenARK's remote in-game test host (DROPPED by Jon / ask 75; 2 real-game checks run locally on Jon's PC when idle)",
+      to: "DROP (ask 75: /srv/ark/winclient already deleted on the retiring box; ark-test GCP VM does not exist, 0 instances; ark-test alias/home dropped)",
+      move: "nothing to copy, no Wine/xvfb install, no ark-test alias; OpenARK's gate already refuses remote test hosts",
+      answers: () => "`openark ingame host` exits 0 (no remote test host on the live game host) and ~/.openark/hosts.json has no dropped ark-test alias",
       units: [/^ark-test-.*\.service$/, /^ark-hold-.*\.scope$/, /^winclient-.*\.service$/],
-      async check(ctx, phase) {
+      async check(ctx) {
         const hj = ctx.json(".openark/hosts.json") ?? {};
-        const host = hj.ingame ?? hj.offbox;
-        const pointed = phase === "after" ? hj.ingame === ARK_ALIAS : isOld(host);
         const h = ctx.openark(["ingame", "host"]);
-        if (!host) return { ok: false, saw: `~/.openark/hosts.json has no ingame or offbox: no test host, so every release is refused` };
-        const probe = judgeArkProbe((await ctx.ssh(host, ARK_PROBE)).out);
-        const ok = pointed && probe.ok && (h == null || h.status === 0);
-        return { ok, saw: `test host ${host}${pointed ? "" : " (NOT the expected one)"}; ${h == null ? "no OpenARK checkout: ingame host not run" : `ingame host exit ${h.status}`}; ${probe.saw}` };
+        const droppedAlias = hj.ingame === "ark-test" || hj.offbox === "ark-test";
+        const ok = !droppedAlias && (h == null || h.status === 0);
+        return { ok, saw: `dropped per ask 75 (0 ark-test GCP VMs, no ark-test alias); ingame ${hj.ingame ?? "(none)"}, offbox ${hj.offbox ?? "(none)"}; ${h == null ? "no OpenARK checkout: ingame host not run" : `ingame host exit ${h.status}`}` };
       },
     },
     {
       id: "vigil-shadow",
       holds: [],
-      what: "Vigil's read-only shadow (vigild, enforce off, record on): it records the test maps that run beside it",
-      to: `${ARK_ALIAS} (beside the test maps it records)`,
-      move: "/srv/ark/vigil (binaries, keys, recordings) copied with /srv/ark; vigild stopped on the old box before the copy and started on the new one",
-      answers: (phase) => `on ${phase === "after" ? ARK_ALIAS : oldArk}, 127.0.0.1:7780/healthz says ok and its dashboard refuses a request without the admin token`,
+      what: "Vigil's read-only shadow (vigild, 24 MB, enforce off, record on): it records the test maps that run beside it",
+      to: `${DOOR_HOME} (moves directly to the door VM — no ark-test alias/home)`,
+      move: `only /srv/ark/vigil (24 MB: binaries, keys, recordings) copied to ${DOOR_HOME}; vigild stopped on the old box before the copy and started on ${DOOR_HOME} as ark`,
+      answers: (phase) => `on ${phase === "after" ? DOOR_HOME : oldArk}, 127.0.0.1:7780/healthz says ok and its dashboard refuses a request without the admin token`,
       units: [/^vigild\.service$/],
       async check(ctx, phase) {
-        const host = phase === "after" ? ARK_ALIAS : oldArk;
+        const host = phase === "after" ? DOOR_HOME : oldArk;
         const r = await ctx.ssh(host, `printf 'health %s\\n' "$(curl -s --max-time 3 http://127.0.0.1:7780/healthz)"; printf 'admin %s\\n' "$(curl -s --max-time 3 http://127.0.0.1:7780/)"; echo probe-ok`);
         const health = /health (.*)/.exec(r.out)?.[1]?.trim();
         const admin = /admin (.*)/.exec(r.out)?.[1]?.trim();
         const ok = health === "ok" && /token/i.test(admin ?? "");
         return { ok, saw: /probe-ok/.test(r.out) ? `on ${host}: healthz ${health || "(nothing)"}, dashboard without token: ${admin || "(nothing)"}` : `${host} did not answer over ssh` };
+      },
+    },
+    {
+      id: "bo3-release-runner",
+      holds: [],
+      what: "BO3 release runner (user bo3pub, /home/bo3pub/runner-2.339.1): ephemeral GitHub Actions self-hosted runner for jonpatch publish (Wrangler)",
+      to: `GitHub-hosted ubuntu-latest (already in jonpatch .github/workflows/ci.yml publish job), or ephemeral bo3pub on ${DOOR_HOME} if BO3 owner chooses self-hosted`,
+      move: "nothing resident to copy: the runner self-deregisters after each job (last ran Dec 21 22:56-22:58Z, 0 procs/units); jonpatch publish already targets ubuntu-latest",
+      answers: (phase) => (phase === "after" ? `no lingering bo3pub daemon or credentials left running on ${DOOR_HOME}` : "bo3pub runner directory present with no lingering persistent daemon/credentials"),
+      units: [],
+      async check(ctx, phase) {
+        const host = phase === "after" ? DOOR_HOME : o.old;
+        const r = await ctx.ssh(host, `ps -u bo3pub -o pid= 2>/dev/null | grep -q . && echo active; sudo -n test -e /home/bo3pub/runner-2.339.1/.runner 2>/dev/null && echo registered; sudo -n test -d /home/bo3pub/runner-2.339.1 2>/dev/null && echo dir; echo probe-ok`);
+        if (!/probe-ok/.test(r.out)) return { ok: false, saw: `${host} did not answer over ssh` };
+        const active = /active/.test(r.out);
+        const reg = /registered/.test(r.out);
+        const dir = /dir/.test(r.out);
+        const ok = !active && !reg && (phase === "after" || dir);
+        return { ok, saw: `on ${host}: ${dir ? "runner-2.339.1 present" : "no runner dir"}, ${active ? "ACTIVE process" : "0 processes"}, ${reg ? "REGISTERED (.runner present)" : "deregistered (ephemeral)"}` };
       },
     },
     {
@@ -310,11 +334,11 @@ function realCtx(home = os.homedir()) {
 }
 
 /** { ok, rows: [{ role, ok, saw }], units, unrowed } for `old` at `phase` ("before" = the dry run, "after"). */
-export async function survey({ old, arkHome = DOOR_HOME, phase = "before", ctx = realCtx(), hostsJson = ctx.json(".compute-fleet/hosts.json"), sshConfig = "" } = {}) {
+export async function survey({ old, phase = "before", ctx = realCtx(), hostsJson = ctx.json(".compute-fleet/hosts.json"), sshConfig = "" } = {}) {
   // The fleet node's label names the box too (machines.json's pool-box role is that label).
   const h = retiringHosts(hostsJson ?? {}, sshConfig, (await ctx.fleetNodes()) ?? []).find((x) => x.alias === old || x.sshHost === old);
   const row = (hostsJson?.hosts ?? []).find((x) => x.alias === old || x.sshHost === old);
-  const roles = cutoverRoles({ old, names: h?.names, ip: row?.ip, fleetNodeId: row?.fleetNodeId, arkHome, offbox: ctx.json(".openark/hosts.json")?.offbox });
+  const roles = cutoverRoles({ old, names: h?.names, ip: row?.ip, fleetNodeId: row?.fleetNodeId, offbox: ctx.json(".openark/hosts.json")?.offbox });
   const rows = [];
   for (const role of roles) {
     let res;
@@ -331,12 +355,12 @@ export async function survey({ old, arkHome = DOOR_HOME, phase = "before", ctx =
   const noHome = (units ?? []).filter((u) => u.state === "running" && !u.role);
   // After the move the old box's units are expected to be stopped or left to die with it, so only the dry run fails on them.
   const ok = rows.every((r) => r.ok) && !missing.length && (phase === "after" || (units != null && !noHome.length));
-  return { ok, phase, old, arkHome, retiring: Boolean(h), rows, units, unrowed: missing, noHome };
+  return { ok, phase, old, retiring: Boolean(h), rows, units, unrowed: missing, noHome, legacyUsers: LEGACY_USERS };
 }
 
 function print(s) {
   const head = s.phase === "after" ? "after the move" : "dry run (nothing changes)";
-  console.log(`cutover roles of ${s.old}, ${head}; OpenARK's test work goes to ${s.arkHome}${s.arkHome === DOOR_HOME ? " (the door VM, inside GCP's $3/day cap)" : " (a dedicated box: new spend, needs the owner's yes)"}`);
+  console.log(`cutover roles of ${s.old}, ${head}; vigil-shadow and fleet-prober move directly to ${DOOR_HOME} (inside GCP's $3/day cap; no ark-test VM or alias)`);
   if (!s.retiring) console.log(`  note: ${s.old} is not a retiring host in ~/.compute-fleet/hosts.json`);
   for (const r of s.rows) {
     console.log(`\n${r.ok ? "ok  " : "FAIL"} ${r.role.id}: ${r.role.what}`);
@@ -347,6 +371,10 @@ function print(s) {
     console.log(`       ${s.phase === "after" ? "now" : "today"}:    ${r.saw}`);
   }
   for (const h of s.unrowed) console.log(`\nFAIL hosts.json says ${s.old} holds "${h}", and no role here moves it`);
+  if (s.legacyUsers?.length) {
+    console.log(`\ndormant users on ${s.old} (retire with the box):`);
+    for (const u of s.legacyUsers) console.log(`  ${u.user} (${u.uid}, ${u.home}): ${u.holds} -> ${u.disposition}`);
+  }
   if (s.units == null) console.log(`\nFAIL ${s.old}'s services could not be listed over ssh`);
   else {
     const by = (u) => `${u.owner}:${u.unit}`;
@@ -361,18 +389,16 @@ function print(s) {
 }
 
 async function main(argv) {
-  const old = argv.find((a, i) => !a.startsWith("--") && argv[i - 1] !== "--ark-home");
+  const old = argv.find((a) => !a.startsWith("--"));
   if (!old) {
-    console.error("usage: cutover-roles.mjs <old ssh alias> [--ark-home <ssh alias>] [--after] [--json]");
+    console.error("usage: cutover-roles.mjs <old ssh alias> [--after] [--json]");
     return 2;
   }
-  const at = argv.indexOf("--ark-home");
-  const arkHome = at >= 0 ? argv[at + 1] : DOOR_HOME;
   let sshConfig = "";
   try {
     sshConfig = readFileSync(path.join(os.homedir(), ".ssh", "config"), "utf8");
   } catch {}
-  const s = await survey({ old, arkHome, phase: argv.includes("--after") ? "after" : "before", sshConfig });
+  const s = await survey({ old, phase: argv.includes("--after") ? "after" : "before", sshConfig });
   if (argv.includes("--json")) console.log(JSON.stringify({ ...s, rows: s.rows.map((r) => ({ id: r.role.id, to: r.role.to, answers: r.role.answers(s.phase), ok: r.ok, saw: r.saw })) }, null, 2));
   else print(s);
   return s.ok ? 0 : 1;

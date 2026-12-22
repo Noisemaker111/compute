@@ -86,6 +86,37 @@ describe("Linux job sandbox command builders", () => {
     expect(() => W.overlayMountArgv("fuse", p)).toThrow(/unsafe path/);
     expect(() => W.overlayMountArgv("kernel", { ...p, lower: "/a:/b" })).toThrow(/unsafe path/);
   });
+
+  it("refuses heavy pool jobs (cw-*-job-* scopes) on a runner serving doors", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "cw-door-seats-"));
+    try {
+      // No seats file: not a door runner.
+      expect(W.doorRunnerJobBlock({ doorRunnerDir: dir, env: {} })).toBeNull();
+      // Default seats written by door.mjs (`0 3-11 3`): doors only, refuse pool jobs before spawning any scope.
+      writeFileSync(path.join(dir, "seats"), "0 3-11 3\n");
+      const block = W.doorRunnerJobBlock({ doorRunnerDir: dir, env: {} });
+      expect(block?.reason).toMatch(/door runner.*doors only/i);
+      // Explicit override lets jobs run when asked.
+      expect(W.doorRunnerJobBlock({ doorRunnerDir: dir, env: { COMPUTE_JOBS_ON_DOOR_RUNNER: "1" } })).toBeNull();
+      // Even with job seats offered (> 0), refuse while a door seat lock is active.
+      writeFileSync(path.join(dir, "seats"), "3 3-11 3\n");
+      expect(W.doorRunnerJobBlock({ doorRunnerDir: dir, env: {} })).toBeNull();
+      mkdirSync(path.join(dir, "1.lock"));
+      writeFileSync(path.join(dir, "1.lock", "pid"), String(process.pid));
+      expect(W.doorRunnerJobBlock({ doorRunnerDir: dir, env: {}, isAlive: () => true })?.reason).toMatch(/door seat/i);
+      expect(W.doorRunnerJobBlock({ doorRunnerDir: dir, env: {}, isAlive: () => false })).toBeNull();
+      // runJob itself returns exit 75 (yielded) and never spawns a scope.
+      writeFileSync(path.join(dir, "seats"), "0 3-11 3\n");
+      const sent: Array<Record<string, unknown>> = [];
+      const fakeWs = { readyState: 1, OPEN: 1, send: (s: string) => sent.push(JSON.parse(s)) };
+      await W.runJob({ jobId: "job-blocked", kind: "cpu", cmd: "echo should-not-run" }, fakeWs, null, null, { doorRunnerDir: dir });
+      expect(sent.find((m) => m.type === "job_exit")).toMatchObject({ jobId: "job-blocked", code: W.EXIT_PREEMPTED, yielded: true });
+      expect(String(sent.find((m) => m.type === "job_error")?.message ?? "")).toMatch(/door runner/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 function pingsAlive(count: number): number[] {

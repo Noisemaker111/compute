@@ -155,6 +155,7 @@ async function connectWorker(
     vramTotalGb?: number;
     gpuTempC?: number | null;
     activeGame?: string | null;
+    caps?: string[];
     capabilities?: unknown;
     envVerify?: unknown;
   },
@@ -180,7 +181,7 @@ async function connectWorker(
         gpuName: opts.gpuName ?? null,
         vramTotalGb: opts.vramTotalGb ?? 0,
       },
-      caps: ["workspace", "outs", "binary-telemetry"],
+      caps: opts.caps ?? ["workspace", "outs", "binary-telemetry"],
       capabilities: opts.capabilities,
       envVerify: opts.envVerify,
       telemetry: {
@@ -850,6 +851,50 @@ describe("FleetHub durable queue and remote GPU service leases", () => {
       );
       expect(unpauseRes.status).toBe(200);
       queueRunId(ws, job.id);
+    });
+  });
+
+  it("refuses to dispatch queued pool jobs onto a fleet node serving doors", async () => {
+    await withMockWebSockets(async () => {
+      const { state } = makeMockStorage();
+      const hub = new FleetHub(state, makeEnv());
+      const doorWs = await connectWorker(hub, {
+        id: "door-1",
+        label: "door-box",
+        cores: 12,
+        caps: ["workspace", "door-runner"],
+      });
+      const poolWs = await connectWorker(hub, {
+        id: "pool-1",
+        label: "pool-box",
+        cores: 8,
+        caps: ["workspace"],
+      });
+
+      const enq = await hub.fetch(
+        new Request(`${ORIGIN}/api/queue`, {
+          method: "POST",
+          headers: ADMIN_JSON,
+          body: JSON.stringify({ cmd: "cargo test", need: { kind: "cpu", cores: 2 } }),
+        }),
+      );
+      const { job, dispatched } = (await enq.json()) as { job: QueueJob; dispatched: boolean };
+      expect(dispatched).toBe(true);
+      expect(job.assignedNodeId).toBe("pool-1");
+      expect(doorWs.parsedMessages().filter((m) => m.type === "run_job")).toEqual([]);
+      queueRunId(poolWs, job.id);
+
+      // Even targeting door-1 directly keeps the job queued with a door-runner waiting reason.
+      const targeted = await hub.fetch(
+        new Request(`${ORIGIN}/api/queue`, {
+          method: "POST",
+          headers: ADMIN_JSON,
+          body: JSON.stringify({ cmd: "cargo build", need: { kind: "cpu", cores: 2 }, targetNodeId: "door-1" }),
+        }),
+      );
+      const tBody = (await targeted.json()) as { job: QueueJob; dispatched: boolean };
+      expect(tBody.dispatched).toBe(false);
+      expect(tBody.job.waitingReason).toMatch(/serving doors/i);
     });
   });
 });

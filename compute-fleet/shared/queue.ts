@@ -71,13 +71,13 @@ export interface QueueSummary {
   disk: number;
 }
 
-export type QueueNodeView = Pick<FleetNode, "id" | "label" | "online" | "hardware" | "telemetry" | "limits" | "capabilities" | "envVerify">;
+export type QueueNodeView = Pick<FleetNode, "id" | "label" | "online" | "hardware" | "telemetry" | "limits" | "capabilities" | "envVerify" | "caps" | "role">;
 
 export interface NodeEligibilityResult {
   ok: boolean;
   reason: string;
   code?: "offline" | "paused" | "gaming" | "disk" | "cpu" | "ram" | "no-gpu" | "gpu-off" | "vram" | "gpu-temp" | "gpu-busy" | "gpu-leased"
-    | "os-mismatch" | "gpu-api" | "env-unverified" | "cross-target";
+    | "os-mismatch" | "gpu-api" | "env-unverified" | "cross-target" | "door-runner";
 }
 
 export interface DispatchDecision {
@@ -159,6 +159,9 @@ export function nodeEligibilityForNeed(
   }
   if (!node.limits.enabled) {
     return { ok: false, code: "paused", reason: `${node.label} is paused by owner` };
+  }
+  if (node.caps?.includes("door-runner") || node.role === "door-runner") {
+    return { ok: false, code: "door-runner", reason: `${node.label} is serving doors (doors only; pool jobs stay off the active door runner)` };
   }
 
   if (need.os || need.gpuApi || need.crossTarget) {
