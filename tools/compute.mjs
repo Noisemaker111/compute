@@ -2186,6 +2186,7 @@ export const LEGACY_RUN = {
   migrate: (argv) => migrateCommand(argv.slice(1)),
   host: (argv) => hostCommand(argv.slice(1)),
   toolchains: (argv) => toolchainsCommand(argv.slice(1)),
+  worker: async (argv) => (await import("./compute-pool/t3-worker.mjs")).workerCommand(argv.slice(1)),
   fleet: () => fleetCommand(),
   ...Object.fromEntries(["", "-stop", "-status", "-install", "-uninstall"].map((v) => [`top-meter${v}`, (argv) => topCommand(argv.slice(1), {
     isLinuxBox: !IS_WIN && process.platform === "linux",

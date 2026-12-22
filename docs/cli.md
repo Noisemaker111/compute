@@ -90,6 +90,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute migrate perf [--last N] [--json]` | Last run's stages vs their physics floor (~/.compute-fleet/migrations/perf.jsonl) | |
 | `compute host <list\|show\|add\|set\|mark-cancelled\|init\|cancel>` | Rented-server registry, billing card/renewal tracking & safe cancellation (~/.compute-fleet/hosts.json, tools/compute-pool/hosts.ts) | |
 | `compute toolchains [status\|scan\|bake <vps\|boat\|gcp> [--host <ssh-host>] [--apply]] [--json]` | Declarative repo toolchain union vs every sandbox target + idempotent pre-bake (tools/compute-pool/toolchains.ts) | |
+| `compute worker [status \| up \| stop \| idle-check [--stop] \| launch-call] [<host>] [--json]` | Host-agnostic cloud T3 worker lifecycle (GCP Spot, Boat, or flat-rate Linux SSH; loopback tunnel, spend-guarded, idle-stop; docs/cloud-t3-workers.md) | |
 | `compute fleet` | Slider UI URL, one-line Windows/Linux join, one-shot (--ephemeral) and uninstall commands | |
 
 ### Setup

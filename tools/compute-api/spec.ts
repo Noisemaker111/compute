@@ -436,6 +436,7 @@ export const LEGACY: LegacySpec[] = [
   ]),
   legacy("host", "machines", ["compute host <list|show|add|set|mark-cancelled|init|cancel>   Rented-server registry, billing card/renewal tracking & safe cancellation (~/.compute-fleet/hosts.json, tools/compute-pool/hosts.ts)"]),
   legacy("toolchains", "machines", ["compute toolchains [status|scan|bake <vps|boat|gcp> [--host <ssh-host>] [--apply]] [--json]   Declarative repo toolchain union vs every sandbox target + idempotent pre-bake (tools/compute-pool/toolchains.ts)"]),
+  legacy("worker", "machines", ["compute worker [status | up | stop | idle-check [--stop] | launch-call] [<host>] [--json]   Host-agnostic cloud T3 worker lifecycle (GCP Spot, Boat, or flat-rate Linux SSH; loopback tunnel, spend-guarded, idle-stop; docs/cloud-t3-workers.md)"]),
   legacy("fleet", "machines", ["compute fleet                      Slider UI URL, one-line Windows/Linux join, one-shot (--ephemeral) and uninstall commands"]),
 ];
 // `compute top start|stop|...` all reach the meter entry.
