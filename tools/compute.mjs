@@ -685,6 +685,20 @@ async function pickEnvCommand(argv) {
   }
 }
 
+export const PC_DISK_WARN_GB = 200;
+export const PC_DISK_CRIT_GB = 100;
+
+/** Low-space warning for the PC's C: drive, or null when free space is healthy. */
+export function pcDiskWarning(freeGb, warnGb = PC_DISK_WARN_GB, critGb = PC_DISK_CRIT_GB) {
+  if (typeof freeGb !== "number" || !Number.isFinite(freeGb) || freeGb >= warnGb) return null;
+  const level = freeGb < critGb ? "CRITICAL" : "LOW";
+  return {
+    level,
+    tag: ` (${level} — run compute disk)`,
+    line: `  PC disk ${level.toLowerCase()} (${freeGb} GB free < ${freeGb < critGb ? critGb : warnGb} GB threshold): run \`compute disk --prune-releases --prune-unpacked --apply\` (or \`compute disk\` to inspect).`,
+  };
+}
+
 export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
   const { pc, vps, colab, t3, fleet } = snap;
   if (pc.local) {
@@ -705,7 +719,9 @@ export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
     const gpuStr = pc.gpu
       ? `${pc.gpu.name}: ${pc.gpu.utilPct}% GPU, ${(pc.gpu.vramUsedMb / 1024).toFixed(1)}/${(pc.gpu.vramTotalMb / 1024).toFixed(1)} GB VRAM, ${pc.gpu.tempC}C`
       : "no NVIDIA GPU";
-    console.log(`PC (${pc.host}): CPU ${cpuPct == null ? "unknown" : `${cpuPct}%`}${overload ? " (overloaded)" : ""}${guardStr}${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free`);
+    const diskWarn = pcDiskWarning(pc.diskFreeGb);
+    console.log(`PC (${pc.host}): CPU ${cpuPct == null ? "unknown" : `${cpuPct}%`}${overload ? " (overloaded)" : ""}${guardStr}${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free${diskWarn ? diskWarn.tag : ""}`);
+    if (diskWarn) console.log(diskWarn.line);
     if (pc.gpuApps?.length) console.log(`  PC GPU held by: ${pc.gpuApps.map((a) => `${a.name}(pid ${a.pid}, ${(a.usedMb / 1024).toFixed(1)}G)`).join(", ")}`);
     if (pc.agentGames?.length) console.log(`  PC agent game tests: ${pc.agentGames.map((g) => `${g.name}(pid ${g.pid}, ${g.ramGb}G, headless/agent)`).join(", ")}`);
     if (pc.heavyLocal?.length) console.log(`  PC heavy jobs: ${pc.heavyLocal.map((h) => `${h.name}(${h.ramGb}G)`).join(", ")}`);

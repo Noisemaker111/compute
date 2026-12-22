@@ -3843,3 +3843,18 @@ test("COMPUTE_TRACE line: named phases with deltas and what holds the event loop
   assert.doesNotMatch(plain.stderr, /trace:/);
   assert.equal(plain.stdout, traced.stdout);
 });
+
+test("pcDiskWarning stays quiet when healthy, warns below 200 GB, and flags critical below 100 GB", async () => {
+  const { pcDiskWarning, PC_DISK_WARN_GB, PC_DISK_CRIT_GB } = await import("./compute.mjs");
+  assert.equal(pcDiskWarning(null), null);
+  assert.equal(pcDiskWarning(PC_DISK_WARN_GB), null);
+  assert.equal(pcDiskWarning(416.2), null);
+  const low = pcDiskWarning(PC_DISK_WARN_GB - 0.1);
+  assert.equal(low.level, "LOW");
+  assert.match(low.tag, /LOW/);
+  assert.match(low.line, /compute disk --prune-releases --prune-unpacked --apply/);
+  const crit = pcDiskWarning(PC_DISK_CRIT_GB - 0.1);
+  assert.equal(crit.level, "CRITICAL");
+  assert.match(crit.tag, /CRITICAL/);
+  assert.match(crit.line, /100 GB threshold/);
+});

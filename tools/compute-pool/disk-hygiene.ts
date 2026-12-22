@@ -1,6 +1,7 @@
 // disk-hygiene — finds regenerable build output, settled git worktrees and stale pool job dirs that are safe to reap, dry run by default; --apply deletes only those.
 //
 //   bun tools/compute-pool/disk-hygiene.ts [--dry-run | --apply] [--min-age-days 3] [--json] [--sizes] [path ...]
+//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--keep 2] [--unpack-age-hours 2] [--dry-run | --apply] [--json]
 //   (--sizes also walks every skipped and protected path in full for its size; without it a blocked path stops at the first blocker)
 //   compute disk [same flags]
 //
@@ -25,7 +26,8 @@
 // --apply re-checks every rule per path just before deleting it, measures the free space before and after, and proves
 // every reaped path is gone. Symlinks and junctions are never followed. Exit 0 dry run; --apply exits 3 if a path survived.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statfsSync, type Dirent } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { main, step, verify } from "../cli-kit/run.ts";
@@ -35,24 +37,33 @@ const DAY = 86_400_000;
 const GB = 2 ** 30;
 const MAX_DEPTH = 10;
 
-export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "wt-slot";
+export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "wt-slot" | "rdc-unpack" | "release";
 export type Item = { path: string; kind: Kind; bytes: number; newestMs: number; newestPath?: string; reason?: string; repo?: string; measured?: boolean };
 export type Protected = { path: string; why: string; bytes: number };
 export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?: number; gc?: string };
 export type ProcSnap = { cwds: string[]; held: { pid: number; path: string; how: string }[]; cmdlines: { pid: number; cmd: string }[]; units: string[]; checked: number; unreadable: number; method: string };
-export type Opts = { apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean };
+export type Opts = {
+  apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean;
+  pruneReleases?: boolean; pruneUnpacked?: boolean; keepReleases: number; unpackAgeHours: number; explicitRoots: boolean;
+};
+export type ReleaseEntry = { app: "CustomT3" | "Ettin"; path: string; bytes: number; reasons?: string[] };
+export type ReleasePlan = { keep: ReleaseEntry[]; remove: ReleaseEntry[] };
+export type ReleaseResult = { kept: ReleaseEntry[]; removed: ReleaseEntry[]; failed: ReleaseEntry[]; freedBytes: number };
+export type UnpackedResult = { removed: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
 export type Applied = { deleted: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
 export type Report = {
   mode: "dry-run" | "apply"; host: string; platform: string; minAgeDays: number; roots: string[]; at: string;
   candidates: Item[]; skipped: Item[]; protected: Protected[]; caches: CacheInfo[];
   procs: { checked: number; unreadable: number; method: string; units: number };
   reclaimableBytes: number; skippedBytes: number; applied?: Applied;
+  releases?: { keep: ReleaseEntry[]; remove: ReleaseEntry[]; result?: ReleaseResult };
+  unpacked?: { candidates: Item[]; result?: UnpackedResult };
 };
 
 // ---------- arguments ----------
 
 export function parseArgs(argv: string[]): Opts {
-  const o: Opts = { apply: false, json: false, minAgeDays: 3, roots: [] };
+  const o: Opts = { apply: false, json: false, minAgeDays: 3, roots: [], keepReleases: 2, unpackAgeHours: 2, explicitRoots: false };
   let dry = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -61,16 +72,30 @@ export function parseArgs(argv: string[]): Opts {
     else if (a === "--json") o.json = true;
     else if (a === "--no-caches") o.noCaches = true;
     else if (a === "--sizes") o.sizes = true;
-    else if (a === "--min-age-days" || a.startsWith("--min-age-days=")) {
+    else if (a === "--prune-releases") o.pruneReleases = true;
+    else if (a === "--prune-unpacked") o.pruneUnpacked = true;
+    else if (a === "--keep" || a.startsWith("--keep=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 2) throw new Error(`--keep needs an integer >= 2 so live + rollback survive (got ${v})`);
+      o.keepReleases = n;
+    } else if (a === "--unpack-age-hours" || a.startsWith("--unpack-age-hours=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0.25) throw new Error(`--unpack-age-hours needs a number >= 0.25 (got ${v})`);
+      o.unpackAgeHours = n;
+    } else if (a === "--min-age-days" || a.startsWith("--min-age-days=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
       if (!Number.isFinite(n) || n < 1) throw new Error(`--min-age-days needs a number of days >= 1 (got ${v})`);
       o.minAgeDays = n;
-    } else if (a.startsWith("--")) throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --json, --sizes)`);
+    } else if (a.startsWith("--")) throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --keep N, --unpack-age-hours H, --json, --sizes)`);
     else o.roots.push(path.resolve(a));
   }
   if (o.apply && dry) throw new Error("--apply and --dry-run together; pick one");
-  if (!o.roots.length) {
+  o.explicitRoots = o.roots.length > 0;
+  // When only targeted retention flags are passed (no explicit paths), skip the broad project/worktree walk so lifecycle calls finish fast.
+  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked) {
     const h = os.homedir();
     o.roots = [path.join(h, "Projects"), path.join(h, ".t3", "worktrees"), path.join(h, ".compute-worker", "work")].filter((p) => existsSync(p));
   }
@@ -549,7 +574,84 @@ export function poolCacheReport(poolDir = process.env.COMPUTE_POOL_CACHE || path
   return out;
 }
 
-export function cacheReport(poolDir?: string): CacheInfo[] {
+export function agentStorageReport(
+  localAppData = process.env.LOCALAPPDATA ?? "",
+  home = os.homedir(),
+  sizes = false,
+): CacheInfo[] {
+  const out: CacheInfo[] = [];
+  if (localAppData) {
+    const accept = path.join(localAppData, "OpenARK-accept");
+    if (existsSync(accept)) {
+      const known = new Set(["rig-1", "rig-2", "stream-cache", "testmaps", "goldberg"]);
+      const orphans: string[] = [];
+      const parts: string[] = [];
+      let bytes = 0;
+      try {
+        for (const e of readdirSync(accept, { withFileTypes: true })) {
+          if (!e.isDirectory() || e.isSymbolicLink()) continue;
+          const p = path.join(accept, e.name);
+          if (!known.has(e.name) && !existsSync(path.join(p, "lease.json"))) orphans.push(e.name);
+          if (e.name === "stream-cache") {
+            const b = measure(p).bytes;
+            bytes += b;
+            parts.push(`stream-cache ${gb(b)}`);
+          } else if (sizes && /^rig-\d+$/.test(e.name)) {
+            const b = measure(p).bytes;
+            bytes += b;
+            parts.push(`${e.name} ${gb(b)}`);
+          } else if (/^rig-\d+$/.test(e.name)) {
+            parts.push(`${e.name}${existsSync(path.join(p, "lease.json")) ? " (leased)" : ""}`);
+          }
+        }
+      } catch {}
+      out.push({
+        name: "OpenARK-accept",
+        path: accept,
+        bytes,
+        gc: `${parts.join(", ") || "empty"}${orphans.length ? `; ORPHAN slot(s) with no lease: ${orphans.join(", ")}` : ""}${sizes ? "" : " (pass --sizes to walk rig copies)"}`,
+      });
+    }
+  }
+  const sess = path.join(home, ".openark", "perf-loop", "sessions");
+  if (existsSync(sess)) {
+    let rdcBytes = 0;
+    let unpackBytes = 0;
+    let unpackCount = 0;
+    try {
+      for (const e of readdirSync(sess, { withFileTypes: true })) {
+        if (!e.isDirectory() || e.isSymbolicLink()) continue;
+        const d = path.join(sess, e.name);
+        for (const f of readdirSync(d, { withFileTypes: true })) {
+          if (!f.isFile()) continue;
+          const full = path.join(d, f.name);
+          let sz = 0;
+          try {
+            sz = statSync(full).size;
+          } catch {
+            continue;
+          }
+          if (/\.rdc$/i.test(f.name)) rdcBytes += sz;
+          else if (/\.zip(\.xml)?$/i.test(f.name)) {
+            unpackBytes += sz;
+            unpackCount++;
+          }
+        }
+      }
+    } catch {}
+    if (rdcBytes > 0 || unpackBytes > 0) {
+      out.push({
+        name: "perf-loop sessions",
+        path: sess,
+        bytes: rdcBytes + unpackBytes,
+        gc: `${gb(rdcBytes)} .rdc captures (kept), ${gb(unpackBytes)} in ${unpackCount} unpacked .zip/.xml (--prune-unpacked reaps stale ones beside their .rdc)`,
+      });
+    }
+  }
+  return out;
+}
+
+export function cacheReport(poolDir?: string, sizes = false): CacheInfo[] {
   const out: CacheInfo[] = [];
   const k = sh(["kache", "stats", "--json"], undefined, 20_000);
   try {
@@ -561,7 +663,308 @@ export function cacheReport(poolDir?: string): CacheInfo[] {
   const sdir = process.env.SCCACHE_DIR ?? local;
   if (existsSync(sdir)) out.push({ name: "sccache", path: sdir, bytes: measure(sdir).bytes, gc: "sccache evicts LRU on write past SCCACHE_CACHE_SIZE (default 10 GiB)" });
   out.push(...poolCacheReport(poolDir));
+  out.push(...agentStorageReport(undefined, undefined, sizes));
   return out;
+}
+
+// ---------- release retention (CustomT3 & Ettin) ----------
+
+function sha256File(p: string): string {
+  try {
+    return createHash("sha256").update(readFileSync(p)).digest("hex");
+  } catch {
+    return "";
+  }
+}
+
+function defaultEttinTaskText(): string {
+  if (!IS_WIN) return "";
+  const r = sh(["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-ScheduledTask | Where-Object { $_.TaskName -match 'ettin' } | ForEach-Object { $_.Actions[0].Arguments }) -join \"`n\""], undefined, 15_000);
+  return r.code === 0 ? r.out : "";
+}
+
+function procCommandBlob(snap: ProcSnap): string {
+  return [...snap.held.map((h) => h.path), ...snap.cmdlines.map((c) => c.cmd)].join("\n").toLowerCase();
+}
+
+/**
+ * Decides which versioned releases under CustomT3/releases and Ettin/installs to keep vs remove.
+ * Always keeps: newest `keep` (>= 2: live + previous rollback), any release matching the Desktop live launcher hash,
+ * any release referenced by a running process or Ettin scheduled task, and (transitively) every CustomT3 release whose
+ * `runtime/` is referenced by a kept release's `runtime.txt`.
+ */
+export function planReleasePrune(cfg: {
+  ct3Root?: string;
+  ettinRoot?: string;
+  keep?: number;
+  desktopExe?: string;
+  taskText?: string;
+  procText?: string;
+  snap?: ProcSnap;
+} = {}): ReleasePlan {
+  const keepN = Math.max(2, cfg.keep ?? 2);
+  const localAppData = process.env.LOCALAPPDATA ?? "";
+  const ct3Root = cfg.ct3Root ?? (localAppData ? path.join(localAppData, "CustomT3", "releases") : "");
+  const ettinRoot = cfg.ettinRoot ?? (localAppData ? path.join(localAppData, "Ettin", "installs") : "");
+  const procText = (cfg.procText ?? (cfg.snap ? procCommandBlob(cfg.snap) : "")).toLowerCase();
+  const keep: ReleaseEntry[] = [];
+  const remove: ReleaseEntry[] = [];
+
+  if (ct3Root && existsSync(ct3Root)) {
+    const dirs = readdirSync(ct3Root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{8}-\d{6}$/.test(e.name))
+      .map((e) => path.join(ct3Root, e.name))
+      .sort((a, b) => path.basename(b).localeCompare(path.basename(a)));
+    const desktopExe = cfg.desktopExe ?? (IS_WIN ? path.join(os.homedir(), "Desktop", "T3 Code.exe") : "");
+    const liveHash = desktopExe && existsSync(desktopExe) ? sha256File(desktopExe) : "";
+    const kept = new Map<string, Set<string>>();
+    const markKeep = (dir: string, why: string) => {
+      const k = norm(dir);
+      if (!kept.has(k)) kept.set(k, new Set());
+      kept.get(k)!.add(why);
+    };
+    for (const d of dirs.slice(0, keepN)) markKeep(d, `newest ${keepN}`);
+    for (const d of dirs) {
+      const name = path.basename(d).toLowerCase();
+      if (liveHash && sha256File(path.join(d, "Custom T3.exe")) === liveHash) markKeep(d, "live desktop launcher");
+      if (procText && procText.includes(name)) markKeep(d, "running process");
+    }
+    const queue = dirs.filter((d) => kept.has(norm(d)));
+    while (queue.length) {
+      const cur = queue.shift()!;
+      const rtf = path.join(cur, "runtime.txt");
+      if (!existsSync(rtf)) continue;
+      let rt = "";
+      try {
+        rt = readFileSync(rtf, "utf8").trim();
+      } catch {
+        continue;
+      }
+      if (!rt) continue;
+      const parent = path.dirname(rt);
+      if (isInside(parent, ct3Root) && norm(parent) !== norm(ct3Root) && existsSync(parent)) {
+        const had = kept.has(norm(parent));
+        markKeep(parent, `runtime.txt of ${path.basename(cur)}`);
+        if (!had) queue.push(parent);
+      }
+    }
+    for (const d of dirs) {
+      const reasons = kept.get(norm(d));
+      const bytes = measureNoJunctions(d);
+      if (reasons) keep.push({ app: "CustomT3", path: d, bytes, reasons: [...reasons] });
+      else remove.push({ app: "CustomT3", path: d, bytes });
+    }
+  }
+
+  if (ettinRoot && existsSync(ettinRoot)) {
+    const dirs = readdirSync(ettinRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{14}-[0-9a-f]{8}$/.test(e.name))
+      .map((e) => path.join(ettinRoot, e.name))
+      .sort((a, b) => path.basename(b).localeCompare(path.basename(a)));
+    const taskText = (cfg.taskText ?? defaultEttinTaskText()).toLowerCase();
+    const prevFile = path.join(ettinRoot, "previous-upgrade.json");
+    let prevText = "";
+    try {
+      prevText = existsSync(prevFile) ? readFileSync(prevFile, "utf8").toLowerCase() : "";
+    } catch {}
+    for (let i = 0; i < dirs.length; i++) {
+      const d = dirs[i];
+      const name = path.basename(d).toLowerCase();
+      const reasons: string[] = [];
+      if (i < keepN) reasons.push(`newest ${keepN}`);
+      if (taskText && taskText.includes(name)) reasons.push("scheduled task");
+      if (prevText && prevText.includes(name)) reasons.push("previous-upgrade.json");
+      if (procText && procText.includes(name)) reasons.push("running process");
+      const bytes = measureNoJunctions(d);
+      if (reasons.length) keep.push({ app: "Ettin", path: d, bytes, reasons });
+      else remove.push({ app: "Ettin", path: d, bytes });
+    }
+  }
+
+  return { keep, remove };
+}
+
+/** Measures real bytes inside `root` without following symlinks or Windows junctions. */
+function measureNoJunctions(root: string): number {
+  let bytes = 0;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) stack.push(p);
+      else bytes += st.size;
+    }
+  }
+  return bytes;
+}
+
+function unlinkNodeModulesJunctions(dir: string): string | null {
+  for (const sub of [".", path.join("apps", "desktop"), path.join("apps", "server")]) {
+    const nm = path.join(dir, sub, "node_modules");
+    let st;
+    try {
+      st = lstatSync(nm);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      try {
+        if (IS_WIN) rmdirSync(nm);
+        else rmSync(nm, { force: true });
+      } catch (e) {
+        return `could not unlink junction ${nm}: ${(e as Error).message}`;
+      }
+    }
+  }
+  // Refuse recursive deletion if any nested reparse point remains (never risk deleting into node_modules/main checkout).
+  const check = (cur: string, depth: number): string | null => {
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const e of ents) {
+      const p = path.join(cur, e.name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) return `reparse point remains: ${p}`;
+      if (st.isDirectory() && depth < 3) {
+        const hit = check(p, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return check(dir, 0);
+}
+
+export function applyReleasePrune(plan: ReleasePlan, { apply = false } = {}): ReleaseResult {
+  const res: ReleaseResult = { kept: plan.keep, removed: [], failed: [], freedBytes: 0 };
+  if (!apply) return res;
+  for (const entry of plan.remove) {
+    const before = freeBytes(path.dirname(entry.path));
+    if (entry.app === "CustomT3") {
+      const blocked = unlinkNodeModulesJunctions(entry.path);
+      if (blocked) {
+        res.failed.push({ ...entry, reasons: [blocked] });
+        continue;
+      }
+    }
+    try {
+      rmSync(entry.path, { recursive: true, force: true, maxRetries: 3 });
+    } catch (e) {
+      res.failed.push({ ...entry, reasons: [(e as Error).message] });
+      continue;
+    }
+    if (existsSync(entry.path)) {
+      res.failed.push({ ...entry, reasons: ["still on disk after delete"] });
+      continue;
+    }
+    res.removed.push(entry);
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(entry.path)) - before);
+  }
+  return res;
+}
+
+// ---------- regenerable unpacked RenderDoc frames (perf-loop) ----------
+
+/** Finds unpacked `*.zip` and `*.zip.xml` files inside `sessionsRoot` whose sibling `*.rdc` exists and whose age >= `minAgeHours`. Never selects `.rdc`. */
+export function planUnpackedFrames(
+  sessionsRoot = path.join(os.homedir(), ".openark", "perf-loop", "sessions"),
+  { now = Date.now(), minAgeHours = 2 }: { now?: number; minAgeHours?: number } = {},
+): Item[] {
+  if (!existsSync(sessionsRoot)) return [];
+  const cutoff = now - minAgeHours * 3_600_000;
+  const out: Item[] = [];
+  let sessions: Dirent[];
+  try {
+    sessions = readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const s of sessions) {
+    if (!s.isDirectory() || s.isSymbolicLink()) continue;
+    const dir = path.join(sessionsRoot, s.name);
+    let files: Dirent[];
+    try {
+      files = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      if (!f.isFile() || !/\.zip(\.xml)?$/i.test(f.name)) continue;
+      const rdcName = f.name.replace(/\.zip(\.xml)?$/i, ".rdc");
+      const rdcPath = path.join(dir, rdcName);
+      if (!existsSync(rdcPath)) continue;
+      const full = path.join(dir, f.name);
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.mtimeMs > cutoff) continue;
+      out.push({ path: full, kind: "rdc-unpack", bytes: st.size, newestMs: st.mtimeMs, measured: true });
+    }
+  }
+  return out.sort((a, b) => b.bytes - a.bytes);
+}
+
+export function applyUnpackedFrames(items: Item[], { apply = false, now = Date.now(), minAgeHours = 2 } = {}): UnpackedResult {
+  const res: UnpackedResult = { removed: [], failed: [], expectedBytes: 0, freedBytes: 0 };
+  if (!apply) return res;
+  const cutoff = now - minAgeHours * 3_600_000;
+  for (const it of items) {
+    const rdcPath = it.path.replace(/\.zip(\.xml)?$/i, ".rdc");
+    if (!existsSync(rdcPath)) {
+      res.failed.push({ ...it, reason: "sibling .rdc disappeared" });
+      continue;
+    }
+    let st;
+    try {
+      st = statSync(it.path);
+    } catch {
+      continue;
+    }
+    if (st.mtimeMs > cutoff) {
+      res.failed.push({ ...it, reason: "modified since scan" });
+      continue;
+    }
+    const before = freeBytes(path.dirname(it.path));
+    try {
+      rmSync(it.path, { force: true });
+    } catch (e) {
+      res.failed.push({ ...it, reason: (e as Error).message });
+      continue;
+    }
+    if (existsSync(it.path)) {
+      res.failed.push({ ...it, reason: "still on disk after delete" });
+      continue;
+    }
+    res.removed.push(it);
+    res.expectedBytes += st.size;
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(it.path)) - before);
+  }
+  return res;
 }
 
 // ---------- applying ----------
@@ -673,11 +1076,32 @@ export function formatReport(r: Report): string {
   }
   for (const c of r.caches) L.push(`Cache (never deleted): ${c.name} ${gb(c.bytes)}${c.limitBytes ? ` of ${gb(c.limitBytes)} cap` : ""} at ${c.path}; ${c.gc ?? ""}`);
   L.push(`Processes checked: ${r.procs.checked} (${r.procs.unreadable} only by command line), systemd paths: ${r.procs.units}; ${r.procs.method}`);
+  if (r.releases) {
+    const rel = r.releases;
+    const remBytes = rel.remove.reduce((s, e) => s + e.bytes, 0);
+    L.push(`Releases: keeping ${rel.keep.length} (live/rollback/runtime-linked), removable ${rel.remove.length} (${gb(remBytes)})`);
+    for (const k of rel.keep) L.push(row(k.bytes, `keep:${k.app}`, k.path, k.reasons?.join(", ")));
+    for (const e of rel.remove) L.push(row(e.bytes, `old:${e.app}`, e.path));
+    if (rel.result) {
+      L.push(`Releases applied: removed ${rel.result.removed.length}, free space grew ${gb(rel.result.freedBytes)}; ${rel.result.failed.length} left alone`);
+      for (const f of rel.result.failed) L.push(row(f.bytes, `fail:${f.app}`, f.path, f.reasons?.join(", ")));
+    }
+  }
+  if (r.unpacked) {
+    const u = r.unpacked;
+    const bytes = u.candidates.reduce((s, c) => s + c.bytes, 0);
+    L.push(`Unpacked perf-loop frames (sibling .rdc kept): ${u.candidates.length} file(s), ${gb(bytes)}`);
+    for (const c of u.candidates) L.push(row(c.bytes, c.kind, c.path));
+    if (u.result) {
+      L.push(`Unpacked applied: removed ${u.result.removed.length}, free space grew ${gb(u.result.freedBytes)}; ${u.result.failed.length} left alone`);
+      for (const f of u.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
+    }
+  }
   if (r.applied) {
     const a = r.applied;
     L.push(`Applied: deleted ${a.deleted.length} path(s), ${gb(a.expectedBytes)} measured before delete, free space grew ${gb(a.freedBytes)}; ${a.failed.length} left alone`);
     for (const f of a.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
-  } else if (r.candidates.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
+  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
   return L.join("\n");
 }
 
@@ -701,15 +1125,37 @@ if (import.meta.main) {
     "disk-hygiene",
     async () => {
       const snap = await step("snapshot running processes and systemd units", () => snapshotProcs());
-      const ctx = await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap));
-      const caches = o.noCaches ? [] : await step("read kache/sccache size and GC state", () => cacheReport());
+      const ctx = o.roots.length
+        ? await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap))
+        : { cutoffMs: (o.now ?? Date.now()) - o.minAgeDays * DAY, now: o.now ?? Date.now(), sizes: !!o.sizes, snap, candidates: [], skipped: [], protected: [], roots: [] };
+      const caches = o.noCaches || (!o.roots.length && (o.pruneReleases || o.pruneUnpacked)) ? [] : await step("read kache/sccache/pool/agent storage state", () => cacheReport(undefined, !!o.sizes));
       let applied: Applied | undefined;
-      if (o.apply) {
+      if (o.apply && ctx.candidates.length) {
         applied = await step(`re-check and delete ${ctx.candidates.length} path(s)`, () => applyCandidates(ctx.candidates, o));
         await verify("every deleted path is gone", () => applied!.deleted.every((d) => !existsSync(d.path)) || "a deleted path is still on disk");
         await verify("every candidate was deleted or left alone with a reason", () => applied!.deleted.length + applied!.failed.length === ctx.candidates.length);
       }
+      let releases: Report["releases"];
+      if (o.pruneReleases || (!o.explicitRoots && !o.pruneUnpacked && IS_WIN)) {
+        const plan = await step("plan release retention (CustomT3 & Ettin)", () => planReleasePrune({ keep: o.keepReleases, snap }));
+        releases = { keep: plan.keep, remove: plan.remove };
+        if (o.apply && o.pruneReleases && plan.remove.length) {
+          releases.result = await step(`remove ${plan.remove.length} old release(s)`, () => applyReleasePrune(plan, { apply: true }));
+          await verify("every removed release is gone", () => releases!.result!.removed.every((d) => !existsSync(d.path)) || "a removed release is still on disk");
+        }
+      }
+      let unpacked: Report["unpacked"];
+      if (o.pruneUnpacked || (!o.explicitRoots && !o.pruneReleases && IS_WIN)) {
+        const now = o.now ?? Date.now();
+        const items = await step("find stale unpacked perf-loop frames", () => planUnpackedFrames(undefined, { now, minAgeHours: o.unpackAgeHours }));
+        unpacked = { candidates: items };
+        if (o.apply && o.pruneUnpacked && items.length) {
+          unpacked.result = await step(`remove ${items.length} unpacked frame(s)`, () => applyUnpackedFrames(items, { apply: true, now, minAgeHours: o.unpackAgeHours }));
+        }
+      }
       const r = buildReport(o, ctx, caches, applied);
+      if (releases) r.releases = releases;
+      if (unpacked) r.unpacked = unpacked;
       process.stdout.write(`${o.json ? JSON.stringify(r, null, 2) : formatReport(r)}\n`);
     },
     { report: !o.apply },
