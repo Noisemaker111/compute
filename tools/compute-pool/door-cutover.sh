@@ -161,11 +161,15 @@ node -e '
   const rw = (f, edit) => { let j = {}; try { j = JSON.parse(fs.readFileSync(f, "utf8")); } catch {} edit(j); fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); };
   rw(`${h}/.door/config.json`, (j) => { j.runner = neu; j.runners = [neu, "boat:door-runner"]; });
   rw(`${h}/.compute-fleet/machines.json`, (j) => { j.roles = { ...(j.roles || {}), "door-runner": neu }; delete j.roles["pool-box"]; });
+  // Ask 75 dropped openark-ingame and left openark-offbox with no replacement host; drop both keys (never fall back to the live game host).
+  rw(`${h}/.openark/hosts.json`, (j) => { delete j.ingame; delete j.offbox; });
   if (proberMoved === "1") rw(`${h}/.local/share/fleet-telemetry/fleet.local.json`, (j) => { j.prober = { ...(j.prober || {}), ssh: neu }; });
 ' "$new" "$([ -n "$prober_dir" ] && [ "$prober_rc" = 0 ] && echo 1)"
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$old" 'mkdir -p ~/.compute-worker && date -u +%FT%TZ > ~/.compute-worker/retired && systemctl --user stop compute-worker.service && echo "fleet worker stopped"' || say "could not stop the fleet worker on $old (stop it there: systemctl --user stop compute-worker)"
 # Nothing reaches it (the site's names resolve to the game host); stopping it proves the site does not need it.
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$old" 'sudo -n systemctl disable --now caddy && echo "caddy stopped"' || say "could not stop caddy on $old (stop it there: sudo systemctl disable --now caddy)"
+# bo3pub is ephemeral (jonpatch publish targets ubuntu-latest in ci.yml); surface it only if a live runner happens to be mid-job.
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$old" 'if ps -u bo3pub -o pid= 2>/dev/null | grep -q . || sudo -n test -e /home/bo3pub/runner-2.339.1/.runner 2>/dev/null; then echo "bo3pub active or registered — wait for publish job to exit before cancelling"; else echo "bo3pub idle and deregistered (no move needed)"; fi' || true
 
 say "5/5 answer checks"
 node "$here/tools/compute-pool/cutover-roles.mjs" "$old" --after || fail=1

@@ -166,8 +166,8 @@ export function cutoverRoles(o) {
       id: "openark-offbox",
       holds: ["openark-offbox"],
       what: "OpenARK's off-box host: parity, coverage and test-map overflow (last parity run Dec 21 08:26Z; 3 idle Dec 7 bench/genprof procs)",
-      to: "report & leave for now (ask 75: no ark-test GCP VM or alias, no 38 GB /srv/ark copy; never the live game host)",
-      move: "left as-is on the retiring box until OpenARK/Jon drop or relocate offbox before Dec 27-28; never silently repointed to the live game host",
+      to: "DROP on cutover (ask 75: no ark-test GCP VM or alias, no 38 GB /srv/ark copy; OpenARK refuses the live game host when offbox is unset)",
+      move: "door-cutover drops offbox (and ingame) from ~/.openark/hosts.json at cutover so retired-hosts passes; never falls back to the live game host",
       answers: (phase) => (phase === "after" ? "~/.openark/hosts.json offbox is dropped or relocated off the retiring box and never names the live game host" : `ssh ${oldArk} finds the ark binary and the ASE server tree, and ~/.openark/hosts.json offbox names it`),
       units: [],
       async check(ctx, phase) {

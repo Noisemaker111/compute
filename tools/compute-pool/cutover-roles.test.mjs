@@ -96,7 +96,7 @@ test("the dry run: every role answers on the old box today (with ask 75 drops, b
   assert.deepEqual(s.rows.map((r) => r.role.id), ["door-runner", "pool-box", "openark-offbox", "openark-ingame", "vigil-shadow", "bo3-release-runner", "fleet-prober", "ark-web-proxy"]);
   for (const r of s.rows) assert.ok(r.role.to && r.role.answers("before") && r.role.answers("after"), r.role.id);
   assert.match(row(s, "openark-ingame").role.to, /^DROP/);
-  assert.match(row(s, "openark-offbox").role.to, /^report & leave for now/);
+  assert.match(row(s, "openark-offbox").role.to, /^DROP on cutover/);
   assert.match(row(s, "vigil-shadow").role.to, new RegExp(`^${DOOR_HOME}`));
   assert.match(row(s, "bo3-release-runner").role.to, /ubuntu-latest/);
   assert.match(row(s, "ark-web-proxy").saw, /old\.10-0-0-9\.sslip\.io: spells the old IP/);
@@ -149,9 +149,9 @@ test("the telemetry prober left on the old box, or not writing on the new one, f
   assert.equal(row(none, "fleet-prober").ok, true, "a PC with no prober has nothing to move");
 });
 
-test("offbox never falls back to the game host and is reported for OpenARK decision before Dec 28", () => {
+test("offbox never falls back to the game host and is dropped cleanly on cutover", () => {
   const r = cutoverRoles({ old: "old-box" }).find((x) => x.id === "openark-offbox");
-  assert.match(r.to, /never the live game host/);
+  assert.match(r.to, /refuses the live game host|never the live game host/);
   assert.doesNotMatch(`${r.to} ${r.move}`, /fall back to the game host|^ark-test|->\s*ark-test/);
 });
 
