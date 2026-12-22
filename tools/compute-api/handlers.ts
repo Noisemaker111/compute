@@ -416,7 +416,7 @@ export const handlers: Handlers = {
         const hist = await pc.fetchPcHistory({});
         if (!hist) throw new ApiError("the PC meter is not running; `compute top start` starts it (`compute top install` also at logon); `compute top vps` shows the VPS.", 3);
         if (i.check) {
-          const ceilingPct = (await pool("host-guard.mjs")).winJobLimits()?.cpuPct ?? 100;
+          const ceilingPct = (await pool("host-guard.mjs")).winJobLimits()?.cpuPct ?? 35;
           const verdict = pc.saturationVerdict(pc.pcHourReport(hist), { remoteIdleCores: await (await cli()).remoteIdleCores(), ceilingPct });
           if (!verdict) throw new ApiError("the PC meter has no full minute yet; NOT RUN", 3);
           return { host: "pc", report: { check: verdict } };
