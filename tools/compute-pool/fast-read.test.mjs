@@ -79,6 +79,28 @@ on_os_windows.gate(test)("probePc --fast: no 300 ms CPU sample and no broker rea
   assert.ok(pc.ramTotalGb > 0);
 });
 
+on_os_windows.gate(test)("probePc --here: reads fresh host-load.json CPU%, else samples live CPU% instead of returning null", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-here-cpu-"));
+  const prev = process.env.COMPUTE_STATE_DIR;
+  process.env.COMPUTE_STATE_DIR = dir;
+  t.after(() => {
+    if (prev === undefined) delete process.env.COMPUTE_STATE_DIR;
+    else process.env.COMPUTE_STATE_DIR = prev;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(path.join(dir, "host-load.json"), JSON.stringify({ at: Date.now(), cpuPct: 31, cores: 24 }));
+  const t0 = performance.now();
+  const cached = await probePc({ here: true, gpu: false });
+  assert.equal(cached.cpuPct, 31);
+  assert.equal(cached.gpuBroker, null);
+  assert.ok(performance.now() - t0 < 2500, "uses fresh host-load.json without waiting on nvidia-smi or slow probes");
+
+  rmSync(path.join(dir, "host-load.json"));
+  const sampled = await probePc({ here: true, gpu: false });
+  assert.equal(typeof sampled.cpuPct, "number", "falls back to live sampleCpuPct when host-load.json is absent");
+  assert.ok(sampled.cpuPct >= 0 && sampled.cpuPct <= 100);
+});
+
 const vpsNode = { id: "game-host-1", label: "game-host", online: true, hardware: { hostname: "game-host", platform: "linux", cores: 16, ramTotalGb: 64 }, limits: { enabled: true } };
 test("placementSnapshot tier-1 still carries colab and gcp after the prep/probe overlap", async () => {
   const reachableVps = { reachable: true, cores: 16, load1: 1, ramAvailGb: 40, ramTotalGb: 64, diskFreeGb: 200, diskTotalGb: 400 };

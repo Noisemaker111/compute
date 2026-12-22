@@ -49,6 +49,7 @@ static class PcProbe
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr h, ref PROCESSENTRY32W pe);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr h, ref PROCESSENTRY32W pe);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder buf, ref uint size);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("psapi.dll", SetLastError = true)] static extern bool GetProcessMemoryInfo(IntPtr h, out PROCESS_MEMORY_COUNTERS pmc, uint cb);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
@@ -110,6 +111,32 @@ static class PcProbe
         }
         finally { CloseHandle(h); }
         return 0;
+    }
+
+    static string GetImagePath(uint pid)
+    {
+        var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return "";
+        try
+        {
+            var buf = new StringBuilder(1024);
+            uint size = (uint)buf.Capacity;
+            return QueryFullProcessImageNameW(h, 0, buf, ref size) ? buf.ToString(0, (int)size) : "";
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// Agent-owned game rig trees (same exclusion `presence ark --exclude-path openark-accept` applies).
+    /// Checked by executable path so orphaned test rigs stay classified as agent work even after their launcher exits
+    /// and even when running in an isolated WinSta0\Compute-* desktop where GetForegroundWindow() is null.
+    static readonly string[] AgentGamePaths = { "\\openark-accept\\", "\\game-test-accept\\" };
+
+    static bool IsAgentGamePath(string imagePath)
+    {
+        if (string.IsNullOrEmpty(imagePath)) return false;
+        var norm = imagePath.Replace('/', '\\').ToLowerInvariant();
+        foreach (var marker in AgentGamePaths) if (norm.Contains(marker)) return true;
+        return false;
     }
 
     /// Game launchers and Jon's desktop shell. A process whose nearest such ancestor comes before any agent root is Jon's.
@@ -253,10 +280,11 @@ static class PcProbe
 
             if (isGame)
             {
-                var item = string.Format("{{\"name\":\"{0}\",\"pid\":{1},\"ramGb\":{2:0.00},\"visible\":{3},\"foreground\":{4},\"underAgent\":{5}}}",
+                var imagePath = GetImagePath(pid);
+                var item = string.Format("{{\"name\":\"{0}\",\"pid\":{1},\"ramGb\":{2:0.00},\"visible\":{3},\"foreground\":{4},\"underAgent\":{5},\"path\":\"{6}\"}}",
                     Esc(name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name),
-                    pid, ramMb / 1024.0, visible ? "true" : "false", pid == fgPid ? "true" : "false", underAgent ? "true" : "false");
-                if (OwnedByAgent(procs, pid)) agentGames.Add(item);
+                    pid, ramMb / 1024.0, visible ? "true" : "false", pid == fgPid ? "true" : "false", underAgent ? "true" : "false", Esc(imagePath));
+                if (OwnedByAgent(procs, pid) || IsAgentGamePath(imagePath)) agentGames.Add(item);
                 else games.Add(item);
             }
             else if (ramMb >= 1536 || name.IndexOf("strata", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("llama", StringComparison.OrdinalIgnoreCase) >= 0)

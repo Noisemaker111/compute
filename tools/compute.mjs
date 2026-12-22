@@ -82,6 +82,7 @@ const [
   { hostShareLines, hostShareVerdict, hostSplitBetween, movedOff, passwdLogins, readHostUsage },
   { readClosedPlaces },
   { fetchOfficialGcpCredits, officialCreditSummary },
+  { readFleetPc },
 ] = await Promise.all([
   import("./compute-pool/colab.mjs"),
   import("./compute-pool/gpu-broker-client.mjs"),
@@ -119,6 +120,7 @@ const [
   import("./compute-pool/host-share.mjs"),
   import("./compute-pool/game-host.mjs"),
   import("./compute-pool/gcp-credits.mjs"),
+  import("./compute-pool/fleet-load.mjs"),
 ]);
 mark("imports");
 
@@ -378,9 +380,10 @@ async function sampleCpuPct(ms = 300) {
  * The local PC's state. With `fast` (status --fast, cost --fast, pick thread) the 300 ms CPU-% sample, pc-probe's
  * 250 ms smoothness window and the GPU-broker read are skipped (cpuPct/smooth/gpuBroker null): no fast reader prints
  * or decides on them, and each alone blew the 0.4 s read budget. Placement probes call this without `fast` and keep all.
- * `here` (a `--here` job on this PC): only what hereCandidate reads, whether a game is up and, for a GPU need, which
- * card this is. pc-probe runs without its 250 ms smoothness window (--smooth-ms 0), nvidia-smi only for a GPU need, and
- * no CPU sample, broker read or T3 thread list: 350 ms of probing a job that is staying here anyway.
+ * `here` (a `--here` job on this PC): only what hereCandidate reads, whether a game is up, whole-PC CPU% (from the
+ * daemon's fresh host-load.json, or a 300 ms sample if the daemon isn't keeping it fresh — never null so pcOverTarget
+ * judges real load when a game is active), and for a GPU need which card this is. pc-probe runs without its 250 ms
+ * smoothness window (--smooth-ms 0), nvidia-smi only for a GPU need, and no broker read or T3 thread list.
  */
 export async function probePc({ fast = false, here = false, gpu: wantGpu = true } = {}) {
   if (!IS_WIN) {
@@ -407,6 +410,9 @@ export async function probePc({ fast = false, here = false, gpu: wantGpu = true 
 
   const none = Promise.resolve({ ok: false, stdout: "" });
   const light = fast || here;
+  const hostLoad = here && !fast ? readHostLoad() : null;
+  const cachedCpuPct = typeof hostLoad?.cpuPct === "number" && Number.isFinite(hostLoad.cpuPct) ? hostLoad.cpuPct : null;
+  const sampleCpu = !fast && cachedCpuPct === null;
   let probeExe;
   const [gpuRes, appsRes, probeRes, activeThreads, cpuPct, gpuBroker] = await Promise.all([
     here && !wantGpu ? none : runAsync("nvidia-smi", ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"], { timeout: 4000 }),
@@ -414,7 +420,7 @@ export async function probePc({ fast = false, here = false, gpu: wantGpu = true 
     // The 250 ms smoothness window feeds pcPressure, which only placement reads: fast readers and --here skip it.
     (probeExe = pcProbeExe()) && existsSync(probeExe) ? runAsync(probeExe, light ? ["--smooth-ms", "0"] : [], { timeout: 3000 }) : none,
     here ? Promise.resolve([]) : readLocalT3Threads(),
-    light ? Promise.resolve(null) : sampleCpuPct(),
+    sampleCpu ? sampleCpuPct() : Promise.resolve(cachedCpuPct),
     light ? Promise.resolve(null) : brokerStatus(),
   ]);
 
@@ -441,12 +447,23 @@ export async function probePc({ fast = false, here = false, gpu: wantGpu = true 
     } catch {}
   }
 
+  const fleetPc = !fast && activeGames.length ? readFleetPc() : null;
+  const fleetGame = fleetPc?.game ? String(fleetPc.game).toLowerCase().replace(/\.exe$/, "") : null;
+  const gameCpuPct =
+    fleetGame &&
+    typeof fleetPc.gameCpuPct === "number" &&
+    Number.isFinite(fleetPc.gameCpuPct) &&
+    activeGames.some((g) => String(g?.name ?? "").toLowerCase().replace(/\.exe$/, "") === fleetGame)
+      ? fleetPc.gameCpuPct
+      : null;
+
   return {
     host: os.hostname(),
     platform: process.platform,
     local: true,
     cores: os.cpus().length,
     cpuPct,
+    gameCpuPct,
     ramTotalGb: totalRamGb,
     ramFreeGb: freeRamGb,
     diskFreeGb,
