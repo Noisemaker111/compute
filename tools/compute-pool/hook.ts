@@ -174,9 +174,9 @@ const TAIL_BYTES = 1 << 20;
 type Agg = Record<string, [n: number, cpuS: number, procs: number, streak: number]>;
 const keyOf = (repo: string | null, sig: string) => `${String(repo ?? "").toLowerCase()}\u0000${sig}`;
 // Bumped whenever what the cache sums changes, so an older heavy-cache.json is rebuilt instead of trusted.
-const CACHE_V = 4;
+const CACHE_V = 5;
 /** Never heavy on their own: a history row that says so measured a compound line or a wrapper, not them. */
-const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true false sleep tee xargs env time date pwd cd export set return exit".split(" "));
+const LIGHT = new Set("cat cp mv ln ls mkdir touch rm sed awk grep rg find head tail echo printf sort wc diff jq source eval for while if test true false sleep tee xargs env time date pwd cd export set return exit builtin 4thwall".split(" "));
 // Runs a command needs in this repo's history before its average moves it.
 export const HEAVY_MIN_RUNS = 2;
 /**
@@ -187,7 +187,7 @@ export const HEAVY_MIN_RUNS = 2;
  */
 export const HEAVY_STREAK = 2;
 export const HEAVY_STREAK_PROCS = 150;
-const leadWord = /^(?:cd|export|set|source|pushd|popd|\.|do|then|else|elif|fi|done|for|while|until|if|case|esac)(?:\s|$)/;
+const leadWord = /^(?:cd|export|set|source|pushd|popd|\.|do|then|else|elif|fi|done|for|while|until|if|case|esac|builtin|[(){}[\]])(?:\s|$)/;
 /** The one real command in a shell line (not a cd/export, a light tool or a host-only one), else null: whose cost the line is. */
 function soleCommand(line: string): string | null {
   let found: string | null = null;

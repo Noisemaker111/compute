@@ -388,3 +388,14 @@ test("a script marked `compute: here` never moves, even when a busy PC spills ev
   expect(run("bun tools/other.ts", "win32")).toBeNull();
   expect(run("bun test", "win32")).toBe("compute -- 'bun test'");
 });
+
+test("dispatcher subcommands keep separate history signatures and shell fragments are ignored", async () => {
+  const { family, signature } = await import("../command-family.ts");
+  expect(signature("bun tools/openark.ts mod new compass-strip --kind ui")).toBe("bun openark.ts mod new");
+  expect(signature("bun tools/openark.ts mod ui compass-strip")).toBe("bun openark.ts mod ui");
+  expect(signature("bun tools/openark.ts mod check spell_book")).toBe("bun openark.ts mod check");
+  expect(signature("bun tools/openark.ts mod new compass-strip")).not.toBe(signature("bun tools/openark.ts mod check spell_book"));
+  expect(family("done)")).toBe("");
+  expect(family("builtin shopt extglob")).toBe("");
+  expect(family("{ case ${BASH_VERSINFO-}")).toBe("");
+});

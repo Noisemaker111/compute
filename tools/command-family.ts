@@ -20,8 +20,9 @@ export function core(input: string) {
   }
   return s.replace(/^(timeout\s+\d+\s+|time\s+|env\s+(\w+=\S+\s+)*)/, "");
 }
-/** A command family: program plus its first two non-flag arguments (directories dropped, digits folded), ssh host plus the
- *  first remote word, and <inline>/<stdin-script> for interpreter one-liners. `python bench/exposure.py jars x` -> `python exposure.py jars`. */
+/** A command family: program plus its first two non-flag arguments (three when the second word is a script dispatcher
+ *  like `bun tools/openark.ts mod new`, so `mod new` / `mod ui` never share history with `mod check`), digits folded,
+ *  ssh host plus the first remote word, and <inline>/<stdin-script> for interpreter one-liners. */
 export function family(input: string) {
   const full = core(input);
   const tokens = (s: string): string[] => [...(s.match(/"[^"]*"|'[^']*'|\S+/g) ?? [])];
@@ -31,10 +32,13 @@ export function family(input: string) {
   // A PowerShell here-string piped to an interpreter (@' … '@ | python -) is a stdin script like python - <<EOF.
   if (/^@['"]/.test(toks[0])) return "powershell <stdin-script>";
   const prog = base(toks[0]);
+  // Shell syntax fragments (`)`, `done)`, `{`, `builtin`) are not commands and must never pollute history.
+  if (!prog || /^[(){}[\]]|^done\)?$|^builtin$/i.test(prog)) return "";
   // ssh's remote command is quoted and may hold && or ;, so it is read whole.
   if (prog === "ssh") toks = tokens(full);
   const out = [prog];
-  for (let i = 1; i < toks.length && out.length < 3; i++) {
+  let limit = 3;
+  for (let i = 1; i < toks.length && out.length < limit; i++) {
     const t = toks[i];
     if (/^(-c|-e|--eval|-p)$/.test(t) && /python|node|bun|deno/.test(prog)) {
       out.push("<inline>");
@@ -60,7 +64,18 @@ export function family(input: string) {
       if (w[0]) out.push(base(w[0]));
       break;
     }
-    out.push(base(t).replace(/\d+/g, "#").slice(0, 40));
+    const piece = base(t).replace(/\d+/g, "#").slice(0, 40);
+    // A runner executing a repo script with a subcommand verb (`bun tools/openark.ts mod new`) gets one more token so
+    // distinct verbs keep separate histories, while path arguments (`node scan.mjs . summary`) stay grouped together.
+    if (
+      out.length === 2 &&
+      /^(?:bun|node|deno|tsx|python3?|py)$/i.test(out[0]) &&
+      /\.(?:[cm]?[jt]s|py)$/i.test(out[1]) &&
+      /^[a-z][a-z0-9:_-]*$/i.test(piece)
+    ) {
+      limit = 4;
+    }
+    out.push(piece);
   }
   return out.join(" ");
 }
