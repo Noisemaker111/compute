@@ -43,13 +43,17 @@ onLinux.gate(test)("untagged work on the runner (the door's untagged-seats) coun
   rmTree(dir);
 });
 
-onLinux.gate(test)("a door runner runs doors only: every compute job there answers FULL, even with every seat free", () => {
+onLinux.gate(test)("a door runner shares seats by default and refuses only when COMPUTE_JOBS_ON_DOOR_RUNNER=0", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "seats-doors-only-"));
   writeFileSync(path.join(dir, "seats"), "3 3-11 3\n");
-  const r = seat(dir, 1, { env: { COMPUTE_JOBS_ON_DOOR_RUNNER: "" } });
+  const shared = seat(dir, 1, { env: { COMPUTE_JOBS_ON_DOOR_RUNNER: "" } });
+  assert.equal(shared.status, 0, shared.stdout + shared.stderr);
+  assert.match(shared.stdout, /^RSD=\S+job-cj-test\.lock RSC=3-11$/m);
+  rmTree(path.join(dir, "job-cj-test.lock"));
+  const r = seat(dir, 1, { env: { COMPUTE_JOBS_ON_DOOR_RUNNER: "0" } });
   assert.equal(r.status, 69, r.stdout + r.stderr);
   assert.match(r.stdout, /__CW_n1_FULL door runner: doors only/);
-  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".lock")), [], "no seat taken");
+  assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".lock") && f !== ".compute.lock"), [], "no seat taken");
   rmTree(dir);
 });
 

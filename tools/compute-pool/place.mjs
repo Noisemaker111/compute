@@ -620,33 +620,40 @@ function buildRaw(need, snap) {
     else if (!boat?.available) notes.push(`boat: ${boat?.error || "CLI not available on this machine"}`);
     else {
       const now = snap.now ?? Date.now();
+      const warmReqCores = jobCores(need);
+      const warmReqRam = need?.ramGb ?? DEFAULT_CPU_RAM_GB;
       const warmOk = boatWarmGuard(boat.billing, { now });
       if (warmOk.ok) {
         const leasedPlaces = new Set((snap.leases || []).map((l) => l.place));
         for (const s of boat.sandboxes || []) {
           const parsed = parseWarmName(s.name);
           if (!parsed || !isWarmSandboxReady(s, boat.billing)) continue;
-          if (leasedPlaces.has(`boat:${s.id}`)) continue;
+          if (need.quiet && leasedPlaces.has(`boat:${s.id}`)) continue;
           if (isWarmSandboxNearExpiry(s, { now })) {
             notes.push(`boat:${s.id}: near TTL expiry, skipping warm reuse`);
             continue;
           }
           const type = s.type || parsed.type;
           const warmSpec = BOAT_TYPES.find((t) => t.type === type);
-          if (!warmSpec || warmSpec.ramGb - 1 < (need?.ramGb ?? DEFAULT_CPU_RAM_GB)) continue;
+          if (!warmSpec || warmSpec.ramGb - 1 < warmReqRam) continue;
+          if (!need.quiet && warmReqCores > warmSpec.vcpu) continue;
           out.push({
             place: `boat:${s.id}`,
-            exclusive: true,
+            exclusive: Boolean(need.quiet),
+            ramGb: warmReqRam,
+            capacityGb: warmSpec.ramGb - 1,
+            cores: Math.min(warmSpec.vcpu, warmReqCores),
+            capacityCores: warmSpec.vcpu,
             kind: "boat",
             warm: true,
             sandboxId: s.id,
             sandboxName: s.name,
             spec: warmSpec,
-            why: `warm Boat ${warmSpec.type} VM ${s.id} (0 starts, $0 extra)`,
+            why: `warm Boat ${warmSpec.type} VM ${s.id} (${need.quiet ? "exclusive" : `${warmSpec.vcpu}c/${warmSpec.ramGb - 1}G shared`}, 0 starts, $0 extra)`,
           });
         }
       }
-      const spec = typeFor(need, boat.billing);
+      const spec = typeFor({ ...need, cores: warmReqCores, ramGb: warmReqRam }, boat.billing);
       const g = boat.billing ? boatGuard(boat.billing, { spec, now }) : { ok: true };
       if (!g.ok) notes.push(`boat: ${g.reason}`);
       else
@@ -729,7 +736,8 @@ function buildRaw(need, snap) {
       return (b.telemetry?.ramFreeGb ?? 0) - (a.telemetry?.ramFreeGb ?? 0);
     });
     for (const n of sortedFleet) {
-      if (n.caps?.includes("door-runner") || n.role === "door-runner" || snap.doorRunnerNodeIds?.includes(n.id)) {
+      const isDoorRunner = Boolean(n.caps?.includes("door-runner") || n.role === "door-runner" || snap.doorRunnerNodeIds?.includes(n.id));
+      if (isDoorRunner && (snap.doorRunnerBlock === true || n.limits?.doorOnly === true)) {
         notes.push(`fleet ${n.label}: serving doors (doors only; pool jobs stay off the active door runner)`);
         continue;
       }
@@ -775,16 +783,19 @@ function buildRaw(need, snap) {
       }
       const cpuCap = n.limits?.maxCpuPct != null ? `, CPU capped at ${n.limits.maxCpuPct}%` : "";
       const fleetCores = Math.floor(Number(n.limits?.maxCores ?? n.hardware?.cores ?? 0));
+      const afterCores = isDoorRunner ? Math.max(1, Math.floor(fleetCores / 4)) : 0;
+      const doorSeatReserve = isDoorRunner ? Math.max(1, Math.floor(Math.max(1, fleetCores - afterCores) / 3)) : 0;
+      const poolCores = isDoorRunner && fleetCores > 0 ? Math.max(1, fleetCores - afterCores - doorSeatReserve) : fleetCores;
       out.push({
         place: `fleet:${n.id}`,
         exclusive: false,
         ramGb: need.ramGb,
         capacityGb: allowGb,
-        ...(fleetCores > 0 ? { cores: reqCores, capacityCores: fleetCores } : {}),
+        ...(poolCores > 0 ? { cores: reqCores, capacityCores: poolCores } : {}),
         kind: "fleet",
         nodeId: n.id,
         ...(directSsh ? { ssh: directSsh } : {}),
-        why: `fleet node ${n.label} (${allowGb} GB RAM allowed${cpuCap}${directSsh ? `, direct ssh-mux ${directSsh}` : ""})`,
+        why: `fleet node ${n.label} (${allowGb} GB RAM allowed${cpuCap}${isDoorRunner ? ", door-runner shared; 1 seat kept for doors" : ""}${directSsh ? `, direct ssh-mux ${directSsh}` : ""})`,
       });
     }
   }

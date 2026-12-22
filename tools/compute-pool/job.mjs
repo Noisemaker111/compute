@@ -32,9 +32,9 @@ import {
   stopSession, touchColabWarm,
 } from "./colab.mjs";
 import {
-  BOAT_MAX_WARM, BOAT_RESERVE_H, boatMaxWarm, boatRun, boatWarmIdleS, boatWarmStateFile, boatWarmTtlS,
+  BOAT_MAX_WARM, BOAT_RESERVE_H, boatMaxWarm, boatRun, boatVmBusy, boatWarmIdleS, boatWarmStateFile, boatWarmTtlS,
   deleteSandbox, findBoat, forgetWarmSandbox, isSandboxDead, isWarmPoolSandbox,
-  listSandboxes, openBoat, touchWarmSandbox,
+  listSandboxes, markWarmJobBusy, openBoat, releaseWarmJob,
 } from "./boat.mjs";
 import { debitCapacity } from "./capacity.mjs";
 import { appendUsage, receipt } from "./cost.mjs";
@@ -635,8 +635,8 @@ async function runJobLive(opts, snap, id, live) {
         heldFrom = Date.now();
         tier = chosen.spec?.type ?? null;
         boatRate = chosen.spec?.rate ?? 1;
-        // busyBy: an orphan sweep leaves a warm VM a job here is using alone, lease or not (boat.mjs sweepOrphans).
-        touchWarmSandbox(sbx.id, heldFrom, warmStateFile, { type: tier, name: sbx.name, busyBy: id });
+        // busyJobs: an orphan sweep and exiting peers leave a shared warm VM alone while any job runs on it.
+        markWarmJobBusy(sbx.id, id, heldFrom, warmStateFile, { type: tier, name: sbx.name });
         live?.setPlace(`boat:${sbx.id}`);
         p.info(`boat: reusing warm ${tier ? `${tier} ` : ""}VM ${sbx.id} (0 starts)`);
         await lease?.update({ place: `boat:${sbx.id}`, detail: chosen.spec ? `warm ${chosen.spec.type} ${chosen.spec.vcpu} vCPU/${chosen.spec.ramGb} GB` : "warm" });
@@ -1230,16 +1230,23 @@ async function runJobLive(opts, snap, id, live) {
       }
       if (keepWarm) { // no-warm-cache: ok (Boat free-start rate-limit VM reuse)
         openBoats.delete(sbx.id);
-        touchWarmSandbox(sbx.id, Date.now(), warmStateFile, { type: tier, name: sbx.name, busyBy: null });
-        p.info(`kept Boat VM ${sbx.id} warm (reused by next job; auto-reaped after ${Math.round(boatWarmIdleS() / 60)}m idle or ${Math.round(boatWarmTtlS() / 60)}m TTL)`);
+        const remaining = releaseWarmJob(sbx.id, id, Date.now(), warmStateFile, { type: tier, name: sbx.name });
+        p.info(`kept Boat VM ${sbx.id} warm (${remaining.length ? `${remaining.length} peer job(s) still active` : "reused by next job"}; auto-reaped after ${Math.round(boatWarmIdleS() / 60)}m idle or ${Math.round(boatWarmTtlS() / 60)}m TTL)`);
       } else {
-        if (opts.keep && !overMax && !uncounted && !ac.signal.aborted && !boatDead) p.info("--keep does not keep Boat VMs when warm mode is off or plan hours are low; deleting");
-        const ts = performance.now();
-        const r = await deleteSandbox({ id: sbx.id, run: boatRunFn });
-        openBoats.delete(sbx.id);
-        forgetWarmSandbox(sbx.id, warmStateFile);
-        const whyDel = overMax ? ` (over BOAT_MAX_WARM=${BOAT_MAX_WARM})` : uncounted ? ` (could not count warm VMs: ${uncounted})` : boatDead ? " (unreachable warm VM)" : "";
-        p.info(r.gone ? `deleted Boat VM ${sbx.id}${whyDel} (${secs(performance.now() - ts)}); 0 left from this job` : `could NOT confirm Boat VM ${sbx.id} is gone (${r.out}); its TTL ends it, and the next Boat job sweeps it`);
+        const remaining = boatWarm || boatReused ? releaseWarmJob(sbx.id, id, Date.now(), warmStateFile, { type: tier, name: sbx.name }) : [];
+        const peerBusy = remaining.length > 0 || (boatReused && !boatDead && (await boatVmBusy(sbx, { run: boatRunFn }).catch(() => "unknown")) !== "idle");
+        if (peerBusy) {
+          openBoats.delete(sbx.id);
+          p.info(`kept shared Boat VM ${sbx.id} alive (another job is still running on it)`);
+        } else {
+          if (opts.keep && !overMax && !uncounted && !ac.signal.aborted && !boatDead) p.info("--keep does not keep Boat VMs when warm mode is off or plan hours are low; deleting");
+          const ts = performance.now();
+          const r = await deleteSandbox({ id: sbx.id, run: boatRunFn });
+          openBoats.delete(sbx.id);
+          forgetWarmSandbox(sbx.id, warmStateFile);
+          const whyDel = overMax ? ` (over BOAT_MAX_WARM=${BOAT_MAX_WARM})` : uncounted ? ` (could not count warm VMs: ${uncounted})` : boatDead ? " (unreachable warm VM)" : "";
+          p.info(r.gone ? `deleted Boat VM ${sbx.id}${whyDel} (${secs(performance.now() - ts)}); 0 left from this job` : `could NOT confirm Boat VM ${sbx.id} is gone (${r.out}); its TTL ends it, and the next Boat job sweeps it`);
+        }
       }
     }
     if (heldFrom) heldMs = Date.now() - heldFrom;

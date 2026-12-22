@@ -25,10 +25,9 @@ export function runnerSeatSnippet(cores = 1) {
 _rs_d="\${DOOR_RUNNER_DIR:-$HOME/door/.runner}"
 # A test run (COMPUTE_ALLOW_REAL_CLOUD=0) never takes the box's live seats unless it names its own seat dir.
 [ -z "\${DOOR_RUNNER_DIR:-}" ] && [ "\${COMPUTE_ALLOW_REAL_CLOUD:-}" = 0 ] && _rs_d=/nonexistent
-# A door runner runs doors only (2026-12-21 14:20Z: 2 doors and 1 compute job held the door runner's 3 seats, and the next two
-# hq-ops doors failed "full" with half their budget left): every job there answers FULL and is placed elsewhere.
-# COMPUTE_JOBS_ON_DOOR_RUNNER=1 brings back the shared count below (doors first, one seat always kept for a door).
-if [ -r "$_rs_d/seats" ] && [ "\${COMPUTE_JOBS_ON_DOOR_RUNNER:-0}" != 1 ]; then
+# Shared door seats are ON by default (doors always come first: one seat is strictly reserved for a door, and seated jobs
+# run on the door's cpus via taskset). Set COMPUTE_JOBS_ON_DOOR_RUNNER=0 to switch a runner back to doors-only.
+if [ -r "$_rs_d/seats" ] && [ "\${COMPUTE_JOBS_ON_DOOR_RUNNER:-1}" != 1 ]; then
   printf '%s %s\\n' "__CW_\${N}_FULL" "door runner: doors only, so compute places this job on another box"
   exit 69
 fi

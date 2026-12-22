@@ -1243,7 +1243,7 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   assert.ok(winOnly.notes.some((n) => /vps:.*Windows-only/.test(n)), winOnly.notes.join("\n"));
 });
 
-test("placement keeps heavy pool jobs off the active door runner (by cap, role, or hosts.json door-runner fleetNodeId)", () => {
+test("placement shares a door runner with pool jobs while reserving 1 door seat + after-land cores (unless doorOnly)", () => {
   const mkNode = (over = {}) => ({
     id: "dev-box-door", label: "door-host", online: true, caps: ["workspace"],
     hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 386 },
@@ -1251,21 +1251,26 @@ test("placement keeps heavy pool jobs off the active door runner (by cap, role, 
     ...over,
   });
   const base = { vps: { reachable: false }, pc: null, colab: { available: false }, gcp: { available: false }, boat: { available: false } };
-  // Control: an ordinary Linux fleet node is eligible.
+  // Control: an ordinary Linux fleet node offers all 12 cores (11 free at 5% CPU via fit.mjs).
   const plain = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode()] });
-  assert.deepEqual(plain.candidates.map((c) => c.place), ["fleet:dev-box-door"]);
-  // Excluded when worker advertises door-runner cap.
-  const byCap = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode({ caps: ["workspace", "door-runner"] })] });
-  assert.deepEqual(byCap.candidates, []);
-  assert.match(byCap.notes.join("\n"), /serving doors/i);
-  // Excluded when hub tags node with role door-runner.
-  const byRole = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode({ role: "door-runner" })] });
-  assert.deepEqual(byRole.candidates, []);
-  assert.match(byRole.notes.join("\n"), /serving doors/i);
-  // Excluded when hosts.json says its fleetNodeId holds door-runner (even before the worker restarts).
-  const byHost = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode()], doorRunnerNodeIds: ["dev-box-door"] });
-  assert.deepEqual(byHost.candidates, []);
-  assert.match(byHost.notes.join("\n"), /serving doors/i);
+  assert.equal(plain.candidates[0].capacityCores, 11);
+  // Door runner (by cap, role, or hosts.json doorRunnerNodeIds) shares 6 cores (12 - 3 after - 3 door seat reserve).
+  for (const [node, extra] of [
+    [mkNode({ caps: ["workspace", "door-runner"] }), {}],
+    [mkNode({ role: "door-runner" }), {}],
+    [mkNode(), { doorRunnerNodeIds: ["dev-box-door"] }],
+  ]) {
+    const r = buildCandidates(parseNeed("cpu"), { ...base, ...extra, fleetNodes: [node] });
+    assert.deepEqual(r.candidates.map((c) => c.place), ["fleet:dev-box-door"]);
+    assert.equal(r.candidates[0].capacityCores, 6);
+    assert.match(r.candidates[0].why, /door-runner shared; 1 seat kept for doors/);
+  }
+  // Explicit doorOnly / doorRunnerBlock still excludes it.
+  const blocked = buildCandidates(parseNeed("cpu"), { ...base, doorRunnerBlock: true, fleetNodes: [mkNode({ caps: ["workspace", "door-runner"] })] });
+  assert.deepEqual(blocked.candidates, []);
+  assert.match(blocked.notes.join("\n"), /serving doors/i);
+  const byLimit = buildCandidates(parseNeed("cpu"), { ...base, fleetNodes: [mkNode({ role: "door-runner", limits: { enabled: true, maxCores: 12, maxRamGb: 42, doorOnly: true } })] });
+  assert.deepEqual(byLimit.candidates, []);
 });
 
 test("a job on the RTX 3070 gives the card back mid-run when the owner starts a game or the card runs hot", async () => {
@@ -2083,13 +2088,16 @@ test("Boat spend guard: refuses past the deadline, with plan hours used up, or w
   assert.equal(late.ttlS, 3600);
   assert.match(boatGuard(boatBilling(), { spec: large, now: Date.parse("2030-06-01T13:55:00Z") }).reason, /under 10 minutes/);
 
-  // Large while the plan has room (its hours expire unused), smaller as it runs low; RAM decides what fits.
-  assert.equal(typeFor({ ramGb: 2 }, boatBilling()).type, "large");
-  assert.equal(typeFor({ ramGb: 2 }, boatBilling({ planHoursLeft: 30 })).type, "default");
-  assert.equal(typeFor({ ramGb: 2 }, boatBilling({ planHoursLeft: 10 })).type, "small");
-  assert.equal(typeFor({ ramGb: 6 }, boatBilling({ planHoursLeft: 10 })).type, "default");
+  // Sized by actual demand so 1-2c jobs burn 0.5x instead of 2x; RAM/quiet/cores step up only when needed.
+  assert.equal(typeFor({ ramGb: 2 }, boatBilling()).type, "small");
+  assert.equal(typeFor({ ramGb: 2, cores: 2 }, boatBilling()).type, "small");
+  assert.equal(typeFor({ ramGb: 2, cores: 3 }, boatBilling()).type, "default");
+  assert.equal(typeFor({ ramGb: 2, cores: 5 }, boatBilling()).type, "large");
+  assert.equal(typeFor({ ramGb: 2, quiet: true }, boatBilling()).type, "large");
+  assert.equal(typeFor({ ramGb: 6 }, boatBilling()).type, "default");
+  assert.equal(typeFor({ ramGb: 10 }, boatBilling()).type, "large");
   assert.equal(typeFor({ ramGb: 20 }, boatBilling()), null);
-  assert.equal(typeFor({ ramGb: 2 }, boatBilling({ types: { small: true, default: true, large: false } })).type, "default");
+  assert.equal(typeFor({ ramGb: 2, cores: 1 }, boatBilling({ types: { small: false, default: true, large: true } })).type, "default");
 });
 
 test("boat billing JSON parses into the guard's numbers", async () => {
@@ -2106,7 +2114,7 @@ test("CPU overflow order: VPS, then prepaid Boat, then Colab, then GCP; Boat nev
   const snap = { vps: vps(), vpsNode, fleetNodes: [vpsNode], boat: { available: true, billing: boatBilling() }, colab: colab(), gcp: { available: true }, pc: null, now: Date.parse("2026-12-08T04:00:00Z") };
   const order = buildCandidates(parseNeed("cpu"), snap).candidates.map((c) => c.place);
   assert.deepEqual(order, ["vps", "boat:new", "colab:new"]);
-  assert.match(buildCandidates(parseNeed("cpu"), snap).candidates.find((c) => c.place === "boat:new").why, /large VM \(8 vCPU, 16 GB\).*\$0 extra/, "Boat's why names the prepaid VM it would start");
+  assert.match(buildCandidates(parseNeed("cpu"), snap).candidates.find((c) => c.place === "boat:new").why, /small VM \(2 vCPU, 4 GB\).*\$0 extra/, "Boat's why names the sized VM it would start");
   assert.ok(!buildCandidates(parseNeed("gpu"), snap).candidates.some((c) => c.kind === "boat"));
   const expired = buildCandidates(parseNeed("cpu"), { ...snap, now: Date.parse("2030-06-02T00:00:00Z") });
   assert.ok(!expired.candidates.some((c) => c.kind === "boat"));
@@ -2465,16 +2473,16 @@ on_bash.gate(test)("a CPU job on Boat: VM from plan hours, workspace in, output 
       { vps: { reachable: false }, boat: { available: true, billing: boatBilling() }, colab: { available: false }, gcp: { available: false }, pc: null },
     );
     assert.equal(r.code, 3, "the command's own exit code comes back");
-    assert.equal(r.place, "boat:bx_test1 (large)");
+    assert.equal(r.place, "boat:bx_test1 (small)");
     assert.ok(out.some((l) => l.includes("from the caller")) && out.some((l) => l.includes("on-boat")));
     assert.equal(readFileSync(path.join(cwd, "out.txt"), "utf8").trim(), "result");
     const made = b.calls.find((c) => c[0] === "new");
-    assert.deepEqual(made.slice(0, 3), ["new", "--type", "large"]);
+    assert.deepEqual(made.slice(0, 3), ["new", "--type", "small"]);
     assert.ok(made.includes("--no-env") && made[made.indexOf("--ttl") + 1] === "7200", "no stored secrets, capped life");
     assert.equal(b.calls.filter((c) => c[0] === "delete").length, 1);
     assert.equal(b.sandboxes.length, 0, "0 sandboxes left");
     assert.equal(openBoats.size, 0);
-    assert.match(r.receipt.text, /^\$0\.00 extra \(Boat large, ~[\d.]+ plan h/);
+    assert.match(r.receipt.text, /^\$0\.00 extra \(Boat small, ~[\d.]+ plan h/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
@@ -2765,11 +2773,16 @@ test("warm Boat VM placement: ordered before boat:new, still offered at 0 starts
   const r = buildCandidates(parseNeed("cpu"), baseSnap);
   assert.deepEqual(r.candidates.map((c) => c.place), ["vps", "boat:bx_warm1", "boat:bx_warm2", "boat:new", "colab:new"]);
   const warm1 = r.candidates.find((c) => c.place === "boat:bx_warm1");
-  assert.equal(warm1.exclusive, true);
+  assert.equal(warm1.exclusive, false);
+  assert.equal(warm1.capacityCores, 8);
+  assert.equal(warm1.capacityGb, 15);
   assert.equal(warm1.warm, true);
   assert.equal(warm1.sandboxId, "bx_warm1");
   assert.equal(warm1.spec.type, "large");
-  assert.equal(warm1.why, "warm Boat large VM bx_warm1 (0 starts, $0 extra)");
+  assert.equal(warm1.why, "warm Boat large VM bx_warm1 (8c/15G shared, 0 starts, $0 extra)");
+  const quietWarm = buildCandidates(parseNeed("cpu,quiet"), baseSnap).candidates.find((c) => c.place === "boat:bx_warm1");
+  assert.equal(quietWarm.exclusive, true);
+  assert.match(quietWarm.why, /exclusive, 0 starts/);
 
   // RAM filtering: cpu:8g skips small (4 GB - 1 = 3 GB < 8 GB) and keeps large (16 GB - 1 = 15 GB).
   const big = buildCandidates(parseNeed("cpu:8g"), baseSnap);
@@ -2805,7 +2818,7 @@ test("warm Boat VM placement: ordered before boat:new, still offered at 0 starts
   }
 });
 
-test("two concurrent jobs take two separate places: exclusive: true lease prevents warm Boat VM collisions", () => {
+test("concurrent non-quiet jobs share warm Boat VMs up to core capacity; quiet jobs take exclusive leases", () => {
   const sandboxes = [
     { id: "bx_warm1", name: "pool-warm-large-a1b2c3", state: "ready", type: "large" },
     { id: "bx_warm2", name: "pool-warm-large-b2c3d4", state: "ready", type: "large" },
@@ -2826,17 +2839,24 @@ test("two concurrent jobs take two separate places: exclusive: true lease preven
   const held = [];
   const first = choosePlace(held, cands);
   assert.equal(first.chosen.place, "boat:bx_warm1");
-  held.push(lease("j1", first.chosen.place, { exclusive: first.chosen.exclusive }));
+  held.push(lease("j1", first.chosen.place, { exclusive: first.chosen.exclusive, cores: first.chosen.cores, ramGb: first.chosen.ramGb }));
 
+  // Non-quiet peer shares bx_warm1 instead of cold-starting or taking bx_warm2.
   const second = choosePlace(held, cands);
-  assert.equal(second.chosen.place, "boat:bx_warm2");
-  assert.equal(second.skipped[0].place, "boat:bx_warm1");
-  assert.equal(second.skipped[0].reason, "held");
-  assert.equal(second.skipped[0].holder.id, "j1");
-  held.push(lease("j2", second.chosen.place, { exclusive: second.chosen.exclusive }));
+  assert.equal(second.chosen.place, "boat:bx_warm1");
+  held.push(lease("j2", second.chosen.place, { exclusive: second.chosen.exclusive, cores: second.chosen.cores, ramGb: second.chosen.ramGb }));
 
-  const third = choosePlace(held, cands);
-  assert.equal(third.chosen.place, "colab:new", "both warm VMs held and boat:new blocked -> overflows cleanly to the next place");
+  // A quiet job requires exclusive access, so it skips the shared bx_warm1 and takes bx_warm2.
+  const quietCands = buildCandidates(parseNeed("cpu,quiet"), snap).candidates.map(({ place, exclusive, ramGb, capacityGb, cores, capacityCores, why }) => ({
+    place, exclusive, ramGb, capacityGb, cores, capacityCores, why,
+  }));
+  const quietPick = choosePlace(held, quietCands);
+  assert.equal(quietPick.chosen.place, "boat:bx_warm2");
+  held.push(lease("jq", quietPick.chosen.place, { exclusive: quietPick.chosen.exclusive }));
+
+  // Next quiet job finds bx_warm1 shared and bx_warm2 exclusive -> overflows to colab:new.
+  const quietOverflow = choosePlace(held, quietCands);
+  assert.equal(quietOverflow.chosen.place, "colab:new");
 });
 
 on_bash.gate(test)("warm Boat lifecycle: job 1 keeps VM warm & records lastUsedMs; job 2 reuses it with 0 boat new calls (even at 0 starts/day)", async () => {
@@ -2864,7 +2884,7 @@ on_bash.gate(test)("warm Boat lifecycle: job 1 keeps VM warm & records lastUsedM
       { vps: { reachable: false }, boat: { available: true, billing: boatBilling(), sandboxes: [] }, colab: { available: false }, gcp: { available: false }, pc: null },
     );
     assert.equal(r1.code, 0);
-    assert.equal(r1.place, "boat:bx_test1 (large)");
+    assert.equal(r1.place, "boat:bx_test1 (small)");
     assert.ok(out1.some((l) => l.includes("job-one")));
     const made = b.calls.find((c) => c[0] === "new");
     assert.ok(parseWarmName(made[made.indexOf("--name") + 1]), `expected pool-warm-* name, got ${made[made.indexOf("--name") + 1]}`);
@@ -2898,11 +2918,11 @@ on_bash.gate(test)("warm Boat lifecycle: job 1 keeps VM warm & records lastUsedM
       },
     );
     assert.equal(r2.code, 0);
-    assert.equal(r2.place, "boat:bx_test1 (large)");
+    assert.equal(r2.place, "boat:bx_test1 (small)");
     assert.ok(out2.some((l) => l.includes("job-two")));
     assert.equal(b.calls.filter((c) => c[0] === "new").length, 1, "0 new boat creates for job 2");
     assert.equal(b.calls.filter((c) => c[0] === "delete").length, 0, "still kept warm");
-    assert.ok(err2.some((l) => l.includes("reusing warm large VM bx_test1 (0 starts)")));
+    assert.ok(err2.some((l) => l.includes("reusing warm small VM bx_test1 (0 starts)")));
     const state2 = readWarmState(warmFile);
     assert.ok(state2.bx_test1.lastUsedMs >= state1.bx_test1.lastUsedMs);
 
@@ -3136,7 +3156,7 @@ on_bash.gate(test)("two consecutive Boat jobs reuse an idle warm VM: one new tot
       { vps: { reachable: false }, boat: { available: true, billing: boatBilling({ activeStates }), sandboxes: [...b.sandboxes], readAtMs: Date.now() }, colab: { available: false }, gcp: { available: false }, pc: null },
     );
     assert.equal(r2.code, 0);
-    assert.equal(r2.place, "boat:bx_test1 (large)", "second job reused the idle warm VM");
+    assert.equal(r2.place, "boat:bx_test1 (small)", "second job reused the idle warm VM");
     assert.equal(callsAtRun, 0, "zero Boat CLI calls before the second job's run");
     assert.deepEqual(b.calls.slice(start2).map((c) => c[0]), ["list"], "the reuse job's only Boat call is the live count once its run is over");
     assert.equal(b.calls.filter((c) => c[0] === "new").length, 1, "exactly one new across both jobs");

@@ -165,7 +165,7 @@ test("GCP warm CPU Spot VMs are never offered for placement while GCP is disable
   assert.deepEqual(deleted, ["pool-warm1"]);
 });
 
-test("Boat warm pool scales cleanly with plan hours and skips sandboxes near TTL expiry", () => {
+test("Boat warm pool scales cleanly with plan hours, skips near-expiry VMs, and tracks shared busyJobs safely", async (t) => {
   assert.equal(boatMaxWarm(390), 4);
   assert.equal(boatMaxWarm(40), 2);
   assert.equal(boatMaxWarm(10), 0);
@@ -173,4 +173,17 @@ test("Boat warm pool scales cleanly with plan hours and skips sandboxes near TTL
   const now = Date.now();
   assert.equal(isWarmSandboxNearExpiry({ expiresAt: new Date(now + 45_000).toISOString() }, { now }), true);
   assert.equal(isWarmSandboxNearExpiry({ expiresAt: new Date(now + 600_000).toISOString() }, { now }), false);
+
+  const { markWarmJobBusy, releaseWarmJob, readWarmState } = await import("./boat.mjs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "vm-boat-share-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "boat-warm.json");
+  markWarmJobBusy("bx_s1", "cj-a", now, file, { type: "small" });
+  markWarmJobBusy("bx_s1", "cj-b", now + 1000, file, { type: "small" });
+  assert.deepEqual(readWarmState(file).bx_s1.busyJobs, ["cj-a", "cj-b"]);
+  assert.equal(readWarmState(file).bx_s1.busyBy, "cj-a");
+  assert.deepEqual(releaseWarmJob("bx_s1", "cj-a", now + 2000, file), ["cj-b"]);
+  assert.equal(readWarmState(file).bx_s1.busyBy, "cj-b", "still marked busy while cj-b runs");
+  assert.deepEqual(releaseWarmJob("bx_s1", "cj-b", now + 3000, file), []);
+  assert.equal(readWarmState(file).bx_s1.busyBy, null, "cleared only after last peer finishes");
 });

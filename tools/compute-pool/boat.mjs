@@ -142,6 +142,28 @@ export function touchWarmSandbox(id, now = Date.now(), file = boatWarmStateFile(
   return state;
 }
 
+/** Add `jobId` to a warm sandbox's active job list (safe for concurrent shared jobs on one warm Boat VM). */
+export function markWarmJobBusy(id, jobId, now = Date.now(), file = boatWarmStateFile(), extra = {}) {
+  if (!id || !jobId) return {};
+  const state = readWarmState(file);
+  const prev = state[id] && typeof state[id] === "object" ? state[id] : {};
+  const jobs = [...new Set([...(Array.isArray(prev.busyJobs) ? prev.busyJobs : prev.busyBy ? [prev.busyBy] : []), jobId])];
+  state[id] = { ...prev, ...extra, busyJobs: jobs, busyBy: jobs[0] ?? null, lastUsedMs: now };
+  writeWarmState(state, file);
+  return state;
+}
+
+/** Remove `jobId` from a warm sandbox's active job list; returns remaining active job IDs. */
+export function releaseWarmJob(id, jobId, now = Date.now(), file = boatWarmStateFile(), extra = {}) {
+  if (!id) return [];
+  const state = readWarmState(file);
+  const prev = state[id] && typeof state[id] === "object" ? state[id] : {};
+  const jobs = (Array.isArray(prev.busyJobs) ? prev.busyJobs : prev.busyBy ? [prev.busyBy] : []).filter((j) => j !== jobId);
+  state[id] = { ...prev, ...extra, busyJobs: jobs, busyBy: jobs[0] ?? null, lastUsedMs: now };
+  writeWarmState(state, file);
+  return jobs;
+}
+
 /** Remove a deleted sandbox id from ~/.compute-fleet/boat-warm.json. */
 export function forgetWarmSandbox(id, file = boatWarmStateFile()) {
   if (!id) return;
@@ -247,14 +269,21 @@ export function parseBilling(json) {
   };
 }
 
-/** The type a need runs on: large while the plan has room (its hours expire unused on Jan 7), smaller as it runs low. */
+/**
+ * Size a Boat VM by actual job demand so small 1-2c jobs burn 0.5x instead of 2x (4x fewer plan hours):
+ *   - quiet, >4 cores, or >7 GB RAM -> large (8 vCPU / 16 GB, 2x)
+ *   - 3-4 cores or >3 GB RAM        -> default (4 vCPU / 8 GB, 1x)
+ *   - 1-2 cores and <=3 GB RAM      -> small (2 vCPU / 4 GB, 0.5x)
+ * Steps up to the smallest available larger type if the preferred type is unavailable; falls back to the largest that fits RAM.
+ */
 export function typeFor(need, billing) {
-  const fits = BOAT_TYPES.filter((t) => t.ramGb - 1 >= (need?.ramGb ?? 2) && billing?.types?.[t.type] !== false);
+  const reqRam = Number(need?.ramGb) || 2;
+  const reqCores = Math.max(1, Number(need?.cores) || 1);
+  const fits = BOAT_TYPES.filter((t) => t.ramGb - 1 >= reqRam && billing?.types?.[t.type] !== false);
   if (!fits.length) return null;
-  const left = billing?.planHoursLeft ?? 0;
-  const pref = BOAT_TYPES.findIndex((t) => t.type === (left > 50 ? "large" : left > 20 ? "default" : "small"));
-  // The preferred size, else the biggest that fits below it, else the smallest that fits at all.
-  return [...fits].reverse().find((t) => BOAT_TYPES.indexOf(t) <= pref) ?? fits[0];
+  const want = need?.quiet || reqCores > 4 || reqRam > 7 ? "large" : reqCores > 2 || reqRam > 3 ? "default" : "small";
+  const wantIdx = BOAT_TYPES.findIndex((t) => t.type === want);
+  return fits.find((t) => BOAT_TYPES.indexOf(t) >= wantIdx) ?? fits.at(-1);
 }
 
 /**
@@ -537,7 +566,7 @@ export async function openBoat({
   }
   if (!c.ready) return { ok: false, reason: `boat new failed: ${c.why}` };
   const ready = c.ready;
-  if (isWarm) touchWarmSandbox(ready.id, now(), warmStateFile, { type: spec.type, name, busyBy: id });
+  if (isWarm) markWarmJobBusy(ready.id, id, now(), warmStateFile, { type: spec.type, name });
   log(`boat: ${spec.type} VM ${ready.id} (${name}${from ? `, from ${from}` : ", plain"}) ready in ${((performance.now() - t0) / 1000).toFixed(1)} s, TTL ${(ttlS / 3600).toFixed(1)} h`);
   return { ok: true, sandbox: { id: ready.id, name }, spec, ttlS, warm: isWarm, billing: b.billing, from };
 }
