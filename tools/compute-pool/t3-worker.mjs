@@ -169,11 +169,16 @@ export function tunnelCommand(host, { ip = null, boatId = null } = {}) {
     ? `${host.user || "t3worker"}@${ip || host.ssh?.host || host.gcp.name}`
     : (host.ssh?.host || host.id);
   const key = host.driver === "gcp" ? host.gcp?.key : host.ssh?.key;
+  const reversePorts = Array.isArray(host.reversePorts) ? host.reversePorts : [];
+  const reverseArgs = [...new Set(reversePorts)]
+    .filter((port) => Number.isInteger(port) && port > 0 && port <= 65535)
+    .flatMap((port) => ["-R", `127.0.0.1:${port}:127.0.0.1:${port}`]);
   return {
     bin: "ssh",
     args: [
       "-N",
       "-L", `127.0.0.1:${lp}:127.0.0.1:${rp}`,
+      ...reverseArgs,
       "-o", "ServerAliveInterval=30",
       "-o", "ServerAliveCountMax=3",
       "-o", "ExitOnForwardFailure=yes",

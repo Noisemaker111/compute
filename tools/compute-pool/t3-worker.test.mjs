@@ -178,6 +178,10 @@ test("tunnels bind loopback-only (zero public ports) and pairing passes code ove
   const sshT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "ssh", localPort: 3778, remotePort: 3773, ssh: { host: "worker-vps", key: "~/.ssh/k" } });
   assert.equal(sshT.bin, "ssh");
   assert.ok(sshT.args.includes("127.0.0.1:3778:127.0.0.1:3773"));
+  assert.ok(!sshT.args.includes("-R"));
+
+  const reverseT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "ssh", ssh: { host: "worker-vps", key: "~/.ssh/k" }, reversePorts: [8317, 8317, 0, -1, 1.5, 65536, "bad"] });
+  assert.deepEqual(reverseT.args, [...sshT.args.slice(0, 3), "-R", "127.0.0.1:8317:127.0.0.1:8317", ...sshT.args.slice(3)]);
 
   const boatT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "boat", localPort: 3778, remotePort: 3773, boat: { name: "t3-worker-1" } }, { boatId: "bx_1" });
   assert.deepEqual(boatT, { bin: "boat", args: ["forward", "bx_1", "3778:3773"] });
