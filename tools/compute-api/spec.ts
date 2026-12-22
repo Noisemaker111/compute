@@ -403,7 +403,7 @@ export const LEGACY: LegacySpec[] = [
     "                                    A script that made or deleted a VM itself reports it: usage row, fresh gcp-status.json, hub push",
   ]),
   legacy("pick-env", "inspect", ["compute pick env [--cwd <dir>] [--json]   Pick a T3 environment using the repo target profile and live pool"], ["pick", "env"]),
-  legacy("disk", "machines", ["compute disk [--dry-run | --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--keep 2] [--unpack-age-hours 2] [--json] [path ...]   Reclaimable build output, settled worktrees, stale job dirs, old releases & unpacked frames (tools/compute-pool/disk-hygiene.ts; dry run by default)"]),
+  legacy("disk", "machines", ["compute disk [--dry-run | --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--prune-captures] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--json] [path ...]   Reclaimable build output, settled worktrees, stale job dirs, old releases, unpacked frames & raw .rdc captures (tools/compute-pool/disk-hygiene.ts; dry run by default)"]),
   legacy("pc-sandbox", "machines", ["compute pc-sandbox <start|stop|status|pair|limits|pause|resume|install|uninstall>   Windows Job Object T3 server sandbox on the local PC (tools/pc-sandbox/pc-sandbox.ts)"]),
   legacy("gpu", "machines", ["compute gpu <status|start|stop|install|uninstall|serve>   Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/gpu-broker.ts)"]),
   legacy("catalog", "machines", [

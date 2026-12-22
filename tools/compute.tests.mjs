@@ -1245,7 +1245,7 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
 
 test("placement shares a door runner with pool jobs while reserving 1 door seat + after-land cores (unless doorOnly)", () => {
   const mkNode = (over = {}) => ({
-    id: "dev-box-door", label: "door-host", online: true, caps: ["workspace"],
+    id: "runner-node-1", label: "door-host", online: true, caps: ["workspace"],
     hardware: { platform: "linux", cores: 12, ramTotalGb: 47, diskTotalGb: 386 },
     limits: { enabled: true, maxCores: 12, maxRamGb: 42 }, telemetry: { cpuPct: 5, ramFreeGb: 44, diskFreeGb: 200 },
     ...over,
@@ -1258,10 +1258,10 @@ test("placement shares a door runner with pool jobs while reserving 1 door seat 
   for (const [node, extra] of [
     [mkNode({ caps: ["workspace", "door-runner"] }), {}],
     [mkNode({ role: "door-runner" }), {}],
-    [mkNode(), { doorRunnerNodeIds: ["dev-box-door"] }],
+    [mkNode(), { doorRunnerNodeIds: ["runner-node-1"] }],
   ]) {
     const r = buildCandidates(parseNeed("cpu"), { ...base, ...extra, fleetNodes: [node] });
-    assert.deepEqual(r.candidates.map((c) => c.place), ["fleet:dev-box-door"]);
+    assert.deepEqual(r.candidates.map((c) => c.place), ["fleet:runner-node-1"]);
     assert.equal(r.candidates[0].capacityCores, 6);
     assert.match(r.candidates[0].why, /door-runner shared; 1 seat kept for doors/);
   }
@@ -3852,7 +3852,7 @@ test("pcDiskWarning stays quiet when healthy, warns below 200 GB, and flags crit
   const low = pcDiskWarning(PC_DISK_WARN_GB - 0.1);
   assert.equal(low.level, "LOW");
   assert.match(low.tag, /LOW/);
-  assert.match(low.line, /compute disk --prune-releases --prune-unpacked --apply/);
+  assert.match(low.line, /compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply/);
   const crit = pcDiskWarning(PC_DISK_CRIT_GB - 0.1);
   assert.equal(crit.level, "CRITICAL");
   assert.match(crit.tag, /CRITICAL/);

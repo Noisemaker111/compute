@@ -75,7 +75,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute pair mint [--json]` | Mint a single-use 2-minute 6-digit pairing code for Compute Give | `pair.mint` |
 | `compute pair [--json]` | List paired friend PCs, online state, and any active Full PC Access timer | `pair.list` |
 | `compute pair revoke <device> [--json]` | Revoke a paired PC immediately (stops jobs, closes socket, deletes device token) | `pair.revoke` |
-| `compute disk [--dry-run \| --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--keep 2] [--unpack-age-hours 2] [--json] [path ...]` | Reclaimable build output, settled worktrees, stale job dirs, old releases & unpacked frames (tools/compute-pool/disk-hygiene.ts; dry run by default) | |
+| `compute disk [--dry-run \| --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--prune-captures] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--json] [path ...]` | Reclaimable build output, settled worktrees, stale job dirs, old releases, unpacked frames & raw .rdc captures (tools/compute-pool/disk-hygiene.ts; dry run by default) | |
 | `compute pc-sandbox <start\|stop\|status\|pair\|limits\|pause\|resume\|install\|uninstall>` | Windows Job Object T3 server sandbox on the local PC (tools/pc-sandbox/pc-sandbox.ts) | |
 | `compute gpu <status\|start\|stop\|install\|uninstall\|serve>` | Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/gpu-broker.ts) | |
 | `compute catalog [list] [--bare-metal] [--dedicated] [--nvme] [--in-stock] [--max-ping <ms>] [--sort monthly\|ping\|ram\|boost] [--json]` | Hosting offers we researched vs the current server (also the dashboard's Servers tab, #servers) | |

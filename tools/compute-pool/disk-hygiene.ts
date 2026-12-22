@@ -1,7 +1,7 @@
 // disk-hygiene — finds regenerable build output, settled git worktrees and stale pool job dirs that are safe to reap, dry run by default; --apply deletes only those.
 //
 //   bun tools/compute-pool/disk-hygiene.ts [--dry-run | --apply] [--min-age-days 3] [--json] [--sizes] [path ...]
-//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--keep 2] [--unpack-age-hours 2] [--dry-run | --apply] [--json]
+//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--prune-captures] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--dry-run | --apply] [--json]
 //   (--sizes also walks every skipped and protected path in full for its size; without it a blocked path stops at the first blocker)
 //   compute disk [same flags]
 //
@@ -37,14 +37,32 @@ const DAY = 86_400_000;
 const GB = 2 ** 30;
 const MAX_DEPTH = 10;
 
-export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "wt-slot" | "rdc-unpack" | "release";
+export const CAPTURE_ACTIVE_GUARD_HOURS = 6;
+export const DEFAULT_KEEP_CAPTURES = 3;
+export const DEFAULT_CAPTURE_AGE_HOURS = 48;
+export const CAPTURE_BLOAT_WARN_BYTES = 10 * GB;
+
+export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "wt-slot" | "rdc-unpack" | "rdc-capture" | "release";
 export type Item = { path: string; kind: Kind; bytes: number; newestMs: number; newestPath?: string; reason?: string; repo?: string; measured?: boolean };
+export type CaptureItem = Item & { sessionDir: string };
+export type CaptureSessionInfo = { name: string; path: string; rdcCount: number; rdcBytes: number; newestMs: number; keepReasons?: string[] };
+export type CapturePlan = {
+  keep: CaptureSessionInfo[];
+  remove: CaptureItem[];
+  activeGuardHours: number;
+  minAgeHours: number;
+  keepNewest: number;
+  totalRdcBytes: number;
+  reclaimableBytes: number;
+};
+export type CaptureResult = { removed: CaptureItem[]; failed: CaptureItem[]; expectedBytes: number; freedBytes: number };
 export type Protected = { path: string; why: string; bytes: number };
 export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?: number; gc?: string };
 export type ProcSnap = { cwds: string[]; held: { pid: number; path: string; how: string }[]; cmdlines: { pid: number; cmd: string }[]; units: string[]; checked: number; unreadable: number; method: string };
 export type Opts = {
   apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean;
-  pruneReleases?: boolean; pruneUnpacked?: boolean; keepReleases: number; unpackAgeHours: number; explicitRoots: boolean;
+  pruneReleases?: boolean; pruneUnpacked?: boolean; pruneCaptures?: boolean;
+  keepReleases: number; keepCaptures: number; unpackAgeHours: number; captureAgeHours: number; explicitRoots: boolean;
 };
 export type ReleaseEntry = { app: "CustomT3" | "Ettin"; path: string; bytes: number; reasons?: string[] };
 export type ReleasePlan = { keep: ReleaseEntry[]; remove: ReleaseEntry[] };
@@ -58,12 +76,23 @@ export type Report = {
   reclaimableBytes: number; skippedBytes: number; applied?: Applied;
   releases?: { keep: ReleaseEntry[]; remove: ReleaseEntry[]; result?: ReleaseResult };
   unpacked?: { candidates: Item[]; result?: UnpackedResult };
+  captures?: CapturePlan & { result?: CaptureResult };
 };
 
 // ---------- arguments ----------
 
 export function parseArgs(argv: string[]): Opts {
-  const o: Opts = { apply: false, json: false, minAgeDays: 3, roots: [], keepReleases: 2, unpackAgeHours: 2, explicitRoots: false };
+  const o: Opts = {
+    apply: false,
+    json: false,
+    minAgeDays: 3,
+    roots: [],
+    keepReleases: 2,
+    keepCaptures: DEFAULT_KEEP_CAPTURES,
+    unpackAgeHours: 2,
+    captureAgeHours: DEFAULT_CAPTURE_AGE_HOURS,
+    explicitRoots: false,
+  };
   let dry = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -74,28 +103,42 @@ export function parseArgs(argv: string[]): Opts {
     else if (a === "--sizes") o.sizes = true;
     else if (a === "--prune-releases") o.pruneReleases = true;
     else if (a === "--prune-unpacked") o.pruneUnpacked = true;
+    else if (a === "--prune-captures") o.pruneCaptures = true;
     else if (a === "--keep" || a.startsWith("--keep=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
       if (!Number.isInteger(n) || n < 2) throw new Error(`--keep needs an integer >= 2 so live + rollback survive (got ${v})`);
       o.keepReleases = n;
+    } else if (a === "--keep-captures" || a.startsWith("--keep-captures=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`--keep-captures needs an integer >= 1 (got ${v})`);
+      o.keepCaptures = n;
     } else if (a === "--unpack-age-hours" || a.startsWith("--unpack-age-hours=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
       if (!Number.isFinite(n) || n < 0.25) throw new Error(`--unpack-age-hours needs a number >= 0.25 (got ${v})`);
       o.unpackAgeHours = n;
+    } else if (a === "--capture-age-hours" || a.startsWith("--capture-age-hours=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < CAPTURE_ACTIVE_GUARD_HOURS) {
+        throw new Error(`--capture-age-hours needs a number >= ${CAPTURE_ACTIVE_GUARD_HOURS} to protect active perf-loop runs (got ${v})`);
+      }
+      o.captureAgeHours = n;
     } else if (a === "--min-age-days" || a.startsWith("--min-age-days=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
       if (!Number.isFinite(n) || n < 1) throw new Error(`--min-age-days needs a number of days >= 1 (got ${v})`);
       o.minAgeDays = n;
-    } else if (a.startsWith("--")) throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --keep N, --unpack-age-hours H, --json, --sizes)`);
-    else o.roots.push(path.resolve(a));
+    } else if (a.startsWith("--")) {
+      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --prune-captures, --keep N, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --json, --sizes)`);
+    } else o.roots.push(path.resolve(a));
   }
   if (o.apply && dry) throw new Error("--apply and --dry-run together; pick one");
   o.explicitRoots = o.roots.length > 0;
   // When only targeted retention flags are passed (no explicit paths), skip the broad project/worktree walk so lifecycle calls finish fast.
-  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked) {
+  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked && !o.pruneCaptures) {
     const h = os.homedir();
     o.roots = [path.join(h, "Projects"), path.join(h, ".t3", "worktrees"), path.join(h, ".compute-worker", "work")].filter((p) => existsSync(p));
   }
@@ -578,6 +621,8 @@ export function agentStorageReport(
   localAppData = process.env.LOCALAPPDATA ?? "",
   home = os.homedir(),
   sizes = false,
+  now = Date.now(),
+  captureBloatWarnBytes = CAPTURE_BLOAT_WARN_BYTES,
 ): CacheInfo[] {
   const out: CacheInfo[] = [];
   if (localAppData) {
@@ -615,7 +660,9 @@ export function agentStorageReport(
   }
   const sess = path.join(home, ".openark", "perf-loop", "sessions");
   if (existsSync(sess)) {
-    let rdcBytes = 0;
+    const capPlan = planRawCaptures(sess, { now });
+    const rdcBytes = capPlan.totalRdcBytes;
+    const capSessions = capPlan.keep.length + new Set(capPlan.remove.map((i) => i.sessionDir)).size;
     let unpackBytes = 0;
     let unpackCount = 0;
     try {
@@ -623,28 +670,21 @@ export function agentStorageReport(
         if (!e.isDirectory() || e.isSymbolicLink()) continue;
         const d = path.join(sess, e.name);
         for (const f of readdirSync(d, { withFileTypes: true })) {
-          if (!f.isFile()) continue;
-          const full = path.join(d, f.name);
-          let sz = 0;
+          if (!f.isFile() || !/\.zip(\.xml)?$/i.test(f.name)) continue;
           try {
-            sz = statSync(full).size;
-          } catch {
-            continue;
-          }
-          if (/\.rdc$/i.test(f.name)) rdcBytes += sz;
-          else if (/\.zip(\.xml)?$/i.test(f.name)) {
-            unpackBytes += sz;
+            unpackBytes += statSync(path.join(d, f.name)).size;
             unpackCount++;
-          }
+          } catch {}
         }
       }
     } catch {}
     if (rdcBytes > 0 || unpackBytes > 0) {
+      const bloat = rdcBytes >= captureBloatWarnBytes ? "RAW .rdc BLOAT — no auto cap; " : "";
       out.push({
         name: "perf-loop sessions",
         path: sess,
         bytes: rdcBytes + unpackBytes,
-        gc: `${gb(rdcBytes)} .rdc captures (kept), ${gb(unpackBytes)} in ${unpackCount} unpacked .zip/.xml (--prune-unpacked reaps stale ones beside their .rdc)`,
+        gc: `${gb(rdcBytes)} .rdc captures in ${capSessions} session(s) (${bloat}${gb(capPlan.reclaimableBytes)} >${capPlan.minAgeHours} h outside newest ${capPlan.keepNewest}; --prune-captures [--capture-age-hours 24] [--apply]), ${gb(unpackBytes)} in ${unpackCount} unpacked .zip/.xml (--prune-unpacked reaps stale ones beside their .rdc)`,
       });
     }
   }
@@ -967,6 +1007,256 @@ export function applyUnpackedFrames(items: Item[], { apply = false, now = Date.n
   return res;
 }
 
+// ---------- raw RenderDoc captures (perf-loop) ----------
+
+type ScannedCaptureSession = { name: string; path: string; newestMs: number; rdcFiles: CaptureItem[]; rdcBytes: number };
+
+/** Newest mtime across non-symlink files in `sessionDir`; falls back to dir mtime only when no files exist (so deleting one .rdc doesn't bump the session's active timestamp). */
+function sessionNewestFileMs(sessionDir: string): number {
+  let newestFile = 0;
+  let dirMtime = 0;
+  const stack = [sessionDir];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    try {
+      const dst = lstatSync(dir);
+      if (dst.isSymbolicLink()) continue;
+      if (dst.mtimeMs > dirMtime) dirMtime = dst.mtimeMs;
+    } catch {
+      continue;
+    }
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) stack.push(p);
+      else if (st.isFile() && st.mtimeMs > newestFile) newestFile = st.mtimeMs;
+    }
+  }
+  return newestFile > 0 ? newestFile : dirMtime;
+}
+
+function scanCaptureSessions(sessionsRoot: string): ScannedCaptureSession[] {
+  if (!existsSync(sessionsRoot)) return [];
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const sessions: ScannedCaptureSession[] = [];
+  for (const s of entries) {
+    if (!s.isDirectory() || s.isSymbolicLink()) continue;
+    const sessionDir = path.join(sessionsRoot, s.name);
+    const rdcFiles: CaptureItem[] = [];
+    let rdcBytes = 0;
+    let newestFile = 0;
+    let dirMtime = 0;
+    const stack = [sessionDir];
+    while (stack.length) {
+      const dir = stack.pop()!;
+      try {
+        const dst = lstatSync(dir);
+        if (dst.isSymbolicLink()) continue;
+        if (dst.mtimeMs > dirMtime) dirMtime = dst.mtimeMs;
+      } catch {
+        continue;
+      }
+      let ents: Dirent[];
+      try {
+        ents = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of ents) {
+        const p = path.join(dir, e.name);
+        let st;
+        try {
+          st = lstatSync(p);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          stack.push(p);
+          continue;
+        }
+        if (!st.isFile()) continue;
+        if (st.mtimeMs > newestFile) newestFile = st.mtimeMs;
+        if (/\.rdc$/i.test(e.name)) {
+          rdcBytes += st.size;
+          rdcFiles.push({ path: p, kind: "rdc-capture", bytes: st.size, newestMs: st.mtimeMs, measured: true, sessionDir });
+        }
+      }
+    }
+    if (!rdcFiles.length) continue;
+    sessions.push({ name: s.name, path: sessionDir, newestMs: newestFile > 0 ? newestFile : dirMtime, rdcFiles, rdcBytes });
+  }
+  return sessions.sort((a, b) => b.newestMs - a.newestMs || b.name.localeCompare(a.name));
+}
+
+/**
+ * Plans safe pruning of raw `*.rdc` captures inside perf-loop sessions.
+ * Keeps every capture-bearing session that is:
+ *   1. modified within the hard 6 h active-session guard (never overridden, even if caller passes less),
+ *   2. modified within `minAgeHours` (default 48 h; emergency cleanup passes 24 h),
+ *   3. among the newest `keepNewest` capture-bearing sessions (metrics-only sessions never consume slots), or
+ *   4. referenced/held by a running process when `snap` is provided.
+ * Only `.rdc` files are selected; session logs, summaries and images stay intact.
+ */
+export function planRawCaptures(
+  sessionsRoot = path.join(os.homedir(), ".openark", "perf-loop", "sessions"),
+  {
+    now = Date.now(),
+    keepNewest = DEFAULT_KEEP_CAPTURES,
+    minAgeHours = DEFAULT_CAPTURE_AGE_HOURS,
+    activeGuardHours = CAPTURE_ACTIVE_GUARD_HOURS,
+    snap,
+  }: { now?: number; keepNewest?: number; minAgeHours?: number; activeGuardHours?: number; snap?: ProcSnap } = {},
+): CapturePlan {
+  const guardHours = Math.max(CAPTURE_ACTIVE_GUARD_HOURS, activeGuardHours);
+  const effectiveMinAgeHours = Math.max(guardHours, minAgeHours);
+  const keepCount = Math.max(1, Math.floor(keepNewest));
+  const guardCutoff = now - guardHours * 3_600_000;
+  const ageCutoff = now - effectiveMinAgeHours * 3_600_000;
+  const sessions = scanCaptureSessions(sessionsRoot);
+  const keep: CaptureSessionInfo[] = [];
+  const remove: CaptureItem[] = [];
+  let totalRdcBytes = 0;
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i];
+    totalRdcBytes += s.rdcBytes;
+    const reasons: string[] = [];
+    if (s.newestMs > guardCutoff) reasons.push(`active <${guardHours} h guard`);
+    if (s.newestMs > ageCutoff) reasons.push(`within ${effectiveMinAgeHours} h`);
+    if (i < keepCount) reasons.push(`newest ${keepCount} capture session(s)`);
+    if (snap) {
+      const sessUse = inUse({ path: s.path, kind: "rdc-capture" }, snap);
+      if (sessUse) reasons.push(`in use (${sessUse})`);
+      else {
+        for (const f of s.rdcFiles) {
+          const fu = inUse({ path: f.path, kind: "rdc-capture" }, snap);
+          if (fu) {
+            reasons.push(`in use (${fu})`);
+            break;
+          }
+        }
+      }
+    }
+    if (reasons.length) {
+      keep.push({ name: s.name, path: s.path, rdcCount: s.rdcFiles.length, rdcBytes: s.rdcBytes, newestMs: s.newestMs, keepReasons: reasons });
+    } else {
+      remove.push(...s.rdcFiles);
+    }
+  }
+  remove.sort((a, b) => b.bytes - a.bytes);
+  return {
+    keep,
+    remove,
+    activeGuardHours: guardHours,
+    minAgeHours: effectiveMinAgeHours,
+    keepNewest: keepCount,
+    totalRdcBytes,
+    reclaimableBytes: remove.reduce((sum, it) => sum + it.bytes, 0),
+  };
+}
+
+export function applyRawCaptures(
+  items: CaptureItem[],
+  {
+    apply = false,
+    now = Date.now(),
+    keepNewest = DEFAULT_KEEP_CAPTURES,
+    minAgeHours = DEFAULT_CAPTURE_AGE_HOURS,
+    activeGuardHours = CAPTURE_ACTIVE_GUARD_HOURS,
+    sessionsRoot,
+    snap,
+  }: {
+    apply?: boolean;
+    now?: number;
+    keepNewest?: number;
+    minAgeHours?: number;
+    activeGuardHours?: number;
+    sessionsRoot?: string;
+    snap?: ProcSnap;
+  } = {},
+): CaptureResult {
+  const res: CaptureResult = { removed: [], failed: [], expectedBytes: 0, freedBytes: 0 };
+  if (!apply) return res;
+  const guardHours = Math.max(CAPTURE_ACTIVE_GUARD_HOURS, activeGuardHours);
+  const effectiveMinAgeHours = Math.max(guardHours, minAgeHours);
+  const ageCutoff = now - effectiveMinAgeHours * 3_600_000;
+  let eligible: Set<string> | null = null;
+  if (sessionsRoot) {
+    const freshPlan = planRawCaptures(sessionsRoot, { now, keepNewest, minAgeHours: effectiveMinAgeHours, activeGuardHours: guardHours, snap });
+    eligible = new Set(freshPlan.remove.map((it) => norm(it.path)));
+  }
+  for (const it of items) {
+    if (!/\.rdc$/i.test(path.basename(it.path))) {
+      res.failed.push({ ...it, reason: "not an .rdc file" });
+      continue;
+    }
+    if (eligible && !eligible.has(norm(it.path))) {
+      res.failed.push({ ...it, reason: "no longer eligible (session active, modified, in use, or within keep window)" });
+      continue;
+    }
+    let st;
+    try {
+      st = lstatSync(it.path);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      res.failed.push({ ...it, reason: "not a regular file" });
+      continue;
+    }
+    if (sessionNewestFileMs(it.sessionDir) > ageCutoff) {
+      res.failed.push({ ...it, reason: "session modified since scan" });
+      continue;
+    }
+    if (snap) {
+      const why = inUse({ path: it.path, kind: "rdc-capture" }, snap) ?? inUse({ path: it.sessionDir, kind: "rdc-capture" }, snap);
+      if (why) {
+        res.failed.push({ ...it, reason: `in use (${why})` });
+        continue;
+      }
+    }
+    const before = freeBytes(path.dirname(it.path));
+    const aside = `${it.path}.disk-hygiene-${process.pid}`;
+    try {
+      renameSync(it.path, aside);
+    } catch (e) {
+      res.failed.push({ ...it, reason: `in use (rename refused: ${(e as NodeJS.ErrnoException).code ?? e})` });
+      continue;
+    }
+    try {
+      rmSync(aside, { force: true, maxRetries: 2 });
+    } catch (e) {
+      res.failed.push({ ...it, reason: `moved aside at ${aside} but delete failed: ${(e as Error).message}` });
+      continue;
+    }
+    if (existsSync(it.path) || existsSync(aside)) {
+      res.failed.push({ ...it, reason: "still on disk after delete" });
+      continue;
+    }
+    res.removed.push(it);
+    res.expectedBytes += st.size;
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(it.path)) - before);
+  }
+  return res;
+}
+
 // ---------- applying ----------
 
 const freeBytes = (p: string) => {
@@ -1097,11 +1387,25 @@ export function formatReport(r: Report): string {
       for (const f of u.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
     }
   }
+  if (r.captures) {
+    const cp = r.captures;
+    const sessCount = cp.keep.length + new Set(cp.remove.map((i) => i.sessionDir)).size;
+    const bloat = cp.totalRdcBytes >= CAPTURE_BLOAT_WARN_BYTES ? " [RAW .rdc BLOAT — no auto cap]" : "";
+    L.push(
+      `Raw perf-loop captures (.rdc): ${gb(cp.totalRdcBytes)} across ${sessCount} session(s)${bloat}; keeping ${cp.keep.length} session(s), reclaimable ${cp.remove.length} file(s) (${gb(cp.reclaimableBytes)}) [rules: >${cp.minAgeHours} h, active guard ${cp.activeGuardHours} h, keep newest ${cp.keepNewest}]`,
+    );
+    for (const k of cp.keep) L.push(row(k.rdcBytes, "keep:rdc", `${k.path} (${k.rdcCount} .rdc)`, k.keepReasons?.join(", ")));
+    for (const f of cp.remove) L.push(row(f.bytes, f.kind, f.path));
+    if (cp.result) {
+      L.push(`Captures applied: removed ${cp.result.removed.length}, ${gb(cp.result.expectedBytes)} measured before delete, free space grew ${gb(cp.result.freedBytes)}; ${cp.result.failed.length} left alone`);
+      for (const f of cp.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
+    }
+  }
   if (r.applied) {
     const a = r.applied;
     L.push(`Applied: deleted ${a.deleted.length} path(s), ${gb(a.expectedBytes)} measured before delete, free space grew ${gb(a.freedBytes)}; ${a.failed.length} left alone`);
     for (const f of a.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
-  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
+  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length || r.captures?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
   return L.join("\n");
 }
 
@@ -1128,7 +1432,8 @@ if (import.meta.main) {
       const ctx = o.roots.length
         ? await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap))
         : { cutoffMs: (o.now ?? Date.now()) - o.minAgeDays * DAY, now: o.now ?? Date.now(), sizes: !!o.sizes, snap, candidates: [], skipped: [], protected: [], roots: [] };
-      const caches = o.noCaches || (!o.roots.length && (o.pruneReleases || o.pruneUnpacked)) ? [] : await step("read kache/sccache/pool/agent storage state", () => cacheReport(undefined, !!o.sizes));
+      const targeted = !!(o.pruneReleases || o.pruneUnpacked || o.pruneCaptures);
+      const caches = o.noCaches || (!o.roots.length && targeted) ? [] : await step("read kache/sccache/pool/agent storage state", () => cacheReport(undefined, !!o.sizes));
       let applied: Applied | undefined;
       if (o.apply && ctx.candidates.length) {
         applied = await step(`re-check and delete ${ctx.candidates.length} path(s)`, () => applyCandidates(ctx.candidates, o));
@@ -1136,7 +1441,7 @@ if (import.meta.main) {
         await verify("every candidate was deleted or left alone with a reason", () => applied!.deleted.length + applied!.failed.length === ctx.candidates.length);
       }
       let releases: Report["releases"];
-      if (o.pruneReleases || (!o.explicitRoots && !o.pruneUnpacked && IS_WIN)) {
+      if (o.pruneReleases || (!o.explicitRoots && !targeted && IS_WIN)) {
         const plan = await step("plan release retention (CustomT3 & Ettin)", () => planReleasePrune({ keep: o.keepReleases, snap }));
         releases = { keep: plan.keep, remove: plan.remove };
         if (o.apply && o.pruneReleases && plan.remove.length) {
@@ -1145,7 +1450,7 @@ if (import.meta.main) {
         }
       }
       let unpacked: Report["unpacked"];
-      if (o.pruneUnpacked || (!o.explicitRoots && !o.pruneReleases && IS_WIN)) {
+      if (o.pruneUnpacked || (!o.explicitRoots && !targeted && IS_WIN)) {
         const now = o.now ?? Date.now();
         const items = await step("find stale unpacked perf-loop frames", () => planUnpackedFrames(undefined, { now, minAgeHours: o.unpackAgeHours }));
         unpacked = { candidates: items };
@@ -1153,9 +1458,25 @@ if (import.meta.main) {
           unpacked.result = await step(`remove ${items.length} unpacked frame(s)`, () => applyUnpackedFrames(items, { apply: true, now, minAgeHours: o.unpackAgeHours }));
         }
       }
+      let captures: Report["captures"];
+      if (o.pruneCaptures || (!o.explicitRoots && !targeted && IS_WIN)) {
+        const now = o.now ?? Date.now();
+        const sessionsRoot = path.join(os.homedir(), ".openark", "perf-loop", "sessions");
+        const plan = await step("plan raw perf-loop capture retention (.rdc)", () =>
+          planRawCaptures(sessionsRoot, { now, keepNewest: o.keepCaptures, minAgeHours: o.captureAgeHours, snap }),
+        );
+        captures = { ...plan };
+        if (o.apply && o.pruneCaptures && plan.remove.length) {
+          captures.result = await step(`remove ${plan.remove.length} stale raw capture(s)`, () =>
+            applyRawCaptures(plan.remove, { apply: true, now, keepNewest: o.keepCaptures, minAgeHours: o.captureAgeHours, sessionsRoot, snap }),
+          );
+          await verify("every removed raw capture is gone", () => captures!.result!.removed.every((d) => !existsSync(d.path)) || "a removed capture is still on disk");
+        }
+      }
       const r = buildReport(o, ctx, caches, applied);
       if (releases) r.releases = releases;
       if (unpacked) r.unpacked = unpacked;
+      if (captures) r.captures = captures;
       process.stdout.write(`${o.json ? JSON.stringify(r, null, 2) : formatReport(r)}\n`);
     },
     { report: !o.apply },

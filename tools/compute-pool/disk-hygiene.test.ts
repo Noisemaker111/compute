@@ -8,7 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyCandidates, applyReleasePrune, applyUnpackedFrames, buildReport, candidateKind, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { agentStorageReport, applyCandidates, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, buildReport, candidateKind, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planRawCaptures, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
@@ -26,19 +26,24 @@ describe("parseArgs", () => {
     expect(parseArgs(["--apply", "--min-age-days", "7", "--json", "x"])).toMatchObject({ apply: true, minAgeDays: 7, json: true });
     expect(parseArgs(["--min-age-days=5", "x"]).minAgeDays).toBe(5);
     expect(parseArgs(["--sizes", "x"]).sizes).toBe(true);
-    expect(parseArgs(["--prune-releases", "--prune-unpacked", "--keep", "3", "--unpack-age-hours=1.5"])).toMatchObject({
+    expect(parseArgs(["--prune-releases", "--prune-unpacked", "--prune-captures", "--keep", "3", "--keep-captures", "4", "--unpack-age-hours=1.5", "--capture-age-hours=24"])).toMatchObject({
       pruneReleases: true,
       pruneUnpacked: true,
+      pruneCaptures: true,
       keepReleases: 3,
+      keepCaptures: 4,
       unpackAgeHours: 1.5,
+      captureAgeHours: 24,
       roots: [],
     });
   });
-  test("refuses ages under a day, keep under 2, unknown flags and --apply with --dry-run", () => {
+  test("refuses ages under a day, keep under 2, capture age under 6h, unknown flags and --apply with --dry-run", () => {
     expect(() => parseArgs(["--min-age-days", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--min-age-days", "abc"])).toThrow();
     expect(() => parseArgs(["--keep", "1"])).toThrow(/>= 2/);
+    expect(() => parseArgs(["--keep-captures", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--unpack-age-hours", "0.1"])).toThrow(/>= 0.25/);
+    expect(() => parseArgs(["--capture-age-hours", "5.9"])).toThrow(/>= 6/);
     expect(() => parseArgs(["--force"])).toThrow(/unknown flag/);
     expect(() => parseArgs(["--apply", "--dry-run"])).toThrow(/pick one/);
   });
@@ -478,6 +483,114 @@ describe("release retention and unpacked perf-loop frames", () => {
       for (const gone of [zipOld, xmlOld]) expect(existsSync(gone), gone).toBe(false);
     } finally {
       rmSync(sess, { recursive: true, force: true });
+    }
+  });
+
+  test("raw perf-loop captures: keeps newest N capture sessions, window age, and hard 6h guard; prunes only .rdc from stale excess sessions", () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-cap-"));
+    const sess = path.join(home, ".openark", "perf-loop", "sessions");
+    try {
+      const now = Date.now();
+      const setAgeH = (p: string, h: number) => {
+        const t = new Date(now - h * 3_600_000);
+        utimesSync(p, t, t);
+      };
+      const mkSess = (name: string, ageH: number, rdcNames: string[], extraAgeH?: number) => {
+        const d = path.join(sess, name);
+        file(path.join(d, "summary.json"), "{}");
+        setAgeH(path.join(d, "summary.json"), extraAgeH ?? ageH);
+        for (const n of rdcNames) {
+          const p = path.join(d, n);
+          file(p, "r".repeat(2048));
+          setAgeH(p, ageH);
+        }
+        setAgeH(d, extraAgeH ?? ageH);
+        return d;
+      };
+
+      // Metrics-only fresh sessions must NOT consume keepNewest capture-session slots.
+      for (let i = 0; i < 4; i++) mkSess(`metrics-${i}`, 0.5 + i * 0.1, []);
+      // Active session: .rdc is 72h old, but summary.json was touched 2h ago -> hard 6h guard protects it.
+      const activeMixed = mkSess("active-mixed", 72, ["frame.rdc"], 2);
+      // Capture sessions within 48h (10h, 20h, 30h) -> kept under default 48h, newest 2 also kept.
+      const s10 = mkSess("cap-10h", 10, ["a.rdc"]);
+      const s30 = mkSess("cap-30h", 30, ["b.rdc"]);
+      // Stale capture sessions (>48h) beyond newest 2 capture sessions (active-mixed + cap-10h).
+      const s60 = mkSess("cap-60h", 60, ["c1.rdc", "c2.rdc"]);
+      const s80 = mkSess("cap-80h", 80, ["d.rdc"]);
+      // Held by a process -> skipped even though stale and outside newest 2.
+      const s90 = mkSess("cap-90h-held", 90, ["e.rdc"]);
+
+      const snap = {
+        cwds: [], held: [], units: [], checked: 1, unreadable: 0, method: "test",
+        cmdlines: [{ pid: 77, cmd: `renderdoccmd convert ${path.join(s90, "e.rdc")}` }],
+      };
+
+      // Default 48h, keepNewest=2: active-mixed (2h) + cap-10h (10h) are newest 2; cap-30h is within 48h;
+      // cap-90h-held is in use; only cap-60h (2 files) and cap-80h (1 file) are reclaimable.
+      const plan48 = planRawCaptures(sess, { now, keepNewest: 2, minAgeHours: 48, snap });
+      expect(plan48.remove.map((i) => path.basename(i.path)).sort()).toEqual(["c1.rdc", "c2.rdc", "d.rdc"]);
+      expect(plan48.reclaimableBytes).toBe(3 * 2048);
+      expect(plan48.totalRdcBytes).toBe(7 * 2048);
+      expect(plan48.keep.find((k) => k.name === "active-mixed")?.keepReasons?.join(", ")).toMatch(/6 h guard/);
+      expect(plan48.keep.find((k) => k.name === "cap-30h")?.keepReasons?.join(", ")).toMatch(/48 h/);
+      expect(plan48.keep.find((k) => k.name === "cap-90h-held")?.keepReasons?.join(", ")).toMatch(/in use/);
+
+      // Emergency 24h mode: cap-30h becomes eligible too; active-mixed stays protected even if caller asks for 1h.
+      const plan24 = planRawCaptures(sess, { now, keepNewest: 2, minAgeHours: 24, snap });
+      expect(plan24.remove.map((i) => path.basename(i.path)).sort()).toEqual(["b.rdc", "c1.rdc", "c2.rdc", "d.rdc"]);
+      const planFloor = planRawCaptures(sess, { now, keepNewest: 1, minAgeHours: 1, activeGuardHours: 0, snap });
+      expect(planFloor.activeGuardHours).toBe(CAPTURE_ACTIVE_GUARD_HOURS);
+      expect(planFloor.minAgeHours).toBe(CAPTURE_ACTIVE_GUARD_HOURS);
+      expect(planFloor.remove.some((i) => isInside(i.path, activeMixed))).toBe(false);
+
+      // Dry-run applies nothing.
+      const dry = applyRawCaptures(plan48.remove, { apply: false, now, keepNewest: 2, minAgeHours: 48, sessionsRoot: sess, snap });
+      expect(dry.removed).toEqual([]);
+      expect(existsSync(path.join(s60, "c1.rdc"))).toBe(true);
+
+      // Real apply removes both c1.rdc & c2.rdc in cap-60h (despite dir mtime bump after deleting c1.rdc)
+      // and d.rdc in cap-80h, while preserving summary.json and every kept/held session.
+      const res = applyRawCaptures(plan48.remove, { apply: true, now, keepNewest: 2, minAgeHours: 48, sessionsRoot: sess, snap });
+      expect(res.removed.map((i) => path.basename(i.path)).sort()).toEqual(["c1.rdc", "c2.rdc", "d.rdc"]);
+      expect(res.failed).toEqual([]);
+      for (const gone of [path.join(s60, "c1.rdc"), path.join(s60, "c2.rdc"), path.join(s80, "d.rdc")]) {
+        expect(existsSync(gone), gone).toBe(false);
+      }
+      for (const keep of [
+        path.join(s60, "summary.json"),
+        path.join(s80, "summary.json"),
+        path.join(activeMixed, "frame.rdc"),
+        path.join(s10, "a.rdc"),
+        path.join(s30, "b.rdc"),
+        path.join(s90, "e.rdc"),
+      ]) {
+        expect(existsSync(keep), keep).toBe(true);
+      }
+
+      // Apply-time re-check refuses a file whose session was touched after scan.
+      const late = mkSess("cap-late", 70, ["late.rdc"]);
+      const latePlan = planRawCaptures(sess, { now, keepNewest: 2, minAgeHours: 48, snap });
+      const lateItem = latePlan.remove.find((i) => path.basename(i.path) === "late.rdc")!;
+      expect(lateItem).toBeDefined();
+      file(path.join(late, "alive.log"), "perf-loop still writing");
+      const lateRes = applyRawCaptures([lateItem], { apply: true, now, keepNewest: 2, minAgeHours: 48, sessionsRoot: sess, snap });
+      expect(lateRes.removed).toEqual([]);
+      expect(lateRes.failed[0].reason).toMatch(/modified|eligible|active/);
+      expect(existsSync(lateItem.path)).toBe(true);
+
+      // agentStorageReport surfaces raw .rdc totals, reclaimable amount, bloat flag, and --prune-captures guidance.
+      const reportRows = agentStorageReport("", home, false, now, 1024);
+      const perfRow = reportRows.find((r) => r.name === "perf-loop sessions");
+      expect(perfRow).toBeDefined();
+      expect(perfRow!.gc).toMatch(/\.rdc captures in \d+ session\(s\)/);
+      expect(perfRow!.gc).toMatch(/RAW \.rdc BLOAT/);
+      expect(perfRow!.gc).toMatch(/--prune-captures/);
+      const rep = buildReport(parseArgs(["--prune-captures"]), { cutoffMs: now, now, sizes: false, snap, candidates: [], skipped: [], protected: [], roots: [] }, reportRows);
+      rep.captures = { ...plan48, totalRdcBytes: 12 * 2 ** 30 };
+      expect(formatReport(rep)).toMatch(/Raw perf-loop captures \(\.rdc\): 12\.00 GB.*RAW \.rdc BLOAT/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

@@ -695,7 +695,7 @@ export function pcDiskWarning(freeGb, warnGb = PC_DISK_WARN_GB, critGb = PC_DISK
   return {
     level,
     tag: ` (${level} — run compute disk)`,
-    line: `  PC disk ${level.toLowerCase()} (${freeGb} GB free < ${freeGb < critGb ? critGb : warnGb} GB threshold): run \`compute disk --prune-releases --prune-unpacked --apply\` (or \`compute disk\` to inspect).`,
+    line: `  PC disk ${level.toLowerCase()} (${freeGb} GB free < ${freeGb < critGb ? critGb : warnGb} GB threshold): run \`compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply\` (or \`compute disk\` to inspect).`,
   };
 }
 
