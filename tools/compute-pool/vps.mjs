@@ -9,6 +9,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -16,6 +17,8 @@ import { assertCloudAllowed, statePath } from "./state-dir.mjs";
 import { tarEntries } from "./workspace.mjs";
 
 const TOOLS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = path.resolve(TOOLS, "..");
+const LIVE_GUARD = process.env.LIVE_GUARD_SCRIPT || path.join(os.homedir(), "Projects", "tokens-and-context", "tools", "live-guard.ts");
 import { configuredVpsLogin } from "./config.mjs";
 const LOGIN = configuredVpsLogin();
 const DEST = ".local/lib/compute";
@@ -72,23 +75,49 @@ function git(args) {
   try { return execFileSync("git", args, { cwd: TOOLS, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; }
 }
 
-function sync(install, force = false) {
+function sync(install, force = false, rollbackReason = "") {
   const files = vpsFiles().map((rel) => ({ path: rel, data: Buffer.from(readFileSync(path.join(TOOLS, rel), "utf8").replace(/\r\n/g, "\n")), exec: rel === "compute.mjs" }));
   if (install) {
     const head = git(["rev-parse", "HEAD"]);
     const installed = ssh(`cat ~/${DEST}/INSTALLED_COMMIT 2>/dev/null || true`).trim().split(/\s+/)[0] || null;
-    const verdict = installVerdict({
-      installed, head, force,
-      known: installed ? git(["cat-file", "-e", installed + "^{commit}"]) !== null : false,
-      isAncestor: installed ? git(["merge-base", "--is-ancestor", installed, "HEAD"]) !== null : false,
-    });
-    if (!verdict.ok) {
-      console.error("vps install refused: " + verdict.why);
+    const isRollback = force || process.argv.includes("--rollback");
+    const reason = rollbackReason || (force ? "vps.mjs --force-older" : "");
+    const bunBin = process.platform === "win32" ? "bun.exe" : "bun";
+    const guardArgs = [
+      LIVE_GUARD, "check", "--repo", REPO_ROOT, "--target", "compute/daemon-vps",
+      "--commit", head, "--require-clean",
+      ...(installed ? ["--live-sha", installed] : []),
+      ...(process.argv.includes("--no-fetch") ? ["--no-fetch"] : []),
+      ...(isRollback ? ["--rollback", ...(reason ? ["--reason", reason] : [])] : []),
+      "--json",
+    ];
+    let guardOut = "";
+    let guardStatus = 1;
+    let guardErr = "";
+    try {
+      const proc = execFileSync(bunBin, guardArgs, { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      guardOut = proc;
+      guardStatus = 0;
+    } catch (e) {
+      guardOut = String(e.stdout ?? "");
+      guardErr = String(e.stderr ?? e.message ?? "");
+      guardStatus = e.status ?? 1;
+    }
+    let checked = null;
+    try { checked = JSON.parse(guardOut.trim()); } catch {}
+    if (guardStatus !== 0 || !checked?.ok) {
+      console.error("vps install refused: " + ((checked?.errors ?? [guardErr || guardOut || "live-guard refused"]).join("\n")));
       process.exit(1);
     }
-    const dirty = git(["status", "--porcelain", "--", "."]) ? " dirty" : "";
-    const tgz = gzipSync(tarEntries([...files, { path: "INSTALLED_COMMIT", data: Buffer.from(`${head}${dirty}\n`), exec: false }]));
+    const tgz = gzipSync(tarEntries([...files, { path: "INSTALLED_COMMIT", data: Buffer.from(`${checked.candidate}\n`), exec: false }]));
     ssh(`mkdir -p ~/${DEST} && tar -xzf - -C ~/${DEST} && XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart compute-agent.service`, tgz);
+    try {
+      execFileSync(bunBin, [
+        LIVE_GUARD, "record", "--repo", REPO_ROOT, "--target", "compute/daemon-vps",
+        "--commit", checked.candidate, ...(installed ? ["--prev", installed] : []),
+        "--action", isRollback ? "rollback" : "deploy", ...(reason ? ["--reason", reason] : []),
+      ], { windowsHide: true, stdio: "inherit" });
+    } catch {}
     if (process.argv.includes("--sync-hub")) {
       const hub = statePath("hub.json");
       if (!existsSync(hub)) throw new Error("Missing hub.json");
@@ -119,4 +148,6 @@ function sync(install, force = false) {
   console.log(`VPS compute in sync (${files.length} files), bun ${bunVer} on PATH, and runs`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) sync(process.argv.includes("--install"), process.argv.includes("--force-older"));
+const reasonAt = process.argv.indexOf("--reason");
+const rollbackReason = reasonAt >= 0 && reasonAt + 1 < process.argv.length ? process.argv[reasonAt + 1] : "";
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) sync(process.argv.includes("--install"), process.argv.includes("--force-older"), rollbackReason);

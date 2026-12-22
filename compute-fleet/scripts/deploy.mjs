@@ -6,24 +6,42 @@ import os from "node:os";
 import { join, resolve } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-const [action = "plan", stage = "prod"] = process.argv.slice(2);
+const repoRoot = resolve(root, "..");
+const liveGuard = process.env.LIVE_GUARD_SCRIPT || join(os.homedir(), "Projects", "tokens-and-context", "tools", "live-guard.ts");
+const args = process.argv.slice(2);
+const positional = [];
+const hasFlag = (f) => args.includes(f);
+const optFlag = (f) => {
+  const i = args.indexOf(f);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : "";
+};
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--reason") { i++; continue; }
+  if (args[i].startsWith("--")) continue;
+  positional.push(args[i]);
+}
+const [action = "plan", stage = "prod"] = positional;
 if (!["plan", "deploy", "destroy"].includes(action)) throw new Error(`Unknown action ${action}: use plan, deploy or destroy.`);
 if (action === "destroy" && stage === "prod") throw new Error("Refused: taking the live hub down (and every FleetHub record with it) is done by hand, not by this script.");
 
-// The live hub is main, exactly. A deploy replaces the whole Worker and its Access apps, so a branch that lacked another
-// branch's routes took them away (Dec 14: S3b's deploy dropped S2b's /api/runs and its Access bypass; VMs got 302s).
+// The live hub is main, validated through the shared live-guard monotonic deploy gate.
 // A branch proves itself on a stage of its own (`bun run deploy <stage>`) or the local hub, and goes live once landed.
+let guardChecked = null;
+const isRollback = hasFlag("--rollback");
+const rollbackReason = optFlag("--reason");
 if (action === "deploy" && stage === "prod") {
-  const git = (...a) => spawnSync("git", a, { cwd: root, encoding: "utf8" });
-  if (git("fetch", "-q", "origin", "main").status !== 0) throw new Error("Could not fetch origin/main to compare with; nothing was deployed.");
-  const head = git("rev-parse", "HEAD").stdout.trim();
-  const main = git("rev-parse", "origin/main").stdout.trim();
-  const dirty = git("status", "--porcelain", "--untracked-files=no").stdout.trim();
-  if (head !== main || dirty)
-    throw new Error(
-      `The live hub deploys from origin/main exactly (${main.slice(0, 7)}); this tree is ${head.slice(0, 7)}${dirty ? " with uncommitted changes" : ""}. ` +
-        "Land it on main first, or prove it on a stage: bun run deploy <stage>. Nothing was deployed.",
-    );
+  const bunBin = process.platform === "win32" ? "bun.exe" : "bun";
+  const g = spawnSync(bunBin, [
+    liveGuard, "check", "--repo", repoRoot, "--target", "compute/hub-prod",
+    "--exact-trunk", "--require-clean",
+    ...(hasFlag("--no-fetch") ? ["--no-fetch"] : []),
+    ...(isRollback ? ["--rollback", ...(rollbackReason ? ["--reason", rollbackReason] : [])] : []),
+    "--json",
+  ], { encoding: "utf8", windowsHide: true });
+  try { guardChecked = JSON.parse((g.stdout || "").trim()); } catch {}
+  if (g.status !== 0 || !guardChecked?.ok) {
+    throw new Error((guardChecked?.errors ?? [g.stderr || g.stdout || "live-guard refused deploy"]).join("\n"));
+  }
 }
 
 // The hub's tokens and address live in ~/.compute-fleet/hub.json (or $COMPUTE_STATE_DIR/hub.json), read by the compute CLI, the VPS copy and alchemy.run.ts.
@@ -89,5 +107,13 @@ if (action === "deploy" && stage === "prod") {
   if (cfg.hubUrl !== url) {
     writeFileSync(configFile, JSON.stringify({ ...cfg, hubUrl: url }, null, 2), { mode: 0o600 });
     console.log(`hubUrl in ${configFile} is now ${url}`);
+  }
+  if (guardChecked?.candidate) {
+    const bunBin = process.platform === "win32" ? "bun.exe" : "bun";
+    spawnSync(bunBin, [
+      liveGuard, "record", "--repo", repoRoot, "--target", "compute/hub-prod",
+      "--commit", guardChecked.candidate, ...(guardChecked.live ? ["--prev", guardChecked.live] : []),
+      "--action", isRollback ? "rollback" : "deploy", ...(rollbackReason ? ["--reason", rollbackReason] : []),
+    ], { windowsHide: true, stdio: "inherit" });
   }
 }
