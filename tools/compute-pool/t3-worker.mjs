@@ -190,9 +190,9 @@ export function tunnelCommand(host, { ip = null, boatId = null } = {}) {
   };
 }
 
-/** Probe a local-tunneled T3 server's metadata endpoint (`GET /api/metadata/descriptor` or `/api/health`). */
+/** Probe a local-tunneled T3 server's environment descriptor, with legacy fallbacks. */
 export async function probeT3Server(url, { fetchImpl = fetch, timeoutMs = 3_000 } = {}) {
-  for (const suffix of ["/api/metadata/descriptor", "/api/descriptor", "/api/health"]) {
+  for (const suffix of ["/.well-known/t3/environment", "/api/metadata/descriptor", "/api/descriptor", "/api/health"]) {
     try {
       const res = await fetchImpl(`${url.replace(/\/$/, "")}${suffix}`, { signal: AbortSignal.timeout(timeoutMs) });
       if (!res.ok) continue;

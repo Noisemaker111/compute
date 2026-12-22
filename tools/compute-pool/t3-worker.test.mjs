@@ -7,6 +7,7 @@ import {
   gcpWorkerRates,
   hqLaunchSpec,
   linkViaStdin,
+  probeT3Server,
   tunnelCommand,
   WORKER_HOST_DEFAULTS,
   workerHeadroom,
@@ -21,6 +22,36 @@ const PRICES = {
   ip: { spotVmH: 0.0025 },
 };
 const NOW = Date.parse("2026-12-22T01:45:00Z");
+
+test("probe prefers the well-known environment descriptor and falls back on 404", async () => {
+  const calls = [];
+  const descriptor = { environmentId: "env-123", label: "worker", serverVersion: "0.1.16" };
+  const result = await probeT3Server("http://localhost:3773/", {
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return { ok: true, json: async () => descriptor };
+    },
+  });
+  assert.deepEqual(result, { reachable: true, ...descriptor });
+  assert.deepEqual(calls, ["http://localhost:3773/.well-known/t3/environment"]);
+
+  calls.length = 0;
+  const fallback = await probeT3Server("http://localhost:3773", {
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return url.endsWith("/api/health")
+        ? { ok: true, json: async () => descriptor }
+        : { ok: false, status: 404 };
+    },
+  });
+  assert.deepEqual(fallback, { reachable: true, ...descriptor });
+  assert.deepEqual(calls, [
+    "http://localhost:3773/.well-known/t3/environment",
+    "http://localhost:3773/api/metadata/descriptor",
+    "http://localhost:3773/api/descriptor",
+    "http://localhost:3773/api/health",
+  ]);
+});
 
 test("GCP worker VM pricing & create args: c3d-standard-4 Spot is ~$1.43/day 24/7 (~$0.88/day at 12h/day), stops on preemption, keeps disk, zero compute-pool label", () => {
   const rates = gcpWorkerRates(WORKER_HOST_DEFAULTS.gcp, PRICES);
