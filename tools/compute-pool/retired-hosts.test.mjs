@@ -130,6 +130,19 @@ test("the telemetry prober's box is a hold before the window and a pointer after
   assert.deepEqual(late.rows[0].pointers.map((p) => p.where.replace(/^.*fleet\.local\.json/, "fleet.local.json")), ["fleet.local.json prober.ssh"], "where it runs counts, what it watches does not");
 });
 
+test("t3-workers.json pointing at a retiring host is tracked as a pointer", () => {
+  const late = verdict(
+    { ...GONE, ".compute-fleet/t3-workers.json": { hosts: { worker1: { ssh: { host: "t3worker@10.0.0.9" } } } } },
+    at("2026-12-28T00:00:01Z"),
+    { fleet: [{ ...FLEET[0], online: false }] },
+  );
+  assert.equal(late.failing, true);
+  assert.deepEqual(
+    late.rows[0].pointers.map((p) => p.where.replace(/^.*t3-workers\.json/, "t3-workers.json")),
+    ["t3-workers.json hosts.worker1.ssh.host"],
+  );
+});
+
 test("the self-stop probe: timers and the marker are signs, an unreachable box is unknown", () => {
   assert.deepEqual(parseSelfStop("compute-worker-retire.timer\nprobe-ok\n"), ["compute-worker-retire.timer"]);
   assert.deepEqual(parseSelfStop("marker:/home/u/.compute-worker/retired\nprobe-ok"), ["marker:/home/u/.compute-worker/retired"]);

@@ -92,6 +92,7 @@ export function pointerSources(home = os.homedir()) {
     { file: path.join(home, ".door", "config.json"), pick: all },
     { file: path.join(home, ".door", "warm.json"), pick: all },
     { file: path.join(home, ".compute-fleet", "machines.json"), pick: (j) => ({ roles: j?.roles ?? {} }) },
+    { file: path.join(home, ".compute-fleet", "t3-workers.json"), pick: all },
     { file: path.join(home, ".openark", "hosts.json"), pick: all },
     // The fleet telemetry prober's box; only `prober` counts (its targets are what it watches, not where it runs).
     { file: path.join(home, ...PROBER_FILE), pick: (j) => ({ prober: j?.prober ?? {} }) },

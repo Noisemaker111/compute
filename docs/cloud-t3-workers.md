@@ -22,9 +22,9 @@ Running whole T3 Code worker threads (the agent CLI, its git worktree, builds, t
 
 T3 Code already ships everything needed for remote workers:
 - **Transport**: The remote Linux host runs T3 Code bound strictly to `127.0.0.1:3773` (`T3CODE_LAN=false`, **zero public ports**). The PC reaches it over an authenticated encrypted tunnel:
-  - SSH host / VPS / bare metal / GCP: `ssh -N -L 127.0.0.1:3778:127.0.0.1:3773 ...`
+  - SSH host / VPS / bare metal / GCP: `ssh -N -L 127.0.0.1:13773:127.0.0.1:3773 ...` (`127.0.0.1:3778` is reserved by `gpu-broker`)
     Set `"reversePorts": [8317]` on a worker host to also forward the worker's loopback port 8317 to the same port on the machine running SSH. This uses loopback reverse SSH forwarding (`-R 127.0.0.1:8317:127.0.0.1:8317`), allowing OpenCode to use GPT models through the PC's local CLIProxyAPI hub without copying personal OAuth credentials to the remote host. Never proxy Google's signed `agy` binary or put Claude through OpenCode.
-  - Boat.dev sandbox: `boat forward <sandbox-id> 3778:3773`
+  - Boat.dev sandbox: `boat forward <sandbox-id> 13773:3773`
 - **Linking (no T3 restart)**: `t3 environment link --from - --access full-access` writes directly to `peer_environment_links` in T3's SQLite database and secret store while the desktop app stays running; the pairing code travels over stdin only (never argv, git, logs, or chat).
 - **Visibility in the same T3 UI**: Remote threads stream live in the desktop T3 UI via `PeerThreadRelay`; full-access links support one-click **Connect to interact**.
 - **Zero PC load**: Checkouts, worktrees, git polling, `bun`/`cargo` builds, `door` landings, and Playwright Chromium all execute on the remote Linux host.

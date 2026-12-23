@@ -2,12 +2,14 @@ import "./test-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DEFAULT_WORKER_LOCAL_PORT,
   evaluateIdleStop,
   gcpWorkerCreateArgs,
   gcpWorkerRates,
   hqLaunchSpec,
   linkViaStdin,
   probeT3Server,
+  retiringWorkerInfo,
   tunnelCommand,
   WORKER_HOST_DEFAULTS,
   workerHeadroom,
@@ -154,24 +156,28 @@ test("stop-when-idle waits for idleStopMin with 0 active threads, checkpoints wo
   assert.deepEqual(order, ["checkpoint", "gcloud:stop"]);
 });
 
-test("tunnels bind loopback-only (zero public ports) and pairing passes code over stdin never argv", () => {
-  const sshT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "ssh", localPort: 3778, remotePort: 3773, ssh: { host: "worker-vps", key: "~/.ssh/k" } });
+test("tunnels bind loopback-only (zero public ports), avoid gpu-broker port 3778, and pairing passes code over stdin never argv", () => {
+  assert.equal(DEFAULT_WORKER_LOCAL_PORT, 13773);
+  assert.equal(WORKER_HOST_DEFAULTS.localPort, 13773);
+  const sshDefault = tunnelCommand({ ...WORKER_HOST_DEFAULTS, localPort: undefined, driver: "ssh", ssh: { host: "worker-vps", key: "~/.ssh/k" } });
+  assert.ok(sshDefault.args.includes("127.0.0.1:13773:127.0.0.1:3773"));
+  const sshT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "ssh", localPort: 13773, remotePort: 3773, ssh: { host: "worker-vps", key: "~/.ssh/k" } });
   assert.equal(sshT.bin, "ssh");
-  assert.ok(sshT.args.includes("127.0.0.1:3778:127.0.0.1:3773"));
+  assert.ok(sshT.args.includes("127.0.0.1:13773:127.0.0.1:3773"));
   assert.ok(!sshT.args.includes("-R"));
 
   const reverseT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "ssh", ssh: { host: "worker-vps", key: "~/.ssh/k" }, reversePorts: [8317, 8317, 0, -1, 1.5, 65536, "bad"] });
   assert.deepEqual(reverseT.args, [...sshT.args.slice(0, 3), "-R", "127.0.0.1:8317:127.0.0.1:8317", ...sshT.args.slice(3)]);
 
-  const boatT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "boat", localPort: 3778, remotePort: 3773, boat: { name: "t3-worker-1" } }, { boatId: "bx_1" });
-  assert.deepEqual(boatT, { bin: "boat", args: ["forward", "bx_1", "3778:3773"] });
+  const boatT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "boat", localPort: 13773, remotePort: 3773, boat: { name: "t3-worker-1" } }, { boatId: "bx_1" });
+  assert.deepEqual(boatT, { bin: "boat", args: ["forward", "bx_1", "13773:3773"] });
 
   let seenArgv = null;
   let seenInput = null;
   const linked = linkViaStdin({
     t3Bin: "node",
     t3ServerEntry: "/path/bin.mjs",
-    url: "http://127.0.0.1:3778",
+    url: "http://127.0.0.1:13773",
     pairingCode: "SECRET-PAIR-1234",
     exec: (_bin, args, opts) => {
       seenArgv = args;
@@ -181,7 +187,7 @@ test("tunnels bind loopback-only (zero public ports) and pairing passes code ove
   });
   assert.equal(linked.ok, true);
   assert.ok(!seenArgv.join(" ").includes("SECRET-PAIR-1234"), "pairing code must NEVER appear in argv");
-  assert.equal(seenInput, "http://127.0.0.1:3778 SECRET-PAIR-1234\n");
+  assert.equal(seenInput, "http://127.0.0.1:13773 SECRET-PAIR-1234\n");
 
   const spec = hqLaunchSpec({ environmentId: "env-123", projectId: "proj-456" });
   assert.equal(spec.t3_thread_launch.environmentId, "env-123");
@@ -190,4 +196,25 @@ test("tunnels bind loopback-only (zero public ports) and pairing passes code ove
   assert.equal(workerHeadroom({ vcpu: 4, ramGb: 16 }), 2);
   assert.equal(workerHeadroom({ vcpu: 8, ramGb: 32 }), 5);
   assert.equal(workerHeadroom({ vcpu: 12, ramGb: 64 }), 7);
+});
+
+test("retiringWorkerInfo flags SSH workers pointing at cancelled hosts in hosts.json", () => {
+  const hostsCfg = {
+    hosts: [
+      { alias: "old-box", status: "cancelled", cancelDate: "2026-12-29", ip: "10.0.0.9", sshHost: "old-box" },
+      { alias: "keep-box", status: "active", ip: "10.0.0.1", sshHost: "keep-box" },
+    ],
+  };
+  const info = retiringWorkerInfo(
+    { id: "worker-old", driver: "ssh", label: "worker-old", ssh: { host: "t3worker@10.0.0.9" } },
+    { hostsCfg, sshConfig: "Host old-box\n  HostName 10.0.0.9\n", now: Date.parse("2026-12-23T01:00:00Z") },
+  );
+  assert.equal(info?.alias, "old-box");
+  assert.equal(info?.cancelDate, "2026-12-29");
+  assert.equal(info?.daysLeft, 6);
+  assert.equal(info?.matched, "t3worker@10.0.0.9");
+  assert.equal(
+    retiringWorkerInfo({ id: "keep", driver: "ssh", label: "keep-worker", ssh: { host: "t3worker@10.0.0.1" } }, { hostsCfg, sshConfig: "" }),
+    null,
+  );
 });

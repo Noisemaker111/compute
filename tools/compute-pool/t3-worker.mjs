@@ -23,15 +23,18 @@ import path from "node:path";
 import { BOAT_TYPES, boatGuard, boatRun, readBilling } from "./boat.mjs";
 import { checkGcpStartGuards, cpuImageArgs, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
 import { fetchOfficialGcpCredits } from "./gcp-credits.mjs";
+import { namesHost, retiringHosts } from "./retired-hosts.mjs";
 import { statePath } from "./state-dir.mjs";
 
 export const workerConfigFile = () => process.env.COMPUTE_T3_WORKERS_FILE || statePath("t3-workers.json");
 export const workerStateFile = () => process.env.COMPUTE_T3_WORKERS_STATE_FILE || statePath("t3-workers-state.json");
+// Keep clear of 127.0.0.1:3778, which is reserved by tools/gpu-broker/gpu-broker.ts.
+export const DEFAULT_WORKER_LOCAL_PORT = 13773;
 
 export const WORKER_HOST_DEFAULTS = {
   driver: "ssh", // "gcp" | "boat" | "ssh"
   label: "cloud-worker-1",
-  localPort: 3778,
+  localPort: DEFAULT_WORKER_LOCAL_PORT,
   remotePort: 3773,
   idleStopMin: 20,
   user: "t3worker",
@@ -160,7 +163,7 @@ export function gcpWorkerCreateArgs(host, gcpCfg, { keysFile, fromSnapshot = fal
 
 /** Local encrypted tunnel argv (never opens a public T3 port on the remote host). */
 export function tunnelCommand(host, { ip = null, boatId = null } = {}) {
-  const lp = Number(host.localPort) || 3778;
+  const lp = Number(host.localPort) || DEFAULT_WORKER_LOCAL_PORT;
   const rp = Number(host.remotePort) || 3773;
   if (host.driver === "boat") {
     return { bin: "boat", args: ["forward", boatId || host.boat.name, `${lp}:${rp}`] };
@@ -421,6 +424,35 @@ export function spawnTunnelDetached(host, opts = {}) {
   return { pid: child.pid, bin, args };
 }
 
+/** Returns retiring-host metadata if a configured worker host matches a cancelled/retiring entry in hosts.json. */
+export function retiringWorkerInfo(host, { hostsCfg = null, sshConfig = "", now = Date.now() } = {}) {
+  if (!host || host.driver !== "ssh") return null;
+  let cfg = hostsCfg;
+  if (!cfg) {
+    try {
+      const f = statePath("hosts.json");
+      if (existsSync(f)) cfg = JSON.parse(readFileSync(f, "utf8"));
+    } catch {}
+  }
+  let ssh = sshConfig;
+  if (!ssh) {
+    try {
+      const f = path.join(os.homedir(), ".ssh", "config");
+      if (existsSync(f)) ssh = readFileSync(f, "utf8");
+    } catch {}
+  }
+  const targets = [host.id, host.ssh?.host, host.label].filter(Boolean);
+  for (const h of retiringHosts(cfg, ssh)) {
+    const matched = targets.find((t) => namesHost(t, h.names));
+    if (!matched) continue;
+    const endMs = Date.parse(`${h.cancelDate}T00:00:00Z`);
+    const daysLeft = Number.isFinite(endMs) ? Math.max(0, Math.ceil((endMs - now) / 86_400_000)) : null;
+    const iso = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z";
+    return { alias: h.alias, cancelDate: h.cancelDate, exitOpens: iso(h.exitOpens), deadline: iso(h.deadline), daysLeft, matched };
+  }
+  return null;
+}
+
 /** CLI runner for `compute worker [status | up | stop | idle-check | launch-call] [<host>] [--json]`. */
 export async function workerCommand(argv = []) {
   const jsonMode = argv.includes("--json");
@@ -457,9 +489,11 @@ export async function workerCommand(argv = []) {
     const url = `http://127.0.0.1:${host.localPort}`;
     const probe = await probeT3Server(url);
     const rates = host.driver === "gcp" ? gcpWorkerRates(host.gcp) : null;
-    const out = { host: host.id, driver: host.driver, label: host.label, url, ...probe, rates };
+    const retiring = retiringWorkerInfo(host);
+    const out = { host: host.id, driver: host.driver, label: host.label, url, ...probe, rates, retiring };
     emit(out, [
       `worker ${host.id} (${host.driver}, label ${host.label}): T3 ${probe.reachable ? `reachable (${probe.environmentId || "?"})` : "unreachable"} at ${url}`,
+      ...(retiring ? [`  WARNING: ${host.id} points at retiring host ${retiring.alias} (${retiring.matched}, paid to ${retiring.cancelDate}${retiring.daysLeft != null ? `, ${retiring.daysLeft}d left` : ""}; exit window ${retiring.exitOpens}–${retiring.deadline})`] : []),
       ...(rates ? [`  GCP rates: $${rates.runningUsdH}/h running ($${rates.day24hUsd}/day 24/7, $${rates.day12hUsd}/day at 12h/day), $${rates.stoppedUsdH}/h stopped`] : []),
     ]);
     return 0;
