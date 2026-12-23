@@ -1,0 +1,9 @@
+.blood/
+compute-cli
+compute-cli.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib

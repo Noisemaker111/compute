@@ -1,0 +1,61 @@
+/// Unified native Blood `compute-cli` entry point (Windows + Linux).
+///
+/// Handles hot read/control/placement/dispatch subcommands natively at sub-20ms speed,
+/// and transparently falls back to `node tools/compute.mjs` for unported admin/cloud
+/// subcommands or whenever `COMPUTE_USE_NODE=1` is set.
+namespace compute_cli
+
+priv fn slice_tail(xs: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if start >= xs.len() { return out }
+    for i in start..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+pub fn run_cli(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    // Escape hatch: COMPUTE_USE_NODE=1 routes 100% of invocations directly to Node.
+    if std.sys.Env.var("COMPUTE_USE_NODE") is .Some(v) {
+        if v.trim() == "1" {
+            return exec_node_fallback()
+        }
+    }
+
+    match route_args(argv) {
+        .Hint(hint) => {
+            let a0: str = if argv.len() > 0u64 { argv[0u64].clone() } else { "" }
+            eprintln_err("compute: unknown command \"${a0}\". Use ${hint}. To run the program, use compute -- ${a0} ...")
+            2u8
+        },
+        .Sub(cmd) => {
+            record_fleet_telemetry(cmd)
+            match cmd {
+                "help" => cmd_help(argv),
+                "why" => cmd_why(slice_tail(argv, 1u64)),
+                "ps" => cmd_ps(slice_tail(argv, 1u64)),
+                "tail" => cmd_tail(slice_tail(argv, 1u64)),
+                "stop" => cmd_stop(slice_tail(argv, 1u64)),
+                "top" => cmd_top(slice_tail(argv, 1u64)),
+                "status" => {
+                    let s_args: Vec<str> = if argv.len() > 0u64 && argv[0u64] == "status" {
+                        slice_tail(argv, 1u64)
+                    } else {
+                        argv
+                    }
+                    cmd_status(s_args)
+                },
+                "pick" | "place" => cmd_pick(slice_tail(argv, 1u64)),
+                "exec" => cmd_run(argv),
+                "run" => cmd_run(slice_tail(argv, 1u64)),
+                "queue" => cmd_queue(slice_tail(argv, 1u64)),
+                _ => exec_node_fallback(),
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SysShim } {
+        let argv: Vec<str> = std.os.args()
+        run_cli(argv)
+    }
+}

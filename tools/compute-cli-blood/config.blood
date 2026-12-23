@@ -1,0 +1,526 @@
+/// Configuration, state paths, Fleet Hub HTTP client, host-guard dials, and PC budget rules.
+namespace compute_cli
+
+pub const PC_TARGET_PCT: i64 = 70i64
+pub const GAME_FLOOR_PCT: i64 = 35i64
+pub const HOST_LOAD_STALE_MS: u64 = 15_000u64
+pub const WIN_CPU_CAP_PCT: i64 = 70i64
+pub const WIN_RAM_CAP_PCT: i64 = 60i64
+pub const LINUX_CPU_CAP_PCT: i64 = 70i64
+pub const LINUX_MEM_HIGH_PCT: i64 = 75i64
+pub const SPILL_CPU_PCT: i64 = 70i64
+pub const SPILL_RAM_PCT: i64 = 75i64
+
+pub struct ComputeConfig {
+    pub owner_name: str,
+    pub vps_alias: str,
+    pub vps_job_alias: str,
+    pub vps_login: str,
+    pub vps_hostname: str,
+    pub vps_label: str,
+    pub vps_monthly_usd: f64,
+    pub vps_t3_env_id: str,
+    pub vps_t3_project_id: str,
+}
+
+pub struct HubConfig {
+    pub hub_url: str,
+    pub admin_token: str,
+    pub cf_client_id: Option<str>,
+    pub cf_client_secret: Option<str>,
+}
+
+@derive(Copy)
+pub struct HostDials {
+    pub cpu_cap_pct: i64,
+    pub ram_cap_pct: i64,
+    pub spill_cpu_pct: i64,
+    pub spill_ram_pct: i64,
+}
+
+pub struct HostLoad {
+    pub at: u64,
+    pub host: str,
+    pub host_key: str,
+    pub platform: str,
+    pub cpu_pct: Option<f64>,
+    pub ram_used_pct: Option<f64>,
+    pub overloaded: bool,
+    pub reason: Option<str>,
+}
+
+pub fn user_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    if std.sys.Env.var("HOME") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    "."
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_STATE_DIR") is .Some(raw) {
+        let t: str = raw.trim()
+        if !t.is_empty() { return t }
+    }
+    std.path.join(user_home(), ".compute-fleet")
+}
+
+pub fn state_path(name: str) -> str needs { std.sys.Env } {
+    std.path.join(state_dir(), name)
+}
+
+pub fn jobs_dir() -> str needs { std.sys.Env } {
+    state_path("jobs")
+}
+
+pub fn decisions_file() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_DECISIONS_FILE") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    state_path("decisions.jsonl")
+}
+
+pub fn usage_file() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_USAGE_FILE") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    state_path("usage.jsonl")
+}
+
+pub fn is_real_cloud_blocked() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("COMPUTE_ALLOW_REAL_CLOUD") {
+        .Some(v) => v.trim() == "0",
+        .None => false,
+    }
+}
+
+pub fn read_config() -> ComputeConfig needs { std.sys.Fs, std.sys.Env } {
+    let owner_name: str = "Owner"
+    let vps_alias: str = "vps"
+    let vps_job_alias: str = ""
+    let vps_login: str = ""
+    let vps_hostname: str = ""
+    let vps_label: str = "Remote Linux host"
+    let vps_monthly_usd: f64 = 30.0
+    let vps_t3_env_id: str = ""
+    let vps_t3_project_id: str = ""
+
+    let cfg_path: str = state_path("config.json")
+    if read_text_opt(cfg_path) is .Some(txt) {
+        let bytes: Vec<u8> = std.bytes.of_str(txt)
+        let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+        if j_opt_str(c, "ownerName") is .Some(s) {
+            let t: str = s.trim()
+            if !t.is_empty() { owner_name = t }
+        }
+        if j_field(c, "vps") is .Some(vc) {
+            if j_opt_str(vc, "alias") is .Some(s) {
+                let t: str = s.trim()
+                if !t.is_empty() { vps_alias = t }
+            }
+            if j_opt_str(vc, "jobAlias") is .Some(s) { vps_job_alias = s.trim() }
+            if j_opt_str(vc, "login") is .Some(s) { vps_login = s.trim() }
+            if j_opt_str(vc, "hostname") is .Some(s) { vps_hostname = s.trim() }
+            if j_opt_str(vc, "label") is .Some(s) {
+                let t: str = s.trim()
+                if !t.is_empty() { vps_label = t }
+            }
+            if j_opt_f64(vc, "monthlyUsd") is .Some(v) { vps_monthly_usd = v }
+            if j_opt_str(vc, "t3EnvironmentId") is .Some(s) { vps_t3_env_id = s.trim() }
+            if j_opt_str(vc, "t3WorkspaceProjectId") is .Some(s) { vps_t3_project_id = s.trim() }
+        }
+    }
+
+    if std.sys.Env.var("COMPUTE_OWNER_NAME") is .Some(v) { if !v.trim().is_empty() { owner_name = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_ALIAS") is .Some(v) { if !v.trim().is_empty() { vps_alias = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_JOB_ALIAS") is .Some(v) { if !v.trim().is_empty() { vps_job_alias = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_LOGIN") is .Some(v) { if !v.trim().is_empty() { vps_login = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_HOSTNAME") is .Some(v) { if !v.trim().is_empty() { vps_hostname = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_LABEL") is .Some(v) { if !v.trim().is_empty() { vps_label = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_T3_ENV_ID") is .Some(v) { if !v.trim().is_empty() { vps_t3_env_id = v.trim() } }
+    if std.sys.Env.var("COMPUTE_VPS_T3_PROJECT_ID") is .Some(v) { if !v.trim().is_empty() { vps_t3_project_id = v.trim() } }
+
+    ComputeConfig {
+        owner_name,
+        vps_alias,
+        vps_job_alias,
+        vps_login,
+        vps_hostname,
+        vps_label,
+        vps_monthly_usd,
+        vps_t3_env_id,
+        vps_t3_project_id,
+    }
+}
+
+pub fn owner_label(cfg: ComputeConfig) -> str {
+    "${cfg.owner_name}'s PC"
+}
+
+pub fn vps_hostname_of(cfg: ComputeConfig) -> str {
+    if !cfg.vps_hostname.is_empty() { cfg.vps_hostname.clone() } else { cfg.vps_alias.clone() }
+}
+
+pub fn vps_ssh_target(cfg: ComputeConfig) -> str {
+    if !cfg.vps_job_alias.is_empty() { return cfg.vps_job_alias.clone() }
+    if !cfg.vps_login.is_empty() && !cfg.vps_alias.contains("@") {
+        return "${cfg.vps_login}@${cfg.vps_alias}"
+    }
+    cfg.vps_alias.clone()
+}
+
+pub fn is_vps_machine(cfg: ComputeConfig) -> bool needs { std.sys.Fs, SysShim } {
+    if os_is_windows() { return false }
+    let h: str = os_hostname()
+    if h == vps_hostname_of(cfg) { return true }
+    file_exists("/srv/README.md")
+}
+
+pub fn machine_name(role: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let file: str = match std.sys.Env.var("COMPUTE_MACHINES_FILE") {
+        .Some(v) if !v.is_empty() => v,
+        _ => state_path("machines.json"),
+    }
+    let .Some(txt) = read_text_opt(file) else { return role.clone() }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(rc) = j_field(c, "roles") else { return role.clone() }
+    match j_opt_str(rc, role) {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => role.clone(),
+    }
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn load_service_token(cfg_id: Option<str>, cfg_sec: Option<str>) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("CF_ACCESS_CLIENT_ID") is .Some(eid) {
+        if std.sys.Env.var("CF_ACCESS_CLIENT_SECRET") is .Some(esec) {
+            let a: str = eid.trim()
+            let b: str = esec.trim()
+            if !a.is_empty() && !b.is_empty() { return (.Some(a), .Some(b)) }
+        }
+    }
+    if cfg_id is .Some(cid) {
+        if cfg_sec is .Some(csec) {
+            if !cid.is_empty() && !csec.is_empty() { return (.Some(cid.clone()), .Some(csec.clone())) }
+        }
+    }
+    let file: str = std.path.join(std.path.join(std.path.join(user_home(), ".config"), "cloudflare"), "service-token.json")
+    let .Some(txt) = read_text_opt(file) else { return (.None, .None) }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(id) = j_opt_str(c, "clientId") else { return (.None, .None) }
+    let .Some(sec) = j_opt_str(c, "clientSecret") else { return (.None, .None) }
+    let a: str = id.trim()
+    let b: str = sec.trim()
+    if !a.is_empty() && !b.is_empty() { (.Some(a), .Some(b)) } else { (.None, .None) }
+}
+
+pub fn hub_config_file() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("COMPUTE_HUB_CONFIG") {
+        .Some(v) if !v.is_empty() => v,
+        _ => state_path("hub.json"),
+    }
+}
+
+pub fn load_hub_config() -> Option<HubConfig> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_HUB_URL") is .Some(u) {
+        if std.sys.Env.var("COMPUTE_HUB_TOKEN") is .Some(t) {
+            if !u.is_empty() && !t.is_empty() {
+                let (cid, csec): (Option<str>, Option<str>) = load_service_token(.None, .None)
+                return .Some(HubConfig { hub_url: strip_trailing_slash(u), admin_token: t, cf_client_id: cid, cf_client_secret: csec })
+            }
+        }
+    }
+    let file: str = hub_config_file()
+    let .Some(txt) = read_text_opt(file) else { return .None }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(u) = j_opt_str(c, "hubUrl") else { return .None }
+    let .Some(t) = j_opt_str(c, "adminToken") else { return .None }
+    if u.is_empty() || t.is_empty() { return .None }
+    let (cid, csec): (Option<str>, Option<str>) = load_service_token(j_opt_str(c, "cfAccessClientId"), j_opt_str(c, "cfAccessClientSecret"))
+    .Some(HubConfig { hub_url: strip_trailing_slash(u), admin_token: t, cf_client_id: cid, cf_client_secret: csec })
+}
+
+pub fn queue_hub_allowed(cfg: HubConfig) -> bool needs { std.sys.Env } {
+    if !is_real_cloud_blocked() { return true }
+    cfg.hub_url.starts_with("http://127.0.0.1") || cfg.hub_url.starts_with("http://localhost")
+}
+
+pub fn hub_http_req(cfg: HubConfig, method: str, url_path: str, body: str, timeout_ms: u32) -> HttpReq {
+    let url: str = "${cfg.hub_url}${url_path}"
+    let hdrs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    hdrs.push_str("Authorization: Bearer ")
+    hdrs.push_str(cfg.admin_token)
+    hdrs.push_str("\r\nContent-Type: application/json\r\n")
+    if cfg.cf_client_id is .Some(cid) {
+        if cfg.cf_client_secret is .Some(csec) {
+            hdrs.push_str("CF-Access-Client-Id: ")
+            hdrs.push_str(cid)
+            hdrs.push_str("\r\nCF-Access-Client-Secret: ")
+            hdrs.push_str(csec)
+            hdrs.push_str("\r\n")
+        }
+    }
+    let h_str: str = bytes_to_str_opt(hdrs) ?? ""
+    HttpReq { method: method.clone(), url, headers_nl: h_str, body: body.clone(), timeout_ms }
+}
+
+pub fn hub_http(cfg: HubConfig, method: str, url_path: str, body: str, timeout_ms: u32) -> HttpResp needs { SysShim } {
+    os_http_request(hub_http_req(cfg, method, url_path, body, timeout_ms))
+}
+
+pub fn read_host_load(now_ms: u64) -> Option<HostLoad> needs { std.sys.Fs, std.sys.Env } {
+    let file: str = state_path("host-load.json")
+    let .Some(txt) = read_text_opt(file) else { return .None }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(at_f) = j_opt_f64(c, "at") else { return .None }
+    let at: u64 = if at_f < 0.0 { 0u64 } else { at_f.to_u64() }
+    if now_ms > at && now_ms - at > HOST_LOAD_STALE_MS { return .None }
+    .Some(HostLoad {
+        at,
+        host: j_opt_str(c, "host") ?? "",
+        host_key: j_opt_str(c, "hostKey") ?? "pc",
+        platform: j_opt_str(c, "platform") ?? "",
+        cpu_pct: j_opt_f64(c, "cpuPct"),
+        ram_used_pct: j_opt_f64(c, "ramUsedPct"),
+        overloaded: j_opt_bool(c, "overloaded") ?? false,
+        reason: j_opt_str(c, "reason"),
+    })
+}
+
+pub fn default_dials(host_key: str) -> HostDials {
+    if host_key == "pc" {
+        HostDials { cpu_cap_pct: WIN_CPU_CAP_PCT, ram_cap_pct: WIN_RAM_CAP_PCT, spill_cpu_pct: SPILL_CPU_PCT, spill_ram_pct: SPILL_RAM_PCT }
+    } else if host_key == "cloud" {
+        HostDials { cpu_cap_pct: LINUX_CPU_CAP_PCT, ram_cap_pct: LINUX_MEM_HIGH_PCT, spill_cpu_pct: 100i64, spill_ram_pct: 100i64 }
+    } else {
+        HostDials { cpu_cap_pct: LINUX_CPU_CAP_PCT, ram_cap_pct: LINUX_MEM_HIGH_PCT, spill_cpu_pct: SPILL_CPU_PCT, spill_ram_pct: SPILL_RAM_PCT }
+    }
+}
+
+pub fn read_dials_for_host(host_key: str) -> HostDials needs { std.sys.Fs, std.sys.Env } {
+    let base: HostDials = default_dials(host_key)
+    let file: str = match std.sys.Env.var("COMPUTE_GUARD_POLICY_FILE") {
+        .Some(v) if !v.is_empty() => v,
+        _ => state_path("guard-policy.json"),
+    }
+    let .Some(txt) = read_text_opt(file) else { return base }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(hc) = j_field(c, "hosts") else { return base }
+    let .Some(dc) = j_field(hc, host_key) else { return base }
+    HostDials {
+        cpu_cap_pct: j_opt_i64(dc, "cpuCapPct") ?? base.cpu_cap_pct,
+        ram_cap_pct: j_opt_i64(dc, "ramCapPct") ?? base.ram_cap_pct,
+        spill_cpu_pct: j_opt_i64(dc, "spillCpuPct") ?? base.spill_cpu_pct,
+        spill_ram_pct: j_opt_i64(dc, "spillRamPct") ?? base.spill_ram_pct,
+    }
+}
+
+pub fn host_overloaded_reason(load: Option<HostLoad>, cpu_override: Option<f64>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let key: str = match load {
+        .Some(l) if !l.host_key.is_empty() => l.host_key.clone(),
+        _ => "pc",
+    }
+    let dials: HostDials = read_dials_for_host(key)
+    let cpu: Option<f64> = match cpu_override {
+        .Some(v) => .Some(v),
+        .None => match load { .Some(l) => l.cpu_pct, .None => .None },
+    }
+    let ram: Option<f64> = match load { .Some(l) => l.ram_used_pct, .None => .None }
+    let reasons: Vec<str> = []
+    if dials.spill_cpu_pct < 100i64 {
+        if cpu is .Some(c) {
+            if c >= dials.spill_cpu_pct.to_f64() {
+                reasons.push("host CPU ${round_i64(c)}% >= ${dials.spill_cpu_pct}%")
+            }
+        }
+    }
+    if dials.spill_ram_pct < 100i64 {
+        if ram is .Some(r) {
+            if r >= dials.spill_ram_pct.to_f64() {
+                reasons.push("host RAM ${round_i64(r)}% >= ${dials.spill_ram_pct}%")
+            }
+        }
+    }
+    if reasons.is_empty() { .None } else { .Some(std.text.join(reasons, "; ")) }
+}
+
+/// Pure pc-budget calculation: matches `pc-budget.mjs pcRoomPct`.
+pub fn pc_room_pct(cpu_pct: Option<f64>, gaming: bool, game_cpu_pct: Option<f64>) -> Option<i64> {
+    let .Some(cpu) = cpu_pct else { return .None }
+    let game: f64 = game_cpu_pct ?? 0.0
+    let used: f64 = if gaming {
+        let min_gc: f64 = if game < cpu { game } else { cpu }
+        let max_gf: f64 = if game > GAME_FLOOR_PCT.to_f64() { game } else { GAME_FLOOR_PCT.to_f64() }
+        cpu - min_gc + max_gf
+    } else {
+        cpu
+    }
+    .Some(round_i64(PC_TARGET_PCT.to_f64() - used))
+}
+
+/// Pure pc-budget check: matches `pc-budget.mjs pcOverTarget`.
+pub fn pc_over_target(cpu_pct: Option<f64>, gaming: bool, game_cpu_pct: Option<f64>, pc_cores: u64, req_cores: u64) -> Option<str> {
+    let .Some(room) = pc_room_pct(cpu_pct, gaming, game_cpu_pct) else {
+        return .Some("no live whole-PC CPU reading, so no room is assumed")
+    }
+    let c: u64 = if req_cores == 0u64 { 1u64 } else { req_cores }
+    let need: f64 = if pc_cores > 0u64 { (c.to_f64() / pc_cores.to_f64()) * 100.0 } else { 0.0 }
+    if room > 0i64 && need <= room.to_f64() { return .None }
+    let game_note: str = if gaming { ", the game counted at >= ${GAME_FLOOR_PCT}%" } else { "" }
+    let left: i64 = if room > 0i64 { room } else { 0i64 }
+    let cpu_disp: str = match cpu_pct {
+        .Some(v) => fmt_trim_fixed(v, 1u64),
+        .None => "?",
+    }
+    .Some("CPU ${cpu_disp}%${game_note}: ${left}% left under the ${PC_TARGET_PCT}% whole-PC target, the job needs ~${round_u64(need)}%")
+}
+
+/// Reads hosts.json closed places (`poolWork: false`), returning map place_key -> reason.
+pub fn read_closed_places(cfg: ComputeConfig) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let file: str = match std.sys.Env.var("COMPUTE_HOSTS_FILE") {
+        .Some(v) if !v.is_empty() => v,
+        _ => state_path("hosts.json"),
+    }
+    let .Some(txt) = read_text_opt(file) else { return out }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        if c.kind()? is std.json.Kind.Array { .Some(c) } else { j_field(c, "hosts") }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ac) = arr_opt else { return out }
+    let ok_walk: bool = try {
+        loop {
+            let .Some(h) = ac.next_elem()? else { break }
+            if j_opt_bool(h, "poolWork") is .Some(pw) {
+                if !pw {
+                    let alias: str = j_opt_str(h, "alias") ?? ""
+                    let ssh_h: str = j_opt_str(h, "sshHost") ?? ""
+                    let label: str = if !alias.is_empty() { alias.clone() } else { ssh_h.clone() }
+                    let why: str = "closed to pool work (hosts.json \"${label}\" has poolWork: false); pin it with --here on the box or --node to run there anyway"
+                    if (!cfg.vps_alias.is_empty() && (alias == cfg.vps_alias || ssh_h == cfg.vps_alias)) ||
+                       (!cfg.vps_job_alias.is_empty() && (alias == cfg.vps_job_alias || ssh_h == cfg.vps_job_alias)) {
+                        out.insert("vps", why.clone())
+                    }
+                    if j_opt_str(h, "fleetNodeId") is .Some(nid) {
+                        if !nid.is_empty() {
+                            out.insert("fleet:${nid}", why.clone())
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    let _ = ok_walk
+    out
+}
+
+/// Map of enrolled fleetNodeId -> local SSH alias from hosts.json.
+pub fn read_host_ssh_by_node() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Map<str, str> = Map.new<str, str>()
+    if is_real_cloud_blocked() { return out }
+    let file: str = match std.sys.Env.var("COMPUTE_HOSTS_FILE") {
+        .Some(v) if !v.is_empty() => v,
+        _ => state_path("hosts.json"),
+    }
+    let .Some(txt) = read_text_opt(file) else { return out }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = try {
+        if c.kind()? is std.json.Kind.Array { .Some(c) } else { j_field(c, "hosts") }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ac) = arr_opt else { return out }
+    let ok_walk: bool = try {
+        loop {
+            let .Some(h) = ac.next_elem()? else { break }
+            let status: str = j_opt_str(h, "status") ?? ""
+            if status == "retired" { continue }
+            let .Some(nid) = j_opt_str(h, "fleetNodeId") else { continue }
+            let .Some(ssh_h) = j_opt_str(h, "sshHost") else { continue }
+            if !nid.is_empty() && !ssh_h.is_empty() {
+                out.insert(nid, ssh_h)
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    let _ = ok_walk
+    out
+}
+
+/// Locates `tools/compute.mjs` for transparent Node fallback.
+pub fn resolve_node_script() -> Option<str> needs { std.sys.Fs, std.sys.Env, SysShim } {
+    if std.sys.Env.var("COMPUTE_NODE_SCRIPT") is .Some(p) {
+        if !p.is_empty() && file_exists(p) { return .Some(p) }
+    }
+    let exe: str = os_exe_path()
+    if !exe.is_empty() {
+        if parent_opt(exe) is .Some(dir1) {
+            if parent_opt(dir1) is .Some(dir2) {
+                let cand: str = std.path.join(dir2, "compute.mjs")
+                if file_exists(cand) { return .Some(cand) }
+            }
+        }
+    }
+    let home: str = user_home()
+    let cands: Vec<str> = []
+    if os_is_windows() {
+        cands.push(std.path.join(std.path.join(std.path.join(home, "Projects"), "compute"), std.path.join("tools", "compute.mjs")))
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            if !la.is_empty() {
+                cands.push(std.path.join(std.path.join(la, "compute"), std.path.join("tools", "compute.mjs")))
+            }
+        }
+    } else {
+        cands.push(std.path.join(home, ".local/lib/compute/compute.mjs"))
+        cands.push(std.path.join(home, "Projects/compute/tools/compute.mjs"))
+        cands.push("/srv/t3/.local/lib/compute/compute.mjs")
+    }
+    for cand in cands {
+        if file_exists(cand) { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+pub fn exec_node_fallback() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let .Some(script) = resolve_node_script() else {
+        eprintln_err("compute: could not locate compute.mjs for Node fallback (set COMPUTE_NODE_SCRIPT)")
+        return 127u8
+    }
+    os_exec_node_fallback(script)
+}
+
+/// Best-effort fleet telemetry append (matches `compute.mjs main()`).
+pub fn record_fleet_telemetry(cmd: str) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let store: str = match std.sys.Env.var("FLEET_TELEMETRY_STORE") {
+        .Some(v) if !v.is_empty() => v,
+        _ => std.path.join(std.path.join(std.path.join(std.path.join(user_home(), ".local"), "share"), "fleet-telemetry"), "events.jsonl"),
+    }
+    if parent_opt(store) is .Some(parent) {
+        let _ = make_dir_quiet(parent)
+    }
+    let ts: str = os_iso_utc(os_unix_ms())
+    let note: str = safe_slice(cmd, 80u64)
+    let line: str = "{\"v\":1,\"ts\":${json_str(ts)},\"project\":\"Compute\",\"event\":\"cli.command\",\"note\":${json_str(note)}}\n"
+    let _ = os_append_text(store, line)
+}

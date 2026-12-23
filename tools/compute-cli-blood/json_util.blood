@@ -1,0 +1,461 @@
+/// JSON helpers, JS-compatible float formatting, ISO-8601 parsing, and text utilities.
+namespace compute_cli
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let wrote: bool = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = wrote
+}
+
+pub fn println_out(s: str) needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let wrote: bool = try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = wrote
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn make_dir_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn parent_opt(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { NotFound {} => .None }
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn utf8_slice_opt(s: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn eprintln_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+pub fn is_hex_lower(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+pub fn is_valid_job_id(id: str) -> bool {
+    if id.len() != 9u64 { return false }
+    if !id.starts_with("cj-") { return false }
+    for i in 3u64..9u64 {
+        if !is_hex_lower(id.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_hex6(s: str) -> bool {
+    if s.len() != 6u64 { return false }
+    for i in 0..6u64 {
+        if !is_hex_lower(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_hex32(s: str) -> bool {
+    if s.len() != 32u64 { return false }
+    for i in 0..32u64 {
+        if !is_hex_lower(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn safe_slice(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return safe_slice(s, width) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    let rem: u64 = width - s.len()
+    for _ in 0..rem { out.push_byte(32u8) }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width)
+    let rem: u64 = width - s.len()
+    for _ in 0..rem { out.push_byte(32u8) }
+    out.push_str(s)
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn hex_digit(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+pub fn hex_upper(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 55u8 + d }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4u8))
+            out.push_byte(hex_digit(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_str(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_json_str(mut b, s)
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let unreserved: bool =
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(c >> 4u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// JS `Math.round(x)` for non-negative floats.
+pub fn round_u64(x: f64) -> u64 {
+    if x <= 0.0 { return 0u64 }
+    (x + 0.5).to_u64()
+}
+
+/// JS `Math.round(x)` for signed floats.
+pub fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        (x + 0.5).to_i64()
+    } else {
+        let fl: i64 = (x - 0.5).to_i64()
+        let diff: f64 = x - fl.to_f64()
+        if diff >= 1.5 { fl + 2i64 } else if diff >= 0.5 { fl + 1i64 } else { fl }
+    }
+}
+
+/// JS `x.toFixed(decimals)` with exact fixed trailing zeros (decimals = 1..4).
+pub fn fmt_fixed(x: f64, decimals: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { -x } else { x }
+    let scale: u64 = if decimals == 1u64 { 10u64 }
+        else if decimals == 2u64 { 100u64 }
+        else if decimals == 3u64 { 1000u64 }
+        else { 10000u64 }
+    let scaled: u64 = round_u64(ax * scale.to_f64())
+    if neg && scaled > 0u64 { out.push_byte(45u8) }
+    let whole: u64 = scaled / scale
+    let frac: u64 = scaled % scale
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    if decimals == 1u64 {
+        out.push_u64(frac)
+    } else if decimals == 2u64 {
+        if frac < 10u64 { out.push_byte(48u8) }
+        out.push_u64(frac)
+    } else if decimals == 3u64 {
+        if frac < 10u64 { out.push_str("00") }
+        else if frac < 100u64 { out.push_byte(48u8) }
+        out.push_u64(frac)
+    } else {
+        if frac < 10u64 { out.push_str("000") }
+        else if frac < 100u64 { out.push_str("00") }
+        else if frac < 1000u64 { out.push_byte(48u8) }
+        out.push_u64(frac)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0.0" }
+}
+
+/// JS `Number(x.toFixed(decimals))` (no trailing `.0`).
+pub fn fmt_trim_fixed(x: f64, decimals: u64) -> str {
+    let s: str = fmt_fixed(x, decimals)
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 48u8 { end -= 1u64 }
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 { end -= 1u64 }
+    if end == 0u64 { "0" } else { s[0u64..end].clone() }
+}
+
+/// Format seconds from ms: `${(ms / 1000).toFixed(1)} s`.
+pub fn fmt_secs(ms: f64) -> str {
+    "${fmt_fixed(ms / 1000.0, 1u64)} s"
+}
+
+/// "45s", "2m", "1h05m": exact parity with `live.mjs ago(ms)`.
+pub fn fmt_ago(ms: i64) -> str {
+    let s: u64 = if ms <= 0i64 { 0u64 } else { (ms / 1000i64).to_u64() }
+    if s < 60u64 { return "${s}s" }
+    let m: u64 = s / 60u64
+    if m < 60u64 { return "${m}m" }
+    let h: u64 = m / 60u64
+    let rem_m: u64 = m % 60u64
+    let pad_m: str = if rem_m < 10u64 { "0${rem_m}" } else { "${rem_m}" }
+    "${h}h${pad_m}m"
+}
+
+/// Formats bytes as `${(bytes / 1e9).toFixed(2)} GB` (parity with `live.mjs gb()`).
+pub fn fmt_gb_decimal(bytes: Option<f64>) -> str {
+    match bytes {
+        .Some(b) => "${fmt_fixed(b / 1000000000.0, 2u64)} GB",
+        .None => "?",
+    }
+}
+
+/// Parses ISO-8601 UTC timestamp like `2026-12-22T05:23:57.988Z` to Unix epoch ms.
+pub fn parse_iso_ms(s: str) -> Option<u64> {
+    if s.len() < 19u64 { return .None }
+    let .Some(yr) = parse_i64_opt(s[0u64..4u64]) else { return .None }
+    let .Some(mo) = parse_i64_opt(s[5u64..7u64]) else { return .None }
+    let .Some(dy) = parse_i64_opt(s[8u64..10u64]) else { return .None }
+    let .Some(hr) = parse_i64_opt(s[11u64..13u64]) else { return .None }
+    let .Some(mn) = parse_i64_opt(s[14u64..16u64]) else { return .None }
+    let .Some(sc) = parse_i64_opt(s[17u64..19u64]) else { return .None }
+    if yr < 1970i64 || mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > 31i64 { return .None }
+    let ms: i64 = if s.len() >= 23u64 && s.byte(19u64) == 46u8 {
+        parse_i64_opt(s[20u64..23u64]) ?? 0i64
+    } else {
+        0i64
+    }
+    let y_adj: i64 = if mo <= 2i64 { yr - 1i64 } else { yr }
+    let era: i64 = y_adj / 400i64
+    let yoe: i64 = y_adj - era * 400i64
+    let m_adj: i64 = if mo > 2i64 { mo - 3i64 } else { mo + 9i64 }
+    let doy: i64 = (153i64 * m_adj + 2i64) / 5i64 + dy - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    if days < 0i64 { return .None }
+    let total_s: i64 = days * 86400i64 + hr * 3600i64 + mn * 60i64 + sc
+    if total_s < 0i64 { return .None }
+    .Some((total_s * 1000i64 + ms).to_u64())
+}
+
+/// Cursor convenience helpers.
+pub fn j_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn j_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        let f_opt: Option<std.json.Cursor> = c.get_field(key)?
+        let .Some(fc) = f_opt else { return .None }
+        if fc.kind()? is std.json.Kind.Null { return .None }
+        .Some(fc.as_f64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn j_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        let f_opt: Option<std.json.Cursor> = c.get_field(key)?
+        let .Some(fc) = f_opt else { return .None }
+        if fc.kind()? is std.json.Kind.Null { return .None }
+        .Some(fc.as_i64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn j_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match j_opt_i64(c, key) {
+        .Some(v) if v >= 0i64 => .Some(v.to_u64()),
+        _ => .None,
+    }
+}
+
+pub fn j_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        let f_opt: Option<std.json.Cursor> = c.get_field(key)?
+        let .Some(fc) = f_opt else { return .None }
+        if fc.kind()? is std.json.Kind.Null { return .None }
+        .Some(fc.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn j_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        let f_opt: Option<std.json.Cursor> = c.get_field(key)?
+        let .Some(fc) = f_opt else { return .None }
+        if fc.kind()? is std.json.Kind.Null { return .None }
+        .Some(fc)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn j_raw(c: std.json.Cursor) -> Option<str> {
+    try {
+        let raw: [u8] = c.raw()?
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn j_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(ac) = j_field(c, key) else { return out }
+    let ok: bool = try {
+        loop {
+            let .Some(it) = ac.next_elem()? else { break }
+            let s: str = it.as_str()?
+            out.push(s)
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    let _ = ok
+    out
+}
+
+pub fn sh_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte(39u8)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 39u8 { out.push_str("'\\''") } else { out.push_byte(c) }
+    }
+    out.push_byte(39u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "''" }
+}
+
+pub fn is_safe_sh_word(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool =
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 95u8 || c == 64u8 || c == 43u8 || c == 61u8 ||
+            c == 58u8 || c == 44u8 || c == 46u8 || c == 47u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn command_line(parts: Vec<str>) -> str {
+    if parts.len() == 0u64 { return "" }
+    if parts.len() == 1u64 { return parts[0u64].clone() }
+    let out: Vec<str> = []
+    for p in parts {
+        if is_safe_sh_word(p) { out.push(p.clone()) } else { out.push(sh_quote(p)) }
+    }
+    std.text.join(out, " ")
+}

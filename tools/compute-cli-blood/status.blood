@@ -1,0 +1,803 @@
+/// `compute status [--fast] [--local] [--json]` — native fast pool & local status probe with parallel OS-thread I/O.
+namespace compute_cli
+
+pub struct GpuInfo {
+    pub name: str,
+    pub util_pct: i64,
+    pub vram_used_mb: f64,
+    pub vram_total_mb: f64,
+    pub temp_c: i64,
+    pub power_w: Option<f64>,
+}
+
+pub struct GpuApp {
+    pub pid: u64,
+    pub name: str,
+    pub used_mb: f64,
+}
+
+pub struct PcGameEntry {
+    pub name: str,
+    pub pid: u64,
+    pub ram_gb: f64,
+}
+
+pub struct PcHeavyEntry {
+    pub name: str,
+    pub ram_gb: f64,
+}
+
+pub struct PcSnapshot {
+    pub local: bool,
+    pub host: str,
+    pub cores: u64,
+    pub cpu_pct: Option<f64>,
+    pub ram_total_gb: f64,
+    pub ram_free_gb: f64,
+    pub disk_free_gb: Option<f64>,
+    pub gpu: Option<GpuInfo>,
+    pub gpu_apps: Vec<GpuApp>,
+    pub active_games: Vec<PcGameEntry>,
+    pub agent_games: Vec<PcGameEntry>,
+    pub heavy_local: Vec<PcHeavyEntry>,
+    pub active_threads: Vec<(str, str)>,
+}
+
+@derive(Copy)
+pub struct UsageBucket {
+    pub jobs: u64,
+    pub hours: f64,
+    pub usd: f64,
+    pub cu: f64,
+}
+
+pub struct UsageSummary {
+    pub d1: Map<str, UsageBucket>,
+    pub d30: Map<str, UsageBucket>,
+}
+
+@derive(Copy)
+priv struct VpsSliderCap {
+    pub paused: bool,
+    pub cap_cores: Option<f64>,
+    pub cap_ram_gb: Option<i64>,
+}
+
+priv fn basename_of(p: str) -> str {
+    let last_sep: i64 = -1i64
+    for i in 0..p.len() {
+        let b: u8 = p.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+    }
+    if last_sep < 0i64 { p.clone() } else { p[(last_sep + 1i64).to_u64()..p.len()].clone() }
+}
+
+priv fn find_pc_probe_exe() -> Option<str> needs { std.sys.Fs, std.sys.Env, SysShim } {
+    if !os_is_windows() { return .None }
+    let home: str = user_home()
+    let cands: Vec<str> = []
+    if resolve_node_script() is .Some(script) {
+        if parent_opt(script) is .Some(tools_dir) {
+            cands.push(std.path.join(std.path.join(tools_dir, "compute"), "pc-probe.exe"))
+        }
+    }
+    cands.push(std.path.join(std.path.join(std.path.join(home, "Projects"), "compute"), std.path.join("tools", std.path.join("compute", "pc-probe.exe"))))
+    for c in cands {
+        if file_exists(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn read_local_t3_threads() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let out: Vec<(str, str)> = []
+    let db_path: str = std.path.join(std.path.join(std.path.join(user_home(), ".t3"), "userdata"), "statev2.sqlite")
+    if !file_exists(db_path) { return out }
+    let sql: str = "SELECT r.thread_id, r.status, r.provider_instance_id, t.title FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON r.thread_id = t.thread_id WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') AND r.status IN ('running', 'starting', 'preparing') ORDER BY r.requested_at DESC LIMIT 12"
+    let .Some(json_txt) = os_sqlite_query_json(db_path, sql) else { return out }
+    let bytes: Vec<u8> = std.bytes.of_str(json_txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let ok_rows: bool = try {
+        loop {
+            let .Some(r) = c.next_elem()? else { break }
+            let tid: str = match r.next_elem()? {
+                .Some(c0) => c0.as_str()?,
+                .None => continue,
+            }
+            if r.next_elem()?.is_none() { continue }
+            let prov: str = match r.next_elem()? {
+                .Some(c2) => if c2.kind()? is std.json.Kind.Null { "?" } else { c2.as_str()? },
+                .None => continue,
+            }
+            let title: str = match r.next_elem()? {
+                .Some(c3) => if c3.kind()? is std.json.Kind.Null { "" } else { c3.as_str()? },
+                .None => continue,
+            }
+            let label: str = if !title.is_empty() { title } else { tid }
+            out.push((label, if prov.is_empty() { "?" } else { prov }))
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    let _ = ok_rows
+    out
+}
+
+priv fn parse_gpu_info(gr: CaptureResult) -> Option<GpuInfo> {
+    if !gr.ok || gr.stdout.trim().is_empty() { return .None }
+    let lines: Vec<str> = gr.stdout.trim().lines()
+    if lines.len() == 0u64 { return .None }
+    let parts: Vec<str> = lines[0u64].split(",")
+    if parts.len() < 5u64 { return .None }
+    let gname: str = parts[0u64].trim()
+    let util: i64 = parse_i64_opt(parts[1u64].trim()) ?? 0i64
+    let vused: f64 = parse_f64_opt(parts[2u64].trim()) ?? 0.0
+    let vtot: f64 = parse_f64_opt(parts[3u64].trim()) ?? 0.0
+    let temp: i64 = parse_i64_opt(parts[4u64].trim()) ?? 0i64
+    let pw: Option<f64> = if parts.len() >= 6u64 { parse_f64_opt(parts[5u64].trim()) } else { .None }
+    .Some(GpuInfo { name: gname, util_pct: util, vram_used_mb: vused, vram_total_mb: vtot, temp_c: temp, power_w: pw })
+}
+
+priv fn parse_gpu_apps(ar: CaptureResult) -> Vec<GpuApp> {
+    let out: Vec<GpuApp> = []
+    if !ar.ok || ar.stdout.trim().is_empty() { return out }
+    for line in ar.stdout.lines() {
+        let parts: Vec<str> = line.split(",")
+        if parts.len() < 3u64 { continue }
+        let .Some(pid) = parse_u64_opt(parts[0u64].trim()) else { continue }
+        let mb: f64 = parse_f64_opt(parts[2u64].trim()) ?? 0.0
+        if mb > 0.0 {
+            out.push(GpuApp { pid, name: basename_of(parts[1u64].trim()), used_mb: mb })
+        }
+    }
+    out
+}
+
+priv fn parse_pc_probe_json(
+    pr: CaptureResult,
+    mut active_games: Vec<PcGameEntry>,
+    mut agent_games: Vec<PcGameEntry>,
+    mut heavy_local: Vec<PcHeavyEntry>,
+) {
+    if !pr.ok || pr.stdout.trim().is_empty() { return }
+    let bytes: Vec<u8> = std.bytes.of_str(pr.stdout.trim())
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    if j_field(c, "games") is .Some(gc) {
+        let ok: bool = try {
+            loop {
+                let .Some(el) = gc.next_elem()? else { break }
+                active_games.push(PcGameEntry {
+                    name: j_opt_str(el, "name") ?? "?",
+                    pid: j_opt_u64(el, "pid") ?? 0u64,
+                    ram_gb: j_opt_f64(el, "ramGb") ?? 0.0,
+                })
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        let _ = ok
+    }
+    if j_field(c, "agentGames") is .Some(ac) {
+        let ok: bool = try {
+            loop {
+                let .Some(el) = ac.next_elem()? else { break }
+                agent_games.push(PcGameEntry {
+                    name: j_opt_str(el, "name") ?? "?",
+                    pid: j_opt_u64(el, "pid") ?? 0u64,
+                    ram_gb: j_opt_f64(el, "ramGb") ?? 0.0,
+                })
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        let _ = ok
+    }
+    if j_field(c, "heavy") is .Some(hc) {
+        let ok: bool = try {
+            loop {
+                let .Some(el) = hc.next_elem()? else { break }
+                heavy_local.push(PcHeavyEntry {
+                    name: j_opt_str(el, "name") ?? "?",
+                    ram_gb: j_opt_f64(el, "ramGb") ?? 0.0,
+                })
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        let _ = ok
+    }
+}
+
+priv fn provider_of(place: str) -> str {
+    let col: Option<u64> = try { .Some(place.find(":")?) } catch { NotFound {} => .None }
+    match col {
+        .Some(i) if i > 0u64 => place[0u64..i].clone(),
+        _ => if place.is_empty() { "?" } else { place.clone() },
+    }
+}
+
+priv fn add_usage(mut map: Map<str, UsageBucket>, prov: str, hours: f64, usd: f64, cu: f64) {
+    let cur: UsageBucket = match map.lookup(prov) {
+        .Some(b) => b,
+        .None => UsageBucket { jobs: 0u64, hours: 0.0, usd: 0.0, cu: 0.0 },
+    }
+    map.insert(prov.clone(), UsageBucket {
+        jobs: cur.jobs + 1u64,
+        hours: cur.hours + hours,
+        usd: cur.usd + usd,
+        cu: cur.cu + cu,
+    })
+}
+
+/// Fast backwards scan of `usage.jsonl` for the last 30 days.
+pub fn summarize_usage_file(now_ms: u64) -> UsageSummary needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let d1: Map<str, UsageBucket> = Map.new<str, UsageBucket>()
+    let d30: Map<str, UsageBucket> = Map.new<str, UsageBucket>()
+    let file: str = usage_file()
+    if !file_exists(file) { return UsageSummary { d1, d30 } }
+    let since_1d: u64 = if now_ms > 86_400_000u64 { now_ms - 86_400_000u64 } else { 0u64 }
+    let since_30d: u64 = if now_ms > 2_592_000_000u64 { now_ms - 2_592_000_000u64 } else { 0u64 }
+
+    let chunk_sz: u64 = 131072u64
+    let end_off: u64 = std.u64.MAX
+    let carry: str = ""
+    let older_streak: u64 = 0u64
+    let done: bool = false
+
+    while !done {
+        let chunk_opt: Option<(u64, str)> = os_read_tail_chunk(file, end_off, chunk_sz)
+        let .Some((start_off, chunk)) = chunk_opt else { break }
+        let combined: str = if carry.is_empty() { chunk } else { "${chunk}${carry}" }
+        let lines: Vec<str> = combined.split("\n")
+        if start_off > 0u64 && lines.len() > 0u64 {
+            carry = lines[0u64].clone()
+        } else {
+            carry = ""
+        }
+        let first_idx: u64 = if start_off > 0u64 { 1u64 } else { 0u64 }
+        let idx: u64 = lines.len()
+        while idx > first_idx {
+            idx -= 1u64
+            let line: str = lines[idx].trim()
+            if line.is_empty() || line.byte(0u64) != 123u8 { continue }
+            let bytes: Vec<u8> = std.bytes.of_str(line)
+            let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+            let .Some(t_str) = j_opt_str(c, "t") else { continue }
+            let .Some(t_ms) = parse_iso_ms(t_str) else { continue }
+            if t_ms < since_30d {
+                older_streak += 1u64
+                if older_streak >= 64u64 { done = true; break }
+                continue
+            }
+            older_streak = 0u64
+            if j_opt_str(c, "kind") is .Some(k) {
+                if k == "gcp-up" { continue }
+            }
+            let place: str = j_opt_str(c, "place") ?? "?"
+            let prov: str = provider_of(place)
+            let billed_ms: f64 = j_opt_f64(c, "billedMs") ?? (j_opt_f64(c, "ms") ?? 0.0)
+            let hrs: f64 = billed_ms / 3600000.0
+            let usd: f64 = j_opt_f64(c, "usd") ?? 0.0
+            let cu: f64 = j_opt_f64(c, "cu") ?? 0.0
+            add_usage(mut d30, prov, hrs, usd, cu)
+            if t_ms >= since_1d {
+                add_usage(mut d1, prov, hrs, usd, cu)
+            }
+        }
+        if start_off == 0u64 { break }
+        end_off = start_off
+    }
+    UsageSummary { d1, d30 }
+}
+
+priv fn fmt_usage_bucket(b_opt: Option<UsageBucket>) -> str {
+    let .Some(b) = b_opt else { return "none" }
+    let usd_part: str = if b.usd > 0.0 { ", $$${fmt_fixed(b.usd, 2u64)}" } else { "" }
+    let cu_part: str = if b.cu > 0.0 { ", ${fmt_fixed(b.cu, 1u64)} CU" } else { "" }
+    "${b.jobs} jobs, ${fmt_fixed(b.hours, 1u64)} h${usd_part}${cu_part}"
+}
+
+priv fn fmt_use_line(u: UsageSummary, prov: str) -> str {
+    "last 24 h: ${fmt_usage_bucket(u.d1.lookup(prov))} | 30 d: ${fmt_usage_bucket(u.d30.lookup(prov))}"
+}
+
+priv fn format_guard_str(now_ms: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(txt) = read_text_opt(state_path("fleet-load.json")) else { return "" }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(pc) = j_field(c, "pc") else { return "" }
+    let .Some(at_f) = j_opt_f64(pc, "at") else { return "" }
+    let at: u64 = if at_f < 0.0 { 0u64 } else { at_f.to_u64() }
+    if now_ms > at && now_ms - at > 15_000u64 { return "" }
+    let .Some(cap_pct) = j_opt_f64(pc, "guardCapPct") else { return "" }
+    let cores: f64 = j_opt_f64(pc, "cores") ?? 24.0
+    let used_s: str = match j_opt_f64(pc, "guardCpuPct") {
+        .Some(gcp) => "${fmt_fixed((gcp * cores) / 100.0, 1u64)}c",
+        .None => "?",
+    }
+    let cap_c: str = fmt_fixed((cores * cap_pct) / 100.0, 1u64)
+    let procs_s: str = match j_opt_i64(pc, "guardProcs") {
+        .Some(gp) => ", ${gp}p",
+        .None => "",
+    }
+    let aff_s: str = match j_opt_i64(pc, "guardAffinityMask") {
+        .Some(m) if m != 0i64 => ", half-CPU",
+        _ => "",
+    }
+    " | guard ${used_s}/${fmt_trim_fixed(cap_pct, 0u64)}% (${cap_c}c)${procs_s}${aff_s}"
+}
+
+priv fn format_boat_cached_line(now_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(txt) = read_text_opt(state_path("boat-status.json")) else { return .Some("Boat.dev: skipped (--fast)") }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let read_at_s: str = j_opt_str(c, "readAt") ?? ""
+    let .Some(read_ms) = parse_iso_ms(read_at_s) else { return .Some("Boat.dev: skipped (--fast)") }
+    let age_ms: u64 = if now_ms > read_ms { now_ms - read_ms } else { 0u64 }
+    if age_ms <= 60_000u64 {
+        if j_field(c, "boat") is .Some(bc) {
+            if j_opt_f64(bc, "planHoursLeft") is .Some(hrs) {
+                return .Some("Boat.dev: ${fmt_fixed(hrs, 1u64)} plan h left (cached)")
+            }
+        }
+    }
+    let age_s: str = if age_ms < 120_000u64 { "${round_u64(age_ms.to_f64() / 1000.0)}s" } else { "${round_u64(age_ms.to_f64() / 60000.0)}m" }
+    .Some("Boat.dev: skipped (--fast; last Boat read ${age_s} ago)")
+}
+
+priv fn format_fleet_load_boat_pool(now_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(txt) = read_text_opt(state_path("fleet-load.json")) else { return .None }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(bc) = j_field(c, "boat") else { return .None }
+    let il: i64 = j_opt_i64(bc, "idleLarge") ?? 0i64
+    let id_: i64 = j_opt_i64(bc, "idleDefault") ?? 0i64
+    let busy: i64 = j_opt_i64(bc, "busyCount") ?? 0i64
+    let age_part: str = match j_opt_str(bc, "readAt") {
+        .Some(ra) => match parse_iso_ms(ra) {
+            .Some(rms) => {
+                let mins: u64 = if now_ms > rms { round_u64((now_ms - rms).to_f64() / 60000.0) } else { 0u64 }
+                " ${mins}m ago"
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let hrs_part: str = match j_opt_f64(bc, "planHoursLeft") {
+        .Some(h) => ", ${fmt_fixed(h, 1u64)} plan h left",
+        .None => "",
+    }
+    .Some("  Boat pool (cached${age_part}): ${il} idle large, ${id_} idle default, ${busy} busy${hrs_part}")
+}
+
+priv fn parse_vps_slider_from_fleet(fleet_body: str, vps_host: str) -> VpsSliderCap {
+    let none_cap: VpsSliderCap = VpsSliderCap { paused: false, cap_cores: .None, cap_ram_gb: .None }
+    if fleet_body.is_empty() { return none_cap }
+    let bytes: Vec<u8> = std.bytes.of_str(fleet_body)
+    let fc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(nc) = j_field(fc, "nodes") else { return none_cap }
+    let out: VpsSliderCap = none_cap
+    let ok: bool = try {
+        loop {
+            let .Some(n) = nc.next_elem()? else { break }
+            let label: str = j_opt_str(n, "label") ?? ""
+            let hw_host: str = match j_field(n, "hardware") {
+                .Some(hw) => j_opt_str(hw, "hostname") ?? "",
+                .None => "",
+            }
+            if hw_host != vps_host && label != vps_host { continue }
+            if j_field(n, "limits") is .Some(lc) {
+                let en: bool = j_opt_bool(lc, "enabled") ?? true
+                let exp_c: bool = j_opt_bool(lc, "explicitCores") ?? false
+                let exp_r: bool = j_opt_bool(lc, "explicitRamGb") ?? false
+                let mc: Option<f64> = if exp_c { j_opt_f64(lc, "maxCores") } else { .None }
+                let mr: Option<i64> = if exp_r { j_opt_i64(lc, "maxRamGb") } else { .None }
+                out = VpsSliderCap { paused: !en, cap_cores: mc, cap_ram_gb: mr }
+            }
+            break
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    let _ = ok
+    out
+}
+
+priv fn print_vps_from_daemon(
+    vps_json: str,
+    cfg: ComputeConfig,
+    tunnel_up: bool,
+    slider: VpsSliderCap,
+) -> (bool, Option<str>, Vec<(str, str)>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vps_threads: Vec<(str, str)> = []
+    let bytes: Vec<u8> = std.bytes.of_str(vps_json)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let reachable: bool = j_opt_bool(c, "reachable") ?? false
+    let host_lbl: str = vps_hostname_of(cfg)
+    if !reachable {
+        let err: str = j_opt_str(c, "error") ?? "offline"
+        println_out("VPS (${host_lbl}): UNREACHABLE (${err})")
+        return (false, .None, vps_threads)
+    }
+    let cores: f64 = j_opt_f64(c, "cores") ?? 0.0
+    let load1: f64 = j_opt_f64(c, "load1") ?? 0.0
+    let idle: f64 = if cores > load1 { cores - load1 } else { 0.0 }
+    let ram_av: f64 = j_opt_f64(c, "ramAvailGb") ?? 0.0
+    let ram_tot: f64 = j_opt_f64(c, "ramTotalGb") ?? 0.0
+    let disk_free: f64 = j_opt_f64(c, "diskFreeGb") ?? 0.0
+    let disk_tot: f64 = j_opt_f64(c, "diskTotalGb") ?? 0.0
+    let ark_maps: i64 = j_opt_i64(c, "arkMapsRunning") ?? 0i64
+    let asa_srvs: i64 = j_opt_i64(c, "asaServersRunning") ?? 0i64
+    let t3_active: bool = j_opt_bool(c, "t3Active") ?? false
+    let cpu_str: str = match j_opt_f64(c, "cpuPct") {
+        .Some(cp) => "CPU ${fmt_trim_fixed(cp, 1u64)}% | ",
+        .None => "",
+    }
+    let ase_s: str = if ark_maps > 0i64 { "${ark_maps}" } else { "off" }
+    let asa_s: str = if asa_srvs > 0i64 { "${asa_srvs}" } else { "off" }
+    let gname: str = machine_name("game-host")
+    let t3_str: str = if t3_active {
+        if tunnel_up { "T3 linked (${gname} UP)" } else { "T3 up (PC tunnel down)" }
+    } else {
+        "T3 off"
+    }
+    let pool_parts: Vec<str> = []
+    let pool_idle: bool = j_opt_bool(c, "poolCpuIdle") ?? false
+    pool_parts.push(if pool_idle { "fluid SCHED_IDLE" } else { "pool SCHED_IDLE inactive" })
+    if j_field(c, "psi") is .Some(pc) {
+        let p_cpu: f64 = j_opt_f64(pc, "cpu10") ?? 0.0
+        let p_mem: f64 = j_opt_f64(pc, "mem10") ?? 0.0
+        let p_io: f64 = j_opt_f64(pc, "io10") ?? 0.0
+        if p_cpu > 0.0 || p_mem > 0.0 || p_io > 0.0 {
+            pool_parts.push("PSI cpu/mem/io ${fmt_trim_fixed(p_cpu, 2u64)}%/${fmt_trim_fixed(p_mem, 2u64)}%/${fmt_trim_fixed(p_io, 2u64)}%")
+        }
+    }
+    if slider.paused { pool_parts.push("pool PAUSED") }
+    let cap_parts: Vec<str> = []
+    let dials: HostDials = read_dials_for_host("vps")
+    if slider.cap_cores is .Some(mc) {
+        let max_by_ceil: f64 = if cores > 0.0 && dials.cpu_cap_pct < 100i64 {
+            let v: f64 = (cores * dials.cpu_cap_pct.to_f64()) / 100.0
+            if v < 1.0 { 1.0 } else { v }
+        } else { mc }
+        let eff_c: f64 = if mc < max_by_ceil { mc } else { max_by_ceil }
+        cap_parts.push("${fmt_trim_fixed(eff_c, 2u64)} cores")
+    }
+    if slider.cap_ram_gb is .Some(mr) {
+        cap_parts.push("${mr} GB RAM")
+    }
+    if cap_parts.len() > 0u64 {
+        pool_parts.push("slider cap ${std.text.join(cap_parts, " / ")}")
+    }
+    println_out("VPS (${host_lbl}): ${cpu_str}${fmt_trim_fixed(cores, 0u64)} cores, ~${fmt_fixed(idle, 1u64)} idle (load ${fmt_trim_fixed(load1, 2u64)}) | RAM ${fmt_trim_fixed(ram_av, 1u64)}/${fmt_trim_fixed(ram_tot, 1u64)} GB free | Disk ${fmt_trim_fixed(disk_free, 0u64)}/${fmt_trim_fixed(disk_tot, 0u64)} GB free | ASE ${ase_s} | ASA ${asa_s} | ${t3_str} | ${std.text.join(pool_parts, " | ")}")
+
+    let jobs: Vec<str> = j_str_array(c, "activeJobs")
+    if jobs.len() > 0u64 {
+        println_out("  VPS hot procs: ${std.text.join(jobs, " ; ")}")
+    }
+    if j_field(c, "hostSplit") is .Some(hs) {
+        let ws: f64 = j_opt_f64(hs, "windowS") ?? 10.0
+        let gc: f64 = j_opt_f64(hs, "gameCores") ?? 0.0
+        let mc: f64 = j_opt_f64(hs, "measureCores") ?? 0.0
+        let sc: f64 = j_opt_f64(hs, "systemCores") ?? 0.0
+        let ic: f64 = j_opt_f64(hs, "idleCores") ?? 0.0
+        let hcores: f64 = j_opt_f64(hs, "cores") ?? cores
+        let share_raw: f64 = hcores - gc - mc - sc - 1.0
+        let share: f64 = if share_raw < 0.0 { 0.0 } else { share_raw }
+        let full_tag: str = if ic > share { " (FULL: new heavy work goes to Boat/GCP/Colab)" } else { "" }
+        println_out("  Host split (${fmt_trim_fixed(ws, 1u64)} s): game ${fmt_trim_fixed(gc, 1u64)} | measurement ${fmt_trim_fixed(mc, 1u64)} | system ${fmt_trim_fixed(sc, 1u64)} | idle slice ${fmt_trim_fixed(ic, 1u64)} of ${fmt_trim_fixed(hcores, 0u64)} cores; non-game share ${fmt_trim_fixed(share, 1u64)} cores${full_tag}")
+        for (uk, ulbl) in [("gameUnits", "game"), ("measureUnits", "measurement"), ("idleUnits", "idle slice")] {
+            let items: Vec<str> = []
+            if j_field(hs, uk) is .Some(uc) {
+                let ok_u: bool = try {
+                    loop {
+                        let .Some(el) = uc.next_elem()? else { break }
+                        let un: str = j_opt_str(el, "unit") ?? "?"
+                        let ucore: f64 = j_opt_f64(el, "cores") ?? 0.0
+                        items.push("${un} ${fmt_trim_fixed(ucore, 1u64)}")
+                    }
+                    true
+                } catch { std.json.Bad { .. } => false }
+                let _ = ok_u
+            }
+            let joined: str = if items.is_empty() { "none" } else { std.text.join(items, ", ") }
+            println_out("    ${ulbl}: ${joined}")
+        }
+    }
+    if j_field(c, "vpsThreads") is .Some(vt) {
+        let ok_t: bool = try {
+            loop {
+                let .Some(el) = vt.next_elem()? else { break }
+                let title: str = j_opt_str(el, "title") ?? (j_opt_str(el, "threadId") ?? "?")
+                let prov: str = j_opt_str(el, "provider") ?? "?"
+                vps_threads.push((title, prov))
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        let _ = ok_t
+    }
+    let summary_tail: str = " | now ${fmt_fixed(idle, 1u64)}/${fmt_trim_fixed(cores, 0u64)} cores idle, ${fmt_trim_fixed(ram_av, 1u64)}/${fmt_trim_fixed(ram_tot, 1u64)} GB RAM free, ${fmt_trim_fixed(disk_free, 0u64)} GB disk free"
+    (true, .Some(summary_tail), vps_threads)
+}
+
+/// CLI handler for `compute status [--fast] [--local] [--json]` (and bare `compute`).
+pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let fast: bool = false
+    let local_only: bool = false
+    let json_mode: bool = false
+    for a in args {
+        if a == "--help" || a == "-h" { return exec_node_fallback() }
+        else if a == "--fast" { fast = true }
+        else if a == "--local" { local_only = true }
+        else if a == "--json" { json_mode = true }
+        else {
+            eprintln_err("compute status: unknown flag ${a} (takes --fast, --local, --json)\nUsage: compute status [--fast] [--local] [--json]")
+            return 2u8
+        }
+    }
+
+    if json_mode || (!fast && !local_only && os_is_windows() && !is_real_cloud_blocked()) {
+        return exec_node_fallback()
+    }
+
+    let t0_ns: u64 = os_mono_ns()
+    let now_ms: u64 = os_unix_ms()
+    let cfg: ComputeConfig = read_config()
+    let is_win: bool = os_is_windows()
+    let is_vps: bool = is_vps_machine(cfg)
+
+    // Launch all external probes concurrently in OS threads so wall time = max(probes), not sum!
+    // Slots: 0=nvidia-smi gpu, 1=nvidia-smi apps, 2=pc-probe, 3=daemon :3777, 4=hub /api/fleet, 5=hub /api/leases
+    let s0_gpu: bool = false
+    let s1_apps: bool = false
+    let s2_probe: bool = false
+    let s3_vps: bool = false
+    let s4_fleet: bool = false
+    let s5_leases: bool = false
+
+    if is_win {
+        s0_gpu = os_probe_start_capture(0i32, "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits", 3000u32)
+        s1_apps = os_probe_start_capture(1i32, "nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits", 3000u32)
+        if find_pc_probe_exe() is .Some(pexe) {
+            s2_probe = os_probe_start_capture(2i32, "\"${pexe}\" --smooth-ms 0", 2500u32)
+        }
+    }
+    if !local_only || is_vps {
+        let daemon_port: u64 = match std.sys.Env.var("COMPUTE_DAEMON_PORT") {
+            .Some(v) => parse_u64_opt(v.trim()) ?? 3777u64,
+            .None => 3777u64,
+        }
+        s3_vps = os_probe_start_http(3i32, HttpReq { method: "GET", url: "http://127.0.0.1:${daemon_port}/status", headers_nl: "", body: "", timeout_ms: 1800u32 })
+    }
+    let hub_cfg_opt: Option<HubConfig> = if !local_only { load_hub_config() } else { .None }
+    if hub_cfg_opt is .Some(hcfg) {
+        if queue_hub_allowed(hcfg) {
+            s4_fleet = os_probe_start_http(4i32, hub_http_req(hcfg, "GET", "/api/fleet", "", 2500u32))
+            s5_leases = os_probe_start_http(5i32, hub_http_req(hcfg, "GET", "/api/leases", "", 2500u32))
+        }
+    }
+
+    // While all network/subprocess probes are in flight, do local disk/SQLite/usage reads on the main thread!
+    let usage: UsageSummary = summarize_usage_file(now_ms)
+    let active_threads: Vec<(str, str)> = if is_win { read_local_t3_threads() } else { [] }
+    let hl: Option<HostLoad> = if is_win { read_host_load(now_ms) } else { .None }
+    let guard_s: str = if is_win { format_guard_str(now_ms) } else { "" }
+    let tunnel_up: bool = if !local_only {
+        !cfg.vps_t3_env_id.is_empty() && (if is_vps { true } else { os_tcp_open("127.0.0.1", 3776u16, 600u32) })
+    } else { false }
+
+    // Collect probe results
+    let gpu: Option<GpuInfo> = if s0_gpu { parse_gpu_info(os_probe_wait_capture(0i32)) } else { .None }
+    let gpu_apps: Vec<GpuApp> = if s1_apps { parse_gpu_apps(os_probe_wait_capture(1i32)) } else { [] }
+    let active_games: Vec<PcGameEntry> = []
+    let agent_games: Vec<PcGameEntry> = []
+    let heavy_local: Vec<PcHeavyEntry> = []
+    if s2_probe {
+        parse_pc_probe_json(os_probe_wait_capture(2i32), mut active_games, mut agent_games, mut heavy_local)
+    }
+    let d_resp: HttpResp = if s3_vps { os_probe_wait_http(3i32) } else { HttpResp { ok: false, status: 0i32, body: "" } }
+    let fleet_r: HttpResp = if s4_fleet { os_probe_wait_http(4i32) } else { HttpResp { ok: false, status: 0i32, body: "" } }
+    let leases_r: HttpResp = if s5_leases { os_probe_wait_http(5i32) } else { HttpResp { ok: false, status: 0i32, body: "" } }
+
+    // Print PC line
+    if is_win {
+        let host: str = os_hostname()
+        let (ram_tot, ram_free): (f64, f64) = match os_mem_bytes() {
+            .Some((t, a)) => (t.to_f64() / 1073741824.0, a.to_f64() / 1073741824.0),
+            .None => (0.0, 0.0),
+        }
+        let disk_free: Option<f64> = match os_disk_bytes("C:\\") {
+            .Some((_, a)) => .Some(a.to_f64() / 1073741824.0),
+            .None => .None,
+        }
+        let cpu_pct: Option<f64> = match hl { .Some(l) => l.cpu_pct, .None => .None }
+        let overload_s: str = if host_overloaded_reason(hl, cpu_pct).is_some() { " (overloaded)" } else { "" }
+        let cpu_s: str = match cpu_pct {
+            .Some(v) => "${round_i64(v)}%",
+            .None => "unknown",
+        }
+        let game_names: Vec<str> = []
+        for g in active_games { game_names.push(g.name.clone()) }
+        let game_s: str = if game_names.len() > 0u64 { " | GAMING (${std.text.join(game_names, ", ")})" } else { "" }
+        let gpu_s: str = match gpu {
+            .Some(g) => "${g.name}: ${g.util_pct}% GPU, ${fmt_fixed(g.vram_used_mb / 1024.0, 1u64)}/${fmt_fixed(g.vram_total_mb / 1024.0, 1u64)} GB VRAM, ${g.temp_c}C",
+            .None => "no NVIDIA GPU",
+        }
+        let disk_s: str = match disk_free {
+            .Some(gb) => fmt_fixed(gb, 1u64),
+            .None => "?",
+        }
+        let disk_tag: str = match disk_free {
+            .Some(gb) if gb < 100.0 => " (CRITICAL — run compute disk)",
+            .Some(gb) if gb < 200.0 => " (LOW — run compute disk)",
+            _ => "",
+        }
+        println_out("PC (${host}): CPU ${cpu_s}${overload_s}${guard_s}${game_s} | ${gpu_s} | RAM ${fmt_fixed(ram_free, 1u64)}/${fmt_fixed(ram_tot, 1u64)} GB free | C: ${disk_s} GB free${disk_tag}")
+        if disk_free is .Some(gb) {
+            if gb < 200.0 {
+                let lvl: str = if gb < 100.0 { "critical" } else { "low" }
+                let thr: str = if gb < 100.0 { "100" } else { "200" }
+                println_out("  PC disk ${lvl} (${fmt_fixed(gb, 1u64)} GB free < ${thr} GB threshold): run `compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply` (or `compute disk` to inspect).")
+            }
+        }
+        if gpu_apps.len() > 0u64 {
+            let apps: Vec<str> = []
+            for a in gpu_apps { apps.push("${a.name}(pid ${a.pid}, ${fmt_fixed(a.used_mb / 1024.0, 1u64)}G)") }
+            println_out("  PC GPU held by: ${std.text.join(apps, ", ")}")
+        }
+        if agent_games.len() > 0u64 {
+            let ags: Vec<str> = []
+            for g in agent_games { ags.push("${g.name}(pid ${g.pid}, ${fmt_trim_fixed(g.ram_gb, 1u64)}G, headless/agent)") }
+            println_out("  PC agent game tests: ${std.text.join(ags, ", ")}")
+        }
+        if heavy_local.len() > 0u64 {
+            let hvs: Vec<str> = []
+            for h in heavy_local { hvs.push("${h.name}(${fmt_trim_fixed(h.ram_gb, 1u64)}G)") }
+            println_out("  PC heavy jobs: ${std.text.join(hvs, ", ")}")
+        }
+    }
+
+    // Print VPS line
+    let vps_tail_opt: Option<str> = .None
+    let vps_threads: Vec<(str, str)> = []
+    if !local_only || is_vps {
+        if d_resp.ok && !d_resp.body.is_empty() {
+            let slider: VpsSliderCap = if fleet_r.ok { parse_vps_slider_from_fleet(fleet_r.body, vps_hostname_of(cfg)) } else { VpsSliderCap { paused: false, cap_cores: .None, cap_ram_gb: .None } }
+            let (_, tail, vt): (bool, Option<str>, Vec<(str, str)>) = print_vps_from_daemon(d_resp.body, cfg, tunnel_up, slider)
+            vps_tail_opt = tail
+            vps_threads = vt
+        } else if !local_only {
+            let why: str = if is_real_cloud_blocked() { "disabled (COMPUTE_ALLOW_REAL_CLOUD=0)" } else { "offline" }
+            println_out("VPS (${vps_hostname_of(cfg)}): UNREACHABLE (${why})")
+        }
+    }
+
+    // Print Colab, Fleet machines, and Pool jobs
+    if !local_only {
+        if !is_vps {
+            println_out("Colab CU: CU skipped (--fast) | live sessions: none")
+        }
+        if s4_fleet {
+            if fleet_r.ok {
+                let bytes: Vec<u8> = std.bytes.of_str(fleet_r.body)
+                let fc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+                if j_field(fc, "nodes") is .Some(nc) {
+                    let vps_host: str = vps_hostname_of(cfg)
+                    let node_lines: Vec<str> = []
+                    let online_n: u64 = 0u64
+                    let ok_n: bool = try {
+                        loop {
+                            let .Some(n) = nc.next_elem()? else { break }
+                            let label: str = j_opt_str(n, "label") ?? "?"
+                            let nid: str = j_opt_str(n, "id") ?? "?"
+                            let hw_host: str = match j_field(n, "hardware") {
+                                .Some(hw) => j_opt_str(hw, "hostname") ?? "",
+                                .None => "",
+                            }
+                            if hw_host == vps_host || label == vps_host { continue }
+                            let online: bool = j_opt_bool(n, "online") ?? false
+                            if online { online_n += 1u64 }
+                            let enabled: bool = match j_field(n, "limits") {
+                                .Some(lc) => j_opt_bool(lc, "enabled") ?? true,
+                                .None => true,
+                            }
+                            let st: str = if !online { "OFFLINE" } else if enabled { "ONLINE" } else { "PAUSED" }
+                            let (os_tag, cores_h, ram_h, gpu_name, vram_h): (str, i64, i64, Option<str>, i64) = match j_field(n, "hardware") {
+                                .Some(hw) => {
+                                    let plat: str = j_opt_str(hw, "platform") ?? "?"
+                                    let ot: str = if plat == "win32" { "Win" } else if plat == "linux" { "Linux" } else { plat }
+                                    let ch: i64 = j_opt_i64(hw, "cores") ?? 0i64
+                                    let rh: i64 = (j_opt_f64(hw, "ramTotalGb") ?? 0.0).to_i64()
+                                    let gn: Option<str> = j_opt_str(hw, "gpuName")
+                                    let vh: i64 = (j_opt_f64(hw, "vramTotalGb") ?? 0.0).to_i64()
+                                    (ot, ch, rh, gn, vh)
+                                },
+                                .None => ("?", 0i64, 0i64, .None, 0i64),
+                            }
+                            let (mc, mr, gmode, mvram, mdisk): (i64, i64, str, i64, i64) = match j_field(n, "limits") {
+                                .Some(lc) => (
+                                    j_opt_i64(lc, "maxCores") ?? 0i64,
+                                    j_opt_i64(lc, "maxRamGb") ?? 0i64,
+                                    j_opt_str(lc, "gpuMode") ?? "off",
+                                    j_opt_i64(lc, "maxVramGb") ?? 0i64,
+                                    j_opt_i64(lc, "maxDiskGb") ?? 0i64,
+                                ),
+                                .None => (0i64, 0i64, "off", 0i64, 0i64),
+                            }
+                            let gpu_allow: str = match gpu_name {
+                                .Some(_) => {
+                                    let show_v: i64 = if gmode == "off" { 0i64 } else { mvram }
+                                    "GPU ${gmode} ${show_v}/${vram_h}G"
+                                },
+                                .None => "CPU-only",
+                            }
+                            node_lines.push("  [${st}] ${label} (${os_tag}, id:${nid}) | allow ${mc}/${cores_h}c, ${mr}/${ram_h}G RAM, ${gpu_allow}, disk ${mdisk}G")
+                        }
+                        true
+                    } catch { std.json.Bad { .. } => false }
+                    let _ = ok_n
+                    if node_lines.len() > 0u64 {
+                        println_out("Fleet machines (${online_n}/${node_lines.len()} online):")
+                        for nl in node_lines { println_out(nl) }
+                    }
+                }
+            } else {
+                println_out("Fleet hub: UNREACHABLE (HTTP ${fleet_r.status})")
+            }
+            if leases_r.ok {
+                let leases: Vec<HubLease> = parse_hub_leases(leases_r.body)
+                if leases.len() > 0u64 {
+                    println_out("Pool jobs (${leases.len()}):")
+                    for l in leases { println_out(lease_line(l, now_ms)) }
+                }
+            }
+        }
+    }
+
+    // Prices and usage summary
+    println_out("Prices and usage:")
+    let vps_tail: str = vps_tail_opt ?? ""
+    println_out("  ${cfg.vps_label}: $$${fmt_trim_fixed(cfg.vps_monthly_usd, 2u64)}/mo flat, $$0 per job${vps_tail}")
+    println_out("    ${fmt_use_line(usage, "vps")}")
+    let colab_bal: str = if local_only { "unavailable" } else { "balance not read (--fast)" }
+    println_out("  Colab: ${colab_bal} | CU/h CPU 0.26, T4 2.17, L4 2.73, A100 13.1, H100 18?, G4 9? (? = estimate)")
+    println_out("    ${fmt_use_line(usage, "colab")}")
+    println_out("  GCP: not probed (--fast)")
+    println_out("    ${fmt_use_line(usage, "gcp")}")
+    let pc_gpu_tail: str = match gpu {
+        .Some(g) => {
+            let pw_s: str = match g.power_w { .Some(w) => "${round_u64(w)} W, ", .None => "" }
+            " | ${g.name} ${g.util_pct}% util, ${fmt_fixed(g.vram_used_mb / 1024.0, 1u64)}/${fmt_fixed(g.vram_total_mb / 1024.0, 1u64)} GB VRAM, ${pw_s}${g.temp_c} C"
+        },
+        .None => "",
+    }
+    println_out("  ${owner_label(cfg)}: $$0/h local${pc_gpu_tail}")
+    println_out("    ${fmt_use_line(usage, "pc")}")
+    if !local_only {
+        if format_boat_cached_line(now_ms) is .Some(bl) {
+            println_out("  ${bl}")
+            println_out("    ${fmt_use_line(usage, "boat")}")
+        }
+    }
+    if usage.d30.contains("fleet") {
+        println_out("  Fleet machines: $$0/h | ${fmt_use_line(usage, "fleet")}")
+    }
+    if !local_only {
+        if format_fleet_load_boat_pool(now_ms) is .Some(bp) {
+            println_out(bp)
+        }
+    }
+
+    // Live T3 threads
+    let all_threads: Vec<(str, str, str)> = []
+    for (title, prov) in active_threads { all_threads.push(("PC", title.clone(), prov.clone())) }
+    for (title, prov) in vps_threads { all_threads.push(("VPS", title.clone(), prov.clone())) }
+    if all_threads.len() > 0u64 {
+        println_out("Live T3 threads (${all_threads.len()}):")
+        let lim: u64 = if all_threads.len() > 8u64 { 8u64 } else { all_threads.len() }
+        for i in 0..lim {
+            let (where_s, title, prov): (str, str, str) = all_threads[i]
+            println_out("  [${where_s}] ${safe_slice(title, 72u64)} (${prov})")
+        }
+    }
+
+    let elapsed_ms: u64 = (os_mono_ns() - t0_ns) / 1_000_000u64
+    println_out("(${elapsed_ms} ms)")
+    0u8
+}

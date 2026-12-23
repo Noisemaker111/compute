@@ -1,0 +1,609 @@
+/// `compute ps`, `compute tail`, and `compute stop` — exact parity with `tools/compute-pool/live.mjs`.
+namespace compute_cli
+
+pub const STALE_LOST_MS: u64 = 300_000u64
+
+pub struct LiveJob {
+    pub id: str,
+    pub thread: Option<str>,
+    pub pid: u64,
+    pub stop_key: Option<str>,
+    pub host: str,
+    pub cmd: str,
+    pub place: Option<str>,
+    pub remote: bool,
+    pub started_at: str,
+    pub started_ms: u64,
+    pub last_line: Option<str>,
+    pub last_out_at: Option<str>,
+    pub last_out_ms: Option<u64>,
+    pub cpu_pct: Option<f64>,
+    pub rss_bytes: Option<f64>,
+    pub sampled: bool,
+    pub updated_at: str,
+    pub updated_ms: u64,
+    pub done: bool,
+    pub code: Option<i64>,
+    pub status: str,
+    pub raw_json: str,
+}
+
+pub struct HubLease {
+    pub id: str,
+    pub place: str,
+    pub detail: Option<str>,
+    pub need: str,
+    pub started_at: str,
+    pub started_ms: u64,
+    pub host: str,
+    pub thread: Option<str>,
+    pub cmd: str,
+    pub raw_json: str,
+}
+
+priv fn usage_text(cpu_pct: Option<f64>, rss_bytes: Option<f64>, remote: bool, sampled: bool) -> str {
+    if !sampled {
+        return if remote { "job CPU/RSS not reported by this place" } else { "job CPU/RSS not reported" }
+    }
+    let cpu_s: str = match cpu_pct {
+        .Some(v) => "${round_i64(v)}",
+        .None => "?",
+    }
+    let tree: str = if remote { "remote process tree" } else { "process tree" }
+    "job CPU ${cpu_s}% RSS ${fmt_gb_decimal(rss_bytes)} (${tree})"
+}
+
+pub fn parse_live_job(raw: str, expected_file: str, this_host: str, now_ms: u64) -> Option<LiveJob> needs { SysShim } {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(id) = j_opt_str(c, "id") else { return .None }
+    if !expected_file.is_empty() && expected_file != "${id}.json" { return .None }
+    let host: str = j_opt_str(c, "host") ?? ""
+    let pid: u64 = j_opt_u64(c, "pid") ?? 0u64
+    let done: bool = j_opt_bool(c, "done") ?? false
+    let started_at: str = j_opt_str(c, "startedAt") ?? ""
+    let started_ms: u64 = parse_iso_ms(started_at) ?? 0u64
+    let updated_at: str = j_opt_str(c, "updatedAt") ?? ""
+    let updated_ms: u64 = parse_iso_ms(updated_at) ?? 0u64
+    let last_out_at: Option<str> = j_opt_str(c, "lastOutAt")
+    let last_out_ms: Option<u64> = match last_out_at {
+        .Some(s) => parse_iso_ms(s),
+        .None => .None,
+    }
+    let same_host: bool = ascii_eq_ignore_case(host, this_host)
+    let stale: bool = updated_ms > 0u64 && now_ms > updated_ms && (now_ms - updated_ms) > STALE_LOST_MS
+    let status: str = if done {
+        "done"
+    } else if same_host && (!os_pid_alive(pid) || stale) {
+        "lost"
+    } else {
+        "running"
+    }
+    .Some(LiveJob {
+        id,
+        thread: j_opt_str(c, "thread"),
+        pid,
+        stop_key: j_opt_str(c, "stopKey"),
+        host,
+        cmd: j_opt_str(c, "cmd") ?? "",
+        place: j_opt_str(c, "place"),
+        remote: j_opt_bool(c, "remote") ?? false,
+        started_at,
+        started_ms,
+        last_line: j_opt_str(c, "lastLine"),
+        last_out_at,
+        last_out_ms,
+        cpu_pct: j_opt_f64(c, "cpuPct"),
+        rss_bytes: j_opt_f64(c, "rssBytes"),
+        sampled: j_opt_bool(c, "sampled") ?? false,
+        updated_at,
+        updated_ms,
+        done,
+        code: j_opt_i64(c, "code"),
+        status,
+        raw_json: raw.clone(),
+    })
+}
+
+pub fn read_job_by_id(id: str, dir: str, this_host: str, now_ms: u64) -> Option<LiveJob> needs { std.sys.Fs, SysShim } {
+    let fname: str = "${id}.json"
+    let full: str = std.path.join(dir, fname)
+    let .Some(txt) = read_text_opt(full) else { return .None }
+    parse_live_job(txt, fname, this_host, now_ms)
+}
+
+/// Fast mtime-filtered scan of recent jobs (skips thousands of historical files in `~/.compute-fleet/jobs`).
+pub fn read_recent_live_jobs(dir: str, this_host: str, now_ms: u64, window_ms: u64) -> Vec<LiveJob> needs { std.sys.Fs, SysShim } {
+    let min_mtime: u64 = if window_ms == 0u64 || now_ms <= window_ms { 0u64 } else { now_ms - window_ms }
+    let entries: Vec<JobDirEntry> = os_list_jobs_dir(dir, min_mtime, 256u32)
+    let jobs: Vec<LiveJob> = []
+    for e in entries {
+        let full: str = std.path.join(dir, e.name)
+        let .Some(txt) = read_text_opt(full) else { continue }
+        if parse_live_job(txt, e.name, this_host, now_ms) is .Some(j) {
+            jobs.push(j)
+        }
+    }
+    jobs
+}
+
+pub fn lease_line(l: HubLease, now_ms: u64) -> str {
+    let diff: f64 = if now_ms >= l.started_ms { (now_ms - l.started_ms).to_f64() } else { -((l.started_ms - now_ms).to_f64()) }
+    let mins: str = fmt_fixed(diff / 60000.0, 1u64)
+    let detail_part: str = match l.detail {
+        .Some(d) if !d.is_empty() => " (${d})",
+        _ => "",
+    }
+    let need_part: str = if l.need.is_empty() { "cpu" } else { l.need.clone() }
+    let thread_part: str = match l.thread {
+        .Some(t) if !t.is_empty() => " thread ${safe_slice(t, 8u64)}",
+        _ => "",
+    }
+    let cmd_part: str = safe_slice(l.cmd, 80u64)
+    "  ${l.id} on ${l.place}${detail_part} | need ${need_part} | ${mins} min | from ${l.host}${thread_part} | ${cmd_part}"
+}
+
+pub fn live_line(j: LiveJob, now_ms: u64) -> str {
+    let last: str = match j.last_out_ms {
+        .Some(oms) => {
+            let age: i64 = now_ms.to_i64() - oms.to_i64()
+            let ll: str = j.last_line ?? ""
+            "last output ${fmt_ago(age)} ago: ${ll}"
+        },
+        .None => match j.last_line {
+            .Some(ll) if !ll.is_empty() => "no output from the job yet (${ll})",
+            _ => "no output yet",
+        },
+    }
+    let stale: str = if j.status == "running" && j.updated_ms > 0u64 && now_ms > j.updated_ms && (now_ms - j.updated_ms) > 30_000u64 {
+        " (state ${fmt_ago((now_ms - j.updated_ms).to_i64())} old)"
+    } else {
+        ""
+    }
+    let u: str = usage_text(j.cpu_pct, j.rss_bytes, j.remote, j.sampled)
+    "    ${safe_slice(last, 160u64)} | ${u}${stale} | compute tail ${j.id}"
+}
+
+pub fn parse_hub_leases(body: str) -> Vec<HubLease> {
+    let out: Vec<HubLease> = []
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(lc) = j_field(c, "leases") else { return out }
+    let ok_l: bool = try {
+        loop {
+            let .Some(el) = lc.next_elem()? else { break }
+            let id: str = j_opt_str(el, "id") ?? ""
+            if id.is_empty() { continue }
+            let started_at: str = j_opt_str(el, "startedAt") ?? ""
+            out.push(HubLease {
+                id,
+                place: j_opt_str(el, "place") ?? "?",
+                detail: j_opt_str(el, "detail"),
+                need: j_opt_str(el, "need") ?? "cpu",
+                started_at: started_at.clone(),
+                started_ms: parse_iso_ms(started_at) ?? 0u64,
+                host: j_opt_str(el, "host") ?? "?",
+                thread: j_opt_str(el, "thread"),
+                cmd: j_opt_str(el, "cmd") ?? "",
+                raw_json: j_raw(el) ?? "{}",
+            })
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    let _ = ok_l
+    out
+}
+
+/// CLI handler for `compute ps [--json]`.
+pub fn cmd_ps(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let json_mode: bool = false
+    for a in args {
+        if a == "--help" || a == "-h" { return exec_node_fallback() }
+        else if a == "--json" { json_mode = true }
+        else {
+            eprintln_err("compute ps: unknown flag ${a} (takes --json)\nUsage: compute ps [--json]")
+            return 2u8
+        }
+    }
+    let now_ms: u64 = os_unix_ms()
+    let this_host: str = os_hostname()
+    let dir: str = jobs_dir()
+
+    let hub_cfg_opt: Option<HubConfig> = load_hub_config()
+    let hub_error: Option<str> = .None
+    let leases: Vec<HubLease> = []
+    match hub_cfg_opt {
+        .None => {
+            hub_error = .Some("fleet hub not configured (${hub_config_file()} missing)")
+        },
+        .Some(cfg) => {
+            if queue_hub_allowed(cfg) {
+                let resp: HttpResp = hub_http(cfg, "GET", "/api/leases", "", 5000u32)
+                if resp.ok {
+                    leases = parse_hub_leases(resp.body)
+                } else {
+                    let msg: str = if resp.status > 0i32 { "hub /api/leases: HTTP ${resp.status}" } else { "connect failed" }
+                    hub_error = .Some("lease registry unreachable (${msg})")
+                }
+            }
+        },
+    }
+
+    // Fast mtime-filtered scan: only jobs updated in the last 10 min can be running (STALE_LOST_MS = 5 min).
+    let recent: Vec<LiveJob> = read_recent_live_jobs(dir, this_host, now_ms, STALE_LOST_MS + 300_000u64)
+    let by_id_idx: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..recent.len() {
+        by_id_idx.insert(recent[i].id.clone(), i)
+    }
+    // Also fetch exact local state for any active hub lease not in the recent window.
+    for l in leases {
+        if !by_id_idx.contains(l.id) {
+            if read_job_by_id(l.id, dir, this_host, now_ms) is .Some(j) {
+                let idx: u64 = recent.len()
+                by_id_idx.insert(j.id.clone(), idx)
+                recent.push(j)
+            }
+        }
+    }
+
+    let leased_set: Set<str> = Set.new<str>()
+    for l in leases { let _ = leased_set.insert(l.id.clone()) }
+
+    if json_mode {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        out.push_str("{\"leases\":[")
+        for i in 0..leases.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let raw_l: str = leases[i].raw_json.trim()
+            if raw_l.len() >= 2u64 && raw_l.byte(raw_l.len() - 1u64) == 125u8 {
+                out.push_str(raw_l[0u64..(raw_l.len() - 1u64)])
+                out.push_str(",\"live\":")
+                match by_id_idx.lookup(leases[i].id) {
+                    .Some(idx) => out.push_str(recent[idx].raw_json),
+                    .None => out.push_str("null"),
+                }
+                out.push_byte(125u8)
+            } else {
+                out.push_str(raw_l)
+            }
+        }
+        out.push_str("],\"local\":[")
+        let first_loc: bool = true
+        for j in recent {
+            if leased_set.contains(j.id) || j.status != "running" { continue }
+            if !first_loc { out.push_byte(44u8) }
+            first_loc = false
+            out.push_str(j.raw_json)
+        }
+        out.push_byte(93u8)
+        if hub_error is .Some(he) {
+            out.push_str(",\"hubError\":")
+            push_json_str(mut out, he)
+        }
+        out.push_byte(125u8)
+        let raw_json: str = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+        let pretty: str = try { std.json.format_pretty(raw_json)? } catch { std.json.Bad { .. } => raw_json }
+        println_out(pretty)
+        return 0u8
+    }
+
+    if hub_error is .Some(he) {
+        eprintln_err("compute ps: ${he}; showing jobs started on this machine only")
+    }
+    let lines: Vec<str> = []
+    for l in leases {
+        lines.push(lease_line(l, now_ms))
+        if by_id_idx.lookup(l.id) is .Some(idx) {
+            lines.push(live_line(recent[idx], now_ms))
+        }
+    }
+    for j in recent {
+        if leased_set.contains(j.id) || j.status != "running" { continue }
+        let diff: f64 = if now_ms >= j.started_ms { (now_ms - j.started_ms).to_f64() } else { -((j.started_ms - now_ms).to_f64()) }
+        let mins: str = fmt_fixed(diff / 60000.0, 1u64)
+        let place_s: str = j.place ?? "?"
+        lines.push("  ${j.id} on ${place_s} | no lease | ${mins} min | from ${j.host} | ${safe_slice(j.cmd, 80u64)}")
+        lines.push(live_line(j, now_ms))
+    }
+    if lines.is_empty() {
+        println_out("No pool jobs running.")
+    } else {
+        for l in lines { println_out(l) }
+    }
+    0u8
+}
+
+/// Resolves a job id for `compute tail [<id>|last]`.
+pub fn resolve_tail_job(arg_opt: Option<str>, dir: str, this_host: str, now_ms: u64, thread: Option<str>) -> Result<str, str> needs { std.sys.Fs, SysShim } {
+    if arg_opt is .Some(arg) {
+        if !arg.is_empty() && arg != "last" {
+            let candidate_exact: Option<str> = if is_valid_job_id(arg) {
+                .Some(arg.clone())
+            } else if is_hex6(arg) {
+                .Some("cj-${arg}")
+            } else {
+                .None
+            }
+            if candidate_exact is .Some(ex) {
+                if read_job_by_id(ex, dir, this_host, now_ms) is .Some(j) {
+                    return .Ok(j.id)
+                }
+            }
+        }
+    }
+    let entries: Vec<JobDirEntry> = os_list_jobs_dir(dir, 0u64, 1024u32)
+    if entries.is_empty() {
+        return .Err("no job logs in ${dir}")
+    }
+    let want: str = match arg_opt {
+        .Some(a) => a.clone(),
+        .None => "",
+    }
+    if want.is_empty() || want == "last" {
+        let has_t: bool = match thread { .Some(t) => !t.is_empty(), .None => false }
+        let first_valid: Option<str> = .None
+        let checked: u64 = 0u64
+        for e in entries {
+            if !e.name.ends_with(".json") { continue }
+            let id_guess: str = e.name[0u64..(e.name.len() - 5u64)].clone()
+            if !has_t {
+                if read_job_by_id(id_guess, dir, this_host, now_ms) is .Some(j) {
+                    return .Ok(j.id)
+                }
+                continue
+            }
+            if read_job_by_id(id_guess, dir, this_host, now_ms) is .Some(j) {
+                if first_valid.is_none() { first_valid = .Some(j.id.clone()) }
+                if thread is .Some(t) {
+                    if j.thread is .Some(jt) {
+                        if jt == t { return .Ok(j.id) }
+                    }
+                }
+                checked += 1u64
+                if checked >= 64u64 { break }
+            }
+        }
+        return match first_valid {
+            .Some(id) => .Ok(id),
+            .None => .Err("no job logs in ${dir}"),
+        }
+    }
+    let pref_cj: str = "cj-${want}"
+    let matches: Vec<str> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let id_s: str = e.name[0u64..(e.name.len() - 5u64)].clone()
+        if id_s == want || id_s == pref_cj {
+            return .Ok(id_s)
+        }
+        if id_s.starts_with(want) || id_s.starts_with(pref_cj) {
+            matches.push(id_s)
+        }
+    }
+    if matches.len() == 1u64 {
+        return .Ok(matches[0u64].clone())
+    }
+    if matches.len() > 1u64 {
+        let shown: Vec<str> = []
+        let lim: u64 = if matches.len() > 6u64 { 6u64 } else { matches.len() }
+        for i in 0..lim { shown.push(matches[i].clone()) }
+        return .Err("\"${want}\" matches ${matches.len()} jobs: ${std.text.join(shown, ", ")}")
+    }
+    .Err("no job \"${want}\" in ${dir} (ids: compute ps)")
+}
+
+priv fn last_n_lines(text: str, n: u64) -> str {
+    if n == 0u64 { return "" }
+    let ends_nl: bool = text.len() > 0u64 && text.byte(text.len() - 1u64) == 10u8
+    let all: Vec<str> = text.split("\n")
+    let usable_len: u64 = if ends_nl && all.len() > 0u64 { all.len() - 1u64 } else { all.len() }
+    if usable_len == 0u64 { return "" }
+    let start: u64 = if usable_len > n { usable_len - n } else { 0u64 }
+    let kept: Vec<str> = []
+    for i in start..usable_len {
+        kept.push(all[i].clone())
+    }
+    let joined: str = std.text.join(kept, "\n")
+    if ends_nl { "${joined}\n" } else { joined }
+}
+
+/// CLI handler for `compute tail [<job-id>|last] [-f] [-n <lines>]`.
+pub fn cmd_tail(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let follow: bool = false
+    let lines_opt: Option<u64> = .None
+    let id_arg: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" { return exec_node_fallback() }
+        if a == "-f" || a == "--follow" {
+            follow = true
+            i += 1u64
+            continue
+        }
+        if a == "-n" || a == "--lines" {
+            if i + 1u64 >= args.len() {
+                eprintln_err("Usage: compute tail [<job-id>|last] [-f] [-n <lines>]")
+                return 2u8
+            }
+            let .Some(n_val) = parse_u64_opt(args[i + 1u64]) else {
+                eprintln_err("Usage: compute tail [<job-id>|last] [-f] [-n <lines>]")
+                return 2u8
+            }
+            lines_opt = .Some(n_val)
+            i += 2u64
+            continue
+        }
+        if !a.starts_with("-") && id_arg.is_none() {
+            id_arg = .Some(a)
+        }
+        i += 1u64
+    }
+
+    let dir: str = jobs_dir()
+    let this_host: str = os_hostname()
+    let now_ms: u64 = os_unix_ms()
+    let thread: Option<str> = std.sys.Env.var("T3CODE_THREAD_ID")
+    let id: str = match resolve_tail_job(id_arg, dir, this_host, now_ms, thread) {
+        .Ok(v) => v,
+        .Err(err) => {
+            eprintln_err("compute tail: ${err}")
+            return 1u8
+        },
+    }
+    let log_file: str = std.path.join(dir, "${id}.log")
+    let pos: u64 = 0u64
+    let first: str = read_text_opt(log_file) ?? ""
+    pos = first.len()
+    let to_print: str = match lines_opt {
+        .Some(n) => last_n_lines(first, n),
+        .None => first,
+    }
+    if !to_print.is_empty() {
+        write_stdout(to_print)
+    }
+    if !follow { return 0u8 }
+
+    os_install_sigint()
+    loop {
+        if os_sigint_received() { break }
+        if os_read_from_offset(log_file, pos, 65536u64) is .Some(chunk) {
+            if !chunk.is_empty() {
+                pos += chunk.len()
+                write_stdout(chunk)
+            }
+        }
+        let st_opt: Option<LiveJob> = read_job_by_id(id, dir, this_host, os_unix_ms())
+        let is_over: bool = match st_opt {
+            .None => true,
+            .Some(s) => s.done || (ascii_eq_ignore_case(s.host, this_host) && !os_pid_alive(s.pid)),
+        }
+        if is_over {
+            // Drain any final bytes written right before exit
+            if os_read_from_offset(log_file, pos, 65536u64) is .Some(chunk) {
+                if !chunk.is_empty() { write_stdout(chunk) }
+            }
+            match st_opt {
+                .Some(s) if s.done => {
+                    let c_str: str = match s.code { .Some(cv) => "${cv}", .None => "null" }
+                    let p_str: str = s.place ?? "?"
+                    write_stdout("compute: ${id} exited ${c_str} on ${p_str}\n")
+                },
+                .Some(s) => {
+                    write_stdout("compute: ${id}'s runner is gone (pid ${s.pid}); its log ends here\n")
+                },
+                .None => {
+                    write_stdout("compute: ${id}'s runner is gone (pid ?); its log ends here\n")
+                },
+            }
+            break
+        }
+        os_sleep_ms(250u32)
+    }
+    0u8
+}
+
+/// CLI handler for `compute stop <job> [--json]`.
+pub fn cmd_stop(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let json_mode: bool = false
+    let job_arg: Option<str> = .None
+    for a in args {
+        if a == "--help" || a == "-h" { return exec_node_fallback() }
+        else if a == "--json" { json_mode = true }
+        else if a.starts_with("-") {
+            eprintln_err("compute stop: unknown flag ${a} (takes --json)\nUsage: compute stop <job> [--json]")
+            return 2u8
+        } else if job_arg.is_none() {
+            job_arg = .Some(a.clone())
+        } else {
+            eprintln_err("compute stop: unexpected \"${a}\"\nUsage: compute stop <job> [--json]")
+            return 2u8
+        }
+    }
+    let .Some(job_id) = job_arg else {
+        eprintln_err("compute stop: missing required <job>\nUsage: compute stop <job> [--json]")
+        return 2u8
+    }
+
+    let dir: str = jobs_dir()
+    let this_host: str = os_hostname()
+    let now_ms: u64 = os_unix_ms()
+
+    // 1) Try local stop protocol (exact parity with `live.mjs stopLocalJob`)
+    if is_valid_job_id(job_id) {
+        if read_job_by_id(job_id, dir, this_host, now_ms) is .Some(j) {
+            if !j.done && !j.remote && ascii_eq_ignore_case(j.host, this_host) && os_pid_alive(j.pid) {
+                if j.stop_key is .Some(sk) {
+                    if is_hex32(sk) {
+                        let req_path: str = std.path.join(dir, "${job_id}.${sk}.stop")
+                        let created: i32 = os_create_exclusive(req_path)
+                        if created < 0i32 {
+                            eprintln_err("compute stop: could not create stop request file for ${job_id}")
+                            return 1u8
+                        }
+                        let start_ns: u64 = os_mono_ns()
+                        let deadline_ns: u64 = 30_000_000_000u64
+                        loop {
+                            if read_job_by_id(job_id, dir, this_host, os_unix_ms()) is .Some(cur) {
+                                let same_key: bool = match cur.stop_key { .Some(ck) => ck == sk, .None => false }
+                                if !same_key {
+                                    eprintln_err("compute stop: Stop requested for ${job_id}, but the runner did not confirm exit. Check compute tail ${job_id}.")
+                                    return 1u8
+                                }
+                                if cur.done {
+                                    let _ = os_remove_file(req_path)
+                                    let place_s: str = cur.place ?? "pc"
+                                    if json_mode {
+                                        let code_s: str = match cur.code { .Some(cv) => ",\n  \"code\": ${cv}", .None => "" }
+                                        println_out("{\n  \"job\": ${json_str(job_id)},\n  \"place\": ${json_str(place_s)}${code_s}\n}")
+                                    } else {
+                                        let code_s: str = match cur.code { .Some(cv) => "${cv}", .None => "0" }
+                                        println_out("${job_id} exited on ${place_s} with code ${code_s}.")
+                                    }
+                                    return 0u8
+                                }
+                            }
+                            if os_mono_ns() - start_ns >= deadline_ns {
+                                eprintln_err("compute stop: Stop requested for ${job_id}, but the runner did not confirm exit. Check compute tail ${job_id}.")
+                                return 1u8
+                            }
+                            os_sleep_ms(100u32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Hub stop request (`POST /api/leases/<id>/stop`)
+    let .Some(cfg) = load_hub_config() else {
+        eprintln_err("compute stop: no fleet hub configured (${hub_config_file()} missing)")
+        return 69u8
+    }
+    let resp: HttpResp = hub_http(cfg, "POST", "/api/leases/${url_encode_component(job_id)}/stop", "{}", 5000u32)
+    if !resp.ok {
+        let err_detail: str = if !resp.body.is_empty() {
+            let bytes: Vec<u8> = std.bytes.of_str(resp.body)
+            let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+            j_opt_str(c, "error") ?? safe_slice(resp.body, 120u64)
+        } else {
+            "connect failed"
+        }
+        eprintln_err("compute stop: hub /api/leases/${url_encode_component(job_id)}/stop: HTTP ${resp.status} ${err_detail}")
+        return 1u8
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(resp.body)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let place: str = match j_field(c, "lease") {
+        .Some(lc) => j_opt_str(lc, "place") ?? "?",
+        .None => "?",
+    }
+    if json_mode {
+        println_out("{\n  \"job\": ${json_str(job_id)},\n  \"place\": ${json_str(place)}\n}")
+    } else {
+        println_out("Asked ${job_id} on ${place} to stop. Exit is not yet confirmed.")
+    }
+    0u8
+}

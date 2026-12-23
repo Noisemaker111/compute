@@ -1,0 +1,17 @@
+Package {
+    name: "compute_cli"
+    version: "0.1.0"
+    entry: "compute_cli.main"
+    ffi: Ffi {
+        symbols: ["cc_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+        windows: Link {
+            libs: ["winhttp", "ws2_32"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
+    }
+}

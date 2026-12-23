@@ -1,0 +1,416 @@
+/// Cross-platform OS, HTTP, SQLite, filesystem, and Node-fallback primitives backed by `sys_shim.c`.
+namespace compute_cli
+
+pub shareable extern service SysShim {
+    fn cc_is_windows() -> i32 = "cc_is_windows";
+    fn cc_is_tty() -> i32 = "cc_is_tty";
+    fn cc_hostname(mut buf: [u8]) -> i64 = "cc_hostname";
+    fn cc_cwd(mut buf: [u8]) -> i64 = "cc_cwd";
+    fn cc_exe_path(mut buf: [u8]) -> i64 = "cc_exe_path";
+    fn cc_cores() -> u32 = "cc_cores";
+    fn cc_mem_bytes(mut total_out: u64, mut avail_out: u64) -> i32 = "cc_mem_bytes";
+    fn cc_disk_bytes(path: std.ffi.CStr, mut total_out: u64, mut avail_out: u64) -> i32 = "cc_disk_bytes";
+    fn cc_loadavg1(mut out: f64) -> i32 = "cc_loadavg1";
+    fn cc_pid() -> u32 = "cc_pid";
+    fn cc_pid_alive(pid: u32) -> i32 = "cc_pid_alive";
+    fn cc_unix_ms() -> u64 = "cc_unix_ms";
+    fn cc_mono_ns() -> u64 = "cc_mono_ns";
+    fn cc_iso_utc(ms: u64, mut buf: [u8]) -> i64 = "cc_iso_utc";
+    fn cc_sleep_ms(ms: u32) = "cc_sleep_ms";
+    fn cc_random_hex6(mut buf: [u8]) -> i64 = "cc_random_hex6";
+    fn cc_install_sigint() -> i32 = "cc_install_sigint";
+    fn cc_sigint_received() -> i32 = "cc_sigint_received";
+    fn cc_file_stat(path: std.ffi.CStr, mut mtime_ms: u64, mut size_out: u64) -> i32 = "cc_file_stat";
+    fn cc_list_jobs_dir(
+        dir_path: std.ffi.CStr,
+        min_mtime_ms: u64,
+        max_items: u32,
+        mut out_buf: [u8],
+    ) -> i64 = "cc_list_jobs_dir";
+    fn cc_read_tail_chunk(
+        file_path: std.ffi.CStr,
+        end_offset: u64,
+        mut start_offset_out: u64,
+        mut out_buf: [u8],
+    ) -> i64 = "cc_read_tail_chunk";
+    fn cc_read_from_offset(
+        file_path: std.ffi.CStr,
+        offset: u64,
+        mut out_buf: [u8],
+    ) -> i64 = "cc_read_from_offset";
+    fn cc_create_exclusive(path: std.ffi.CStr) -> i32 = "cc_create_exclusive";
+    fn cc_remove_file(path: std.ffi.CStr) -> i32 = "cc_remove_file";
+    fn cc_append_file(path: std.ffi.CStr, data: [u8]) -> i32 = "cc_append_file";
+    fn cc_tcp_open(host: std.ffi.CStr, port: u16, timeout_ms: u32) -> i32 = "cc_tcp_open";
+    fn cc_http_request(
+        method: std.ffi.CStr,
+        url: std.ffi.CStr,
+        headers_nl: std.ffi.CStr,
+        body: [u8],
+        timeout_ms: u32,
+        mut status_out: i32,
+        mut resp_buf: [u8],
+    ) -> i64 = "cc_http_request";
+    fn cc_sqlite_query(
+        db_path: std.ffi.CStr,
+        sql: std.ffi.CStr,
+        mut out_buf: [u8],
+    ) -> i64 = "cc_sqlite_query";
+    fn cc_exec_node_fallback(script_path: std.ffi.CStr) -> i32 = "cc_exec_node_fallback";
+    fn cc_run_inherit(cmd_line: std.ffi.CStr, cwd: std.ffi.CStr, use_bash: i32) -> i32 = "cc_run_inherit";
+    fn cc_run_capture(
+        cmd_line: std.ffi.CStr,
+        timeout_ms: u32,
+        mut exit_code_out: i32,
+        mut out_buf: [u8],
+    ) -> i64 = "cc_run_capture";
+    fn cc_probe_start_capture(slot: i32, cmd_line: std.ffi.CStr, timeout_ms: u32) -> i32 = "cc_probe_start_capture";
+    fn cc_probe_start_http(
+        slot: i32,
+        method: std.ffi.CStr,
+        url: std.ffi.CStr,
+        headers_nl: std.ffi.CStr,
+        body: [u8],
+        timeout_ms: u32,
+    ) -> i32 = "cc_probe_start_http";
+    fn cc_probe_wait(slot: i32, mut status_out: i32, mut out_buf: [u8]) -> i64 = "cc_probe_wait";
+}
+
+pub struct HttpReq {
+    pub method: str,
+    pub url: str,
+    pub headers_nl: str,
+    pub body: str,
+    pub timeout_ms: u32,
+}
+
+@derive(Copy)
+pub struct FileStat {
+    pub mtime_ms: u64,
+    pub size: u64,
+}
+
+pub struct JobDirEntry {
+    pub name: str,
+    pub mtime_ms: u64,
+}
+
+pub struct HttpResp {
+    pub ok: bool,
+    pub status: i32,
+    pub body: str,
+}
+
+pub struct CaptureResult {
+    pub ok: bool,
+    pub code: i32,
+    pub stdout: str,
+}
+
+pub fn os_is_windows() -> bool needs { SysShim } {
+    SysShim.cc_is_windows() != 0i32
+}
+
+pub fn os_is_tty() -> bool needs { SysShim } {
+    SysShim.cc_is_tty() != 0i32
+}
+
+pub fn os_hostname() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cc_hostname(mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i64 { return "unknown" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "unknown" }
+}
+
+pub fn os_cwd() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cc_cwd(mut buf.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 { return "." }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "." }
+}
+
+pub fn os_exe_path() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cc_exe_path(mut buf.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 { return "" }
+    let len: u64 = n.to_u64()
+    utf8_slice_opt(buf.view_of()[0u64..len]) ?? ""
+}
+
+pub fn os_cores() -> u64 needs { SysShim } {
+    let n: u32 = SysShim.cc_cores()
+    if n == 0u32 { 1u64 } else { n.to_u64() }
+}
+
+pub fn os_mem_bytes() -> Option<(u64, u64)> needs { SysShim } {
+    let total: u64 = 0u64
+    let avail: u64 = 0u64
+    if SysShim.cc_mem_bytes(mut total, mut avail) == 1i32 { .Some((total, avail)) } else { .None }
+}
+
+pub fn os_disk_bytes(path: str) -> Option<(u64, u64)> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let total: u64 = 0u64
+        let avail: u64 = 0u64
+        if SysShim.cc_disk_bytes(c_p, mut total, mut avail) == 1i32 { .Some((total, avail)) } else { .None }
+    }
+}
+
+pub fn os_loadavg1() -> Option<f64> needs { SysShim } {
+    let v: f64 = 0.0
+    if SysShim.cc_loadavg1(mut v) == 1i32 { .Some(v) } else { .None }
+}
+
+pub fn os_pid() -> u64 needs { SysShim } {
+    SysShim.cc_pid().to_u64()
+}
+
+pub fn os_pid_alive(pid: u64) -> bool needs { SysShim } {
+    if pid == 0u64 || pid > 4294967295u64 { return false }
+    SysShim.cc_pid_alive(pid.to_u32()) != 0i32
+}
+
+pub fn os_unix_ms() -> u64 needs { SysShim } {
+    SysShim.cc_unix_ms()
+}
+
+pub fn os_mono_ns() -> u64 needs { SysShim } {
+    SysShim.cc_mono_ns()
+}
+
+pub fn os_iso_utc(ms: u64) -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cc_iso_utc(ms, mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "1970-01-01T00:00:00.000Z" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "1970-01-01T00:00:00.000Z" }
+}
+
+pub fn os_sleep_ms(ms: u32) needs { SysShim } {
+    SysShim.cc_sleep_ms(ms)
+}
+
+pub fn os_random_hex6() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    for _ in 0..8u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cc_random_hex6(mut buf.items.slice_mut(0u64, 8u64))
+    if n <= 0i64 { return "000000" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "000000" }
+}
+
+pub fn os_install_sigint() needs { SysShim } {
+    let _ = SysShim.cc_install_sigint()
+}
+
+pub fn os_sigint_received() -> bool needs { SysShim } {
+    SysShim.cc_sigint_received() != 0i32
+}
+
+pub fn os_file_stat(path: str) -> Option<FileStat> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let mtime_ms: u64 = 0u64
+        let size: u64 = 0u64
+        if SysShim.cc_file_stat(c_p, mut mtime_ms, mut size) == 1i32 {
+            .Some(FileStat { mtime_ms, size })
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn os_list_jobs_dir(dir_path: str, min_mtime_ms: u64, max_items: u32) -> Vec<JobDirEntry> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_dir: std.ffi.CStr = try { std.ffi.CStr.from_str(dir_path)? } catch { std.Malformed { .. } => return [] }
+        let cap: u64 = 262144u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = SysShim.cc_list_jobs_dir(c_dir, min_mtime_ms, max_items, mut buf.items.slice_mut(0u64, cap))
+        if n <= 0i64 { return [] }
+        let len: u64 = n.to_u64()
+        let txt: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => return [] }
+        let out: Vec<JobDirEntry> = []
+        for line in txt.lines() {
+            if line.is_empty() { continue }
+            let tab_opt: Option<u64> = try { .Some(line.find("\t")?) } catch { NotFound {} => .None }
+            let .Some(tab) = tab_opt else { continue }
+            let name: str = line[0u64..tab].clone()
+            let ms_s: str = line[(tab + 1u64)..line.len()].clone()
+            let mtime_ms: u64 = parse_u64_opt(ms_s) ?? 0u64
+            out.push(JobDirEntry { name, mtime_ms })
+        }
+        out
+    }
+}
+
+pub fn os_read_tail_chunk(file_path: str, end_offset: u64, chunk_cap: u64) -> Option<(u64, str)> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(file_path)? } catch { std.Malformed { .. } => return .None }
+        let start_out: u64 = 0u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(chunk_cap)
+        for _ in 0..chunk_cap { buf.push(0u8) }
+        let n: i64 = SysShim.cc_read_tail_chunk(c_p, end_offset, mut start_out, mut buf.items.slice_mut(0u64, chunk_cap))
+        if n < 0i64 { return .None }
+        let len: u64 = n.to_u64()
+        let txt: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => return .None }
+        .Some((start_out, txt))
+    }
+}
+
+pub fn os_read_from_offset(file_path: str, offset: u64, chunk_cap: u64) -> Option<str> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(file_path)? } catch { std.Malformed { .. } => return .None }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(chunk_cap)
+        for _ in 0..chunk_cap { buf.push(0u8) }
+        let n: i64 = SysShim.cc_read_from_offset(c_p, offset, mut buf.items.slice_mut(0u64, chunk_cap))
+        if n < 0i64 { return .None }
+        let len: u64 = n.to_u64()
+        let txt: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => return .None }
+        .Some(txt)
+    }
+}
+
+pub fn os_create_exclusive(path: str) -> i32 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i32 }
+        SysShim.cc_create_exclusive(c_p)
+    }
+}
+
+pub fn os_remove_file(path: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SysShim.cc_remove_file(c_p) != 0i32
+    }
+}
+
+pub fn os_append_text(path: str, content: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        let bytes: Vec<u8> = std.bytes.of_str(content)
+        SysShim.cc_append_file(c_p, bytes.view_of()) != 0i32
+    }
+}
+
+pub fn os_tcp_open(host: str, port: u16, timeout_ms: u32) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_h: std.ffi.CStr = try { std.ffi.CStr.from_str(host)? } catch { std.Malformed { .. } => return false }
+        SysShim.cc_tcp_open(c_h, port, timeout_ms) != 0i32
+    }
+}
+
+pub fn os_http_request(req: HttpReq) -> HttpResp needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_m: std.ffi.CStr = try { std.ffi.CStr.from_str(req.method)? } catch { std.Malformed { .. } => return HttpResp { ok: false, status: 0i32, body: "" } }
+        let c_u: std.ffi.CStr = try { std.ffi.CStr.from_str(req.url)? } catch { std.Malformed { .. } => return HttpResp { ok: false, status: 0i32, body: "" } }
+        let c_h: std.ffi.CStr = try { std.ffi.CStr.from_str(req.headers_nl)? } catch { std.Malformed { .. } => return HttpResp { ok: false, status: 0i32, body: "" } }
+        let body_bytes: Vec<u8> = std.bytes.of_str(req.body)
+        let cap: u64 = 1048576u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let status: i32 = 0i32
+        let n: i64 = SysShim.cc_http_request(c_m, c_u, c_h, body_bytes.view_of(), req.timeout_ms, mut status, mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 {
+            return HttpResp { ok: false, status: 0i32, body: "" }
+        }
+        let len: u64 = n.to_u64()
+        let txt: str = utf8_slice_opt(buf.view_of()[0u64..len]) ?? ""
+        HttpResp { ok: status >= 200i32 && status < 300i32, status, body: txt }
+    }
+}
+
+pub fn os_probe_start_capture(slot: i32, cmd_line: str, timeout_ms: u32) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_cmd: std.ffi.CStr = try { std.ffi.CStr.from_str(cmd_line)? } catch { std.Malformed { .. } => return false }
+        SysShim.cc_probe_start_capture(slot, c_cmd, timeout_ms) != 0i32
+    }
+}
+
+pub fn os_probe_start_http(slot: i32, req: HttpReq) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_m: std.ffi.CStr = try { std.ffi.CStr.from_str(req.method)? } catch { std.Malformed { .. } => return false }
+        let c_u: std.ffi.CStr = try { std.ffi.CStr.from_str(req.url)? } catch { std.Malformed { .. } => return false }
+        let c_h: std.ffi.CStr = try { std.ffi.CStr.from_str(req.headers_nl)? } catch { std.Malformed { .. } => return false }
+        let body_bytes: Vec<u8> = std.bytes.of_str(req.body)
+        SysShim.cc_probe_start_http(slot, c_m, c_u, c_h, body_bytes.view_of(), req.timeout_ms) != 0i32
+    }
+}
+
+pub fn os_probe_wait_capture(slot: i32) -> CaptureResult needs { SysShim } {
+    let cap: u64 = 262144u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let code: i32 = 1i32
+    let n: i64 = SysShim.cc_probe_wait(slot, mut code, mut buf.items.slice_mut(0u64, cap))
+    if n < 0i64 { return CaptureResult { ok: false, code: 1i32, stdout: "" } }
+    let len: u64 = n.to_u64()
+    let txt: str = utf8_slice_opt(buf.view_of()[0u64..len]) ?? ""
+    CaptureResult { ok: code == 0i32, code, stdout: txt }
+}
+
+pub fn os_probe_wait_http(slot: i32) -> HttpResp needs { SysShim } {
+    let cap: u64 = 262144u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let status: i32 = 0i32
+    let n: i64 = SysShim.cc_probe_wait(slot, mut status, mut buf.items.slice_mut(0u64, cap))
+    if n < 0i64 { return HttpResp { ok: false, status: 0i32, body: "" } }
+    let len: u64 = n.to_u64()
+    let txt: str = utf8_slice_opt(buf.view_of()[0u64..len]) ?? ""
+    HttpResp { ok: status >= 200i32 && status < 300i32, status, body: txt }
+}
+
+pub fn os_sqlite_query_json(db_path: str, sql: str) -> Option<str> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_db: std.ffi.CStr = try { std.ffi.CStr.from_str(db_path)? } catch { std.Malformed { .. } => return .None }
+        let c_sql: std.ffi.CStr = try { std.ffi.CStr.from_str(sql)? } catch { std.Malformed { .. } => return .None }
+        let cap: u64 = 65536u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = SysShim.cc_sqlite_query(c_db, c_sql, mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 { return .None }
+        let len: u64 = n.to_u64()
+        let txt: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => return .None }
+        .Some(txt)
+    }
+}
+
+pub fn os_exec_node_fallback(script_path: str) -> u8 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_s: std.ffi.CStr = try { std.ffi.CStr.from_str(script_path)? } catch { std.Malformed { .. } => return 127u8 }
+        let code: i32 = SysShim.cc_exec_node_fallback(c_s)
+        if code < 0i32 { 1u8 } else if code > 255i32 { 1u8 } else { code.to_u8() }
+    }
+}
+
+pub fn os_run_inherit(cmd_line: str, cwd: str, use_bash: bool) -> u8 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_cmd: std.ffi.CStr = try { std.ffi.CStr.from_str(cmd_line)? } catch { std.Malformed { .. } => return 2u8 }
+        let c_cwd: std.ffi.CStr = try { std.ffi.CStr.from_str(cwd)? } catch { std.Malformed { .. } => return 2u8 }
+        let code: i32 = SysShim.cc_run_inherit(c_cmd, c_cwd, if use_bash { 1i32 } else { 0i32 })
+        if code < 0i32 { 1u8 } else if code > 255i32 { 1u8 } else { code.to_u8() }
+    }
+}
+
+pub fn os_run_capture(cmd_line: str, timeout_ms: u32) -> CaptureResult needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_cmd: std.ffi.CStr = try { std.ffi.CStr.from_str(cmd_line)? } catch { std.Malformed { .. } => return CaptureResult { ok: false, code: 1i32, stdout: "" } }
+        let cap: u64 = 262144u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let code: i32 = 1i32
+        let n: i64 = SysShim.cc_run_capture(c_cmd, timeout_ms, mut code, mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 { return CaptureResult { ok: false, code: 1i32, stdout: "" } }
+        let len: u64 = n.to_u64()
+        let txt: str = utf8_slice_opt(buf.view_of()[0u64..len]) ?? ""
+        CaptureResult { ok: code == 0i32, code, stdout: txt }
+    }
+}

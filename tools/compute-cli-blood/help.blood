@@ -1,0 +1,78 @@
+/// Top-level CLI argument routing and `compute help` text (exact parity with `tools/compute.mjs`).
+namespace compute_cli
+
+pub const SHORT_HELP: str = "compute <cmd...>             Run it on the best machine now; output streams, changed files come back\ncompute --here <cmd...>      Keep a machine-bound task here (dev server, local port, Windows-only test)\ncompute --gpu <cmd...>       On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)\ncompute --out <glob> <cmd>   Also bring back files git ignores (build output)\ncompute --inputs <json> <cmd>  Cache SHA-256 pinned inputs on a configured Linux SSH host\ncompute --file <path|->      Run a Bash script from a file or stdin (-)\ncompute --need quiet <cmd>   A machine to itself for a timed run (a fresh VM, never a shared box); fails if none\ncompute --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s> <cmd>   End on an event, never a timeout\ncompute check | test | build This repo's own check, test or build, routed the same way\ncompute status | why last | ps | stop <id> | cost   Machines and load | why it went there | jobs | stop one | spend\nPut compute flags first. Use -- before a command that shares a compute name, e.g. compute -- node --help.\nSeparate arguments stay literal. For pipes, pass one Bash line, e.g. compute 'make 2>&1 | tail -20' (pipefail).\ncompute help all | compute help <command>   Everything else"
+
+pub enum Route {
+    Sub(str),
+    Hint(str),
+}
+
+pub fn is_subcommand_word(word: str) -> bool {
+    match word {
+        "run" | "check" | "test" | "build" | "do" | "map" => true,
+        "routing" | "priority" | "node" | "pair" | "credits" => true,
+        "status" | "top" | "pick" | "place" | "why" | "ps" | "stop" | "collect" => true,
+        "tail" | "cost" | "usage" | "init" | "doctor" | "prove-remote" | "hook" => true,
+        "caps" | "queue" | "gpu-lease" | "gcp" | "disk" | "pc-sandbox" | "gpu" => true,
+        "catalog" | "vps-guard" | "guard" | "migrate" | "host" | "toolchains" => true,
+        "worker" | "fleet" | "help" | "mcp" | "call" => true,
+        _ => false,
+    }
+}
+
+priv fn is_status_only_flag(a: str) -> bool {
+    a == "--fast" || a == "--local" || a == "--json"
+}
+
+/// Exact parity with `tools/compute.mjs routeArgs(argv)`.
+pub fn route_args(argv: Vec<str>) -> Route {
+    if argv.len() == 0u64 {
+        return .Sub("status")
+    }
+    let a0: str = argv[0u64].clone()
+    if a0 == "--help" || a0 == "-h" {
+        return .Sub("help")
+    }
+    if is_subcommand_word(a0) {
+        return .Sub(a0)
+    }
+    if a0 == "hosts" && argv.len() == 1u64 {
+        return .Hint("compute node for fleet machines or compute host list for rented servers")
+    }
+    if a0 == "runs" && (argv.len() == 1u64 || argv[1u64] == "--limit") {
+        return .Hint("compute ps for running jobs or compute why last for the last result")
+    }
+    if a0 == "issues" && argv.len() >= 2u64 && argv[1u64] == "list" {
+        return .Hint("compute why last for the last result or compute tail last for its log")
+    }
+    let all_status: bool = for a in argv {
+        if !is_status_only_flag(a) { break false }
+    } else {
+        true
+    }
+    if all_status {
+        return .Sub("status")
+    }
+    .Sub("exec")
+}
+
+/// Handles `compute help [topic]`, `compute --help`, `compute -h`.
+pub fn cmd_help(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let topic: Option<str> = if argv.len() >= 2u64 && argv[0u64] == "help" {
+        .Some(argv[1u64].clone())
+    } else {
+        .None
+    }
+    match topic {
+        .None => {
+            println_out(SHORT_HELP)
+            0u8
+        },
+        .Some(t) if t == "run" => {
+            println_out(SHORT_HELP)
+            0u8
+        },
+        _ => exec_node_fallback(),
+    }
+}

@@ -1,0 +1,830 @@
+/// Run flag parsing (`parse_run_args`), `parse_need`, `pick`/`place`, `--dry-run`, fast `--here`/`--no-sync` dispatch, and `queue` client.
+namespace compute_cli
+
+pub struct NeedSpec {
+    pub text: str,
+    pub gpu: bool,
+    pub vram_gb: f64,
+    pub card: Option<str>,
+    pub ram_gb: f64,
+    pub disk: bool,
+    pub disk_gb: f64,
+    pub local: bool,
+    pub os_req: Option<str>,
+    pub gpu_api: Option<str>,
+    pub env_verified: bool,
+    pub quiet: bool,
+    pub cross_target: Option<str>,
+}
+
+pub struct RunOptions {
+    pub help: bool,
+    pub need: NeedSpec,
+    pub outs: Vec<str>,
+    pub sync: bool,
+    pub cwd: str,
+    pub keep: bool,
+    pub no_warm: bool,
+    pub dry_run: bool,
+    pub node: Option<str>,
+    pub each: Option<str>,
+    pub no_paid: bool,
+    pub cmd_parts: Vec<str>,
+    pub script_file: Option<str>,
+    pub input_file: Option<str>,
+    pub here: bool,
+    pub no_wait: bool,
+    pub has_until_or_watch: bool,
+    pub has_detach: bool,
+    pub has_sift: bool,
+    pub flags: Vec<str>,
+}
+
+pub fn removed_run_flag_msg(flag: str) -> Option<str> {
+    match flag {
+        "--queue" => .Some("--queue left `compute run`: use `compute queue add -- <cmd>`"),
+        "--priority" => .Some("--priority left `compute run`: use `compute queue add --priority <high|normal|low> -- <cmd>`"),
+        "--gcp-hours" => .Some("--gcp-hours is gone: every pool GCP VM already deletes itself after 2 h; drop it"),
+        "--keep-warm" => .Some("--keep-warm is gone; drop it (compute keeps Boat VMs warm by itself)"),
+        "--cpu" => .Some("--cpu is gone: CPU is the default; drop it"),
+        "--local-gpu" => .Some("--local-gpu is gone: use --gpu=3070!"),
+        "--sync" => .Some("--sync is gone: your working tree is always copied; drop it"),
+        "--gpu-type" => .Some("--gpu-type is gone: use --gpu=<tier>, e.g. --gpu=h100"),
+        "--project" => .Some("--project is gone: the pool names jobs itself; drop it"),
+        "--name" => .Some("--name is gone: the pool names jobs itself; drop it"),
+        "--script" => .Some("--script is gone: put the command after the flags"),
+        "--artifact" => .Some("--artifact is not a flag; use --out <glob> to bring files back"),
+        _ => .None,
+    }
+}
+
+pub fn gpu_need(val_opt: Option<str>) -> Result<str, str> {
+    let .Some(v) = val_opt else { return .Ok("gpu") }
+    let s: str = to_lower_ascii(v.trim())
+    if s.is_empty() { return .Ok("gpu") }
+    if s == "3070!" || s == "rtx3070!" { return .Ok("rtx3070") }
+    if s == "3070" || s == "rtx3070" {
+        return .Err("--gpu=3070! (with the !) pins the local GPU; without it any remote GPU is used")
+    }
+    let num_s: str = if s.ends_with("g") && s.len() > 1u64 { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
+    if parse_f64_opt(num_s) is .Some(n) {
+        if n > 0.0 { return .Ok("vram=${fmt_trim_fixed(n, 2u64)}") }
+    }
+    .Ok("gpu:${s}")
+}
+
+priv fn is_colab_tier(s: str) -> bool {
+    s == "l4" || s == "t4" || s == "a100" || s == "h100" || s == "g4"
+}
+
+priv fn is_gpu_api(s: str) -> bool {
+    s == "cuda" || s == "vulkan" || s == "d3d12" || s == "metal" || s == "rocm"
+}
+
+pub fn parse_need(text: str) -> Result<NeedSpec, str> {
+    let norm_text: str = if text.is_empty() { "cpu" } else { text.clone() }
+    let gpu: bool = false
+    let vram_gb: f64 = 0.0
+    let card: Option<str> = .None
+    let ram_gb: f64 = 2.0
+    let disk: bool = false
+    let disk_gb: f64 = 0.0
+    let local: bool = false
+    let os_req: Option<str> = .None
+    let gpu_api: Option<str> = .None
+    let env_verified: bool = false
+    let quiet: bool = false
+    let cross_target: Option<str> = .None
+
+    for raw_tok in norm_text.split(",") {
+        let tok: str = raw_tok.trim()
+        if tok.is_empty() { continue }
+        let raw: str = to_lower_ascii(tok)
+        if raw == "cpu" { continue }
+        else if raw == "local" { local = true }
+        else if raw == "gpu" { gpu = true }
+        else if raw == "env-verified" { env_verified = true }
+        else if raw == "quiet" { quiet = true }
+        else if raw == "disk" {
+            disk = true
+            if disk_gb < 10.0 { disk_gb = 10.0 }
+        } else if raw == "rtx3070" {
+            gpu = true; local = true; card = .Some("RTX 3070")
+        } else if raw.starts_with("os=") {
+            let v: str = raw[3u64..raw.len()].clone()
+            if v == "linux" || v == "windows" || v == "darwin" || v == "any" {
+                os_req = .Some(v)
+            } else {
+                return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)")
+            }
+        } else if raw.starts_with("gpu=") {
+            let v: str = raw[4u64..raw.len()].clone()
+            if is_gpu_api(v) { gpu = true; gpu_api = .Some(v) }
+            else { return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)") }
+        } else if raw.starts_with("cross=") && tok.len() > 6u64 {
+            cross_target = .Some(tok[6u64..tok.len()].clone())
+        } else if raw.starts_with("cpu:") || raw.starts_with("ram=") {
+            let rest: str = raw[4u64..raw.len()].clone()
+            let num_s: str = if rest.ends_with("g") { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+            let .Some(n) = parse_f64_opt(num_s) else { return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)") }
+            ram_gb = n
+        } else if raw.starts_with("gpu:") {
+            let rest: str = raw[4u64..raw.len()].clone()
+            if is_colab_tier(rest) {
+                gpu = true
+                card = .Some(to_upper_ascii(rest))
+            } else {
+                let num_s: str = if rest.ends_with("g") { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+                let .Some(n) = parse_f64_opt(num_s) else { return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)") }
+                gpu = true
+                vram_gb = n
+            }
+        } else if raw.starts_with("vram=") {
+            let rest: str = raw[5u64..raw.len()].clone()
+            let num_s: str = if rest.ends_with("g") { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+            let .Some(n) = parse_f64_opt(num_s) else { return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)") }
+            gpu = true
+            vram_gb = n
+        } else if raw.starts_with("disk:") || raw.starts_with("disk=") {
+            let rest: str = raw[5u64..raw.len()].clone()
+            let num_s: str = if rest.ends_with("g") { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+            let .Some(n) = parse_f64_opt(num_s) else { return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)") }
+            if n <= 0.0 { return .Err("disk need must be > 0 GB (got \"${raw}\")") }
+            disk = true
+            disk_gb = n
+        } else if raw.starts_with("java=") || raw.starts_with("tool=") || raw.starts_with("data=") || raw == "systemd=user" {
+            // Declared needs (needs.mjs) — recognized cleanly
+            continue
+        } else {
+            return .Err("unknown need \"${raw}\" (see compute --help for resource and capability needs)")
+        }
+    }
+    .Ok(NeedSpec { text: norm_text, gpu, vram_gb, card, ram_gb, disk, disk_gb, local, os_req, gpu_api, env_verified, quiet, cross_target })
+}
+
+/// Exact parity with `tools/compute.mjs parseRunArgs(argv)`.
+pub fn parse_run_args(argv: Vec<str>, default_cwd: str) -> Result<RunOptions, str> {
+    let parts: Vec<str> = []
+    let outs: Vec<str> = []
+    let sync: bool = true
+    let cwd: str = default_cwd.clone()
+    let keep: bool = false
+    let no_warm: bool = false
+    let dry_run: bool = false
+    let node: Option<str> = .None
+    let each: Option<str> = .None
+    let no_paid: bool = false
+    let cmd_parts: Vec<str> = []
+    let script_file: Option<str> = .None
+    let input_file: Option<str> = .None
+    let here: bool = false
+    let no_wait: bool = false
+    let has_until_or_watch: bool = false
+    let has_detach: bool = false
+    let has_sift: bool = false
+    let flags: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        if a == "--" {
+            for j in (i + 1u64)..argv.len() { cmd_parts.push(argv[j].clone()) }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            for j in i..argv.len() { cmd_parts.push(argv[j].clone()) }
+            break
+        }
+        if a == "--help" || a == "-h" {
+            let need: NeedSpec = parse_need("cpu")?
+            return .Ok(RunOptions {
+                help: true, need, outs, sync, cwd, keep, no_warm, dry_run, node, each, no_paid,
+                cmd_parts, script_file, input_file, here, no_wait, has_until_or_watch, has_detach, has_sift, flags,
+            })
+        }
+        let eq_opt: Option<u64> = if a.starts_with("--") {
+            try { .Some(a.find("=")?) } catch { NotFound {} => .None }
+        } else { .None }
+        let (f, inline): (str, Option<str>) = match eq_opt {
+            .Some(eq) => (a[0u64..eq].clone(), .Some(a[(eq + 1u64)..a.len()].clone())),
+            .None => (a.clone(), .None),
+        }
+        if removed_run_flag_msg(f) is .Some(msg) { return .Err(msg) }
+
+        if f == "--need" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            parts.push(v)
+        } else if f == "--out" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            outs.push(v)
+        } else if f == "--inputs" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            input_file = .Some(v)
+            flags.push("--inputs")
+        } else if f == "--cwd" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            cwd = v
+        } else if f == "--each" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            each = .Some(v)
+        } else if f == "--node" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            node = .Some(v)
+        } else if f == "--file" || f == "-f" {
+            let v: str = match inline {
+                .Some(s) => s,
+                .None => {
+                    if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                    i += 1u64; argv[i].clone()
+                },
+            }
+            script_file = .Some(v)
+        } else if f == "--no-sync" { sync = false }
+        else if f == "--keep" { keep = true }
+        else if f == "--no-warm" { no_warm = true }
+        else if f == "--dry-run" { dry_run = true }
+        else if f == "--no-paid" { no_paid = true; flags.push("--no-paid") }
+        else if f == "--here" { here = true; flags.push("--here") }
+        else if f == "--cloud" { () }
+        else if f == "--no-wait" { no_wait = true; flags.push("--no-wait") }
+        else if f == "--until-log" || f == "--fail-on" || f == "--until-port" || f == "--until-http" || f == "--stall" || f == "--spin" {
+            if inline.is_none() {
+                if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                i += 1u64
+            }
+            has_until_or_watch = true
+            if f == "--until-port" || f == "--until-http" { here = true }
+            flags.push(f)
+        } else if f == "--detach" {
+            if inline.is_none() {
+                if i + 1u64 >= argv.len() { return .Err("${f} needs a value") }
+                i += 1u64
+            }
+            has_detach = true
+            flags.push("--detach")
+        } else if f == "--sift" { has_sift = true; flags.push("--sift") }
+        else if f == "--no-sift" { has_sift = false; flags.push("--no-sift") }
+        else if f == "--no-direct-exec" { flags.push("--no-direct-exec") }
+        else if f == "--gpu" {
+            let gn: str = gpu_need(inline)?
+            parts.push(gn)
+            flags.push("--gpu")
+        } else {
+            return .Err("unknown flag ${f} (compute help lists the flags)")
+        }
+        i += 1u64
+    }
+    if has_detach && !has_until_or_watch {
+        return .Err("--detach leaves a job running once its --until-log/--until-port/--until-http event fires; give one")
+    }
+    let need_text: str = if parts.is_empty() { "cpu" } else { std.text.join(parts, ",") }
+    let need: NeedSpec = parse_need(need_text)?
+    .Ok(RunOptions {
+        help: false, need, outs, sync, cwd, keep, no_warm, dry_run, node, each, no_paid,
+        cmd_parts, script_file, input_file, here, no_wait, has_until_or_watch, has_detach, has_sift, flags,
+    })
+}
+
+/// Exact `mergeRoutingOrder` from `place.mjs`.
+pub fn merge_routing_order(defaults: Vec<str>, order: Vec<str>) -> Vec<str> {
+    let known: Set<str> = Set.new<str>()
+    for d in defaults { let _ = known.insert(d.clone()) }
+    let ranked: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for k in order {
+        if known.contains(k) && !seen.contains(k) {
+            let _ = seen.insert(k.clone())
+            ranked.push(k.clone())
+        }
+    }
+    let rest: Vec<str> = []
+    for d in defaults {
+        if !seen.contains(d) { rest.push(d.clone()) }
+    }
+    let out: Vec<str> = []
+    let pc_last: bool = ranked.len() > 0u64 && ranked[ranked.len() - 1u64] == "pc"
+    if pc_last {
+        for i in 0..(ranked.len() - 1u64) { out.push(ranked[i].clone()) }
+        for r in rest { out.push(r.clone()) }
+        out.push("pc")
+    } else {
+        for r in ranked { out.push(r.clone()) }
+        for r in rest { out.push(r.clone()) }
+    }
+    out
+}
+
+/// Candidate line for native dry-run / placement.
+pub struct Candidate {
+    pub place: str,
+    pub why: str,
+    pub ssh_host: Option<str>,
+}
+
+/// Fast placement evaluation for CPU/GPU dry-run, `pick`, `place`, and `--no-sync` SSH dispatch.
+pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Vec<Candidate>, Vec<str>) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let cands: Vec<Candidate> = []
+    let passed: Vec<str> = []
+    let now_ms: u64 = os_unix_ms()
+
+    if here {
+        let place_name: str = if os_is_windows() { "pc" } else if is_vps_machine(cfg) { "vps" } else { "here" }
+        cands.push(Candidate { place: place_name, why: "--here", ssh_host: .None })
+        return (cands, passed)
+    }
+
+    let closed: Map<str, str> = read_closed_places(cfg)
+    let ssh_by_node: Map<str, str> = read_host_ssh_by_node()
+
+    // Start VPS daemon + Hub routing + Hub fleet probes concurrently!
+    let vps_closed: bool = closed.contains("vps")
+    let s0_vps: bool = false
+    let s1_rout: bool = false
+    let s2_fleet: bool = false
+    if vps_closed {
+        if closed.lookup("vps") is .Some(w) { passed.push("vps: ${w}") }
+    } else if !need.quiet && !need.gpu && !need.local {
+        let d_port: u64 = match std.sys.Env.var("COMPUTE_DAEMON_PORT") {
+            .Some(v) => parse_u64_opt(v.trim()) ?? 3777u64,
+            .None => 3777u64,
+        }
+        s0_vps = os_probe_start_http(0i32, HttpReq { method: "GET", url: "http://127.0.0.1:${d_port}/status", headers_nl: "", body: "", timeout_ms: 1200u32 })
+    }
+    if load_hub_config() is .Some(hcfg) {
+        if queue_hub_allowed(hcfg) {
+            s1_rout = os_probe_start_http(1i32, hub_http_req(hcfg, "GET", "/api/routing", "", 2000u32))
+            if !need.quiet {
+                s2_fleet = os_probe_start_http(2i32, hub_http_req(hcfg, "GET", "/api/fleet", "", 2000u32))
+            }
+        }
+    }
+
+    // GCP permanently disabled
+    passed.push("gcp: Google Cloud compute is permanently disabled in code (no free credit; owner stopped all GCP spend)")
+
+    if s0_vps {
+        let dr: HttpResp = os_probe_wait_http(0i32)
+        if dr.ok {
+            cands.push(Candidate { place: "vps", why: "remote Linux host (${vps_hostname_of(cfg)})", ssh_host: .Some(vps_ssh_target(cfg)) })
+        } else {
+            passed.push("vps: unreachable")
+        }
+    }
+
+    // Hub fleet nodes + routing policy
+    let disabled: Set<str> = Set.new<str>()
+    let cpu_order: Vec<str> = []
+    let gpu_order: Vec<str> = []
+    if s1_rout {
+        let rout_r: HttpResp = os_probe_wait_http(1i32)
+        if rout_r.ok {
+            let bytes: Vec<u8> = std.bytes.of_str(rout_r.body)
+            let rc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+            for d in j_str_array(rc, "disabled") { let _ = disabled.insert(d.clone()) }
+            cpu_order = j_str_array(rc, "cpuOrder")
+            gpu_order = j_str_array(rc, "gpuOrder")
+        }
+    }
+    if s2_fleet {
+        let fl_r: HttpResp = os_probe_wait_http(2i32)
+        if fl_r.ok {
+            let bytes: Vec<u8> = std.bytes.of_str(fl_r.body)
+            let fc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+            let vps_host: str = vps_hostname_of(cfg)
+            if j_field(fc, "nodes") is .Some(nc) {
+                let ok_nodes: bool = try {
+                    loop {
+                        let .Some(n) = nc.next_elem()? else { break }
+                        let nid: str = j_opt_str(n, "id") ?? ""
+                        let label: str = j_opt_str(n, "label") ?? nid.clone()
+                        let online: bool = j_opt_bool(n, "online") ?? false
+                        if nid.is_empty() || nid == "pc-sandbox" { continue }
+                        let hw_host: str = match j_field(n, "hardware") {
+                            .Some(hw) => j_opt_str(hw, "hostname") ?? "",
+                            .None => "",
+                        }
+                        if hw_host == vps_host || label == vps_host { continue }
+                        let place_key: str = "fleet:${nid}"
+                        if closed.lookup(place_key) is .Some(cw) {
+                            passed.push("${place_key}: ${cw}")
+                            continue
+                        }
+                        if disabled.contains(place_key) {
+                            passed.push("${place_key}: disabled in Compute routing priority")
+                            continue
+                        }
+                        if !online {
+                            passed.push("${place_key}: offline")
+                            continue
+                        }
+                        let enabled: bool = match j_field(n, "limits") {
+                            .Some(lc) => j_opt_bool(lc, "enabled") ?? true,
+                            .None => true,
+                        }
+                        if !enabled {
+                            passed.push("${place_key}: paused (by its owner)")
+                            continue
+                        }
+                        let max_ram: i64 = match j_field(n, "limits") { .Some(lc) => j_opt_i64(lc, "maxRamGb") ?? 0i64, .None => 0i64 }
+                        let max_cpu: i64 = match j_field(n, "limits") { .Some(lc) => j_opt_i64(lc, "maxCpuPct") ?? 100i64, .None => 100i64 }
+                        let ssh_h: Option<str> = ssh_by_node.lookup(nid)
+                        let ssh_note: str = match ssh_h {
+                            .Some(sh) => ", direct ssh-mux ${sh}",
+                            .None => "",
+                        }
+                        cands.push(Candidate {
+                            place: place_key,
+                            why: "fleet node ${label} (${max_ram} GB RAM allowed, CPU capped at ${max_cpu}%${ssh_note})",
+                            ssh_host: ssh_h,
+                        })
+                    }
+                    true
+                } catch { std.json.Bad { .. } => false }
+                let _ = ok_nodes
+            }
+        }
+    }
+
+    // Boat cached availability (for fast dry-run)
+    if !need.gpu && !need.local && !disabled.contains("boat") {
+        if read_text_opt(state_path("fleet-load.json")) is .Some(txt) {
+            let bytes: Vec<u8> = std.bytes.of_str(txt)
+            let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+            if j_field(c, "boat") is .Some(bc) {
+                if j_opt_f64(bc, "planHoursLeft") is .Some(hrs) {
+                    if hrs > 5.0 {
+                        cands.push(Candidate {
+                            place: "boat:new",
+                            why: "new Boat small VM (2 vCPU, 4 GB) from paid plan hours (${round_u64(hrs)} h left), $$0 extra",
+                            ssh_host: .None,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Local PC check
+    if os_is_windows() && !need.quiet {
+        if disabled.contains("pc") && !need.local {
+            passed.push("pc: disabled in Compute routing priority")
+        } else {
+            let hl: Option<HostLoad> = read_host_load(now_ms)
+            let cpu_pct: Option<f64> = match hl { .Some(l) => l.cpu_pct, .None => .None }
+            let over: Option<str> = pc_over_target(cpu_pct, false, .None, os_cores(), 1u64)
+            match over {
+                .Some(why) => passed.push("pc: ${why}"),
+                .None => cands.push(Candidate { place: "pc", why: "local PC idle", ssh_host: .None }),
+            }
+        }
+    }
+
+    // Order candidates according to routing priority
+    let defaults: Vec<str> = []
+    for cand in cands {
+        let key: str = place_key_of(cand.place)
+        if !defaults.contains(key) { defaults.push(key) }
+    }
+    let want_order: Vec<str> = if need.gpu { gpu_order } else { cpu_order }
+    let ranked_keys: Vec<str> = merge_routing_order(defaults, want_order)
+    let ordered: Vec<Candidate> = []
+    for rk in ranked_keys {
+        for cand in cands {
+            if place_key_of(cand.place) == rk {
+                ordered.push(Candidate { place: cand.place.clone(), why: cand.why.clone(), ssh_host: cand.ssh_host.clone() })
+            }
+        }
+    }
+    (ordered, passed)
+}
+
+priv fn place_key_of(place: str) -> str {
+    if place.starts_with("fleet:") { return place.clone() }
+    let col_opt: Option<u64> = try { .Some(place.find(":")?) } catch { NotFound {} => .None }
+    match col_opt {
+        .Some(idx) => place[0u64..idx].clone(),
+        .None => place.clone(),
+    }
+}
+
+/// CLI handler for `compute pick [need|thread|env] [--json]` and `compute place [need] [--json]`.
+pub fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    if args.len() > 0u64 && args[0u64] == "env" {
+        return exec_node_fallback()
+    }
+    let json_mode: bool = false
+    let need_arg: str = "cpu"
+    for a in args {
+        if a == "--help" || a == "-h" { return exec_node_fallback() }
+        else if a == "--json" { json_mode = true }
+        else if a.starts_with("-") { return exec_node_fallback() }
+        else { need_arg = a.clone() }
+    }
+    let cfg: ComputeConfig = read_config()
+    if need_arg == "thread" {
+        let d_port: u64 = match std.sys.Env.var("COMPUTE_DAEMON_PORT") {
+            .Some(v) => parse_u64_opt(v.trim()) ?? 3777u64,
+            .None => 3777u64,
+        }
+        let dr: HttpResp = os_http_request(HttpReq { method: "GET", url: "http://127.0.0.1:${d_port}/status", headers_nl: "", body: "", timeout_ms: 1200u32 })
+        let tunnel_up: bool = !cfg.vps_t3_env_id.is_empty() && (if is_vps_machine(cfg) { true } else { os_tcp_open("127.0.0.1", 3776u16, 600u32) })
+        let target: str = "pc-t3"
+        let ready: bool = false
+        let reason: str = "VPS T3 host or tunnel is down; local T3 is fallback."
+        let how: str = "Start scheduled task \"vps T3 tunnel\" or delegate locally when not gaming."
+        if dr.ok {
+            let bytes: Vec<u8> = std.bytes.of_str(dr.body)
+            let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+            let reachable: bool = j_opt_bool(c, "reachable") ?? false
+            let t3_active: bool = j_opt_bool(c, "t3Active") ?? false
+            let cpu_pct: f64 = j_opt_f64(c, "cpuPct") ?? 0.0
+            let ram_av: f64 = j_opt_f64(c, "ramAvailGb") ?? 0.0
+            let disk_free: f64 = j_opt_f64(c, "diskFreeGb") ?? 0.0
+            if tunnel_up && reachable && t3_active && cpu_pct < 85.0 {
+                target = "vps-t3"
+                ready = true
+                reason = "Linked remote Linux host is reachable (${fmt_trim_fixed(ram_av, 1u64)} GB RAM free, ${fmt_trim_fixed(disk_free, 0u64)} GB disk free); keeps the local PC quiet."
+                how = "delegate_task target={ environmentId: \"${cfg.vps_t3_env_id}\", projectId: \"${cfg.vps_t3_project_id}\" }"
+            }
+        }
+        if json_mode {
+            let ready_s: str = if ready { "true" } else { "false" }
+            println_out("{\n  \"need\": \"thread\",\n  \"place\": ${json_str(target)},\n  \"ready\": ${ready_s},\n  \"lines\": [\n    ${json_str("Why: ${reason}")},\n    ${json_str("How: ${how}")}\n  ]\n}")
+        } else {
+            let state_s: str = if ready { "READY" } else { "HOLD" }
+            println_out("PICK [thread] -> ${to_upper_ascii(target)} (${state_s})")
+            println_out("  Why: ${reason}")
+            println_out("  How: ${how}")
+        }
+        return if ready { 0u8 } else { 2u8 }
+    }
+
+    let eff_need: str = if need_arg == "local-gpu" { "rtx3070" } else { need_arg.clone() }
+    let need: NeedSpec = match parse_need(eff_need) {
+        .Ok(n) => n,
+        .Err(e) => {
+            eprintln_err("compute pick: ${e}")
+            return 2u8
+        },
+    }
+    let (cands, passed): (Vec<Candidate>, Vec<str>) = evaluate_placement(need, false, cfg)
+    let lines: Vec<str> = []
+    for p in passed { lines.push("passed over ${p}") }
+    if cands.is_empty() {
+        lines.push("degraded: no place can take need \"${eff_need}\"")
+    } else {
+        lines.push("requested: true")
+        for i in 0..cands.len() {
+            let pref: str = if i == 0u64 { "would use" } else { "then" }
+            lines.push("${pref} ${cands[i].place}: ${cands[i].why}")
+        }
+    }
+    let ready: bool = cands.len() > 0u64
+    if json_mode {
+        let place_j: str = if ready { json_str(cands[0u64].place) } else { "null" }
+        let ready_s: str = if ready { "true" } else { "false" }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\n  \"need\": ${json_str(need_arg)},\n  \"place\": ${place_j},\n  \"ready\": ${ready_s},\n  \"lines\": [")
+        for i in 0..lines.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str("\n    ")
+            push_json_str(mut out, lines[i])
+        }
+        out.push_str("\n  ]\n}")
+        let s: str = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+        println_out(s)
+    } else {
+        for l in lines { println_out(l) }
+    }
+    if ready { 0u8 } else { 69u8 }
+}
+
+priv struct FastJobRecord {
+    pub id: str,
+    pub cmd: str,
+    pub need_text: str,
+    pub place: str,
+    pub exit_code: u8,
+    pub elapsed_ms: u64,
+    pub flags: Vec<str>,
+}
+
+/// Writes a decision + usage record for a fast native job execution.
+priv fn log_fast_job_records(rec: FastJobRecord) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let ts: str = os_iso_utc(os_unix_ms())
+    let host: str = os_hostname()
+    let thread_part: str = match std.sys.Env.var("T3CODE_THREAD_ID") {
+        .Some(t) if !t.is_empty() => ",\"thread\":${json_str(t)}",
+        _ => "",
+    }
+    let flags_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    flags_b.push_byte(91u8)
+    for i in 0..rec.flags.len() {
+        if i > 0u64 { flags_b.push_byte(44u8) }
+        push_json_str(mut flags_b, rec.flags[i])
+    }
+    flags_b.push_byte(93u8)
+    let flags_j: str = try { flags_b.to_str()? } catch { std.Malformed { .. } => "[]" }
+
+    let dec_line: str = "{\"ts\":${json_str(ts)}${thread_part},\"id\":${json_str(rec.id)},\"cmd\":${json_str(safe_slice(rec.cmd, 300u64))},\"need\":${json_str(rec.need_text)},\"flags\":${flags_j},\"candidates\":[{\"place\":${json_str(rec.place)},\"why\":\"fast native dispatch\"}],\"chosen\":${json_str(rec.place)},\"exit\":${rec.exit_code},\"ms\":${rec.elapsed_ms}}\n"
+    let _ = make_dir_quiet(state_dir())
+    let _ = os_append_text(decisions_file(), dec_line)
+
+    let use_line: str = "{\"t\":${json_str(ts)},\"id\":${json_str(rec.id)},\"place\":${json_str(rec.place)},\"tier\":null,\"need\":${json_str(rec.need_text)},\"code\":${rec.exit_code},\"ms\":${rec.elapsed_ms},\"billedMs\":${rec.elapsed_ms},\"usd\":0,\"cu\":null,\"host\":${json_str(host)},\"cmd\":${json_str(safe_slice(rec.cmd, 120u64))}}\n"
+    let _ = os_append_text(usage_file(), use_line)
+}
+
+/// CLI handler for `compute [run] [flags] [--] <cmd...>`.
+pub fn cmd_run(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let cwd: str = os_cwd()
+    let opts: RunOptions = match parse_run_args(argv, cwd) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            eprintln_err("compute run: ${msg}")
+            return 2u8
+        },
+    }
+    if opts.help {
+        println_out(SHORT_HELP)
+        return 0u8
+    }
+    if opts.cmd_parts.is_empty() && opts.script_file.is_none() {
+        eprintln_err("Usage: compute [--here] [--gpu[=<GB>|=<tier>|=3070!]] [--out <glob>]... <cmd...>   (compute help for more)")
+        return 2u8
+    }
+
+    let cfg: ComputeConfig = read_config()
+    let cmd_str: str = command_line(opts.cmd_parts)
+
+    // 1) Fast native `--dry-run` (instant for --here and general CPU/GPU when no --file/--each/--node/--inputs)
+    if opts.dry_run && opts.script_file.is_none() && opts.each.is_none() && opts.node.is_none() && opts.input_file.is_none() {
+        let (cands, passed): (Vec<Candidate>, Vec<str>) = evaluate_placement(opts.need, opts.here, cfg)
+        for p in passed {
+            eprintln_err("[+   0.0s] compute: passed over ${p}")
+        }
+        if cands.is_empty() {
+            eprintln_err("[+   0.0s] compute: degraded: no place can take need \"${opts.need.text}\"")
+            return 69u8
+        }
+        eprintln_err("[+   0.0s] compute: requested: ${cmd_str}")
+        for i in 0..cands.len() {
+            let pref: str = if i == 0u64 { "would use" } else { "then" }
+            eprintln_err("[+   0.0s] compute: ${pref} ${cands[i].place}: ${cands[i].why}")
+        }
+        return 0u8
+    }
+
+    // 2) Fast native `--here` for simple local execution (zero Node startup!)
+    let simple_here: bool =
+        opts.here &&
+        !opts.dry_run &&
+        opts.script_file.is_none() &&
+        opts.input_file.is_none() &&
+        opts.each.is_none() &&
+        opts.node.is_none() &&
+        !opts.has_until_or_watch &&
+        !opts.has_detach &&
+        !opts.has_sift &&
+        !opts.need.gpu &&
+        opts.outs.is_empty() &&
+        !cmd_str.starts_with("@compute-shell:")
+
+    if simple_here {
+        // Check host overload: if overloaded, fall back to Node so portable spillover logic runs!
+        let hl: Option<HostLoad> = read_host_load(os_unix_ms())
+        if host_overloaded_reason(hl, .None).is_none() {
+            let id: str = "cj-${os_random_hex6()}"
+            let place: str = if os_is_windows() { "pc" } else if is_vps_machine(cfg) { "vps" } else { "here" }
+            let t0: u64 = os_mono_ns()
+            let code: u8 = os_run_inherit(cmd_str, opts.cwd, false)
+            let elapsed_ms: u64 = (os_mono_ns() - t0) / 1_000_000u64
+            log_fast_job_records(FastJobRecord { id, cmd: cmd_str, need_text: opts.need.text, place, exit_code: code, elapsed_ms, flags: opts.flags })
+            return code
+        }
+    }
+
+    // 3) Fast native `--no-sync` remote SSH dispatch when no `--out` / complex flags are requested
+    let simple_nosync_ssh: bool =
+        !opts.sync &&
+        !opts.here &&
+        !opts.dry_run &&
+        opts.outs.is_empty() &&
+        opts.script_file.is_none() &&
+        opts.input_file.is_none() &&
+        opts.each.is_none() &&
+        opts.node.is_none() &&
+        !opts.has_until_or_watch &&
+        !opts.has_detach &&
+        !opts.has_sift &&
+        !opts.need.gpu &&
+        !opts.need.local &&
+        !opts.need.quiet &&
+        !is_real_cloud_blocked() &&
+        !cmd_str.starts_with("@compute-shell:")
+
+    if simple_nosync_ssh {
+        let (cands, _): (Vec<Candidate>, Vec<str>) = evaluate_placement(opts.need, false, cfg)
+        if cands.len() > 0u64 {
+            if cands[0u64].ssh_host is .Some(sh) {
+                let id: str = "cj-${os_random_hex6()}"
+                let t0: u64 = os_mono_ns()
+                let ssh_cmd: str = "ssh -o BatchMode=yes -o ConnectTimeout=5 ${sh} ${sh_quote("bash -o pipefail -c ${sh_quote(cmd_str)}")}"
+                let code: u8 = os_run_inherit(ssh_cmd, opts.cwd, false)
+                let elapsed_ms: u64 = (os_mono_ns() - t0) / 1_000_000u64
+                log_fast_job_records(FastJobRecord { id, cmd: cmd_str, need_text: opts.need.text, place: cands[0u64].place.clone(), exit_code: code, elapsed_ms, flags: opts.flags })
+                return code
+            }
+        }
+    }
+
+    // 4) Full workspace git-pack sync, `--out` globs, Boat/Colab/FleetHub lease orchestration -> lossless Node fallback
+    exec_node_fallback()
+}
+
+/// Fast native `compute queue ls|cancel|promote|retry` client (falls back to Node for `add` / complex flags).
+pub fn cmd_queue(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    if args.len() == 0u64 || args[0u64] == "ls" || args[0u64] == "list" {
+        let json_mode: bool = false
+        for a in args {
+            if a == "--help" || a == "-h" || a == "--kind" { return exec_node_fallback() }
+            if a == "--json" { json_mode = true }
+        }
+        let .Some(cfg) = load_hub_config() else {
+            eprintln_err("compute queue: no fleet hub configured (${hub_config_file()} missing)")
+            return 69u8
+        }
+        if !queue_hub_allowed(cfg) { return exec_node_fallback() }
+        let resp: HttpResp = hub_http(cfg, "GET", "/api/queue", "", 5000u32)
+        if !resp.ok {
+            eprintln_err("compute queue: hub /api/queue: HTTP ${resp.status}")
+            return 1u8
+        }
+        if json_mode {
+            let pretty: str = try { std.json.format_pretty(resp.body)? } catch { std.json.Bad { .. } => resp.body }
+            println_out(pretty)
+            return 0u8
+        }
+        let bytes: Vec<u8> = std.bytes.of_str(resp.body)
+        let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+        let .Some(jc) = j_field(c, "jobs") else {
+            println_out("Queue is empty.")
+            return 0u8
+        }
+        let printed: u64 = 0u64
+        let ok_q: bool = try {
+            loop {
+                let .Some(j) = jc.next_elem()? else { break }
+                let jid: str = j_opt_str(j, "id") ?? "?"
+                let st: str = j_opt_str(j, "status") ?? "?"
+                let prio: str = j_opt_str(j, "priority") ?? "normal"
+                let kind: str = j_opt_str(j, "kind") ?? "cpu"
+                let cmd: str = safe_slice(j_opt_str(j, "cmd") ?? "", 72u64)
+                println_out("  ${jid}  [${st}]  ${prio}  ${kind}  ${cmd}")
+                printed += 1u64
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        let _ = ok_q
+        if printed == 0u64 {
+            println_out("Queue is empty.")
+        }
+        return 0u8
+    }
+    exec_node_fallback()
+}

@@ -1,0 +1,329 @@
+/// `compute why [<id>|last] [--json]` — backwards tail scan of `decisions.jsonl` and exact `formatWhy` parity.
+namespace compute_cli
+
+priv fn strip_cr(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == 13u8 {
+        s[0u64..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn match_decision_row(line: str, want_id: Option<str>, thread: Option<str>) -> i32 {
+    // Returns: 2 = exact match (stop immediately), 1 = prefix or fallback match, 0 = no match
+    let trimmed: str = strip_cr(line).trim()
+    if trimmed.is_empty() || trimmed.byte(0u64) != 123u8 { return 0i32 }
+    let bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let id_opt: Option<str> = j_opt_str(c, "id")
+    if id_opt.is_none() { return 0i32 }
+    let .Some(rid) = id_opt else { return 0i32 }
+    match want_id {
+        .None => {
+            if thread is .Some(t) {
+                if !t.is_empty() {
+                    if j_opt_str(c, "thread") is .Some(rt) {
+                        if rt == t { return 2i32 }
+                    }
+                }
+            }
+            1i32
+        },
+        .Some(want) => {
+            if rid == want { return 2i32 }
+            if rid.starts_with(want) { return 1i32 }
+            0i32
+        },
+    }
+}
+
+/// Searches `file` backwards from EOF in 64 KB chunks for the decision matching `id` (or `last` / thread match).
+pub fn find_decision_raw(id_arg: Option<str>, file: str, thread: Option<str>) -> Option<str> needs { std.sys.Fs, SysShim } {
+    if !file_exists(file) { return .None }
+    let want_id: Option<str> = match id_arg {
+        .None => .None,
+        .Some(s) if s.is_empty() || s == "last" => .None,
+        .Some(s) => {
+            if s.starts_with("cj-") { .Some(s.clone()) } else { .Some("cj-${s}") }
+        },
+    }
+    let has_thread: bool = match thread {
+        .Some(t) => !t.is_empty(),
+        .None => false,
+    }
+    let chunk_sz: u64 = 65536u64
+    let end_off: u64 = std.u64.MAX
+    let carry: str = ""
+    let best_fallback: Option<str> = .None
+    let max_chunks: u64 = 256u64
+    let chunks_read: u64 = 0u64
+
+    while chunks_read < max_chunks {
+        let chunk_opt: Option<(u64, str)> = os_read_tail_chunk(file, end_off, chunk_sz)
+        let .Some((start_off, chunk)) = chunk_opt else { break }
+        chunks_read += 1u64
+        let combined: str = if carry.is_empty() { chunk } else { "${chunk}${carry}" }
+        let lines: Vec<str> = combined.split("\n")
+        if start_off > 0u64 && lines.len() > 0u64 {
+            carry = lines[0u64].clone()
+        } else {
+            carry = ""
+        }
+        let first_idx: u64 = if start_off > 0u64 { 1u64 } else { 0u64 }
+        let idx: u64 = lines.len()
+        while idx > first_idx {
+            idx -= 1u64
+            let line: str = strip_cr(lines[idx].clone())
+            if line.is_empty() { continue }
+            let m: i32 = match_decision_row(line, want_id, thread)
+            if m == 2i32 {
+                return .Some(line)
+            }
+            if m == 1i32 {
+                if want_id.is_none() && !has_thread {
+                    return .Some(line)
+                }
+                if best_fallback.is_none() {
+                    best_fallback = .Some(line)
+                }
+            }
+        }
+        if start_off == 0u64 { break }
+        end_off = start_off
+    }
+    if !carry.is_empty() {
+        let line: str = strip_cr(carry)
+        let m: i32 = match_decision_row(line, want_id, thread)
+        if m == 2i32 { return .Some(line) }
+        if m == 1i32 && best_fallback.is_none() { best_fallback = .Some(line) }
+    }
+    best_fallback
+}
+
+priv fn is_shared_place(chosen: str) -> bool {
+    chosen == "vps" || chosen.starts_with("vps:") || chosen.starts_with("vps ") ||
+    chosen == "pc" || chosen.starts_with("pc:") || chosen.starts_with("pc ") ||
+    chosen == "fleet" || chosen.starts_with("fleet:") || chosen.starts_with("fleet ") ||
+    chosen == "here" || chosen.starts_with("here:") || chosen.starts_with("here ")
+}
+
+priv fn need_has_quiet(need: str) -> bool {
+    for tok in need.split(",") {
+        if tok.trim() == "quiet" { return true }
+    }
+    false
+}
+
+priv fn fmt_secs_opt(v: Option<f64>) -> str {
+    match v {
+        .Some(ms) => fmt_secs(ms),
+        .None => "?",
+    }
+}
+
+/// Formats a decision JSON object into plain lines (exact parity with `decisions.mjs formatWhy`).
+pub fn format_why_json(raw_json: str, owner_lbl: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: Vec<u8> = std.bytes.of_str(raw_json)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+
+    let id: str = j_opt_str(c, "id") ?? "?"
+    let ts: str = j_opt_str(c, "ts") ?? "?"
+    let cmd: str = j_opt_str(c, "cmd") ?? ""
+    let need: str = j_opt_str(c, "need") ?? "cpu"
+    let flags: Vec<str> = j_str_array(c, "flags")
+    let flag_part: str = if flags.len() > 0u64 { ", ${std.text.join(flags, " ")}" } else { "" }
+    out.push("${id} at ${ts}: `${cmd}` (need ${need}${flag_part})")
+
+    if j_opt_str(c, "executedCmd") is .Some(ec) {
+        if !ec.is_empty() { out.push("executed: `${ec}`") }
+    }
+
+    let hist_printed: bool = false
+    if j_field(c, "hist") is .Some(hc) {
+        let n_runs: i64 = j_opt_i64(hc, "n") ?? 0i64
+        let sig: str = j_opt_str(hc, "sig") ?? cmd.clone()
+        if n_runs > 0i64 {
+            let per_parts: Vec<str> = []
+            if j_field(hc, "byPlace") is .Some(bp) {
+                let ok_bp: bool = try {
+                    loop {
+                        let .Some(fld) = bp.next_field()? else { break }
+                        let place: str = try { std.text.from_utf8_slice(fld.key_raw)? } catch { std.Malformed { .. } => "?" }
+                        let sc: std.json.Cursor = fld.value
+                        let pn: i64 = j_opt_i64(sc, "n") ?? 0i64
+                        let p50_str: str = match j_opt_f64(sc, "wallMsP50") {
+                            .Some(w) => ", p50 ${fmt_secs(w)}",
+                            .None => "",
+                        }
+                        per_parts.push("${place} ${pn} run(s)${p50_str}")
+                    }
+                    true
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+                let _ = ok_bp
+            }
+            let per: str = std.text.join(per_parts, "; ")
+            let ram_part: str = match j_opt_f64(hc, "peakRamGb") {
+                .Some(gb) => ", peak RAM ${fmt_fixed(gb, 1u64)} GB",
+                .None => "",
+            }
+            let cores_part: str = match j_opt_f64(hc, "cores") {
+                .Some(cr) => ", uses ~${fmt_trim_fixed(cr, 2u64)} cores",
+                .None => "",
+            }
+            out.push("history: ${n_runs} run(s) of `${sig}` here before (${per})${ram_part}${cores_part}")
+            hist_printed = true
+        } else {
+            out.push("history: none for `${sig}` yet; placed by the default order")
+            hist_printed = true
+        }
+    }
+    if !hist_printed {
+        out.push("history: none for `${cmd}` yet; placed by the default order")
+    }
+
+    if j_opt_str(c, "pc") is .Some(pc_str) {
+        if !pc_str.is_empty() {
+            out.push("${owner_lbl}: ${pc_str}")
+        }
+    }
+
+    if j_field(c, "candidates") is .Some(cands) {
+        let ok_c: bool = try {
+            let idx_c: u64 = 0u64
+            loop {
+                let .Some(ec) = cands.next_elem()? else { break }
+                let place: str = j_opt_str(ec, "place") ?? "?"
+                let why: str = j_opt_str(ec, "why") ?? ""
+                let pred_str: str = match j_field(ec, "predict") {
+                    .Some(pc) => {
+                        let ps: f64 = j_opt_f64(pc, "s") ?? 0.0
+                        let pf: str = j_opt_str(pc, "from") ?? ""
+                        " (~${fmt_fixed(ps, 1u64)} s, ${pf})"
+                    },
+                    .None => "",
+                }
+                let prefix: str = if idx_c == 0u64 { "first choice" } else { "then" }
+                out.push("${prefix} ${place}: ${why}${pred_str}")
+                idx_c += 1u64
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        let _ = ok_c
+    }
+
+    for n in j_str_array(c, "passed") {
+        out.push("passed over ${n}")
+    }
+    for o in j_str_array(c, "overflow") {
+        out.push("overflow: ${o}")
+    }
+
+    let chosen_opt: Option<str> = j_opt_str(c, "chosen")
+    if chosen_opt is .Some(ch) {
+        if !ch.is_empty() { out.push("ran on ${ch}") }
+    }
+
+    let inputs_ms: f64 = 0.0
+    if j_field(c, "inputs") is .Some(ic) {
+        let files: i64 = j_opt_i64(ic, "files") ?? 0i64
+        let sent: i64 = j_opt_i64(ic, "sent") ?? 0i64
+        let bytes_n: i64 = j_opt_i64(ic, "bytes") ?? 0i64
+        let ms_opt: Option<f64> = j_opt_f64(ic, "ms")
+        inputs_ms = ms_opt ?? 0.0
+        out.push("inputs: ${files - sent}/${files} cached, sent ${bytes_n} bytes in ${fmt_secs_opt(ms_opt)}")
+    }
+
+    if need_has_quiet(need) {
+        out.push("need quiet: only a machine the job has to itself (a Boat, Colab or GCP VM); the VPS, this PC and fleet machines are shared, so never used")
+    } else if chosen_opt is .Some(ch) {
+        if is_shared_place(ch) {
+            out.push("shared with other work, so its timings are not comparable; `--need quiet` asks for a machine to itself")
+        }
+    }
+
+    let total_ms_opt: Option<f64> = j_opt_f64(c, "ms")
+    if j_field(c, "timing") is .Some(tc) {
+        let values: Vec<str> = []
+        let sum_ms: f64 = 0.0
+        let has_deps: bool = j_opt_f64(tc, "depsMs").is_some()
+        let is_pc: bool = match chosen_opt { .Some(ch) => ch == "pc", .None => false }
+        let run_label: str = if has_deps || is_pc { "command" } else { "worker" }
+
+        if j_opt_f64(tc, "openMs") is .Some(v) { values.push("open ${fmt_secs(v)}"); sum_ms += v }
+        if j_opt_f64(tc, "readyMs") is .Some(v) { values.push("SSH ready ${fmt_secs(v)}"); sum_ms += v }
+        if j_opt_f64(tc, "syncMs") is .Some(v) { values.push("sync ${fmt_secs(v)}"); sum_ms += v }
+        if j_opt_f64(tc, "depsMs") is .Some(v) { values.push("dependencies ${fmt_secs(v)}"); sum_ms += v }
+        if j_opt_f64(tc, "runMs") is .Some(v) { values.push("${run_label} ${fmt_secs(v)}"); sum_ms += v }
+        if j_opt_f64(tc, "closeMs") is .Some(v) { values.push("cleanup ${fmt_secs(v)}"); sum_ms += v }
+
+        if total_ms_opt is .Some(tot) {
+            let rest: f64 = tot - inputs_ms - sum_ms
+            if rest >= 50.0 {
+                values.push("other ${fmt_secs(rest)}")
+            }
+        }
+        if values.len() > 0u64 {
+            out.push(std.text.join(values, ", "))
+        }
+    }
+
+    if j_opt_i64(c, "exit") is .Some(ex) {
+        let why_part: str = match j_opt_str(c, "exitWhy") {
+            .Some(w) if !w.is_empty() => " (${w})",
+            _ => "",
+        }
+        let retry_part: str = match j_opt_str(c, "retryOf") {
+            .Some(r) if !r.is_empty() => "; a retry of ${r}",
+            _ => "",
+        }
+        out.push("exit ${ex}${why_part} after ${fmt_secs_opt(total_ms_opt)}${retry_part}")
+    }
+    out
+}
+
+/// CLI handler for `compute why [job] [--json]`.
+pub fn cmd_why(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    let json_mode: bool = false
+    let job_arg: Option<str> = .None
+    for a in args {
+        if a == "--help" || a == "-h" {
+            return exec_node_fallback()
+        } else if a == "--json" {
+            json_mode = true
+        } else if a.starts_with("-") {
+            eprintln_err("compute why: unknown flag ${a} (takes --json)\nUsage: compute why [job] [--json]")
+            return 2u8
+        } else if job_arg.is_none() {
+            job_arg = .Some(a.clone())
+        } else {
+            eprintln_err("compute why: unexpected \"${a}\"\nUsage: compute why [job] [--json]")
+            return 2u8
+        }
+    }
+    let thread: Option<str> = std.sys.Env.var("T3CODE_THREAD_ID")
+    let raw_opt: Option<str> = find_decision_raw(job_arg, decisions_file(), thread)
+    let .Some(raw) = raw_opt else {
+        let label: str = match job_arg {
+            .Some(j) if !j.is_empty() && j != "last" => j,
+            _ => "any job",
+        }
+        eprintln_err("compute why: no decision logged for ${label} yet (jobs log one each to ~/.compute-fleet/decisions.jsonl)")
+        return 1u8
+    }
+    if json_mode {
+        let pretty: str = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+        println_out(pretty)
+        return 0u8
+    }
+    let cfg: ComputeConfig = read_config()
+    let lines: Vec<str> = format_why_json(raw, owner_label(cfg))
+    for l in lines {
+        println_out(l)
+    }
+    0u8
+}

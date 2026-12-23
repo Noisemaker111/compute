@@ -1,0 +1,198 @@
+/// Unit and hermetic integration tests for `compute-cli`.
+namespace compute_cli
+
+test "route_args parity" {
+    assert(route_args([]) is .Sub("status"))
+    assert(route_args(["--fast", "--local"]) is .Sub("status"))
+    assert(route_args(["--json"]) is .Sub("status"))
+    assert(route_args(["--help"]) is .Sub("help"))
+    assert(route_args(["-h"]) is .Sub("help"))
+    assert(route_args(["help", "all"]) is .Sub("help"))
+    assert(route_args(["why", "last"]) is .Sub("why"))
+    assert(route_args(["ps", "--json"]) is .Sub("ps"))
+    assert(route_args(["tail", "last", "-n", "20"]) is .Sub("tail"))
+    assert(route_args(["stop", "cj-abcdef"]) is .Sub("stop"))
+    assert(route_args(["top"]) is .Sub("top"))
+    assert(route_args(["pick", "thread"]) is .Sub("pick"))
+    assert(route_args(["place", "cpu"]) is .Sub("place"))
+    assert(route_args(["--dry-run", "--", "echo", "hi"]) is .Sub("exec"))
+    assert(route_args(["--here", "cargo", "test"]) is .Sub("exec"))
+    assert(route_args(["hosts"]) is .Hint(_))
+    assert(route_args(["runs"]) is .Hint(_))
+    assert(route_args(["runs", "--limit", "5"]) is .Hint(_))
+    assert(route_args(["issues", "list"]) is .Hint(_))
+    assert(route_args(["hosts", "extra"]) is .Sub("exec"))
+}
+
+test "gpu_need and parse_need parity" {
+    let g0: Result<str, str> = gpu_need(.None)
+    assert(g0 is .Ok("gpu"))
+    let g1: Result<str, str> = gpu_need(.Some("24"))
+    assert(g1 is .Ok("vram=24"))
+    let g2: Result<str, str> = gpu_need(.Some("h100"))
+    assert(g2 is .Ok("gpu:h100"))
+    let g3: Result<str, str> = gpu_need(.Some("3070!"))
+    assert(g3 is .Ok("rtx3070"))
+    let g4: Result<str, str> = gpu_need(.Some("3070"))
+    assert(g4 is .Err(_))
+
+    let n1_res: Result<NeedSpec, str> = parse_need("cpu:16g,disk:20g,os=linux,quiet,env-verified")
+    assert(n1_res is .Ok(_))
+    if n1_res is .Ok(n1) {
+        assert(n1.ram_gb == 16.0)
+        assert(n1.disk)
+        assert(n1.disk_gb == 20.0)
+        assert(n1.os_req is .Some("linux"))
+        assert(n1.quiet)
+        assert(n1.env_verified)
+        assert(!n1.gpu)
+    }
+
+    let n2_res: Result<NeedSpec, str> = parse_need("gpu:24g,gpu=cuda")
+    assert(n2_res is .Ok(_))
+    if n2_res is .Ok(n2) {
+        assert(n2.gpu)
+        assert(n2.vram_gb == 24.0)
+        assert(n2.gpu_api is .Some("cuda"))
+    }
+
+    let n3_res: Result<NeedSpec, str> = parse_need("rtx3070")
+    assert(n3_res is .Ok(_))
+    if n3_res is .Ok(n3) {
+        assert(n3.gpu && n3.local)
+        assert(n3.card is .Some("RTX 3070"))
+    }
+
+    assert(parse_need("bogus_need") is .Err(_))
+    assert(parse_need("disk:0g") is .Err(_))
+}
+
+test "parse_run_args parity" {
+    let r1: Result<RunOptions, str> = parse_run_args(["--here", "--out", "dist/*", "--need", "cpu:8g", "--", "cargo", "build"], "/tmp")
+    assert(r1 is .Ok(_))
+    if r1 is .Ok(o) {
+        assert(o.here)
+        assert(o.outs.len() == 1u64 && o.outs[0u64] == "dist/*")
+        assert(o.need.ram_gb == 8.0)
+        assert(o.cmd_parts.len() == 2u64)
+        assert(o.cmd_parts[0u64] == "cargo")
+        assert(o.cmd_parts[1u64] == "build")
+    }
+
+    let r2: Result<RunOptions, str> = parse_run_args(["--dry-run", "--gpu=h100", "python", "train.py"], "/tmp")
+    assert(r2 is .Ok(_))
+    if r2 is .Ok(o) {
+        assert(o.dry_run)
+        assert(o.need.gpu)
+        assert(o.need.card is .Some("H100"))
+        assert(o.cmd_parts.len() == 2u64)
+    }
+
+    assert(parse_run_args(["--queue", "echo", "hi"], "/tmp") is .Err(_))
+    assert(parse_run_args(["--artifact", "a", "echo", "hi"], "/tmp") is .Err(_))
+    assert(parse_run_args(["--detach", "out.log", "echo", "hi"], "/tmp") is .Err(_))
+    assert(parse_run_args(["--not-a-flag", "echo"], "/tmp") is .Err(_))
+}
+
+test "formatting and time helpers" {
+    assert(fmt_ago(0i64) == "0s")
+    assert(fmt_ago(45_000i64) == "45s")
+    assert(fmt_ago(125_000i64) == "2m")
+    assert(fmt_ago(3_900_000i64) == "1h05m")
+    assert(fmt_fixed(1.25, 1u64) == "1.3")
+    assert(fmt_fixed(0.05, 2u64) == "0.05")
+    assert(fmt_trim_fixed(12.0, 1u64) == "12")
+    assert(fmt_trim_fixed(12.3, 1u64) == "12.3")
+    assert(fmt_gb_decimal(.Some(1_200_000_000.0)) == "1.20 GB")
+    assert(fmt_gb_decimal(.None) == "?")
+    let ms_opt: Option<u64> = parse_iso_ms("2026-12-23T19:54:23.421Z")
+    assert(ms_opt is .Some(_))
+    assert(is_valid_job_id("cj-37dd54"))
+    assert(!is_valid_job_id("cj-37DD54"))
+    assert(!is_valid_job_id("37dd54"))
+    assert(command_line(["echo", "hello world"]) == "echo 'hello world'")
+}
+
+test "pc_budget and routing order" {
+    assert(pc_room_pct(.Some(40.0), false, .None) is .Some(30i64))
+    assert(pc_room_pct(.Some(40.0), true, .Some(10.0)) is .Some(5i64))
+    assert(pc_room_pct(.None, false, .None) is .None)
+    assert(pc_over_target(.Some(40.0), false, .None, 24u64, 4u64).is_none())
+    assert(pc_over_target(.Some(68.0), false, .None, 24u64, 4u64).is_some())
+    assert(pc_over_target(.None, false, .None, 24u64, 1u64).is_some())
+
+    let merged: Vec<str> = merge_routing_order(["vps", "boat", "fleet:a", "pc"], ["boat", "pc"])
+    assert(merged.len() == 4u64)
+    assert(merged[0u64] == "boat")
+    assert(merged[1u64] == "vps")
+    assert(merged[2u64] == "fleet:a")
+    assert(merged[3u64] == "pc")
+}
+
+test "format_why_json parity" {
+    let sample: str = "{\"ts\":\"2026-12-23T19:54:23.421Z\",\"id\":\"cj-37dd54\",\"cmd\":\"bun test\",\"need\":\"cpu\",\"hist\":{\"n\":2,\"sig\":\"bun test\",\"byPlace\":{\"fleet\":{\"n\":2,\"wallMsP50\":10800}},\"cores\":1},\"pc\":\"idle by CPU%, CPU 30%, 31 GB RAM free\",\"candidates\":[{\"place\":\"fleet:worker-1\",\"why\":\"fleet node worker-1\",\"predict\":{\"s\":10.8,\"from\":\"p50 of 2 run(s) there\"}},{\"place\":\"boat:new\",\"why\":\"new Boat small VM\"}],\"passed\":[\"vps: closed to pool work\"],\"chosen\":\"fleet:worker-1\",\"timing\":{\"openMs\":10,\"syncMs\":12000,\"depsMs\":0,\"runMs\":100,\"closeMs\":0},\"exit\":0,\"ms\":15500}"
+    let lines: Vec<str> = format_why_json(sample, "Owner's PC")
+    assert(lines.len() >= 9u64)
+    assert(lines[0u64] == "cj-37dd54 at 2026-12-23T19:54:23.421Z: `bun test` (need cpu)")
+    assert(lines[1u64].starts_with("history: 2 run(s) of `bun test` here before (fleet 2 run(s), p50 10.8 s)"))
+    assert(lines[2u64] == "Owner's PC: idle by CPU%, CPU 30%, 31 GB RAM free")
+    assert(lines[3u64] == "first choice fleet:worker-1: fleet node worker-1 (~10.8 s, p50 of 2 run(s) there)")
+    assert(lines[4u64] == "then boat:new: new Boat small VM")
+    assert(lines[5u64] == "passed over vps: closed to pool work")
+    assert(lines[6u64] == "ran on fleet:worker-1")
+    assert(lines[7u64].contains("--need quiet"))
+    assert(lines[8u64].contains("sync 12.0 s") && lines[8u64].contains("other 3.4 s"))
+    assert(lines[9u64] == "exit 0 after 15.5 s")
+}
+
+test "pc_hour_report and format" {
+    let hist: str = "{\"kind\":\"win\",\"cores\":24,\"ring\":[{\"t0\":1700000000000,\"t1\":1700000060000,\"secs\":60,\"busyS\":360,\"agentS\":120,\"otherS\":180,\"unseenS\":60,\"fam\":{\"blood\":[120,0,4294967296],\"dwm\":[0,180,2147483648]}}],\"open\":null}"
+    let rep_opt: Option<PcHourReport> = build_pc_hour_report(hist, 12u64)
+    assert(rep_opt is .Some(_))
+    if rep_opt is .Some(r) {
+        assert(r.cores == 24u64)
+        assert(r.families.len() == 3u64)
+        let txt: str = format_pc_hour(r, "pc")
+        assert(txt.contains("pc: last 1 min, CPU 25% of 24 logical cores on average (6.0 cores busy)"))
+        assert(txt.contains("Top process families over the last 1 min"))
+        assert(txt.contains("blood"))
+        assert(txt.contains("(unseen short-lived)"))
+    }
+}
+
+test "hermetic find_decision and tail" {
+    provide { std.sys.Host, SysShim } {
+        let td: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("compute-cli-test-")?
+        } catch {
+            std.sys.IoError { .. } => return,
+        }
+        let base_dir: str = td.path()
+        let dec_path: str = std.path.join(base_dir, "decisions.jsonl")
+        let content: str = "{\"ts\":\"2026-12-23T01:00:00.000Z\",\"thread\":\"t-aaa\",\"id\":\"cj-111111\",\"cmd\":\"echo one\",\"need\":\"cpu\",\"exit\":0,\"ms\":100}\n{\"ts\":\"2026-12-23T02:00:00.000Z\",\"thread\":\"t-bbb\",\"id\":\"cj-222222\",\"cmd\":\"echo two\",\"need\":\"cpu\",\"exit\":0,\"ms\":200}\n"
+        assert(os_append_text(dec_path, content))
+
+        let found_last: Option<str> = find_decision_raw(.Some("last"), dec_path, .None)
+        assert(found_last is .Some(_))
+        if found_last is .Some(raw) { assert(raw.contains("cj-222222")) }
+
+        let found_thread: Option<str> = find_decision_raw(.Some("last"), dec_path, .Some("t-aaa"))
+        assert(found_thread is .Some(_))
+        if found_thread is .Some(raw) { assert(raw.contains("cj-111111")) }
+
+        let found_prefix: Option<str> = find_decision_raw(.Some("111"), dec_path, .None)
+        assert(found_prefix is .Some(_))
+        if found_prefix is .Some(raw) { assert(raw.contains("cj-111111")) }
+
+        // Test job resolution in a temp jobs dir
+        let jdir: str = std.path.join(base_dir, "jobs")
+        assert(make_dir_quiet(jdir))
+        let j1: str = std.path.join(jdir, "cj-aabbcc.json")
+        let j1_body: str = "{\"id\":\"cj-aabbcc\",\"pid\":999999,\"host\":\"test-host\",\"cmd\":\"echo hi\",\"place\":\"pc\",\"startedAt\":\"2026-12-23T01:00:00.000Z\",\"updatedAt\":\"2026-12-23T01:00:01.000Z\",\"done\":true,\"code\":0}"
+        assert(os_append_text(j1, j1_body))
+        let resolved: Result<str, str> = resolve_tail_job(.Some("aabb"), jdir, "test-host", 1798000000000u64, .None)
+        assert(resolved is .Ok("cj-aabbcc"))
+
+        td.close_quiet()
+    }
+}

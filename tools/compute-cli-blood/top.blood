@@ -1,0 +1,301 @@
+/// `compute top` — Windows PC meter hour view (`127.0.0.1:3779/top-history`), exact parity with `pc-top.mjs`.
+namespace compute_cli
+
+pub struct PcFamilyAgg {
+    pub name: str,
+    pub agent_s: f64,
+    pub other_s: f64,
+    pub peak_ws: f64,
+    pub cores: f64,
+}
+
+@derive(Copy)
+pub struct PcMinuteStat {
+    pub pct: Option<f64>,
+    pub agent_pct: Option<f64>,
+}
+
+pub struct PcHourReport {
+    pub cores: u64,
+    pub secs: f64,
+    pub busy_cores: f64,
+    pub agent_cores: f64,
+    pub other_cores: f64,
+    pub unseen_cores: f64,
+    pub peak_minute_pct: f64,
+    pub minutes: Vec<PcMinuteStat>,
+    pub families: Vec<PcFamilyAgg>,
+}
+
+priv fn spark_bar(val_opt: Option<f64>) -> str {
+    let .Some(x) = val_opt else { return " " }
+    let idx_f: f64 = (x / 100.0) * 8.0
+    let idx: i64 = if idx_f < 0.0 { 0i64 } else if idx_f >= 7.0 { 7i64 } else { idx_f.to_i64() }
+    if idx == 0i64 { "▁" }
+    else if idx == 1i64 { "▂" }
+    else if idx == 2i64 { "▃" }
+    else if idx == 3i64 { "▄" }
+    else if idx == 4i64 { "▅" }
+    else if idx == 5i64 { "▆" }
+    else if idx == 6i64 { "▇" }
+    else { "█" }
+}
+
+priv fn f1_top(x: f64) -> str {
+    if x >= 10.0 { "${round_u64(x)}" } else { fmt_fixed(x, 1u64) }
+}
+
+priv fn pct_of_cores(c: f64, cores: u64) -> str {
+    if cores == 0u64 { return "-" }
+    "${round_u64((100.0 * c) / cores.to_f64())}%"
+}
+
+priv fn accumulate_bucket(
+    b: std.json.Cursor,
+    cores: u64,
+    mut total_secs: f64,
+    mut total_busy: f64,
+    mut total_agent: f64,
+    mut total_other: f64,
+    mut total_unseen: f64,
+    mut peak_pct: f64,
+    mut minutes: Vec<PcMinuteStat>,
+    mut fam_idx: Map<str, u64>,
+    mut fams: Vec<PcFamilyAgg>,
+) {
+    let secs: f64 = j_opt_f64(b, "secs") ?? 0.0
+    let busy_s: f64 = j_opt_f64(b, "busyS") ?? 0.0
+    let agent_s: f64 = j_opt_f64(b, "agentS") ?? 0.0
+    let other_s: f64 = j_opt_f64(b, "otherS") ?? 0.0
+    let unseen_s: f64 = j_opt_f64(b, "unseenS") ?? 0.0
+    total_secs += secs
+    total_busy += busy_s
+    total_agent += agent_s
+    total_other += other_s
+    total_unseen += unseen_s
+    let pct_opt: Option<f64> = if secs > 0.0 && cores > 0u64 {
+        let p: f64 = (100.0 * busy_s) / secs / cores.to_f64()
+        if p > peak_pct { peak_pct = p }
+        .Some(p)
+    } else {
+        .None
+    }
+    let ag_opt: Option<f64> = if secs > 0.0 && cores > 0u64 {
+        .Some((100.0 * agent_s) / secs / cores.to_f64())
+    } else {
+        .None
+    }
+    minutes.push(PcMinuteStat { pct: pct_opt, agent_pct: ag_opt })
+
+    if j_field(b, "fam") is .Some(fc) {
+        let ok_fam: bool = try {
+            loop {
+                let .Some(fld) = fc.next_field()? else { break }
+                let k: str = try { std.text.from_utf8_slice(fld.key_raw)? } catch { std.Malformed { .. } => "?" }
+                let arr_c: std.json.Cursor = fld.value
+                let a: f64 = if arr_c.next_elem()? is .Some(e0) { e0.as_f64()? } else { 0.0 }
+                let o: f64 = if arr_c.next_elem()? is .Some(e1) { e1.as_f64()? } else { 0.0 }
+                let ws: f64 = if arr_c.next_elem()? is .Some(e2) { e2.as_f64()? } else { 0.0 }
+                match fam_idx.lookup(k) {
+                    .Some(idx) => {
+                        let cur: PcFamilyAgg = fams[idx]
+                        let best_ws: f64 = if ws > cur.peak_ws { ws } else { cur.peak_ws }
+                        fams[idx] = PcFamilyAgg {
+                            name: cur.name,
+                            agent_s: cur.agent_s + a,
+                            other_s: cur.other_s + o,
+                            peak_ws: best_ws,
+                            cores: 0.0,
+                        }
+                    },
+                    .None => {
+                        let idx: u64 = fams.len()
+                        fam_idx.insert(k.clone(), idx)
+                        fams.push(PcFamilyAgg { name: k, agent_s: a, other_s: o, peak_ws: ws, cores: 0.0 })
+                    },
+                }
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        let _ = ok_fam
+    }
+}
+
+pub fn build_pc_hour_report(hist_json: str, top_n: u64) -> Option<PcHourReport> {
+    let bytes: Vec<u8> = std.bytes.of_str(hist_json)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let cores: u64 = j_opt_u64(c, "cores") ?? 1u64
+    let total_secs: f64 = 0.0
+    let total_busy: f64 = 0.0
+    let total_agent: f64 = 0.0
+    let total_other: f64 = 0.0
+    let total_unseen: f64 = 0.0
+    let peak_pct: f64 = 0.0
+    let minutes: Vec<PcMinuteStat> = []
+    let fam_idx: Map<str, u64> = Map.new<str, u64>()
+    let fams: Vec<PcFamilyAgg> = []
+    let bucket_count: u64 = 0u64
+
+    if j_field(c, "ring") is .Some(rc) {
+        let ok_ring: bool = try {
+            loop {
+                let .Some(b) = rc.next_elem()? else { break }
+                bucket_count += 1u64
+                accumulate_bucket(
+                    b, cores,
+                    mut total_secs, mut total_busy, mut total_agent, mut total_other, mut total_unseen,
+                    mut peak_pct, mut minutes, mut fam_idx, mut fams,
+                )
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        let _ = ok_ring
+    }
+    if j_field(c, "open") is .Some(oc) {
+        let open_secs: f64 = j_opt_f64(oc, "secs") ?? 0.0
+        if open_secs > 0.0 {
+            bucket_count += 1u64
+            accumulate_bucket(
+                oc, cores,
+                mut total_secs, mut total_busy, mut total_agent, mut total_other, mut total_unseen,
+                mut peak_pct, mut minutes, mut fam_idx, mut fams,
+            )
+        }
+    }
+    if bucket_count == 0u64 { return .None }
+
+    if total_unseen > 0.0 {
+        fams.push(PcFamilyAgg {
+            name: "(unseen short-lived)",
+            agent_s: 0.0,
+            other_s: total_unseen,
+            peak_ws: 0.0,
+            cores: 0.0,
+        })
+    }
+    for f in mut fams {
+        let fc: f64 = if total_secs > 0.0 { (f.agent_s + f.other_s) / total_secs } else { 0.0 }
+        f.cores = fc
+    }
+    // Sort descending by cores
+    fams.sort_by({ a, b =>
+        if b.cores > a.cores { Ordering.Greater }
+        else if b.cores < a.cores { Ordering.Less }
+        else { Ordering.Equal }
+    })
+    let kept: Vec<PcFamilyAgg> = []
+    let lim: u64 = if fams.len() > top_n { top_n } else { fams.len() }
+    for i in 0..lim {
+        let f: PcFamilyAgg = fams[i]
+        kept.push(PcFamilyAgg { name: f.name.clone(), agent_s: f.agent_s, other_s: f.other_s, peak_ws: f.peak_ws, cores: f.cores })
+    }
+
+    .Some(PcHourReport {
+        cores,
+        secs: total_secs,
+        busy_cores: if total_secs > 0.0 { total_busy / total_secs } else { 0.0 },
+        agent_cores: if total_secs > 0.0 { total_agent / total_secs } else { 0.0 },
+        other_cores: if total_secs > 0.0 { total_other / total_secs } else { 0.0 },
+        unseen_cores: if total_secs > 0.0 { total_unseen / total_secs } else { 0.0 },
+        peak_minute_pct: peak_pct,
+        minutes,
+        families: kept,
+    })
+}
+
+pub fn format_pc_hour(r: PcHourReport, label: str) -> str {
+    let mins_raw: u64 = round_u64(r.secs / 60.0)
+    let mins: u64 = if mins_raw < 1u64 { 1u64 } else { mins_raw }
+    let cpu_spark: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.minutes.len() * 4u64)
+    let ag_spark: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.minutes.len() * 4u64)
+    for m in r.minutes {
+        cpu_spark.push_str(spark_bar(m.pct))
+        ag_spark.push_str(spark_bar(m.agent_pct))
+    }
+    let cs: str = bytes_to_str_opt(cpu_spark) ?? ""
+    let as_: str = bytes_to_str_opt(ag_spark) ?? ""
+
+    let lines: Vec<str> = []
+    lines.push("${label}: last ${mins} min, CPU ${pct_of_cores(r.busy_cores, r.cores)} of ${r.cores} logical cores on average (${f1_top(r.busy_cores)} cores busy), busiest minute ${round_u64(r.peak_minute_pct)}%")
+    lines.push("  agent work ${f1_top(r.agent_cores)} cores (${pct_of_cores(r.agent_cores, r.cores)}), everything else ${f1_top(r.other_cores)} cores (${pct_of_cores(r.other_cores, r.cores)}), unseen short-lived ${f1_top(r.unseen_cores)} cores")
+    lines.push("  per minute, CPU %  ${cs}")
+    lines.push("  per minute, agent  ${as_}")
+    lines.push("")
+    lines.push("Top process families over the last ${mins} min")
+    lines.push("  ${pad_right("family", 28u64)} ${pad_left("cores", 6u64)} ${pad_left("box", 5u64)} ${pad_left("agent", 6u64)} ${pad_left("peak RAM GB", 11u64)}")
+    for f in r.families {
+        let tot: f64 = f.agent_s + f.other_s
+        let ag_pct: str = if tot > 0.0 { "${round_u64((100.0 * f.agent_s) / tot)}%" } else { "-" }
+        let ram_s: str = if f.peak_ws > 0.0 { fmt_fixed(f.peak_ws / 1073741824.0, 1u64) } else { "-" }
+        lines.push("  ${pad_right(f.name, 28u64)} ${pad_left(f1_top(f.cores), 6u64)} ${pad_left(pct_of_cores(f.cores, r.cores), 5u64)} ${pad_left(ag_pct, 6u64)} ${pad_left(ram_s, 11u64)}")
+    }
+    lines.push("")
+    lines.push("cores = CPUs busy on average (1.0 = one logical core); agent = share started under a coding agent or a compute job; peak RAM = working set")
+    std.text.join(lines, "\n")
+}
+
+/// CLI handler for `compute top [host] [--units N] [--window N] [--check] [--json]`.
+pub fn cmd_top(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    if args.len() > 0u64 {
+        let a0: str = args[0u64].clone()
+        if a0 == "start" || a0 == "stop" || a0 == "status" || a0 == "install" || a0 == "uninstall" || a0 == "--help" || a0 == "-h" {
+            return exec_node_fallback()
+        }
+    }
+    let host_opt: Option<str> = .None
+    let units: u64 = 12u64
+    let json_mode: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--check" || a == "--window" || a.starts_with("--window=") {
+            return exec_node_fallback()
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--units" && i + 1u64 < args.len() {
+            units = parse_u64_opt(args[i + 1u64]) ?? 12u64
+            if units == 0u64 { units = 12u64 }
+            i += 2u64
+        } else if a.starts_with("--units=") {
+            units = parse_u64_opt(a[8u64..a.len()]) ?? 12u64
+            if units == 0u64 { units = 12u64 }
+            i += 1u64
+        } else if !a.starts_with("-") && host_opt.is_none() {
+            host_opt = .Some(a)
+            i += 1u64
+        } else {
+            return exec_node_fallback()
+        }
+    }
+
+    // Fast native path on Windows for PC meter (`compute top` or `compute top pc`)
+    let is_win: bool = os_is_windows()
+    let is_pc_target: bool = match host_opt {
+        .None => is_win,
+        .Some(h) => is_win && h == "pc",
+    }
+    if !is_pc_target || json_mode {
+        return exec_node_fallback()
+    }
+
+    let port: u64 = match std.sys.Env.var("COMPUTE_PC_DAEMON_PORT") {
+        .Some(v) => parse_u64_opt(v.trim()) ?? 3779u64,
+        .None => 3779u64,
+    }
+    let resp: HttpResp = os_http_request(HttpReq { method: "GET", url: "http://127.0.0.1:${port}/top-history", headers_nl: "", body: "", timeout_ms: 1500u32 })
+    if !resp.ok {
+        eprintln_err("compute top: the PC meter is not running; `compute top start` starts it (`compute top install` also at logon); `compute top vps` shows the VPS.")
+        return 3u8
+    }
+    let .Some(report) = build_pc_hour_report(resp.body, units) else {
+        println_out("pc: the meter started recently and has no full second yet; try again in a moment")
+        return 0u8
+    }
+    println_out(format_pc_hour(report, "pc"))
+    0u8
+}
