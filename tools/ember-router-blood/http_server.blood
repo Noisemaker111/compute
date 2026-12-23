@@ -925,12 +925,11 @@ priv fn reprobe_loop(router: RouterHandle) needs { std.sys.Fs, std.sys.Clock, Sy
     let elapsed: u64 = 0u64
     loop {
         if router.is_stopped() { break }
-        std.sys.Clock.sleep(std.time.millis(250i64))
-        elapsed += 250u64
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        elapsed += 1000u64
         if elapsed >= 60_000u64 {
             elapsed = 0u64
             run_reprobe_tick(router)
-            os_trim_working_set()
         }
     }
 }

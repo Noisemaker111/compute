@@ -220,8 +220,8 @@ pub fn ProbeHub.request_snap(h: ProbeHub) -> Vec<Proc> needs { std.sys.Clock } {
             }
         })
         if done { return procs }
-        std.sys.Clock.sleep(std.time.millis(5i64))
-        waited_ms += 5u64
+        std.sys.Clock.sleep(std.time.millis(10i64))
+        waited_ms += 10u64
     }
     std.sync.Shared.with_mutex<ProbeHubState, Vec<Proc>>(h.state, { mut st => st.latest.clone() })
 }
@@ -273,7 +273,7 @@ pub fn run_probe_pump(
         }
         buf.clear()
         let n: u64 = try {
-            child.read_within(mut buf, 20_000_000u64)?
+            child.read_within(mut buf, 100_000_000u64)?
         } catch {
             std.sys.IoError { kind, .. } => match kind {
                 std.sys.IoKind.TimedOut => continue,

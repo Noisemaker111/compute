@@ -20,6 +20,7 @@ pub shareable extern service SysShim {
     fn er_file_open_read(path: std.ffi.CStr) -> i64 = "er_file_open_read";
     fn er_file_read_line(handle: i64, mut buf: [u8]) -> i64 = "er_file_read_line";
     fn er_file_close(handle: i64) = "er_file_close";
+    fn er_file_stat(path: std.ffi.CStr, mut size_out: u64, mut mtime_ms_out: u64) -> i32 = "er_file_stat";
     fn er_run_capture(cmdline: std.ffi.CStr, mut out: [u8]) -> i64 = "er_run_capture";
     fn er_http_open(
         method: std.ffi.CStr,
@@ -142,6 +143,15 @@ pub fn os_file_read_line(handle: i64, mut buf: Vec<u8>) -> i64 needs { SysShim }
 
 pub fn os_file_close(handle: i64) needs { SysShim } {
     SysShim.er_file_close(handle)
+}
+
+pub fn os_file_stat(path: str) -> Option<(u64, u64)> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let sz: u64 = 0u64
+        let mt: u64 = 0u64
+        if SysShim.er_file_stat(cp, mut sz, mut mt) == 1i32 { .Some((sz, mt)) } else { .None }
+    }
 }
 
 pub fn os_run_capture(cmdline: str) -> Option<str> needs { SysShim } {

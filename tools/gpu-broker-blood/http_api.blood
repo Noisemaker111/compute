@@ -420,10 +420,10 @@ priv fn await_waiter_tcp(
                     break HttpReply { status: 408u16, body }
                 }
                 let rem_ms: u64 = dl - now_t
-                let cap_ms: u64 = if rem_ms < 10u64 { rem_ms } else { 10u64 }
+                let cap_ms: u64 = if rem_ms < 25u64 { rem_ms } else { 25u64 }
                 cap_ms * 1_000_000u64
             },
-            .None => 10_000_000u64,
+            .None => 25_000_000u64,
         }
         match ch.recv_timeout(slice_ns) {
             .Ok(reply) => break reply,
@@ -553,11 +553,19 @@ pub fn serve_listener_loop(
     broker: GpuBroker,
     move listener: std.os.Fd,
     workers: u64 = 16u64,
-) needs { std.sys.Net, BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
     let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => () }
     let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(64u64)
     defer std.sync.Channel.close_drain(move conn_ch, { move fd => std.sys.Net.close_quiet(move fd) })
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        p
+    }
+    let has_poller: bool = poller_res.is_ok()
+    let poller_opt: Option<std.sys.Poller> = poller_res.ok()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
     scope {
         let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..workers {
@@ -575,12 +583,19 @@ pub fn serve_listener_loop(
             } catch {
                 std.sys.IoError { kind, .. } => match kind {
                     std.sys.IoKind.WouldBlock => {
-                        std.sys.Clock.sleep(std.time.millis(1i64))
+                        if has_poller {
+                            if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+                                let _ = try { std.sys.Poll.wait(mut p, mut events, .Some(250_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+                                poller_opt = .Some(p)
+                            }
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(5i64))
+                        }
                         continue
                     },
                     _ => {
                         if broker.is_stopped() { break }
-                        std.sys.Clock.sleep(std.time.millis(5i64))
+                        std.sys.Clock.sleep(std.time.millis(10i64))
                         continue
                     },
                 },
@@ -594,6 +609,9 @@ pub fn serve_listener_loop(
                     },
                 }
             }
+        }
+        if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+            let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
         }
         std.sync.Channel.close(conn_ch)
         handles.drain_with { move h => std.tasks.Task.join_ok(move h) }

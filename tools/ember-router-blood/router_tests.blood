@@ -87,7 +87,8 @@ test "gcp credit gate fails closed" {
         let st_p: str = join_path(root, "gcp-state.json")
         let usage_p: str = join_path(root, "usage.jsonl")
 
-        let g0: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, 1_798_000_000_000u64)
+        let cache: UnbilledCache = UnbilledCache.empty()
+        let g0: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, 1_798_000_000_000u64, mut cache)
         assert(!g0.allowed)
 
         let cfg_json: str = "{\"grossBudgetId\":\"g1\",\"afterPromotionBudgetId\":\"n1\",\"grants\":[{\"originalUsd\":160,\"end\":\"2027-12-07\"}]}"
@@ -96,13 +97,21 @@ test "gcp credit gate fails closed" {
         let st_charged: str = "{\"readings\":{\"g1\":{\"costUsd\":170.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"},\"n1\":{\"costUsd\":10.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"}}}"
         let _ = try { std.sys.write_text(st_p, st_charged)? }
         let now_ms: u64 = os_parse_iso_ms("2026-12-22T04:00:00.000Z") ?? 0u64
-        let g1: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, now_ms)
+        let g1: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, now_ms, mut cache)
         assert(!g1.allowed && g1.reason.contains("real money"))
 
         let st_ok: str = "{\"readings\":{\"g1\":{\"costUsd\":100.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"},\"n1\":{\"costUsd\":0.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"}}}"
         let _ = try { std.sys.write_text(st_p, st_ok)? }
-        let g2: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, now_ms)
+        let g2: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, now_ms, mut cache)
         assert(g2.allowed && g2.remaining_usd == .Some(60.0))
+
+        // Cached unbilled scan tracks file size+mtime and invalidates on growth
+        let usage_row: str = "{\"ts\":\"2026-12-22T03:30:00.000Z\",\"backend\":\"gcp-vertex\",\"inputTokens\":1000000,\"cachedReadTokens\":0,\"outputTokens\":100000}\n"
+        let _ = try { std.sys.write_text(usage_p, usage_row)? }
+        let u1: f64 = estimate_local_unbilled_gcp_usd_cached(usage_p, .Some("2026-12-22T03:00:00.000Z"), mut cache)
+        assert(u1 == 1.1 && cache.size > 0u64)
+        let u2: f64 = estimate_local_unbilled_gcp_usd_cached(usage_p, .Some("2026-12-22T03:00:00.000Z"), mut cache)
+        assert(u2 == 1.1)
     }
 }
 

@@ -98,7 +98,7 @@ priv fn retry_supervisor(
 ) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !broker.is_stopped() {
         broker.run_resume_retry_loop()
-        std.sys.Clock.sleep(std.time.millis(250i64))
+        std.sys.Clock.sleep(std.time.millis(1000i64))
     }
 }
 
@@ -112,7 +112,7 @@ priv fn pump_worker(
     run_probe_pump(probe_exe, hub, broker)
 }
 
-priv fn run_serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+priv fn run_serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
     let req_port: u16 = parse_port(args)
     let state_file: Option<str> = parse_state_file(args)
     let log_file: Option<str> = find_flag(args, "log")

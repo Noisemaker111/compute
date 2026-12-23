@@ -133,6 +133,44 @@ priv struct GrantEntry {
     end_date: str,
 }
 
+/// Caches `estimate_local_unbilled_gcp_usd` keyed on `(usage_log_path, after_iso, file_size, mtime_ms)`
+/// so idle 60s reprobe ticks never rescan a multi-MB `usage.jsonl` when nothing changed.
+pub struct UnbilledCache {
+    pub path: str,
+    pub after_iso: str,
+    pub size: u64,
+    pub mtime_ms: u64,
+    pub usd: f64,
+}
+
+pub fn UnbilledCache.empty() -> UnbilledCache {
+    UnbilledCache { path: "", after_iso: "", size: 0u64, mtime_ms: 0u64, usd: 0.0 }
+}
+
+pub fn estimate_local_unbilled_gcp_usd_cached(
+    usage_log_path: str,
+    after_iso: Option<str>,
+    mut cache: UnbilledCache,
+) -> f64 needs { SysShim } {
+    let .Some(iso) = after_iso else { return 0.0 }
+    if usage_log_path.is_empty() { return 0.0 }
+    if os_file_stat(usage_log_path) is .Some((sz, mt)) {
+        if cache.path == usage_log_path && cache.after_iso == iso && cache.size == sz && cache.mtime_ms == mt {
+            return cache.usd
+        }
+        let fresh: f64 = estimate_local_unbilled_gcp_usd(usage_log_path, .Some(iso.clone()))
+        cache = UnbilledCache {
+            path: usage_log_path.clone(),
+            after_iso: iso.clone(),
+            size: sz,
+            mtime_ms: mt,
+            usd: fresh,
+        }
+        return fresh
+    }
+    0.0
+}
+
 pub fn evaluate_gcp_credit_gate(
     config_path: str,
     state_path: str,
@@ -140,6 +178,7 @@ pub fn evaluate_gcp_credit_gate(
     max_age_ms: u64,
     safety_buffer_usd: f64,
     now_ms: u64,
+    mut unbilled_cache: UnbilledCache,
 ) -> GcpCreditGateStatus needs { std.sys.Fs, SysShim } {
     let cfg_txt: str = try { std.sys.Fs.read_text(config_path)? } catch {
         std.sys.IoError { .. } => return deny_gate(safety_buffer_usd, "credit config missing (${config_path})"),
@@ -259,7 +298,7 @@ pub fn evaluate_gcp_credit_gate(
         .Some(gp) => .Some(gp.clone()),
         .None => match as_of { .Some(ao) => .Some(ao.clone()), .None => .None },
     }
-    let local_unbilled: f64 = estimate_local_unbilled_gcp_usd(usage_log_path, after_for_scan)
+    let local_unbilled: f64 = estimate_local_unbilled_gcp_usd_cached(usage_log_path, after_for_scan, mut unbilled_cache)
     let effective_rem: f64 = round2(remaining_usd - local_unbilled)
     let used_r: f64 = round2(used_usd)
     let total_r: f64 = round2(total_usd)

@@ -276,7 +276,7 @@ pub fn run_hub_watcher(
                 let down_why: str = "hub socket closed"
                 loop {
                     if stopped.is_stopped() { break }
-                    let deadline: u64 = std.sys.Clock.now() + 500_000_000u64
+                    let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
                     let poll_res: WsPoll = try {
                         match conn.next_event(deadline)? {
                             .Some(ev) => .Event(ev),

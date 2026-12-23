@@ -399,6 +399,24 @@ void er_file_close(int64_t handle) {
     fclose((FILE *)(uintptr_t)handle);
 }
 
+/* Returns 1 and fills size/mtime_ms on success, 0 if missing/error. */
+int32_t er_file_stat(const char *path, uint64_t *size_out, uint64_t *mtime_ms_out) {
+    if (!path || !*path) return 0;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0) return 0;
+    if (size_out) *size_out = (uint64_t)(st.st_size >= 0 ? st.st_size : 0);
+    if (mtime_ms_out) *mtime_ms_out = (uint64_t)st.st_mtime * 1000ULL;
+    return 1;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (size_out) *size_out = (uint64_t)(st.st_size >= 0 ? st.st_size : 0);
+    if (mtime_ms_out) *mtime_ms_out = (uint64_t)st.st_mtim.tv_sec * 1000ULL + (uint64_t)(st.st_mtim.tv_nsec / 1000000L);
+    return 1;
+#endif
+}
+
 /* ---------- Subprocess Output Capture (for optional gcloud token) ---------- */
 
 int64_t er_run_capture(const char *cmdline, uint8_t *out, uint64_t cap) {

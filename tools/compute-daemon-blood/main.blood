@@ -101,7 +101,7 @@ priv fn win_probe_pump(
         }
         buf.clear()
         let n: u64 = try {
-            child.read_within(mut buf, 20_000_000u64)?
+            child.read_within(mut buf, 100_000_000u64)?
         } catch {
             std.sys.IoError { kind, .. } => match kind {
                 std.sys.IoKind.TimedOut => continue,

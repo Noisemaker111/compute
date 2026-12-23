@@ -131,6 +131,10 @@ static class PcProbe
     /// and even when running in an isolated WinSta0\Compute-* desktop where GetForegroundWindow() is null.
     static readonly string[] AgentGamePaths = { "\\openark-accept\\", "\\game-test-accept\\" };
 
+    public static bool IsKnownGame(string name) { return KnownGames.Contains(name); }
+    public static bool IsAgentGamePathPublic(string imagePath) { return IsAgentGamePath(imagePath); }
+    public static string GetImagePathPublic(uint pid) { return GetImagePath(pid); }
+
     static bool IsAgentGamePath(string imagePath)
     {
         if (string.IsNullOrEmpty(imagePath)) return false;

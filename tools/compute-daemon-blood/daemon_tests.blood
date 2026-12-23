@@ -94,6 +94,25 @@ test "PcMeter folds pc-probe cpu answers, classifies agent descendants, and dete
     assert(hist.contains("\"shootergame\":[0,3,2100000000]"))
 }
 
+test "PcMeter excludes agent-owned game test rigs marked with 9th element" {
+    let meter: PcMeter = PcMeter.new(24u64, 2u64, 60u64)
+    // Orphaned ShooterGame.exe (ppid 1) flagged as agent-owned test rig (9th elem = 1)
+    let base_line: str = "{\"t\":1000,\"sys\":[100000000,200000000,50000000],\"up\":[[30,1,\"ShooterGame.exe\",300,20000000,2000000000,0,0,1]],\"gone\":[]}"
+    match parse_pc_probe_cpu_line(base_line) {
+        .Cpu(msg) => meter.apply(msg),
+        _ => assert(false),
+    }
+    assert(meter.owner_game().is_none())
+
+    // Subsequent update without repeating the flag still remembers agent_game=true
+    let next_line: str = "{\"t\":2000,\"sys\":[160000000,250000000,120000000],\"up\":[[30,1,\"ShooterGame.exe\",300,50000000,2100000000,0,0]],\"gone\":[]}"
+    match parse_pc_probe_cpu_line(next_line) {
+        .Cpu(msg) => meter.apply(msg),
+        _ => assert(false),
+    }
+    assert(meter.owner_game().is_none())
+}
+
 test "compute_guard_cap matches guard-cap.mjs floors, ceilings, ramp-up, and half-CPU mask" {
     assert(half_cpu_mask(24u64) == 0x00FF_F000u64)
     assert(half_cpu_mask(2u64) == 0u64)

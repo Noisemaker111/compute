@@ -117,7 +117,12 @@ static class Procs
                                 first = false;
                                 sb.Append('[').Append(pid).Append(',').Append(Marshal.ReadIntPtr(p, O_PPID).ToInt64()).Append(",\"").Append(Esc(name)).Append("\",")
                                   .Append(createdMs).Append(',').Append(cpu).Append(',').Append((ulong)Marshal.ReadInt64(p, O_WS))
-                                  .Append(',').Append(readB).Append(',').Append(writeB).Append(']');
+                                  .Append(',').Append(readB).Append(',').Append(writeB);
+                                if (PcProbe.IsKnownGame(name) && PcProbe.IsAgentGamePathPublic(PcProbe.GetImagePathPublic((uint)pid)))
+                                {
+                                    sb.Append(",1");
+                                }
+                                sb.Append(']');
                             }
                         }
                         if (next == 0) break;

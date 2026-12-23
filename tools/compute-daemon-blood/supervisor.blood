@@ -492,7 +492,7 @@ pub fn run_supervisor_with_plan(
                     }
                     buf.clear()
                     let r: Result<u64, std.sys.IoError> = try {
-                        .Ok(child.read_stdout_within(mut buf, 100_000_000u64)?)
+                        .Ok(child.read_stdout_within(mut buf, 1_000_000_000u64)?)
                     } catch {
                         e => .Err(e),
                     }

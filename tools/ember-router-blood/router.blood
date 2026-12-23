@@ -71,6 +71,7 @@ pub struct RouterCore {
     pub response_to_session: Map<str, str>,
     pub credit_gate_at: u64,
     pub credit_gate_cache: Option<GcpCreditGateStatus>,
+    pub unbilled_cache: UnbilledCache,
 }
 
 pub struct RouterHandle {
@@ -408,6 +409,7 @@ pub fn create_router(move cfg: RouterConfig, now_ms: u64) -> RouterHandle needs 
         response_to_session: Map.new<str, str>(),
         credit_gate_at: 0u64,
         credit_gate_cache: .None,
+        unbilled_cache: UnbilledCache.empty(),
     }
     hydrate_usage_history(mut core, now_ms)
 
@@ -479,20 +481,28 @@ pub fn check_gcp_credit_gate(router: RouterHandle, force: bool, now_ms: u64) -> 
     })
     if cached is .Some(st) { return st }
 
-    let (cfg_p, st_p, usage_p, max_age, buf_usd): (str, str, str, u64, f64) =
-        std.sync.Shared.with_mutex<RouterCore, (str, str, str, u64, f64)>(router.core, { core =>
+    let (cfg_p, st_p, usage_p, max_age, buf_usd, cache_snap): (str, str, str, u64, f64, UnbilledCache) =
+        std.sync.Shared.with_mutex<RouterCore, (str, str, str, u64, f64, UnbilledCache)>(router.core, { core =>
             (
                 core.cfg.gcp_credit_config_path.clone(),
                 core.cfg.gcp_credit_state_path.clone(),
                 core.cfg.usage_log_path.clone(),
                 core.cfg.gcp_credit_max_age_ms,
                 core.cfg.gcp_credit_safety_buffer_usd,
+                UnbilledCache {
+                    path: core.unbilled_cache.path.clone(),
+                    after_iso: core.unbilled_cache.after_iso.clone(),
+                    size: core.unbilled_cache.size,
+                    mtime_ms: core.unbilled_cache.mtime_ms,
+                    usd: core.unbilled_cache.usd,
+                },
             )
         })
-    let fresh: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, max_age, buf_usd, now_ms)
+    let fresh: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, max_age, buf_usd, now_ms, mut cache_snap)
     std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
         core.credit_gate_at = now_ms
         core.credit_gate_cache = .Some(fresh.clone_status())
+        core.unbilled_cache = move cache_snap
     })
     fresh
 }
@@ -1149,7 +1159,16 @@ pub fn probe_all_backends(router: RouterHandle) needs { std.sys.Fs, SysShim } {
 
 pub fn run_reprobe_tick(router: RouterHandle) needs { std.sys.Fs, SysShim } {
     let now_ms: u64 = os_unix_ms()
-    let gate: GcpCreditGateStatus = check_gcp_credit_gate(router, true, now_ms)
+    let need_gcp_refresh: bool = std.sync.Shared.with_mutex<RouterCore, bool>(router.core, { core =>
+        if core.credit_gate_cache.is_none() { return true }
+        for i in 0..core.backends.len() {
+            if core.backends[i].cfg.backend_type == "gcp-vertex" && core.backends[i].cfg.enabled {
+                return true
+            }
+        }
+        false
+    })
+    let gate: GcpCreditGateStatus = check_gcp_credit_gate(router, need_gcp_refresh, now_ms)
     let to_reprobe: Vec<str> = std.sync.Shared.with_mutex<RouterCore, Vec<str>>(router.core, { mut core =>
         let list: Vec<str> = []
         for i in 0..core.backends.len() {
@@ -1170,7 +1189,9 @@ pub fn run_reprobe_tick(router: RouterHandle) needs { std.sys.Fs, SysShim } {
         }
         list
     })
-    write_health_snapshot(router, now_ms)
+    if need_gcp_refresh || !to_reprobe.is_empty() {
+        write_health_snapshot(router, now_ms)
+    }
     for i in 0..to_reprobe.len() {
         probe_single_backend(router, to_reprobe[i])
         write_health_snapshot(router, os_unix_ms())

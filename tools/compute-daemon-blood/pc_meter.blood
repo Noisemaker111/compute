@@ -87,6 +87,7 @@ pub struct ProcInfo {
     pub read_b: u64,
     pub write_b: u64,
     pub agent: Option<bool>,
+    pub agent_game: bool,
 }
 
 @derive(Copy)
@@ -118,6 +119,7 @@ pub struct ProbeUpRow {
     pub ws: u64,
     pub read_b: u64,
     pub write_b: u64,
+    pub agent_game: bool,
 }
 
 pub struct ProbeCpuMsg {
@@ -166,7 +168,7 @@ pub fn PcMeter.new(cores: u64, minute_ticks: u64, max_buckets: u64) -> PcMeter {
 priv fn classify_pid(mut procs: Map<u64, ProcInfo>, pid: u64, depth: u64) -> bool {
     let .Some(p) = procs.lookup(pid) else { return false }
     if p.agent is .Some(a) { return a }
-    let agent: bool = is_agent_root(to_lower_ascii(p.name))
+    let agent: bool = p.agent_game || is_agent_root(to_lower_ascii(p.name))
     if !agent && depth < 64u64 && p.ppid != pid {
         if procs.lookup(p.ppid) is .Some(parent) {
             if parent.created == 0u64 || p.created == 0u64 || parent.created <= p.created {
@@ -212,7 +214,8 @@ pub fn PcMeter.apply(mut m: PcMeter, msg: ProbeCpuMsg) {
                 ws: row.ws,
                 read_b: row.read_b,
                 write_b: row.write_b,
-                agent: was.agent,
+                agent: if row.agent_game { .Some(true) } else { was.agent },
+                agent_game: was.agent_game || row.agent_game,
             })
         } else {
             m.procs.insert(row.pid, ProcInfo {
@@ -223,7 +226,8 @@ pub fn PcMeter.apply(mut m: PcMeter, msg: ProbeCpuMsg) {
                 ws: row.ws,
                 read_b: row.read_b,
                 write_b: row.write_b,
-                agent: .None,
+                agent: if row.agent_game { .Some(true) } else { .None },
+                agent_game: row.agent_game,
             })
             born.push(row.pid)
             if !baseline && (row.cpu > 0u64 || row.read_b > 0u64 || row.write_b > 0u64) {
@@ -347,7 +351,7 @@ pub fn PcMeter.owner_game(m: PcMeter) -> Option<str> {
     let keys: [u64] = m.procs.keys_view()
     for i in 0..keys.len() {
         let .Some(p) = m.procs.lookup(keys[i]) else { continue }
-        if is_known_game(to_lower_ascii(p.name)) && !(p.agent ?? false) {
+        if is_known_game(to_lower_ascii(p.name)) && !p.agent_game && !(p.agent ?? false) {
             return .Some(p.name)
         }
     }
@@ -490,7 +494,8 @@ pub fn parse_pc_probe_cpu_line(line: str) -> ProbeLine {
                 let ws: u64 = c5.as_u64()?
                 let read_b: u64 = if rc.next_elem()? is .Some(c6) { try { c6.as_u64()? } catch { _ => 0u64 } } else { 0u64 }
                 let write_b: u64 = if rc.next_elem()? is .Some(c7) { try { c7.as_u64()? } catch { _ => 0u64 } } else { 0u64 }
-                up.push(ProbeUpRow { pid, ppid, name, created, cpu, ws, read_b, write_b })
+                let agent_game: bool = if rc.next_elem()? is .Some(c8) { (try { c8.as_u64()? } catch { _ => 0u64 }) != 0u64 } else { false }
+                up.push(ProbeUpRow { pid, ppid, name, created, cpu, ws, read_b, write_b, agent_game })
             }
         }
         let gone: Vec<u64> = []
