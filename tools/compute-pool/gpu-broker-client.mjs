@@ -1,16 +1,21 @@
 // The `compute run` side of the local GPU broker (tools/gpu-broker/gpu-broker.ts on 127.0.0.1:3778): acquire before a pc:gpu job, point the lease at the spawned command, release after. Fails open: no broker running means the job runs as before.
 //
-// acquire() returns { state: "granted", ms, yielded } | { state: "refused", status, reason, detail } | { state: "absent", error }.
-// "refused" covers an active game (409 owner-game), another GPU job holding the card (409 held) and a tenant that would not
-// unload (503 yield-failed); job.mjs turns those into exit 75 (rerun later or elsewhere) with the broker's reason.
+// acquireGpu() sends `wait: true` by default (event-driven FIFO wait queue; pass `wait: false` to fail fast with 409,
+// and optional `timeoutMs` for a broker-side 408 wait-timeout). Returns { state: "granted", ms, yielded } |
+// { state: "refused", status, reason, detail } | { state: "absent", error }.
+// "refused" covers immediate busy responses (409 owner-game/held/queued/already-queued), wait expiry (408 wait-timeout),
+// cancellation/exit while waiting (499 client-disconnected, 410 holder-exited), and unload/shutdown errors
+// (503 yield-failed/broker-stopping); job.mjs turns non-aborted refusals into exit 75 with the broker's reason.
 export const GPU_BROKER_PORT = Number(process.env.COMPUTE_GPU_BROKER_PORT) || 3778;
 export const gpuBrokerUrl = () => process.env.COMPUTE_GPU_BROKER_URL || `http://127.0.0.1:${GPU_BROKER_PORT}`;
 
 /** Time to reach a broker that is up (loopback): past this it is treated as not running. */
 const CONNECT_MS = 1500;
 
-async function post(url, path, body, ms) {
-  const r = await fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: ms ? AbortSignal.timeout(ms) : undefined });
+async function post(url, path, body, ms, signal) {
+  const timeout = ms ? AbortSignal.timeout(ms) : undefined;
+  const sig = signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout);
+  const r = await fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: sig });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 }
 
@@ -45,14 +50,40 @@ export async function brokerStatus(url = gpuBrokerUrl()) {
   }
 }
 
-export async function acquireGpu({ jobId, label, pid, summary, graceMs }, { url = gpuBrokerUrl() } = {}) {
+export async function acquireGpu(
+  { jobId, label, pid, summary, graceMs, wait, timeoutMs } = {},
+  { url = gpuBrokerUrl(), signal } = {},
+) {
+  if (signal?.aborted) {
+    return { state: "refused", status: 499, reason: "client-disconnected", detail: "stopped while waiting for the local GPU" };
+  }
   if (!(await brokerUp(url))) return { state: "absent", error: `no GPU broker on ${url}` };
-  // No client deadline once the broker answered: it bounds the yield itself (graceMs + its slack per tenant).
-  const r = await post(url, "/acquire", { jobId, label, pid, summary, resource: "pc:gpu", graceMs }).catch((e) => ({ status: 0, body: { error: e.message } }));
+  if (signal?.aborted) {
+    return { state: "refused", status: 499, reason: "client-disconnected", detail: "stopped while waiting for the local GPU" };
+  }
+  const shouldWait = (wait ?? true) === true;
+  const payload = { jobId, label, pid, summary, resource: "pc:gpu", graceMs, wait: shouldWait };
+  if (shouldWait && timeoutMs !== undefined && timeoutMs !== null) payload.timeoutMs = timeoutMs;
+  // No client deadline once the broker answered: it bounds the yield itself (graceMs + its slack per tenant) and any FIFO wait (optional timeoutMs).
+  const r = await post(url, "/acquire", payload, undefined, signal).catch((e) =>
+    signal?.aborted
+      ? { status: 499, body: { reason: "client-disconnected", error: "stopped while waiting for the local GPU" } }
+      : { status: 0, body: { error: e.message } },
+  );
   if (r.status === 200 && r.body.ok) return { state: "granted", ms: r.body.ms ?? null, yielded: r.body.yielded ?? [] };
   if (r.status === 0) return { state: "absent", error: r.body.error };
   const b = r.body;
-  const detail = b.reason === "owner-game" ? `a game is active (${b.game?.name ?? b.error ?? "game"})` : b.reason === "held" ? `${b.holder?.label ?? "another job"} holds the local GPU` : b.reason === "yield-failed" ? `a resident tenant would not unload (${(b.tenants ?? []).map((t) => `${t.id}: ${t.error}`).join(", ")})` : (b.error ?? `broker answered ${r.status}`);
+  const detail = b.reason === "owner-game"
+    ? `a game is active (${b.game?.name ?? b.error ?? "game"})`
+    : b.reason === "held"
+      ? `${b.holder?.label ?? "another job"} holds the local GPU`
+      : b.reason === "queued"
+        ? `another job is queued ahead for the local GPU (${b.queueDepth ?? 1} waiting)`
+        : b.reason === "wait-timeout"
+          ? (b.error ?? (b.waitedMs != null ? `timed out waiting for GPU after ${b.waitedMs} ms` : "timed out waiting for GPU"))
+          : b.reason === "yield-failed"
+            ? `a resident tenant would not unload (${(b.tenants ?? []).map((t) => `${t.id}: ${t.error}`).join(", ")})`
+            : (b.error ?? `broker answered ${r.status}`);
   return { state: "refused", status: r.status, reason: b.reason ?? "error", detail };
 }
 

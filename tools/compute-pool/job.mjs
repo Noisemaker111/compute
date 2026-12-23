@@ -13,9 +13,10 @@
 // (compute.mjs retryPlan) and the caller only ever sees the rerun's exit code. A GCP VM powers itself off once its job's
 // connection is gone (gcp.mjs gcpEndHost), so a caller killed with no handler running leaves no VM billing compute.
 // A pc:gpu job also leases the local GPU from the GPU broker (tools/gpu-broker, 127.0.0.1:3778) when it runs: resident
-// tenants unload before the command starts and load again the moment it exits; an active game or another GPU job
-// holding the card is exit 75 too. No broker running: the job runs as before. (opts.gpuBroker: the CLI turns it on, so
-// library callers and tests never touch the live broker unless they ask, with opts.gpuBrokerUrl for a test broker.)
+// tenants unload before the command starts and load again the moment it exits; by default acquireGpu waits in the
+// broker's event-driven FIFO queue (pass opts.gpuWait: false to fail fast with exit 75, or opts.gpuWaitTimeoutMs to
+// bound the wait). No broker running: the job runs as before. (opts.gpuBroker: the CLI turns it on, so library callers
+// and tests never touch the live broker unless they ask, with opts.gpuBrokerUrl for a test broker.)
 //
 // Router v2: before placing, the job reads its own history (history.mjs: RAM, cores, toolchain, time per place) and
 // puts its cores in the lease need text; after, it writes a ledger v2 row (ledger.mjs, with sync/run split and remote
@@ -823,7 +824,7 @@ async function runJobLive(opts, snap, id, live) {
       let repointed = null;
       if (chosen.place === "pc:gpu" && opts.gpuBroker) {
         const label = opts.label ?? cmd.slice(0, 60);
-        gpu = await acquireGpu({ jobId: id, label, pid: process.pid, summary: cmd.slice(0, 200), graceMs: opts.gpuGraceMs }, { url: opts.gpuBrokerUrl });
+        gpu = await acquireGpu({ jobId: id, label, pid: process.pid, summary: cmd.slice(0, 200), graceMs: opts.gpuGraceMs, wait: opts.gpuWait, timeoutMs: opts.gpuWaitTimeoutMs }, { url: opts.gpuBrokerUrl, signal: ac.signal });
         if (gpu.state === "granted") p.info(`gpu broker: RTX 3070 leased in ${gpu.ms ?? "?"} ms${gpu.yielded.length ? `; ${gpu.yielded.join(", ")} unloaded for it` : ""}`);
         else if (gpu.state === "absent") p.info(`gpu broker not running (${gpu.error}); running without it`);
         else if (!ac.signal.aborted) {
