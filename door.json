@@ -74,6 +74,20 @@
       ],
       "cwd": "compute-fleet",
       "run": "node scripts/bundle-agent.mjs >/dev/null && node_modules/.bin/vitest run"
+    },
+    {
+      "name": "compute-supervise-blood check & test",
+      "when": [
+        "tools/compute-supervise-blood/**"
+      ],
+      "run": "if command -v blood >/dev/null 2>&1; then cd tools/compute-supervise-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
+    },
+    {
+      "name": "compute-give-blood check & test",
+      "when": [
+        "apps/compute-give-blood/**"
+      ],
+      "run": "if command -v blood >/dev/null 2>&1; then cd apps/compute-give-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
     }
   ],
   "leak": {

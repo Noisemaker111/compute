@@ -76,7 +76,7 @@ if (!env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT_ID) throw new Error("No
 
 // What goes out is built fresh: the Give app binary (when built), the agent files inlined into the Worker, then the dashboard into dist/.
 if (action !== "destroy") {
-  const giveExe = join(root, "..", "apps", "compute-give", "target", "release", "compute-give.exe");
+  const giveExe = join(root, "..", "apps", "compute-give-blood", "build", "compute-give.exe");
   if (existsSync(giveExe)) {
     const dlDir = join(root, "public", "downloads");
     mkdirSync(dlDir, { recursive: true });

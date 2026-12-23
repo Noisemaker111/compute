@@ -39,7 +39,7 @@ export const PATTERNS = [
  * cap. None of them is passed a CPU cap or a lower priority by any caller on Jon's PC (host-guard.mjs winJobLimits).
  */
 export const ALLOWED = [
-  [/^tools\/compute-supervise\//, "the Job Object container (kill-on-close, RAM ceiling); it can apply a cap only when a caller passes one, and none does"],
+  [/^tools\/compute-supervise-blood\//, "the Job Object container (kill-on-close, RAM ceiling); it can apply a cap only when a caller passes one, and none does"],
   [/^tools\/pc-sandbox\//, "the contained side T3 server's sandbox, not the live T3"],
   [/^tools\/compute-pool\/(?:vps-guard|door)\./, "Linux runner and game-host slices; being replaced by shared runner seats (door leftovers item 9)"],
   [/^tools\/compute-pool\/self-throttle(?:-exceptions)?\./, "this check and its exceptions list"],

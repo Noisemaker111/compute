@@ -1,0 +1,107 @@
+/// Unit tests for compute_supervise (base64, sieve, direct-exec, stack helpers, rotating log).
+namespace compute_supervise
+
+test "b64 round trips ascii and windows paths" {
+    let cases: Vec<str> = ["", "a", "ab", "abc", "hello world\n", "C:\\Users\\test\\foo bar"] // public-leak: ok
+    for s in cases {
+        let enc: str = b64_encode_str(s)
+        let dec: str = b64_decode_utf8(enc) ?? "__FAIL__"
+        assert(dec == s)
+    }
+}
+
+test "b64 rejects malformed input" {
+    assert(b64_decode("abc").is_none())
+    assert(b64_decode("!!!!").is_none())
+}
+
+test "direct rejects shell metacharacters and keeps plain commands" {
+    assert(has_shell_syntax("git status | head -n 5"))
+    assert(has_shell_syntax("node a.js && echo ok"))
+    assert(has_shell_syntax("echo $$HOME"))
+    assert(has_shell_syntax("ls *.blood"))
+    assert(has_shell_syntax("ls ~/foo"))
+    assert(!has_shell_syntax("git status -sb"))
+    assert(!has_shell_syntax("FOO=bar node -e 'console.log(1)'"))
+    assert(!has_shell_syntax("node \"C:\\Program Files\\app\\index.js\""))
+}
+
+test "direct detects pwsh cmdlets and builtins" {
+    assert(looks_like_pwsh_cmdlet("Get-ChildItem"))
+    assert(looks_like_pwsh_cmdlet("Invoke-WebRequest"))
+    assert(!looks_like_pwsh_cmdlet("win-supervise"))
+    assert(is_shell_builtin("echo"))
+    assert(is_shell_builtin("dir"))
+    assert(!is_shell_builtin("node"))
+}
+
+test "direct tokenizes simple commands preserving windows paths" {
+    let .Some(toks) = tokenize_simple("LOG=debug node --file \"C:\\Users\\me\\app.js\" 'my test'") else {
+        assert(false)
+        return
+    }
+    assert(toks.len() == 5u64)
+    assert(toks[0u64] == "LOG=debug")
+    assert(toks[1u64] == "node")
+    assert(toks[2u64] == "--file")
+    assert(toks[3u64] == "C:\\Users\\me\\app.js")
+    assert(toks[4u64] == "my test")
+}
+
+test "direct quotes windows args accurately" {
+    assert(quote_win_arg("plain") == "plain")
+    assert(quote_win_arg("a \"b\" c") == "\"a \\\"b\\\" c\"")
+    assert(quote_win_arg("C:\\dir with space\\") == "\"C:\\dir with space\\\\\"")
+}
+
+test "sieve deduplicates diagnostics and strips ansi" {
+    let s: Sieve = sieve_new(3u64, 25u64, .None)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("   Compiling compute\n")
+    b.push_str("\u{001b}[31merror[E0308]: mismatched types\u{001b}[0m\r\n")
+    b.push_str("error[E0308]: mismatched types\n")
+    b.push_str("src/main.ts(2,3): error TS2304: Cannot find name 'x'.\n")
+    b.push_str(" FAIL  test.ts > reports a failure\n")
+    b.push_str("\u{00d7} bad parse\n")
+    b.push_str("fatal: missing config\n")
+    b.push_str("Finished with 0 errors\n")
+    sieve_push_chunk(mut s, b.view_of())
+    sieve_finish(mut s)
+    assert(s.matches == 6u64)
+    assert(s.unique.len() == 5u64)
+    assert(s.errors.len() == 3u64)
+    assert(s.errors[0u64].starts_with("error[E0308]"))
+    assert(s.errors[1u64].contains("error TS2304"))
+    assert(s.errors[2u64].starts_with("FAIL"))
+}
+
+test "sieve summary is utf8-safe and byte-bounded" {
+    let s: Sieve = sieve_new(15u64, 25u64, .None)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    chunk.push_str("error: ")
+    for _ in 0..2000u64 {
+        chunk.push_str("\u{754c}")
+    }
+    chunk.push_byte(10u8)
+    sieve_push_chunk(mut s, chunk.view_of())
+    sieve_finish(mut s)
+    let out: str = sieve_render_summary(s, 1i64, 42u64)
+    assert(out.len() <= SUMMARY_LIMIT)
+    assert(out.contains("exit 1 | 42 ms"))
+}
+
+test "stack helpers classify wait reasons and shorten paths" {
+    assert(is_wrapper_shell("cmd.exe"))
+    assert(is_wrapper_shell("bash"))
+    assert(!is_wrapper_shell("node.exe"))
+    assert(shorten_source_path("C:\\proj\\tools\\foo\\bar.blood") == "tools/foo/bar.blood")
+    assert(detect_wait_reason_symbol("NtWaitForSingleObject").is_some())
+    assert(detect_wait_reason_symbol("hot_spin_cycle").is_none())
+    assert(classify_thread(50.0, false) == "SPINNING")
+    assert(classify_thread(0.0, true) == "BLOCKED")
+    assert(classify_thread(0.1, false) == "IDLE")
+}
+
+test "json_escape handles quotes backslashes and newlines" {
+    assert(json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd")
+}

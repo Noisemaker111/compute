@@ -10,7 +10,7 @@ Run builds, tests, and GPU jobs from your terminal. Compute can run them locally
 
 The installers set up the Node CLI. [Native builds](docs/native-daemons.md) of the CLI and resident programs are opt-in.
 
-Use **Node.js 24** and **Git**. Windows jobs also need Rust with the MSVC build tools to compile the supervisor on first use. See [platform requirements](docs/quickstart.md#prerequisites) for older Node versions and optional tools.
+Use **Node.js 24** and **Git**. Windows native helpers build with Blood `v0.0.19` (zero Rust dependency). See [platform requirements](docs/quickstart.md#prerequisites) for older Node versions and optional tools.
 
 **macOS / Linux:**
 
@@ -65,15 +65,15 @@ Cloud jobs can consume prepaid Boat hours and Colab units. Google Cloud VMs are 
 
 1. [Start the hub](#self-host-the-fleet-hub). The local preview works on this machine only. For another PC, deploy to an address it can reach.
 2. Open the full dashboard at `https://<your-hub>/?token=<ADMIN_TOKEN>` and choose **Share** to create a two-minute code. Keep the admin token private.
-3. In the [Windows app](apps/compute-give/README.md), click **Allow resource usage** and enter the code. Open `/basic` on the same hub to see your PC.
+3. In the [Windows app](apps/compute-give-blood/README.md), click **Allow resource usage** and enter the code. Open `/basic` on the same hub to see your PC.
 
 **Leave Full PC access off for sandboxed sharing.** During a timed grant, a direct job can run as your Windows user. [Read how the timer and revocation work](docs/security.md#timed-full-pc-access).
 
-The Windows download is available only after you build the app. On Windows with Rust installed, run this from the repository root in PowerShell before deploying. Replace the example address with your hub URL. Deployment stages the executable automatically.
+The Windows download is available only after you build the app. On Windows with Blood installed, run this from the repository root in PowerShell before deploying. Deployment stages the executable automatically.
 
 ```powershell
-$env:COMPUTE_GIVE_HUB_URL = "https://compute.example.com"
-cargo build --release --manifest-path apps/compute-give/Cargo.toml
+cd apps/compute-give-blood
+blood build --release -o build/compute-give.exe
 ```
 
 | Your PC (`compute-give.exe`) | Your host (`/basic`) |
@@ -89,7 +89,7 @@ cargo build --release --manifest-path apps/compute-give/Cargo.toml
 | Run a script or send a dataset | [Use a Bash script or pinned inputs](docs/cli.md#scripts-and-pinned-inputs). |
 | Understand a placement | `compute why last` explains the decision. `compute guard status` shows the host policy. |
 | Connect your own server | [Register a Linux worker](docs/machines.md#remote-linux-server-bare-metal-or-vps) and set its limits. |
-| Share a Windows PC | [Compute Give](apps/compute-give/README.md) pairs a PC with a short-lived code. The owner controls access. |
+| Share a Windows PC | [Compute Give](apps/compute-give-blood/README.md) pairs a PC with a short-lived code. The owner controls access. |
 | Check costs or disk usage | `compute cost` shows estimated spending. `compute disk --dry-run` previews cleanup. |
 | See what your PC is doing | `compute top` shows the last hour. [Host headroom](docs/machines.md#windows-host-headroom-guard-cap) explains the CPU ceiling. |
 | Run the native programs | [Native programs](docs/native-daemons.md) lists each binary, its source (`tools/*-blood/`) and rollback. |

@@ -1,0 +1,17 @@
+Package {
+    name: "compute_give"
+    version: "0.1.0"
+    entry: "compute_give.main"
+    ffi: Ffi {
+        symbols: ["cg_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+        windows: Link {
+            libs: ["user32", "gdi32", "shell32", "comctl32", "crypt32", "winhttp", "advapi32", "bcrypt", "version", "ws2_32"]
+        }
+        linux: Link {
+            libs: ["pthread"]
+        }
+    }
+}

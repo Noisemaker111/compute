@@ -13,14 +13,16 @@ The resident parts of Compute are being replaced by single native binaries writt
 | `gpu-broker` | `tools/gpu-broker-blood/` | `tools/gpu-broker/gpu-broker.ts serve` | `compute gpu start` and `install` prefer `~/.local/bin/gpu-broker(.exe)`. |
 | `win-mcp` (Windows) | `tools/win-mcp-blood/` | A Python Windows-automation MCP server | `win-mcp serve --transport streamable-http --host 127.0.0.1 --port 8765`, run by a logon task. |
 | `pc-watch` (Windows) | `tools/pc-watch-blood/` | PowerShell and Python watchers | `freeze-record` (freeze log), `reap-rigs` (expired test rigs), `supervise` (restart a child). |
+| `compute-supervise` / `win-supervise` | `tools/compute-supervise-blood/` | Rust `tools/compute-supervise/` (Job Object, isolated desktop, guard, direct-exec, PDB/proc stack sampler, output sieve) | Built automatically by `tools/native.mjs` on Windows as `tools/compute-pool/win-supervise.exe`. |
+| `compute-give` (Windows) | `apps/compute-give-blood/` | Rust `apps/compute-give/` (Win32 tray app, DPAPI pairing, WinHTTP, Job Object worker, Sandbox Wall) | Build with `blood build --release -o build/compute-give.exe`; staged by `compute-fleet/scripts/deploy.mjs`. |
 | `browse-gateway` (Windows) | [`tools/browse-gateway-blood/`](../tools/browse-gateway-blood/README.md) | `node gateway.mjs` behind PowerShell | `install-task.ps1`; `-Runtime node` rolls back. |
 | `ember-router` (Windows) | [`tools/ember-router-blood/`](../tools/ember-router-blood/README.md) | `bun server.ts` behind PowerShell | `install-task.ps1`; `-Runtime bun` rolls back. |
 
-Still not Blood: workspace sync, cloud adapters and admin commands (Node), the Fleet Hub (TypeScript on Cloudflare), the Windows job supervisor (Rust), `pc-probe` (C#) and Compute Give (Rust).
+Zero Rust remains in `compute`. Still not Blood: workspace sync, cloud adapters and admin commands (Node), the Fleet Hub (TypeScript on Cloudflare), and `pc-probe` (C#).
 
 ## Build and test
 
-`door` and `node scripts/check.mjs` **do not compile or test the Blood packages.** Run this in the package you changed before you install its binary:
+`door` verifies Blood packages when `blood` is installed on the runner. Run this in the package you changed before you install its binary:
 
 ```bash
 cd tools/<name>-blood

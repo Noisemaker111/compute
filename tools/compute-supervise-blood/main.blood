@@ -1,0 +1,494 @@
+/// compute-supervise (Blood): native Windows Job Object / Linux process-group supervisor.
+namespace compute_supervise
+
+priv fn usage_text() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("compute-supervise — native Blood job supervisor (Windows Job Object / Linux process group + direct-exec + stack sampler + output sieve)\n\n")
+    b.push_str("Modes:\n")
+    b.push_str("  Protocol mode (Windows, driven by supervise.mjs):\n")
+    b.push_str("    compute-supervise [--cwd <dir>] [--stat-ms <ms>] [--cpu-pct <5..100>] [--ram-mb <MB>] [--below-normal] [--bg-io] [--sample-on-kill] (--cmdline <line> | --direct-cmd <cmd> | --wait-start)\n")
+    b.push_str("  Ancestor watch (Windows, driven by caller.mjs):\n")
+    b.push_str("    compute-supervise --watch-ancestors <pid> [<ancestor pid>...]\n")
+    b.push_str("  Live stack snapshot (Windows PDB / Linux proc):\n")
+    b.push_str("    compute-supervise --sample-pid <pid> [--samples <N>] [--json]\n")
+    b.push_str("  Standalone run (Windows + Linux, direct-exec fast path):\n")
+    b.push_str("    compute-supervise [run] [--cwd <dir>] [--shell] [--stall <s>] [--spin <s>] [--spin-cpu <pct>] [--timeout <s>] [--until-log <re>] [--fail-on <re>] [--sift] [--sift-threshold <bytes>] [--max-errors <N>] [--tail <N>] [--log <path>] [--json] -- <cmd...>\n")
+    b.push_str("  Guard mode (Windows, long-lived server containment):\n")
+    b.push_str("    compute-supervise guard [--cwd <dir>] [--cpu-pct <5..100>] [--ram-mb <MB>] [--interval-ms <ms>] [--log <file>] [--telemetry-file <file>] [--passthrough-stdio] [--limits-file <file>] (--cmdline <line> | -- <cmd...>)\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn parse_u64_default(s: str, def: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { _ => def }
+}
+
+priv fn parse_i64_default(s: str, def: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { _ => def }
+}
+
+priv fn parse_f64_default(s: str, def: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { _ => def }
+}
+
+priv fn join_cmd_args(args: Vec<str>, start: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in start..args.len() {
+        if i > start { out.push_byte(32u8) }
+        out.push_str(quote_win_arg(args[i]))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn run_protocol_mode(args: Vec<str>) -> u8 needs { SuperviseShim } {
+    let cwd: str = shim_getcwd()
+    let cmdline: Option<str> = .None
+    let direct_cmd: Option<str> = .None
+    let stat_ms: u64 = 250u64
+    let cpu_pct: i32 = 0i32
+    let ram_mb: i64 = 0i64
+    let below_normal: bool = false
+    let bg_io: bool = false
+    let wait_start: bool = false
+    let sample_on_kill: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--cwd" && i + 1u64 < args.len() {
+            cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--stat-ms" && i + 1u64 < args.len() {
+            stat_ms = parse_u64_default(args[i + 1u64], 250u64)
+            i += 2u64
+        } else if a == "--cpu-pct" && i + 1u64 < args.len() {
+            cpu_pct = parse_i64_default(args[i + 1u64], 0i64).to_i32()
+            i += 2u64
+        } else if a == "--ram-mb" && i + 1u64 < args.len() {
+            ram_mb = parse_i64_default(args[i + 1u64], 0i64)
+            i += 2u64
+        } else if a == "--below-normal" {
+            below_normal = true
+            i += 1u64
+        } else if a == "--bg-io" {
+            bg_io = true
+            i += 1u64
+        } else if a == "--cmdline" && i + 1u64 < args.len() {
+            cmdline = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--direct-cmd" && i + 1u64 < args.len() {
+            direct_cmd = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--wait-start" {
+            wait_start = true
+            i += 1u64
+        } else if a == "--sample-on-kill" {
+            sample_on_kill = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if cmdline.is_none() && direct_cmd.is_none() && !wait_start {
+        shim_stderr(usage_text())
+        return 2u8
+    }
+
+    let env_keys: Vec<str> = []
+    let env_vals: Vec<str> = []
+    let extra_path: Option<str> = .None
+
+    if wait_start {
+        loop {
+            let .Some(raw_line) = shim_stdin_read_line() else { break }
+            let trimmed: str = trim_end_crlf(raw_line)
+            let sp: u64 = try { trimmed.find(" ")? } catch { NotFound { .. } => continue }
+            let verb: str = trimmed[0u64..sp].clone()
+            let rest: str = trimmed[sp + 1u64..trimmed.len()].trim()
+            if verb == "limits" {
+                let parts: Vec<str> = split_ws(rest)
+                if parts.len() >= 1u64 { cpu_pct = parse_i64_default(parts[0u64], cpu_pct.to_i64()).to_i32() }
+                if parts.len() >= 2u64 { ram_mb = parse_i64_default(parts[1u64], ram_mb) }
+                if parts.len() >= 3u64 { below_normal = parts[2u64] == "1" }
+                if parts.len() >= 4u64 { bg_io = parts[3u64] == "1" }
+                continue
+            }
+            let .Some(arg) = b64_decode_utf8(rest) else { continue }
+            if verb == "env" {
+                let eq: u64 = try { arg.find("=")? } catch { NotFound { .. } => continue }
+                if eq > 0u64 {
+                    let k: str = arg[0u64..eq].clone()
+                    let v: str = arg[eq + 1u64..arg.len()].clone()
+                    if ascii_eq_ci(k, "PATH") { extra_path = .Some(v.clone()) }
+                    env_keys.push(k)
+                    env_vals.push(v)
+                }
+            } else if verb == "cwd" {
+                cwd = arg
+            } else if verb == "start" {
+                cmdline = .Some(arg)
+                break
+            } else if verb == "start-direct" {
+                direct_cmd = .Some(arg)
+                break
+            }
+        }
+        if cmdline.is_none() && direct_cmd.is_none() {
+            shim_stdout("{\"t\":\"exit\",\"reason\":\"not-started\",\"rootExit\":0,\"teardownMs\":0,\"survivors\":0,\"seen\":0,\"pipeHeld\":false}\n")
+            return 0u8
+        }
+    }
+
+    let final_cmd: str = ""
+    let used_direct: bool = false
+    if direct_cmd is .Some(raw) {
+        let (built, direct_ok, dk, dv) = resolve_direct_or_fallback(raw, cwd, extra_path)
+        final_cmd = built
+        used_direct = direct_ok
+        for j in 0..dk.len() {
+            env_keys.push(dk[j].clone())
+            env_vals.push(dv[j].clone())
+        }
+    } else if cmdline is .Some(c) {
+        final_cmd = c
+    } else {
+        shim_stderr("win-supervise: missing --cmdline or --wait-start\n")
+        return 2u8
+    }
+
+    let env_kv: str = encode_env_kv(env_keys, env_vals)
+    let rc: i32 = shim_run_protocol(cwd, final_cmd, env_kv, stat_ms, cpu_pct, ram_mb, below_normal, bg_io, sample_on_kill, used_direct)
+    if rc < 0i32 { 1u8 } else { (rc & 255i32).to_u8() }
+}
+
+priv fn run_guard_mode(args: Vec<str>) -> u8 needs { SuperviseShim } {
+    if !shim_is_windows() {
+        shim_stderr("compute-supervise guard is Windows-only\n")
+        return 2u8
+    }
+    let cwd: str = shim_getcwd()
+    let cmdline: str = ""
+    let cpu_pct: i32 = 0i32
+    let ram_mb: i64 = 0i64
+    let interval_ms: u64 = 1000u64
+    let log_path: str = ""
+    let tele_path: str = ""
+    let passthrough_stdio: bool = false
+    let limits_file: str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--cwd" && i + 1u64 < args.len() {
+            cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--cpu-pct" && i + 1u64 < args.len() {
+            cpu_pct = parse_i64_default(args[i + 1u64], 0i64).to_i32()
+            i += 2u64
+        } else if a == "--ram-mb" && i + 1u64 < args.len() {
+            ram_mb = parse_i64_default(args[i + 1u64], 0i64)
+            i += 2u64
+        } else if a == "--interval-ms" && i + 1u64 < args.len() {
+            interval_ms = parse_u64_default(args[i + 1u64], 1000u64)
+            i += 2u64
+        } else if a == "--log" && i + 1u64 < args.len() {
+            log_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--telemetry-file" && i + 1u64 < args.len() {
+            tele_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--passthrough-stdio" {
+            passthrough_stdio = true
+            i += 1u64
+        } else if a == "--limits-file" && i + 1u64 < args.len() {
+            limits_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--cmdline" && i + 1u64 < args.len() {
+            cmdline = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--" {
+            if i + 2u64 == args.len() {
+                cmdline = args[i + 1u64].clone()
+            } else {
+                cmdline = join_cmd_args(args, i + 1u64)
+            }
+            break
+        } else if !a.starts_with("-") {
+            cmdline = join_cmd_args(args, i)
+            break
+        } else {
+            shim_stderr("compute-supervise guard: unknown flag `$a`\n")
+            return 2u8
+        }
+    }
+    let rc: i32 = shim_run_guard(cmdline, cwd, cpu_pct, ram_mb, interval_ms, log_path, tele_path, passthrough_stdio, limits_file)
+    if rc < 0i32 { 1u8 } else { (rc & 255i32).to_u8() }
+}
+
+priv fn run_standalone_mode(args: Vec<str>, start_idx: u64) -> u8 needs { SuperviseShim } {
+    let cwd: str = shim_getcwd()
+    let force_shell: bool = false
+    let stat_ms: u64 = 150u64
+    let stall_s: f64 = 0.0
+    let spin_s: f64 = 0.0
+    let spin_cpu_pct: f64 = 80.0
+    let timeout_s: f64 = 0.0
+    let until_log: str = ""
+    let fail_on: str = ""
+    let sift: bool = false
+    let sift_threshold: u64 = 0u64
+    let has_sift_threshold: bool = false
+    let max_errors: u64 = 15u64
+    let tail_limit: u64 = 25u64
+    let log_path: str = ""
+    let cpu_pct: i32 = 0i32
+    let ram_mb: i64 = 0i64
+    let below_normal: bool = false
+    let bg_io: bool = false
+    let json_report: bool = false
+    let command: Vec<str> = []
+
+    let i: u64 = start_idx
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--" {
+            command = args.slice(i + 1u64, args.len())
+            break
+        } else if a == "--cwd" && i + 1u64 < args.len() {
+            cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shell" {
+            force_shell = true
+            i += 1u64
+        } else if a == "--stat-ms" && i + 1u64 < args.len() {
+            stat_ms = parse_u64_default(args[i + 1u64], 150u64)
+            i += 2u64
+        } else if a == "--stall" && i + 1u64 < args.len() {
+            stall_s = parse_f64_default(args[i + 1u64], 0.0)
+            i += 2u64
+        } else if a == "--spin" && i + 1u64 < args.len() {
+            spin_s = parse_f64_default(args[i + 1u64], 0.0)
+            i += 2u64
+        } else if a == "--spin-cpu" && i + 1u64 < args.len() {
+            spin_cpu_pct = parse_f64_default(args[i + 1u64], 80.0)
+            i += 2u64
+        } else if a == "--timeout" && i + 1u64 < args.len() {
+            timeout_s = parse_f64_default(args[i + 1u64], 0.0)
+            i += 2u64
+        } else if a == "--until-log" && i + 1u64 < args.len() {
+            until_log = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--fail-on" && i + 1u64 < args.len() {
+            fail_on = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--sift" {
+            sift = true
+            i += 1u64
+        } else if a == "--no-sift" {
+            sift = false
+            has_sift_threshold = false
+            i += 1u64
+        } else if a == "--sift-threshold" && i + 1u64 < args.len() {
+            sift_threshold = parse_u64_default(args[i + 1u64], 0u64)
+            has_sift_threshold = true
+            i += 2u64
+        } else if a == "--max-errors" && i + 1u64 < args.len() {
+            max_errors = parse_u64_default(args[i + 1u64], 15u64)
+            i += 2u64
+        } else if a == "--tail" && i + 1u64 < args.len() {
+            tail_limit = parse_u64_default(args[i + 1u64], 25u64)
+            i += 2u64
+        } else if a == "--log" && i + 1u64 < args.len() {
+            log_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--cpu-pct" && i + 1u64 < args.len() {
+            cpu_pct = parse_i64_default(args[i + 1u64], 0i64).to_i32()
+            i += 2u64
+        } else if a == "--ram-mb" && i + 1u64 < args.len() {
+            ram_mb = parse_i64_default(args[i + 1u64], 0i64)
+            i += 2u64
+        } else if a == "--below-normal" {
+            below_normal = true
+            i += 1u64
+        } else if a == "--bg-io" {
+            bg_io = true
+            i += 1u64
+        } else if a == "--json" {
+            json_report = true
+            i += 1u64
+        } else if !a.starts_with("-") {
+            command = args.slice(i, args.len())
+            break
+        } else {
+            shim_stderr("compute-supervise: unknown flag `$a`\n")
+            return 2u8
+        }
+    }
+
+    if command.is_empty() {
+        shim_stderr("compute-supervise: expected a command after --\n")
+        return 2u8
+    }
+
+    let orig_prog: str = command[0u64].clone()
+    let env_keys: Vec<str> = []
+    let env_vals: Vec<str> = []
+    let cmdline: str = ""
+    let used_direct: bool = false
+
+    if command.len() == 1u64 && !force_shell {
+        let (built, direct_ok, dk, dv) = resolve_direct_or_fallback(command[0u64], cwd, .None)
+        cmdline = built
+        used_direct = direct_ok
+        env_keys = dk
+        env_vals = dv
+    } else if command.len() == 1u64 && force_shell {
+        if shim_is_windows() {
+            if shim_is_file("C:\\Program Files\\Git\\usr\\bin\\bash.exe") {
+                let b: str = quote_win_arg("C:\\Program Files\\Git\\usr\\bin\\bash.exe")
+                let c: str = quote_win_arg(command[0u64])
+                cmdline = "$b -o pipefail -c $c"
+            } else if shim_is_file("C:\\Program Files\\Git\\bin\\bash.exe") {
+                let b: str = quote_win_arg("C:\\Program Files\\Git\\bin\\bash.exe")
+                let c: str = quote_win_arg(command[0u64])
+                cmdline = "$b -o pipefail -c $c"
+            } else {
+                cmdline = "cmd.exe /d /s /c \"${command[0u64]}\""
+            }
+        } else {
+            cmdline = "bash -o pipefail -c ${quote_win_arg(command[0u64])}"
+        }
+    } else if !force_shell {
+        if resolve_executable(command[0u64], cwd, .None) is .Some((resolved, via_cmd)) {
+            let rest: Vec<str> = command.slice(1u64, command.len())
+            cmdline = build_win_cmdline(resolved, rest, via_cmd)
+            used_direct = !via_cmd
+        } else {
+            cmdline = join_cmd_args(command, 0u64)
+            used_direct = true
+        }
+    } else {
+        if shim_is_windows() {
+            cmdline = "cmd.exe /d /s /c \"${join_cmd_args(command, 0u64)}\""
+        } else {
+            cmdline = join_cmd_args(command, 0u64)
+        }
+    }
+
+    let stall_ms: u64 = if stall_s > 0.0 { (stall_s * 1000.0).to_u64() } else { 0u64 }
+    let spin_ms: u64 = if spin_s > 0.0 { (spin_s * 1000.0).to_u64() } else { 0u64 }
+    let timeout_ms: u64 = if timeout_s > 0.0 { (timeout_s * 1000.0).to_u64() } else { 0u64 }
+    let env_kv: str = encode_env_kv(env_keys, env_vals)
+
+    let rc: i32 = shim_run_standalone(
+        cmdline, orig_prog, cwd, env_kv, stat_ms, stall_ms, spin_ms, spin_cpu_pct, timeout_ms,
+        until_log, fail_on, sift, sift_threshold, has_sift_threshold, max_errors, tail_limit, log_path,
+        cpu_pct, ram_mb, below_normal, bg_io, json_report, used_direct,
+    )
+    if rc < 0i32 { 1u8 } else { (rc & 255i32).to_u8() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SuperviseShim } {
+        let args: Vec<str> = std.os.args()
+        run_cli(args)
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, SuperviseShim } {
+    if args.is_empty() {
+        shim_stdout(usage_text())
+        return 2u8
+    }
+    let first: str = args[0u64].clone()
+    if first == "--help" || first == "-h" {
+        shim_stdout(usage_text())
+        return 0u8
+    }
+
+    if first == "--watch-ancestors" {
+        if !shim_is_windows() {
+            shim_stderr("compute-supervise: --watch-ancestors is Windows-only\n")
+            return 2u8
+        }
+        if args.len() < 2u64 {
+            shim_stderr("Usage: compute-supervise --watch-ancestors <pid> [<ancestor pid>...]\n")
+            return 2u8
+        }
+        let wpid: u64 = try { std.num.parse_u64(args[1u64])? } catch { _ => {
+            shim_stderr("Usage: compute-supervise --watch-ancestors <pid> [<ancestor pid>...]\n")
+            return 2u8
+        } }
+        let extras: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 2..args.len() {
+            let ex: u64 = try { std.num.parse_u64(args[i])? } catch { _ => {
+                shim_stderr("Usage: compute-supervise --watch-ancestors <pid> [<ancestor pid>...]\n")
+                return 2u8
+            } }
+            if !extras.is_empty() { extras.push_byte(44u8) }
+            extras.push_u64(ex)
+        }
+        let extras_s: str = try { extras.to_str()? } catch { std.Malformed { .. } => "" }
+        let rc: i32 = shim_watch_ancestors(wpid, extras_s)
+        return if rc < 0i32 { 1u8 } else { (rc & 255i32).to_u8() }
+    }
+
+    if first == "--sample-pid" {
+        if args.len() < 2u64 {
+            shim_stderr("Usage: compute-supervise --sample-pid <pid> [--samples <N>] [--json]\n")
+            return 2u8
+        }
+        let pid: u64 = try { std.num.parse_u64(args[1u64])? } catch { _ => {
+            shim_stderr("Usage: compute-supervise --sample-pid <pid> [--samples <N>] [--json]\n")
+            return 2u8
+        } }
+        let samples: u64 = 5u64
+        let json_out: bool = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--samples" && i + 1u64 < args.len() {
+                samples = parse_u64_default(args[i + 1u64], 5u64)
+                i += 2u64
+            } else if args[i] == "--json" {
+                json_out = true
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        if json_out {
+            let .Some(txt) = shim_sample_pid_json(pid, samples, 24u64) else {
+                shim_stderr("compute-supervise: failed to sample pid $pid\n")
+                return 1u8
+            }
+            shim_stdout("$txt\n")
+            return 0u8
+        } else {
+            let .Some(txt) = shim_sample_pid_human(pid, samples, 24u64, 8u64) else {
+                shim_stderr("compute-supervise: failed to sample pid $pid\n")
+                return 1u8
+            }
+            shim_stdout(txt)
+            return 0u8
+        }
+    }
+
+    if first == "guard" {
+        return run_guard_mode(args)
+    }
+
+    let has_sep: bool = false
+    for a in args {
+        if a == "--" { has_sep = true }
+    }
+    if first == "run" || has_sep {
+        let start_idx: u64 = if first == "run" { 1u64 } else { 0u64 }
+        return run_standalone_mode(args, start_idx)
+    }
+
+    if shim_is_windows() {
+        return run_protocol_mode(args)
+    }
+    shim_stdout(usage_text())
+    2u8
+}

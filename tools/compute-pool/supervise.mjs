@@ -34,7 +34,7 @@ export const STAT_MS = 250;
 /** Gap between TCP connect attempts for untilPort/untilHttp. Windows retries SYNs to a closed loopback port for ~2 s, so attempts overlap. */
 export const PROBE_MS = 20;
 
-/** Builds the native Rust win-supervise.exe via tools/native.mjs when it is missing or older than tools/compute-supervise/. */
+/** Builds the native Blood win-supervise.exe via tools/native.mjs when it is missing or older than tools/compute-supervise-blood/. */
 export function ensureWinSupervise() {
   if (process.platform !== "win32") return { ok: false, error: "win-supervise.exe is Windows-only" };
   try {

@@ -1,0 +1,190 @@
+/// Pairing validation, hub origin checks, 6-digit code formatting, and token hygiene.
+namespace compute_give
+
+pub const CODE_LEN: u64 = 6u64
+pub const HOST_ACCESS_MIN_SEC: u64 = 60u64
+pub const HOST_ACCESS_MAX_SEC: u64 = 28_800u64
+
+pub fn digits_only(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CODE_LEN)
+    for i in 0..input.len() {
+        if out.len() >= CODE_LEN { break }
+        let c: u8 = input.byte(i)
+        if is_digit(c) { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn format_code(input: str) -> str {
+    let d: str = digits_only(input)
+    if d.len() > 3u64 {
+        "${d[0u64..3u64]} ${d[3u64..d.len()]}"
+    } else {
+        d
+    }
+}
+
+pub fn normalize_code(input: str) -> Result<str, str> {
+    let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let c: u8 = input.byte(i)
+        if is_ws(c) || c == 45u8 { continue }
+        kept.push_byte(c)
+    }
+    let s: str = try { kept.to_str()? } catch { std.Malformed { .. } => return .Err("The code is 6 digits, numbers only.") }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) {
+            return .Err("The code is 6 digits, numbers only.")
+        }
+    }
+    if s.len() != CODE_LEN {
+        return .Err("Enter all 6 digits (${s.len()} so far).")
+    }
+    .Ok(s)
+}
+
+pub fn token_ok(t: str) -> bool {
+    if t.len() < 16u64 || t.len() > 1024u64 { return false }
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+pub fn device_id_ok(t: str) -> bool {
+    if t.is_empty() || t.len() > 128u64 { return false }
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if !(is_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 58u8) { return false }
+    }
+    true
+}
+
+pub struct Hub {
+    pub secure: bool,
+    pub host: str,
+    pub port: u64,
+}
+
+pub fn parse_hub(url_raw: str) -> Result<Hub, str> {
+    let url: str = url_raw.trim()
+    let secure: bool = false
+    let rest: str = ""
+    if url.starts_with("https://") {
+        secure = true
+        rest = url[8u64..url.len()].clone()
+    } else if url.starts_with("http://") {
+        secure = false
+        rest = url[7u64..url.len()].clone()
+    } else {
+        return .Err("The hub address must start with https://.")
+    }
+    let auth: str = if rest.ends_with("/") { rest[0u64..rest.len() - 1u64].clone() } else { rest }
+    let host_raw: str = auth.clone()
+    let port_opt: Option<str> = .None
+    let colon_idx: i64 = -1i64
+    for i in 0..auth.len() {
+        if auth.byte(i) == 58u8 { colon_idx = i.to_i64() }
+    }
+    if colon_idx >= 0i64 {
+        let ci: u64 = colon_idx.to_u64()
+        host_raw = auth[0u64..ci].clone()
+        port_opt = .Some(auth[ci + 1u64..auth.len()].clone())
+    }
+    let host: str = to_lower_ascii(host_raw)
+    if host.is_empty() || host.len() > 253u64 || host.starts_with(".") || host.starts_with("-") {
+        return .Err("The hub address must be just https://host.")
+    }
+    for i in 0..host.len() {
+        let b: u8 = host.byte(i)
+        if !(is_alnum(b) || b == 46u8 || b == 45u8) {
+            return .Err("The hub address must be just https://host.")
+        }
+    }
+    let port: u64 = match port_opt {
+        .Some(ps) => {
+            let p: u64 = try { std.num.parse_u64(ps)? } catch { _ => return .Err("The hub address has a bad port.") }
+            if p == 0u64 || p > 65535u64 { return .Err("The hub address has a bad port.") }
+            p
+        },
+        .None => if secure { 443u64 } else { 80u64 },
+    }
+    if !secure && host != "127.0.0.1" && host != "localhost" {
+        return .Err("Only https:// hubs are allowed (plain http only to this PC).")
+    }
+    .Ok(Hub { secure, host, port })
+}
+
+pub fn hub_origin(h: Hub) -> str {
+    let scheme: str = if h.secure { "https" } else { "http" }
+    let def_port: u64 = if h.secure { 443u64 } else { 80u64 }
+    if h.port == def_port {
+        "$scheme://${h.host}"
+    } else {
+        "$scheme://${h.host}:${h.port}"
+    }
+}
+
+pub fn parse_shasums(text: str) -> Result<(str, str), str> {
+    let version: Option<str> = .None
+    let sha: Option<str> = .None
+    for line in text.lines() {
+        let parts: Vec<str> = split_ws(line)
+        if parts.len() < 2u64 { continue }
+        let hash: str = parts[0u64].clone()
+        let name: str = parts[1u64].clone()
+        if name == "win-x64/node.exe" && hash.len() == 64u64 {
+            let all_hex: bool = true
+            for i in 0..hash.len() {
+                if !is_hex(hash.byte(i)) { all_hex = false }
+            }
+            if all_hex { sha = .Some(to_lower_ascii(hash)) }
+        }
+        if name.starts_with("node-") && name.ends_with("-win-x64.zip") {
+            let v: str = name[5u64..name.len() - 12u64].clone()
+            if v.starts_with("v") && v.len() <= 20u64 {
+                version = .Some(v)
+            }
+        }
+    }
+    match (version, sha) {
+        (.Some(v), .Some(s)) => .Ok((v, s)),
+        _ => .Err("nodejs.org's checksum list had no Windows node.exe"),
+    }
+}
+
+pub fn is_worker_script(body: str) -> bool {
+    body.contains("COMPUTE_DEVICE_TOKEN") && body.contains("COMPUTE_WORKER_DIR")
+}
+
+pub fn tray_tooltip(
+    paired: bool,
+    setting_up: bool,
+    has_status: bool,
+    paused: bool,
+    enabled: bool,
+    connected: bool,
+    wall: bool,
+    game_pause: bool,
+    has_jobs: bool,
+    cpu_pct: u64,
+    host_rem_sec: u64,
+) -> str {
+    if !paired { return "Compute Give — Not connected (Offline)" }
+    if !has_status {
+        return if setting_up { "Compute Give — Setting up worker" } else { "Compute Give — Allowed · Waiting for the worker" }
+    }
+    if paused || !enabled { return "Compute Give — Paused" }
+    let side: str = if host_rem_sec > 0u64 {
+        "FULL PC ACCESS (${format_countdown_sec(host_rem_sec)} left)"
+    } else if wall {
+        "Sandboxed"
+    } else {
+        "Allowed"
+    }
+    if game_pause { return "Compute Give — $side · Auto-paused (game)" }
+    if !connected { return "Compute Give — Allowed · Worker offline" }
+    if has_jobs { return "Compute Give — $side · Running · $cpu_pct% CPU" }
+    "Compute Give — $side · Idle · $cpu_pct% CPU"
+}

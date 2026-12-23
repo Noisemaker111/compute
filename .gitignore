@@ -9,7 +9,8 @@ compute-fleet/public/downloads/*.exe
 tools/compute/pc-probe.exe
 tools/compute-pool/win-supervise.exe
 tools/compute-pool/compute-supervise
-tools/compute-supervise/target/
+apps/compute-give-blood/build/
+.blood/
 
 # scripts/check.mjs: a placed test run's own state dir (never shipped back)
 .compute-check-state/

@@ -1,0 +1,101 @@
+/// JSON escaping and ASCII string helpers for compute_supervise.
+namespace compute_supervise
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+pub fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+pub fn is_alnum(c: u8) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+pub fn hex_lower_digit(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower_digit(c >> 4u8))
+            out.push_byte(hex_lower_digit(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1u64 }
+        let start: u64 = i
+        while i < n && !is_ws(s.byte(i)) { i += 1u64 }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+pub fn trim_end_crlf(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0u64 {
+        let c: u8 = s.byte(n - 1u64)
+        if c == 10u8 || c == 13u8 {
+            n -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..n].clone()
+}

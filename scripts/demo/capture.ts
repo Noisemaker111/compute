@@ -19,7 +19,7 @@ import { chromium, type Page } from "playwright-core";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FLEET = path.join(ROOT, "compute-fleet");
-const EXE = path.join(process.env.CARGO_TARGET_DIR || path.join(ROOT, "apps", "compute-give", "target"), "release", "compute-give.exe");
+const EXE = path.join(ROOT, "apps", "compute-give-blood", "build", "compute-give.exe");
 const args = process.argv.slice(2);
 const opt = (k: string, d: string) => (args.includes(k) ? args[args.indexOf(k) + 1] : d);
 const OUT = path.resolve(ROOT, opt("--out", "docs/media"));
@@ -41,7 +41,7 @@ function guard<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 }
 
 if (process.platform !== "win32") fail("compute-give.exe is a Windows app; run this on Windows");
-if (!existsSync(EXE)) fail(`build the app first: cd apps/compute-give; COMPUTE_HOOK_OFF=1 cargo build --release (${EXE})`);
+if (!existsSync(EXE)) fail(`build the app first: cd apps/compute-give-blood; blood build --release -o build/compute-give.exe (${EXE})`);
 const ffmpeg = spawnSync("where", ["ffmpeg"], { encoding: "utf8" }).stdout.split(/\r?\n/)[0]?.trim();
 if (!ffmpeg) fail("ffmpeg not on PATH (winget install Gyan.FFmpeg)");
 

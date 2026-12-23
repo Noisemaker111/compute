@@ -1,0 +1,220 @@
+/// Streaming ANSI-stripping diagnostic output sieve with bounded 2 KB summary.
+namespace compute_supervise
+
+pub const SUMMARY_LIMIT: u64 = 2048u64
+pub const LINE_LIMIT: u64 = 8192u64
+
+pub fn clean_line(raw: [u8]) -> str {
+    let decoded: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
+    let s: str = if decoded.len() > 0u64 || raw.len() == 0u64 {
+        decoded
+    } else {
+        // Fallback: keep ASCII bytes and replace invalid UTF-8 bytes with '?'
+        let fb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+        for i in 0..raw.len() {
+            let b: u8 = raw[i]
+            if b < 128u8 { fb.push_byte(b) } else { fb.push_byte(63u8) }
+        }
+        try { fb.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 27u8 {
+            if i + 1u64 < n && s.byte(i + 1u64) == 91u8 {
+                // CSI: ESC [ ... [@-~]
+                i += 2u64
+                while i < n {
+                    let cc: u8 = s.byte(i)
+                    i += 1u64
+                    if cc >= 64u8 && cc <= 126u8 { break }
+                }
+                continue
+            } else if i + 1u64 < n && s.byte(i + 1u64) == 93u8 {
+                // OSC: ESC ] ... (BEL | ESC \)
+                i += 2u64
+                while i < n {
+                    let cc: u8 = s.byte(i)
+                    if cc == 7u8 {
+                        i += 1u64
+                        break
+                    }
+                    if cc == 27u8 && i + 1u64 < n && s.byte(i + 1u64) == 92u8 {
+                        i += 2u64
+                        break
+                    }
+                    i += 1u64
+                }
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if c == 9u8 {
+            out.push_byte(32u8)
+        } else if c >= 32u8 && c != 127u8 {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    let cleaned: str = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    cleaned.trim()
+}
+
+pub fn is_diagnostic(line: str) -> bool {
+    let lower: str = to_lower_ascii(line)
+    line.starts_with("FAIL ")
+        || line == "FAIL"
+        || line.starts_with("\u{00d7} ")
+        || line.starts_with("\u{2717} ")
+        || lower.starts_with("error[")
+        || lower.starts_with("error:")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("failed:")
+        || lower.starts_with("error ts")
+        || lower.starts_with("error ")
+        || lower.contains(": error ")
+        || lower.contains(": error:")
+        || lower.contains(" error ts")
+        || lower.contains("fatal error")
+        || lower.contains("panicked at")
+        || lower.starts_with("traceback (most recent call last)")
+        || lower.starts_with("exception:")
+        || lower.starts_with("npm err!")
+}
+
+pub struct Sieve {
+    pub max_errors: u64,
+    pub tail_limit: u64,
+    pub total_bytes: u64,
+    pub total_lines: u64,
+    pub matches: u64,
+    pub unique: Set<str>,
+    pub errors: Vec<str>,
+    pub tail: Vec<str>,
+    pub tail_bytes: u64,
+    pub error_bytes: u64,
+    pub partial: Vec<u8>,
+    pub log_path: Option<str>,
+}
+
+pub fn sieve_new(max_errors: u64, tail_limit: u64, move log_path: Option<str>) -> Sieve {
+    Sieve {
+        max_errors,
+        tail_limit,
+        total_bytes: 0u64,
+        total_lines: 0u64,
+        matches: 0u64,
+        unique: Set.new<str>(),
+        errors: [],
+        tail: [],
+        tail_bytes: 0u64,
+        error_bytes: 0u64,
+        partial: [],
+        log_path,
+    }
+}
+
+pub fn sieve_observe_line(mut s: Sieve, raw_line: [u8]) {
+    let text: str = clean_line(raw_line)
+    if text.is_empty() { return }
+    s.total_lines += 1u64
+    if is_diagnostic(text) {
+        s.matches += 1u64
+        if s.unique.insert(text.clone())
+            && s.errors.len() < s.max_errors
+            && s.error_bytes < SUMMARY_LIMIT
+        {
+            s.error_bytes += text.len() + 1u64
+            s.errors.push(text)
+        }
+        s.tail.clear()
+        s.tail_bytes = 0u64
+    } else if s.matches == 0u64 && s.tail_limit > 0u64 {
+        let width: u64 = text.len() + 1u64
+        while !s.tail.is_empty()
+            && (s.tail.len() >= s.tail_limit || s.tail_bytes + width > SUMMARY_LIMIT)
+        {
+            let first_len: u64 = s.tail[0u64].len() + 1u64
+            let next_tail: Vec<str> = s.tail.slice(1u64, s.tail.len())
+            s.tail = next_tail
+            if s.tail_bytes >= first_len { s.tail_bytes -= first_len } else { s.tail_bytes = 0u64 }
+        }
+        s.tail_bytes += width
+        s.tail.push(text)
+    }
+}
+
+pub fn sieve_push_chunk(mut s: Sieve, chunk: [u8]) {
+    s.total_bytes += chunk.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunk.len() {
+        let b: u8 = chunk[i]
+        if b == 10u8 || b == 13u8 {
+            let k: u64 = start
+            while k < i && s.partial.len() < LINE_LIMIT {
+                s.partial.push(chunk[k])
+                k += 1u64
+            }
+            let line: Vec<u8> = std.mem.take(mut s.partial)
+            sieve_observe_line(mut s, line.view_of())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let k: u64 = start
+    while k < chunk.len() && s.partial.len() < LINE_LIMIT {
+        s.partial.push(chunk[k])
+        k += 1u64
+    }
+}
+
+pub fn sieve_finish(mut s: Sieve) {
+    if !s.partial.is_empty() {
+        let line: Vec<u8> = std.mem.take(mut s.partial)
+        sieve_observe_line(mut s, line.view_of())
+    }
+}
+
+priv fn append_bounded(mut out: std.bytes.Bytes, line: str, limit: u64) {
+    let cur: u64 = out.len()
+    if cur >= limit { return }
+    let room: u64 = limit - cur
+    if room < 2u64 { return }
+    if line.len() < room {
+        out.push_str(line)
+    } else if room >= 5u64 {
+        let cut: u64 = line.floor_char_boundary(room - 4u64)
+        out.push_str(line[0u64..cut])
+        out.push_str("\u{2026}")
+    } else {
+        return
+    }
+    out.push_byte(10u8)
+}
+
+pub fn sieve_render_summary(s: Sieve, status: i64, elapsed_ms: u64) -> str {
+    let footer: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.log_path is .Some(lp) {
+        let clean_path: str = lp.replace("\n", "\\n").replace("\r", "\\r")
+        append_bounded(mut footer, "log $clean_path", SUMMARY_LIMIT - 256u64)
+    }
+    let limit: u64 = if SUMMARY_LIMIT > footer.len() { SUMMARY_LIMIT - footer.len() } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SUMMARY_LIMIT)
+    out.push_str("exit $status | $elapsed_ms ms | ${s.total_bytes} B (${s.total_lines} lines) | ${s.matches} error/failure matches (${s.unique.len()} unique)\n")
+    if s.matches > 0u64 {
+        for e in s.errors {
+            append_bounded(mut out, e, limit)
+        }
+    } else if status != 0i64 && !s.tail.is_empty() {
+        append_bounded(mut out, "last output:", limit)
+        for t in s.tail {
+            append_bounded(mut out, t, limit)
+        }
+    }
+    out.push_bytes(footer.view_of())
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}

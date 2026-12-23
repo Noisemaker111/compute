@@ -265,7 +265,7 @@ export function startSupervisor(opts: {
   user?: UserSpec;
   exe?: string;
 }): Supervisor {
-  // Default path (no Lock 1 wall/user): the native Rust supervisor's `guard` mode (tools/compute-supervise),
+  // Default path (no Lock 1 wall/user): the native Blood supervisor's `guard` mode (tools/compute-supervise-blood),
   // rebuilt by nativeExe when stale — the same binary that runs every compute-supervised command, so
   // pc-sandbox containment and compute containment can never drift apart again. The C# supervisor remains
   // only for the Lock 1 modes the Rust guard does not port yet (--wall / --user), and for tests that pass

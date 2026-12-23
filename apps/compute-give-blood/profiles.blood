@@ -1,0 +1,71 @@
+/// Built-in and custom owner resource profiles (Away / Max, Light Work, Gaming / Off).
+namespace compute_give
+
+pub const PROFILE_CUSTOM: str = "custom"
+
+pub struct Profile {
+    pub id: str,
+    pub name: str,
+    pub builtin: bool,
+    pub limits: Limits,
+}
+
+pub fn builtin_profiles() -> Vec<Profile> {
+    [
+        Profile {
+            id: "away",
+            name: "Away / Max",
+            builtin: true,
+            limits: Limits { enabled: true, cpu: 90u64, ram: 80u64, gpu: 100u64, gpu_temp: 80u64, auto_pause_on_game: true },
+        },
+        Profile {
+            id: "work",
+            name: "Light Work",
+            builtin: true,
+            limits: Limits { enabled: true, cpu: 40u64, ram: 40u64, gpu: 0u64, gpu_temp: 75u64, auto_pause_on_game: true },
+        },
+        Profile {
+            id: "gaming",
+            name: "Gaming / Off",
+            builtin: true,
+            limits: Limits { enabled: false, cpu: 0u64, ram: 25u64, gpu: 0u64, gpu_temp: 75u64, auto_pause_on_game: true },
+        },
+    ]
+}
+
+pub fn default_limits() -> Limits {
+    Limits { enabled: true, cpu: 40u64, ram: 40u64, gpu: 0u64, gpu_temp: 75u64, auto_pause_on_game: true }
+}
+
+pub fn profile_by_id(list: Vec<Profile>, id: str) -> Option<Limits> {
+    for p in list {
+        if p.id == id { return .Some(p.limits) }
+    }
+    .None
+}
+
+pub fn profiles_matching(list: Vec<Profile>, selected: str, l: Limits) -> Option<str> {
+    for p in list {
+        if p.id == selected && p.limits == l { return .Some(p.id.clone()) }
+    }
+    for p in list {
+        if p.limits == l { return .Some(p.id.clone()) }
+    }
+    .None
+}
+
+pub fn profiles_to_json(list: Vec<Profile>, selected: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"selected\":\"${json_escape(selected)}\",\"profiles\":[")
+    for i in 0..list.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let p: view Profile = list.get_view(i) ?? continue
+        let en: str = if p.limits.enabled { "true" } else { "false" }
+        let bi: str = if p.builtin { "true" } else { "false" }
+        let ag: str = if p.limits.gpu > 0u64 { "true" } else { "false" }
+        let ap: str = if p.limits.auto_pause_on_game { "true" } else { "false" }
+        b.push_str("{\"id\":\"${json_escape(p.id)}\",\"name\":\"${json_escape(p.name)}\",\"builtin\":$bi,\"enabled\":$en,\"maxCpuPct\":${p.limits.cpu},\"maxRamPct\":${p.limits.ram},\"maxGpuPct\":${p.limits.gpu},\"maxGpuTempC\":${p.limits.gpu_temp},\"allowGpu\":$ag,\"autoPauseOnGame\":$ap}")
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

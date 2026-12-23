@@ -30,23 +30,21 @@ export const HELPERS = {
     sources: ["tools/compute/pc-probe.cs", "tools/compute/smooth.cs", "tools/compute/watch.cs", "tools/compute/console-guard.cs", "tools/compute/procs.cs", "tools/compute/specs.cs", "tools/compute/run-job.cs"],
   },
   "win-supervise": {
-    kind: "cargo",
+    kind: "blood",
     exe: "tools/compute-pool/win-supervise.exe",
-    manifest: "tools/compute-supervise/Cargo.toml",
-    bin: "compute-supervise",
+    dir: "tools/compute-supervise-blood",
     sources: [
-      "tools/compute-supervise/Cargo.toml",
-      "tools/compute-supervise/src/main.rs",
-      "tools/compute-supervise/src/b64.rs",
-      "tools/compute-supervise/src/direct.rs",
-      "tools/compute-supervise/src/rotating_log.rs",
-      "tools/compute-supervise/src/sieve.rs",
-      "tools/compute-supervise/src/stack.rs",
-      "tools/compute-supervise/src/symbol.rs",
-      "tools/compute-supervise/src/win_job.rs",
-      "tools/compute-supervise/src/win_stack.rs",
-      "tools/compute-supervise/src/linux_sup.rs",
-      "tools/compute-supervise/src/linux_stack.rs",
+      "tools/compute-supervise-blood/package.blood",
+      "tools/compute-supervise-blood/b64.blood",
+      "tools/compute-supervise-blood/direct.blood",
+      "tools/compute-supervise-blood/json_util.blood",
+      "tools/compute-supervise-blood/main.blood",
+      "tools/compute-supervise-blood/rotating_log.blood",
+      "tools/compute-supervise-blood/sieve.blood",
+      "tools/compute-supervise-blood/stack.blood",
+      "tools/compute-supervise-blood/supervise_tests.blood",
+      "tools/compute-supervise-blood/sys_shim.blood",
+      "tools/compute-supervise-blood/sys_shim.c",
     ],
   },
 };
@@ -77,16 +75,10 @@ export function build(name, out = abs(HELPERS[name].exe)) {
   }
   const tmp = `${out}.${process.pid}.tmp.exe`;
   try {
-    if (h.kind === "cargo") {
-      const manifestAbs = abs(h.manifest);
-      const cargo = process.platform === "win32" ? "cargo.exe" : "cargo";
-      const env = { ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || "4" };
-      execFileSync(cargo, ["build", "--release", "--manifest-path", manifestAbs, "--bin", h.bin], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env });
-      const targetDir = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(path.dirname(manifestAbs), "target");
-      const builtBin = path.join(targetDir, "release", `${h.bin}${process.platform === "win32" ? ".exe" : ""}`);
-      copyFileSync(builtBin, tmp);
-      // Windows preserves the cached Cargo artifact's mtime. Record when this
-      // copy was validated, or a newer build manifest triggers Cargo on every call.
+    if (h.kind === "blood") {
+      const dirAbs = abs(h.dir);
+      const blood = process.platform === "win32" ? "blood.exe" : "blood";
+      execFileSync(blood, ["build", "--release", "-o", tmp], { cwd: dirAbs, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       const now = new Date();
       utimesSync(tmp, now, now);
     } else {

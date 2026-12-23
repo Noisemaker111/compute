@@ -1,0 +1,175 @@
+/// Owner resource limits, hardware descriptions, slider math, and worker status model.
+namespace compute_give
+
+pub const CPU_MIN: u64 = 0u64
+pub const CPU_MAX: u64 = 100u64
+pub const RAM_MIN: u64 = 0u64
+pub const RAM_MAX: u64 = 95u64
+pub const GPU_MIN: u64 = 0u64
+pub const GPU_MAX: u64 = 100u64
+pub const TEMP_MIN: u64 = 60u64
+pub const TEMP_MAX: u64 = 90u64
+
+pub const HOST_ACCESS_MIN_MIN: u64 = 5u64
+pub const HOST_ACCESS_MAX_MIN: u64 = 480u64
+pub const HOST_ACCESS_DEFAULT_MIN: u64 = 30u64
+pub const HOST_ACCESS_STEP_MIN: u64 = 5u64
+
+pub fn clamp_host_minutes(mins: i64) -> u64 {
+    clamp_i64(mins, HOST_ACCESS_MIN_MIN.to_i64(), HOST_ACCESS_MAX_MIN.to_i64()).to_u64()
+}
+
+pub fn format_duration_min(mins: u64) -> str {
+    if mins < 60u64 {
+        "${mins}m"
+    } else if mins % 60u64 == 0u64 {
+        "${mins / 60u64}h"
+    } else {
+        "${mins / 60u64}h ${mins % 60u64}m"
+    }
+}
+
+pub fn format_countdown_sec(total_sec: u64) -> str {
+    let h: u64 = total_sec / 3600u64
+    let m: u64 = (total_sec % 3600u64) / 60u64
+    let s: u64 = total_sec % 60u64
+    if h > 0u64 {
+        "$h:${fmt_two_digits(m)}:${fmt_two_digits(s)}"
+    } else {
+        "$m:${fmt_two_digits(s)}"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Knob {
+    Cpu,
+    Ram,
+    Gpu,
+    Temp,
+}
+
+pub fn knob_range(k: Knob) -> (u64, u64) {
+    match k {
+        .Cpu => (CPU_MIN, CPU_MAX),
+        .Ram => (RAM_MIN, RAM_MAX),
+        .Gpu => (GPU_MIN, GPU_MAX),
+        .Temp => (TEMP_MIN, TEMP_MAX),
+    }
+}
+
+pub fn knob_clamp(k: Knob, v: i64) -> u64 {
+    let (lo, hi) = knob_range(k)
+    clamp_i64(v, lo.to_i64(), hi.to_i64()).to_u64()
+}
+
+pub fn knob_at(k: Knob, t: f64) -> u64 {
+    let (lo, hi) = knob_range(k)
+    let tc: f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let val: u64 = round_u64(lo.to_f64() + tc * (hi - lo).to_f64())
+    knob_clamp(k, val.to_i64())
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub enabled: bool,
+    pub cpu: u64,
+    pub ram: u64,
+    pub gpu: u64,
+    pub gpu_temp: u64,
+    pub auto_pause_on_game: bool,
+}
+
+pub fn limits_clamped(l: Limits) -> Limits {
+    Limits {
+        enabled: l.enabled,
+        cpu: knob_clamp(.Cpu, l.cpu.to_i64()),
+        ram: knob_clamp(.Ram, l.ram.to_i64()),
+        gpu: knob_clamp(.Gpu, l.gpu.to_i64()),
+        gpu_temp: knob_clamp(.Temp, l.gpu_temp.to_i64()),
+        auto_pause_on_game: l.auto_pause_on_game,
+    }
+}
+
+pub fn limits_to_json(l: Limits, profile: str) -> str {
+    let en: str = if l.enabled { "true" } else { "false" }
+    let ag: str = if l.gpu > 0u64 { "true" } else { "false" }
+    let ap: str = if l.auto_pause_on_game { "true" } else { "false" }
+    "{\"enabled\":$en,\"maxCpuPct\":${l.cpu},\"maxRamPct\":${l.ram},\"maxGpuPct\":${l.gpu},\"maxGpuTempC\":${l.gpu_temp},\"allowGpu\":$ag,\"profile\":\"${json_escape(profile)}\",\"autoPauseOnGame\":$ap}"
+}
+
+pub struct Hardware {
+    pub cores: u64,
+    pub ram_gb: f64,
+    pub gpu_name: Option<str>,
+    pub vram_gb: Option<f64>,
+}
+
+pub fn hw_cores_at(hw: Hardware, pct: u64) -> u64 {
+    if pct == 0u64 || hw.cores == 0u64 { return 0u64 }
+    let raw: u64 = round_u64(hw.cores.to_f64() * pct.to_f64() / 100.0)
+    clamp_u64(raw, 1u64, hw.cores)
+}
+
+pub fn hw_ram_at(hw: Hardware, pct: u64) -> f64 {
+    hw.ram_gb * pct.to_f64() / 100.0
+}
+
+pub fn hw_gpu_short(hw: Hardware) -> Option<str> {
+    let .Some(name) = hw.gpu_name else { return .None }
+    let s: str = name.trim()
+    let prefixes: Vec<str> = ["NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Intel(R) ", "Intel "]
+    for p in prefixes {
+        if s.starts_with(p) {
+            s = s[p.len()..s.len()].clone()
+        }
+    }
+    .Some(s)
+}
+
+pub fn knob_detail(k: Knob, l: Limits, hw: Hardware) -> str {
+    match k {
+        .Cpu => {
+            if l.cpu == 0u64 { "Off" }
+            else if hw.cores == 0u64 { "of all cores" }
+            else { "${hw_cores_at(hw, l.cpu)} of ${hw.cores} cores" }
+        },
+        .Ram => {
+            if l.ram == 0u64 { "Off" }
+            else if hw.ram_gb <= 0.0 { "of memory" }
+            else { "${fmt_one_decimal(hw_ram_at(hw, l.ram))} of ${fmt_one_decimal(hw.ram_gb)} GB" }
+        },
+        .Gpu => {
+            if l.gpu == 0u64 { "Off" }
+            else if hw_gpu_short(hw) is .Some(gn) { "$gn · cap ${l.gpu_temp}°C" }
+            else { "no GPU reported · cap ${l.gpu_temp}°C" }
+        },
+        .Temp => "${l.gpu_temp}°C",
+    }
+}
+
+/// Parses `2026-12-08T23:30:00Z` (or with fractional ms) into Unix epoch milliseconds.
+pub fn parse_iso_ms(s: str) -> Option<u64> {
+    if s.len() < 19u64 { return .None }
+    if s.byte(4u64) != 45u8 || s.byte(10u64) != 84u8 { return .None }
+    let y: i64 = try { std.num.parse_i64(s[0u64..4u64])? } catch { _ => return .None }
+    let mo: i64 = try { std.num.parse_i64(s[5u64..7u64])? } catch { _ => return .None }
+    let d: i64 = try { std.num.parse_i64(s[8u64..10u64])? } catch { _ => return .None }
+    let h: i64 = try { std.num.parse_i64(s[11u64..13u64])? } catch { _ => return .None }
+    let mi: i64 = try { std.num.parse_i64(s[14u64..16u64])? } catch { _ => return .None }
+    let se: i64 = try { std.num.parse_i64(s[17u64..19u64])? } catch { _ => return .None }
+    if mo < 1i64 || mo > 12i64 || d < 1i64 || d > 31i64 { return .None }
+    let y2: i64 = if mo <= 2i64 { y - 1i64 } else { y }
+    let m2: i64 = if mo <= 2i64 { mo + 9i64 } else { mo - 3i64 }
+    let era: i64 = if y2 >= 0i64 { y2 / 400i64 } else { (y2 - 399i64) / 400i64 }
+    let yoe: i64 = y2 - era * 400i64
+    let doy: i64 = (153i64 * m2 + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146_097i64 + doe - 719_468i64
+    if days < 0i64 { return .None }
+    let ms: u64 = if s.len() >= 23u64 && s.byte(19u64) == 46u8 {
+        try { std.num.parse_u64(s[20u64..23u64])? } catch { _ => 0u64 }
+    } else {
+        0u64
+    }
+    .Some((days * 86_400i64 + h * 3600i64 + mi * 60i64 + se).to_u64() * 1000u64 + ms)
+}

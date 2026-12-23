@@ -1,0 +1,61 @@
+/// Stack frame classification, wait-reason detection, and path shortening.
+namespace compute_supervise
+
+pub fn is_wrapper_shell(name: str) -> bool {
+    let lo: str = to_lower_ascii(name)
+    match lo {
+        "bash" => true, "bash.exe" => true, "sh" => true, "sh.exe" => true,
+        "dash" => true, "cmd" => true, "cmd.exe" => true, "conhost.exe" => true,
+        "pwsh" => true, "pwsh.exe" => true, "powershell.exe" => true, "systemd-run" => true,
+        _ => false,
+    }
+}
+
+pub fn shorten_source_path(path: str) -> str {
+    let norm: str = path.replace("\\", "/")
+    let markers: Vec<str> = ["/crates/", "/tools/", "/src/", "/examples/", "/tests/", "/helpers/"]
+    for m in markers {
+        let hit: u64 = try { norm.find(m)? } catch { NotFound { .. } => continue }
+        return norm[hit + 1u64..norm.len()].clone()
+    }
+    let parts: Vec<str> = norm.split("/")
+    let clean: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() { clean.push(p.clone()) }
+    }
+    if clean.len() > 3u64 {
+        let n: u64 = clean.len()
+        "${clean[n - 3u64]}/${clean[n - 2u64]}/${clean[n - 1u64]}"
+    } else {
+        norm
+    }
+}
+
+pub fn detect_wait_reason_symbol(symbol: str) -> Option<str> {
+    let sl: str = to_lower_ascii(symbol)
+    if sl.contains("ntwaitforsingleobject") { return .Some("NtWaitForSingleObject (mutex/event)") }
+    if sl.contains("ntwaitformultipleobjects") { return .Some("NtWaitForMultipleObjects") }
+    if sl.contains("ntwaitforalertbythreadid") { return .Some("WaitOnAddress / Mutex/Condvar") }
+    if sl.contains("ntwaitforkeyedevent") { return .Some("KeyedEvent / SRWLock") }
+    if sl.contains("rtlentercriticalsection") { return .Some("CriticalSection lock") }
+    if sl.contains("rtlacquiresrwlock") { return .Some("SRWLock (Mutex)") }
+    if sl.contains("ntdelayexecution") { return .Some("thread::sleep") }
+    if sl.contains("ntreadfile") { return .Some("blocking ReadFile") }
+    if sl.contains("ntwritefile") { return .Some("blocking WriteFile") }
+    if sl.contains("ntdeviceiocontrolfile") { return .Some("blocking DeviceIoControl/socket") }
+    if sl.contains("futex") { return .Some("futex wait (mutex/condvar)") }
+    if sl.contains("ep_poll") { return .Some("epoll_wait") }
+    .None
+}
+
+pub fn classify_thread(cpu_pct: f64, has_wait: bool) -> str {
+    if cpu_pct >= 25.0 {
+        "SPINNING"
+    } else if has_wait {
+        "BLOCKED"
+    } else if cpu_pct >= 2.0 {
+        "RUNNING"
+    } else {
+        "IDLE"
+    }
+}

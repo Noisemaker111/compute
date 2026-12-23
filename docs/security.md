@@ -38,7 +38,7 @@ The native Windows supervisor and worker helper use kill-on-close Job Objects to
 
 ## Friend Pairing Codes & DPAPI Token Storage
 
-Pairing in `compute-fleet/worker/pair.ts` and `apps/compute-give/` is engineered to fail closed at every step:
+Pairing in `compute-fleet/worker/pair.ts` and `apps/compute-give-blood/` is engineered to fail closed at every step:
 
 - **Code generation:** Uniform 6-digit codes generated with `crypto.getRandomValues` using rejection sampling (no modulo bias).
 - **Tight lifetime & burn limits:**

@@ -1,0 +1,65 @@
+/// Native Win32 tray/UI, DPAPI, WinHTTP, BCrypt SHA-256, Job Object worker, and headless runner shim.
+namespace compute_give
+
+pub shareable extern service GiveShim {
+    fn cg_is_windows() -> i32 = "cg_is_windows";
+    fn cg_run_app(
+        demo: i32,
+        config_path: std.ffi.CStr,
+        pairing_path: std.ffi.CStr,
+        hub_override: std.ffi.CStr,
+        runtime_override: std.ffi.CStr,
+        script_path: std.ffi.CStr,
+        tree_path: std.ffi.CStr,
+        realtime: i32,
+    ) -> i32 = "cg_run_app";
+    fn cg_dpapi_roundtrip_test(input: std.ffi.CStr) -> i32 = "cg_dpapi_roundtrip_test";
+    fn cg_sha256_hex(input: std.ffi.CStr, mut out_buf: [u8]) -> i64 = "cg_sha256_hex";
+    fn cg_hw_summary_json(mut out_buf: [u8]) -> i64 = "cg_hw_summary_json";
+}
+
+pub fn shim_is_windows() -> bool needs { GiveShim } {
+    GiveShim.cg_is_windows() != 0i32
+}
+
+pub fn shim_run_app(
+    demo: bool,
+    config_path: str,
+    pairing_path: str,
+    hub_override: str,
+    runtime_override: str,
+    script_path: str,
+    tree_path: str,
+    realtime: bool,
+) -> i32 needs { GiveShim } {
+    provide { std.mem.Arena } {
+        let cc: std.ffi.CStr = try { std.ffi.CStr.from_str(config_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(pairing_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let ch: std.ffi.CStr = try { std.ffi.CStr.from_str(hub_override)? } catch { std.Malformed { .. } => return 2i32 }
+        let cr: std.ffi.CStr = try { std.ffi.CStr.from_str(runtime_override)? } catch { std.Malformed { .. } => return 2i32 }
+        let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(script_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let ct: std.ffi.CStr = try { std.ffi.CStr.from_str(tree_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let d: i32 = if demo { 1i32 } else { 0i32 }
+        let rt: i32 = if realtime { 1i32 } else { 0i32 }
+        GiveShim.cg_run_app(d, cc, cp, ch, cr, cs, ct, rt)
+    }
+}
+
+pub fn shim_dpapi_roundtrip_ok(s: str) -> bool needs { GiveShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => return false }
+        GiveShim.cg_dpapi_roundtrip_test(c) == 1i32
+    }
+}
+
+pub fn shim_sha256_hex(s: str) -> Option<str> needs { GiveShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => return .None }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(80u64)
+        for _ in 0..80u64 { buf.push(0u8) }
+        let n: i64 = GiveShim.cg_sha256_hex(c, mut buf.items.slice_mut(0u64, 80u64))
+        if n <= 0i64 { return .None }
+        let len: u64 = n.to_u64()
+        try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?) } catch { std.Malformed { .. } => .None }
+    }
+}

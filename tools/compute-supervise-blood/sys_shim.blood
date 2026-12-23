@@ -1,0 +1,307 @@
+/// Cross-platform OS, Job Object, process supervision, and stack-sampling FFI shim.
+namespace compute_supervise
+
+pub shareable extern service SuperviseShim {
+    fn cs_is_windows() -> i32 = "cs_is_windows";
+    fn cs_pid() -> u32 = "cs_pid";
+    fn cs_unix_ms() -> u64 = "cs_unix_ms";
+    fn cs_mono_ns() -> u64 = "cs_mono_ns";
+    fn cs_is_file(path: std.ffi.CStr) -> i32 = "cs_is_file";
+    fn cs_is_exec(path: std.ffi.CStr) -> i32 = "cs_is_exec";
+    fn cs_get_env(key: std.ffi.CStr, mut buf: [u8]) -> i64 = "cs_get_env";
+    fn cs_getcwd(mut buf: [u8]) -> i64 = "cs_getcwd";
+    fn cs_temp_dir(mut buf: [u8]) -> i64 = "cs_temp_dir";
+    fn cs_file_size(path: std.ffi.CStr) -> i64 = "cs_file_size";
+    fn cs_append_rotating(path: std.ffi.CStr, line: std.ffi.CStr, max_bytes: u64, keep: u32) -> i32 = "cs_append_rotating";
+    fn cs_stdout_write(data: std.ffi.CStr) -> i64 = "cs_stdout_write";
+    fn cs_stderr_write(data: std.ffi.CStr) -> i64 = "cs_stderr_write";
+    fn cs_stdin_read_line(mut buf: [u8]) -> i64 = "cs_stdin_read_line";
+    fn cs_watch_ancestors(pid: u32, extras_csv: std.ffi.CStr) -> i32 = "cs_watch_ancestors";
+    fn cs_sample_pid_json(pid: u32, samples: u32, max_frames: u32, mut out_buf: [u8]) -> i64 = "cs_sample_pid_json";
+    fn cs_sample_pid_human(pid: u32, samples: u32, max_frames: u32, max_threads: u32, mut out_buf: [u8]) -> i64 = "cs_sample_pid_human";
+    fn cs_run_protocol(
+        cwd: std.ffi.CStr,
+        cmdline: std.ffi.CStr,
+        env_kv: std.ffi.CStr,
+        stat_ms: u64,
+        cpu_pct: i32,
+        ram_mb: i64,
+        below_normal: i32,
+        bg_io: i32,
+        sample_on_kill: i32,
+        used_direct: i32,
+    ) -> i32 = "cs_run_protocol";
+    fn cs_run_guard(
+        cmdline: std.ffi.CStr,
+        cwd: std.ffi.CStr,
+        cpu_pct: i32,
+        ram_mb: i64,
+        interval_ms: u64,
+        log_path: std.ffi.CStr,
+        tele_path: std.ffi.CStr,
+        passthrough_stdio: i32,
+        limits_file: std.ffi.CStr,
+    ) -> i32 = "cs_run_guard";
+    fn cs_run_standalone(
+        cmdline: std.ffi.CStr,
+        orig_prog: std.ffi.CStr,
+        cwd: std.ffi.CStr,
+        env_kv: std.ffi.CStr,
+        stat_ms: u64,
+        stall_ms: u64,
+        spin_ms: u64,
+        spin_cpu_pct: f64,
+        timeout_ms: u64,
+        until_log: std.ffi.CStr,
+        fail_on: std.ffi.CStr,
+        sift: i32,
+        sift_threshold: u64,
+        has_sift_threshold: i32,
+        max_errors: u32,
+        tail_limit: u32,
+        log_path: std.ffi.CStr,
+        cpu_pct: i32,
+        ram_mb: i64,
+        below_normal: i32,
+        bg_io: i32,
+        json_report: i32,
+        used_direct: i32,
+    ) -> i32 = "cs_run_standalone";
+}
+
+pub fn shim_is_windows() -> bool needs { SuperviseShim } {
+    SuperviseShim.cs_is_windows() != 0i32
+}
+
+pub fn shim_pid() -> u64 needs { SuperviseShim } {
+    SuperviseShim.cs_pid().to_u64()
+}
+
+pub fn shim_unix_ms() -> u64 needs { SuperviseShim } {
+    SuperviseShim.cs_unix_ms()
+}
+
+pub fn shim_mono_ns() -> u64 needs { SuperviseShim } {
+    SuperviseShim.cs_mono_ns()
+}
+
+pub fn shim_is_file(path: str) -> bool needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SuperviseShim.cs_is_file(c) != 0i32
+    }
+}
+
+pub fn shim_is_exec(path: str) -> bool needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SuperviseShim.cs_is_exec(c) != 0i32
+    }
+}
+
+pub fn shim_get_env(key: str) -> Option<str> needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let ck: std.ffi.CStr = try { std.ffi.CStr.from_str(key)? } catch { std.Malformed { .. } => return .None }
+        let cap: u64 = 32768u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = SuperviseShim.cs_get_env(ck, mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 { return .None }
+        let len: u64 = n.to_u64()
+        try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?) } catch { std.Malformed { .. } => .None }
+    }
+}
+
+pub fn shim_getcwd() -> str needs { SuperviseShim } {
+    let cap: u64 = 4096u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = SuperviseShim.cs_getcwd(mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return "." }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "." }
+}
+
+pub fn shim_temp_dir() -> str needs { SuperviseShim } {
+    let cap: u64 = 4096u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = SuperviseShim.cs_temp_dir(mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return "." }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "." }
+}
+
+pub fn shim_file_size(path: str) -> i64 needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i64 }
+        SuperviseShim.cs_file_size(c)
+    }
+}
+
+pub fn shim_append_rotating(path: str, line: str, max_bytes: u64, keep: u64) -> bool needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        let cl: std.ffi.CStr = try { std.ffi.CStr.from_str(line)? } catch { std.Malformed { .. } => return false }
+        let kp: u32 = if keep < 1u64 { 1u32 } else { keep.to_u32() }
+        SuperviseShim.cs_append_rotating(cp, cl, max_bytes, kp) == 0i32
+    }
+}
+
+pub fn shim_stdout(s: str) needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => return }
+        let _n: i64 = SuperviseShim.cs_stdout_write(c)
+    }
+}
+
+pub fn shim_stderr(s: str) needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => return }
+        let _n: i64 = SuperviseShim.cs_stderr_write(c)
+    }
+}
+
+/// Reads a single line unbuffered from stdin (byte-by-byte), returning `.None` on EOF/error.
+pub fn shim_stdin_read_line() -> Option<str> needs { SuperviseShim } {
+    let cap: u64 = 65536u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = SuperviseShim.cs_stdin_read_line(mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn shim_watch_ancestors(pid: u64, extras_csv: str) -> i32 needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let ce: std.ffi.CStr = try { std.ffi.CStr.from_str(extras_csv)? } catch { std.Malformed { .. } => return 2i32 }
+        SuperviseShim.cs_watch_ancestors(pid.to_u32(), ce)
+    }
+}
+
+pub fn shim_sample_pid_json(pid: u64, samples: u64, max_frames: u64) -> Option<str> needs { SuperviseShim } {
+    let cap: u64 = 131072u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = SuperviseShim.cs_sample_pid_json(pid.to_u32(), samples.to_u32(), max_frames.to_u32(), mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn shim_sample_pid_human(pid: u64, samples: u64, max_frames: u64, max_threads: u64) -> Option<str> needs { SuperviseShim } {
+    let cap: u64 = 131072u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = SuperviseShim.cs_sample_pid_human(pid.to_u32(), samples.to_u32(), max_frames.to_u32(), max_threads.to_u32(), mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn encode_env_kv(keys: Vec<str>, vals: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = keys.len()
+    if vals.len() < n { n = vals.len() }
+    for i in 0..n {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(b64_encode_str("${keys[i]}=${vals[i]}"))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn shim_run_protocol(
+    cwd: str,
+    cmdline: str,
+    env_kv: str,
+    stat_ms: u64,
+    cpu_pct: i32,
+    ram_mb: i64,
+    below_normal: bool,
+    bg_io: bool,
+    sample_on_kill: bool,
+    used_direct: bool,
+) -> i32 needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let ccwd: std.ffi.CStr = try { std.ffi.CStr.from_str(cwd)? } catch { std.Malformed { .. } => return 2i32 }
+        let ccmd: std.ffi.CStr = try { std.ffi.CStr.from_str(cmdline)? } catch { std.Malformed { .. } => return 2i32 }
+        let cenv: std.ffi.CStr = try { std.ffi.CStr.from_str(env_kv)? } catch { std.Malformed { .. } => return 2i32 }
+        let bn: i32 = if below_normal { 1i32 } else { 0i32 }
+        let bi: i32 = if bg_io { 1i32 } else { 0i32 }
+        let sk: i32 = if sample_on_kill { 1i32 } else { 0i32 }
+        let ud: i32 = if used_direct { 1i32 } else { 0i32 }
+        SuperviseShim.cs_run_protocol(ccwd, ccmd, cenv, stat_ms, cpu_pct, ram_mb, bn, bi, sk, ud)
+    }
+}
+
+pub fn shim_run_guard(
+    cmdline: str,
+    cwd: str,
+    cpu_pct: i32,
+    ram_mb: i64,
+    interval_ms: u64,
+    log_path: str,
+    tele_path: str,
+    passthrough_stdio: bool,
+    limits_file: str,
+) -> i32 needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let ccmd: std.ffi.CStr = try { std.ffi.CStr.from_str(cmdline)? } catch { std.Malformed { .. } => return 2i32 }
+        let ccwd: std.ffi.CStr = try { std.ffi.CStr.from_str(cwd)? } catch { std.Malformed { .. } => return 2i32 }
+        let clog: std.ffi.CStr = try { std.ffi.CStr.from_str(log_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let ctele: std.ffi.CStr = try { std.ffi.CStr.from_str(tele_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let clim: std.ffi.CStr = try { std.ffi.CStr.from_str(limits_file)? } catch { std.Malformed { .. } => return 2i32 }
+        let pt: i32 = if passthrough_stdio { 1i32 } else { 0i32 }
+        SuperviseShim.cs_run_guard(ccwd_fix(ccmd), ccwd_fix(ccwd), cpu_pct, ram_mb, interval_ms, clog, ctele, pt, clim)
+    }
+}
+
+priv fn ccwd_fix(c: std.ffi.CStr) -> std.ffi.CStr { c }
+
+pub fn shim_run_standalone(
+    cmdline: str,
+    orig_prog: str,
+    cwd: str,
+    env_kv: str,
+    stat_ms: u64,
+    stall_ms: u64,
+    spin_ms: u64,
+    spin_cpu_pct: f64,
+    timeout_ms: u64,
+    until_log: str,
+    fail_on: str,
+    sift: bool,
+    sift_threshold: u64,
+    has_sift_threshold: bool,
+    max_errors: u64,
+    tail_limit: u64,
+    log_path: str,
+    cpu_pct: i32,
+    ram_mb: i64,
+    below_normal: bool,
+    bg_io: bool,
+    json_report: bool,
+    used_direct: bool,
+) -> i32 needs { SuperviseShim } {
+    provide { std.mem.Arena } {
+        let ccmd: std.ffi.CStr = try { std.ffi.CStr.from_str(cmdline)? } catch { std.Malformed { .. } => return 2i32 }
+        let corig: std.ffi.CStr = try { std.ffi.CStr.from_str(orig_prog)? } catch { std.Malformed { .. } => return 2i32 }
+        let ccwd: std.ffi.CStr = try { std.ffi.CStr.from_str(cwd)? } catch { std.Malformed { .. } => return 2i32 }
+        let cenv: std.ffi.CStr = try { std.ffi.CStr.from_str(env_kv)? } catch { std.Malformed { .. } => return 2i32 }
+        let cul: std.ffi.CStr = try { std.ffi.CStr.from_str(until_log)? } catch { std.Malformed { .. } => return 2i32 }
+        let cfo: std.ffi.CStr = try { std.ffi.CStr.from_str(fail_on)? } catch { std.Malformed { .. } => return 2i32 }
+        let clog: std.ffi.CStr = try { std.ffi.CStr.from_str(log_path)? } catch { std.Malformed { .. } => return 2i32 }
+        let sf: i32 = if sift { 1i32 } else { 0i32 }
+        let hst: i32 = if has_sift_threshold { 1i32 } else { 0i32 }
+        let bn: i32 = if below_normal { 1i32 } else { 0i32 }
+        let bi: i32 = if bg_io { 1i32 } else { 0i32 }
+        let jr: i32 = if json_report { 1i32 } else { 0i32 }
+        let ud: i32 = if used_direct { 1i32 } else { 0i32 }
+        SuperviseShim.cs_run_standalone(
+            ccmd, corig, ccwd, cenv, stat_ms, stall_ms, spin_ms, spin_cpu_pct, timeout_ms,
+            cul, cfo, sf, sift_threshold, hst, max_errors.to_u32(), tail_limit.to_u32(), clog,
+            cpu_pct, ram_mb, bn, bi, jr, ud,
+        )
+    }
+}

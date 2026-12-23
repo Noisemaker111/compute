@@ -1,0 +1,391 @@
+/// Direct-exec command analysis: avoids shell spawns when a command invokes an executable directly.
+namespace compute_supervise
+
+pub struct DirectPlan {
+    pub program: str,
+    pub args: Vec<str>,
+    pub env_keys: Vec<str>,
+    pub env_vals: Vec<str>,
+    pub via_cmd_shim: bool,
+}
+
+pub fn is_shell_builtin(word: str) -> bool {
+    let w: str = to_lower_ascii(word)
+    match w {
+        "cd" => true, "pushd" => true, "popd" => true, "dirs" => true,
+        "export" => true, "unset" => true, "set" => true, "shopt" => true,
+        "alias" => true, "unalias" => true, "source" => true, "." => true,
+        "eval" => true, "exec" => true, "exit" => true, "return" => true,
+        "true" => true, "false" => true, "test" => true, "[" => true,
+        "[[" => true, "echo" => true, "printf" => true, "pwd" => true,
+        "read" => true, "shift" => true, "trap" => true, "wait" => true,
+        "kill" => true, "jobs" => true, "fg" => true, "bg" => true,
+        "umask" => true, "ulimit" => true, "type" => true, "command" => true,
+        "builtin" => true, "hash" => true, "help" => true, "history" => true,
+        "times" => true, "let" => true, "local" => true, "declare" => true,
+        "typeset" => true, "readonly" => true, "for" => true, "while" => true,
+        "until" => true, "if" => true, "case" => true, "select" => true,
+        "function" => true, "time" => true, "coproc" => true, "cls" => true,
+        "dir" => true, "del" => true, "erase" => true, "copy" => true,
+        "move" => true, "ren" => true, "rename" => true, "md" => true,
+        "mkdir" => true, "rd" => true, "rmdir" => true, "ver" => true,
+        "vol" => true, "assoc" => true, "ftype" => true, "mklink" => true,
+        "start" => true, "call" => true, "rem" => true, "title" => true,
+        "color" => true, "prompt" => true, "path" => true, "pause" => true,
+        "chcp" => true,
+        _ => false,
+    }
+}
+
+pub fn looks_like_pwsh_cmdlet(word: str) -> bool {
+    let dash: u64 = try { word.find("-")? } catch { NotFound { .. } => return false }
+    if dash < 2u64 || dash + 2u64 >= word.len() { return false }
+    let verb: str = to_lower_ascii(word[0u64..dash].clone())
+    let noun: str = word[dash + 1u64..word.len()].clone()
+    let valid_verb: bool = match verb {
+        "get" => true, "set" => true, "new" => true, "remove" => true,
+        "invoke" => true, "stop" => true, "start" => true, "restart" => true,
+        "add" => true, "clear" => true, "copy" => true, "move" => true,
+        "rename" => true, "test" => true, "out" => true, "write" => true,
+        "read" => true, "format" => true, "measure" => true, "where" => true,
+        "foreach" => true, "select" => true, "convertfrom" => true,
+        "convertto" => true, "export" => true, "import" => true,
+        "resolve" => true, "enable" => true, "disable" => true, "wait" => true,
+        "join" => true, "split" => true, "push" => true, "pop" => true,
+        "show" => true, "enter" => true, "exit" => true, "find" => true,
+        "install" => true, "uninstall" => true, "update" => true, "save" => true,
+        "register" => true, "unregister" => true, "compare" => true,
+        "sort" => true, "group" => true, "tee" => true,
+        _ => false,
+    }
+    if !valid_verb { return false }
+    for i in 0..noun.len() {
+        if !is_alnum(noun.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn has_shell_syntax(cmd: str) -> bool {
+    let quote: u8 = 0u8
+    let n: u64 = cmd.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = cmd.byte(i)
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            } else if quote == 34u8 {
+                if c == 36u8 || c == 96u8 { return true }
+                if c == 92u8 && i + 1u64 < n {
+                    let nx: u8 = cmd.byte(i + 1u64)
+                    if nx == 34u8 || nx == 92u8 || nx == 36u8 || nx == 96u8 || nx == 10u8 {
+                        i += 2u64
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if c == 39u8 || c == 34u8 {
+            quote = c
+        } else if c == 124u8 || c == 38u8 || c == 59u8 || c == 60u8 || c == 62u8
+            || c == 36u8 || c == 96u8 || c == 40u8 || c == 41u8 || c == 123u8
+            || c == 125u8 || c == 10u8 || c == 13u8 || c == 42u8 || c == 63u8
+            || c == 91u8 || c == 93u8 || c == 35u8 || c == 33u8 || c == 37u8
+        {
+            return true
+        } else if c == 126u8 {
+            if i == 0u64 || is_ws(cmd.byte(i - 1u64)) { return true }
+        }
+        i += 1u64
+    }
+    quote != 0u8
+}
+
+pub fn tokenize_simple(cmd: str) -> Option<Vec<str>> {
+    let tokens: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_tok: bool = false
+    let quote: u8 = 0u8
+    let n: u64 = cmd.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = cmd.byte(i)
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+                in_tok = true
+            } else if quote == 34u8 && c == 92u8 && i + 1u64 < n {
+                let nx: u8 = cmd.byte(i + 1u64)
+                if nx == 34u8 || nx == 92u8 {
+                    cur.push_byte(nx)
+                    i += 2u64
+                    continue
+                } else {
+                    cur.push_byte(c)
+                }
+            } else {
+                cur.push_byte(c)
+            }
+            i += 1u64
+            continue
+        }
+        if is_ws(c) {
+            if in_tok {
+                let s: str = try { cur.to_str()? } catch { std.Malformed { .. } => return .None }
+                tokens.push(s)
+                cur.clear()
+                in_tok = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == 39u8 || c == 34u8 {
+            quote = c
+            in_tok = true
+            i += 1u64
+            continue
+        }
+        cur.push_byte(c)
+        in_tok = true
+        i += 1u64
+    }
+    if quote != 0u8 { return .None }
+    if in_tok {
+        let s: str = try { cur.to_str()? } catch { std.Malformed { .. } => return .None }
+        tokens.push(s)
+    }
+    .Some(tokens)
+}
+
+pub fn parse_env_assignment(tok: str) -> Option<(str, str)> {
+    let eq: u64 = try { tok.find("=")? } catch { NotFound { .. } => return .None }
+    if eq == 0u64 { return .None }
+    let first: u8 = tok.byte(0u64)
+    if !(is_alpha(first) || first == 95u8) { return .None }
+    for i in 1..eq {
+        let c: u8 = tok.byte(i)
+        if !(is_alnum(c) || c == 95u8) { return .None }
+    }
+    .Some((tok[0u64..eq].clone(), tok[eq + 1u64..tok.len()].clone()))
+}
+
+pub fn quote_win_arg(arg: str) -> str {
+    let needs_quote: bool = arg.is_empty()
+    if !needs_quote {
+        for i in 0..arg.len() {
+            let c: u8 = arg.byte(i)
+            if is_ws(c) || c == 34u8 {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if !needs_quote { return arg.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(arg.len() + 8u64)
+    out.push_byte(34u8)
+    let bs: u64 = 0u64
+    for i in 0..arg.len() {
+        let c: u8 = arg.byte(i)
+        if c == 92u8 {
+            bs += 1u64
+        } else if c == 34u8 {
+            let k: u64 = 0u64
+            while k < bs * 2u64 + 1u64 {
+                out.push_byte(92u8)
+                k += 1u64
+            }
+            out.push_byte(34u8)
+            bs = 0u64
+        } else {
+            let k: u64 = 0u64
+            while k < bs {
+                out.push_byte(92u8)
+                k += 1u64
+            }
+            out.push_byte(c)
+            bs = 0u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < bs * 2u64 {
+        out.push_byte(92u8)
+        k += 1u64
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn build_win_cmdline(program: str, args: Vec<str>, via_cmd_shim: bool) -> str {
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    inner.push_str(quote_win_arg(program))
+    for a in args {
+        inner.push_byte(32u8)
+        inner.push_str(quote_win_arg(a))
+    }
+    let joined: str = try { inner.to_str()? } catch { std.Malformed { .. } => "" }
+    if via_cmd_shim {
+        "cmd.exe /d /s /c \"$joined\""
+    } else {
+        joined
+    }
+}
+
+priv fn has_extension_after_sep(p: str) -> bool {
+    let i: u64 = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = p.byte(i)
+        if c == 47u8 || c == 92u8 { return false }
+        if c == 46u8 { return true }
+    }
+    false
+}
+
+priv fn is_absolute_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0u64) == 47u8 || p.byte(0u64) == 92u8 { return true }
+    p.len() >= 3u64 && is_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8)
+}
+
+priv fn join_path(dir: str, name: str, is_win: bool) -> str {
+    if dir.is_empty() { return name.clone() }
+    let last: u8 = dir.byte(dir.len() - 1u64)
+    if last == 47u8 || last == 92u8 {
+        "$dir$name"
+    } else if is_win {
+        "$dir\\$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn check_candidate(p: str, is_win: bool) -> Option<(str, bool)> needs { SuperviseShim } {
+    if !shim_is_file(p) { return .None }
+    if !is_win {
+        if shim_is_exec(p) { return .Some((p.clone(), false)) }
+        return .None
+    }
+    let lo: str = to_lower_ascii(p)
+    if lo.ends_with(".exe") || lo.ends_with(".com") {
+        .Some((p.clone(), false))
+    } else if lo.ends_with(".cmd") || lo.ends_with(".bat") {
+        .Some((p.clone(), true))
+    } else {
+        .None
+    }
+}
+
+pub fn resolve_executable(prog: str, cwd: str, path_override: Option<str>) -> Option<(str, bool)> needs { SuperviseShim } {
+    let is_win: bool = shim_is_windows()
+    let has_sep: bool = prog.contains("/") || prog.contains("\\")
+    let exts: Vec<str> = []
+    if is_win {
+        let raw_ext: str = match shim_get_env("PATHEXT") {
+            .Some(v) => v,
+            .None => ".COM;.EXE;.BAT;.CMD",
+        }
+        for part in raw_ext.split(";") {
+            let e: str = to_lower_ascii(part.trim())
+            if e == ".exe" || e == ".com" || e == ".cmd" || e == ".bat" {
+                exts.push(e)
+            }
+        }
+        if exts.is_empty() {
+            exts.push(".com")
+            exts.push(".exe")
+            exts.push(".bat")
+            exts.push(".cmd")
+        }
+    }
+    if has_sep {
+        let full: str = if is_absolute_path(prog) || cwd.is_empty() { prog.clone() } else { join_path(cwd, prog, is_win) }
+        if check_candidate(full, is_win) is .Some(hit) { return .Some(hit) }
+        if is_win && !has_extension_after_sep(full) {
+            for ext in exts {
+                let cand: str = "$full$ext"
+                if check_candidate(cand, true) is .Some(hit) { return .Some(hit) }
+            }
+        }
+        return .None
+    }
+    let path_str: str = match path_override {
+        .Some(v) => v,
+        .None => shim_get_env("PATH") ?? "",
+    }
+    let sep: str = if is_win { ";" } else { ":" }
+    for dir in path_str.split(sep) {
+        if dir.is_empty() { continue }
+        let base: str = join_path(dir, prog, is_win)
+        if check_candidate(base, is_win) is .Some(hit) { return .Some(hit) }
+        if is_win && !has_extension_after_sep(prog) {
+            for ext in exts {
+                let cand: str = "$base$ext"
+                if check_candidate(cand, true) is .Some(hit) { return .Some(hit) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn plan_direct_exec(cmd: str, cwd: str, extra_path: Option<str>) -> Option<DirectPlan> needs { SuperviseShim } {
+    let trimmed: str = cmd.trim()
+    if trimmed.is_empty() || has_shell_syntax(trimmed) { return .None }
+    let .Some(tokens) = tokenize_simple(trimmed) else { return .None }
+    if tokens.is_empty() { return .None }
+
+    let idx: u64 = 0u64
+    let env_keys: Vec<str> = []
+    let env_vals: Vec<str> = []
+    while idx < tokens.len() {
+        if parse_env_assignment(tokens[idx]) is .Some((k, v)) {
+            env_keys.push(k)
+            env_vals.push(v)
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    if idx >= tokens.len() { return .None }
+
+    let prog: str = tokens[idx].clone()
+    let lo: str = to_lower_ascii(prog)
+    if is_shell_builtin(prog) || looks_like_pwsh_cmdlet(prog) { return .None }
+    if lo.ends_with(".ps1") || lo.ends_with(".sh") { return .None }
+
+    let path_ov: Option<str> = extra_path.clone()
+    for j in 0..env_keys.len() {
+        if ascii_eq_ci(env_keys[j], "PATH") {
+            path_ov = .Some(env_vals[j].clone())
+        }
+    }
+    let .Some((resolved, via_cmd)) = resolve_executable(prog, cwd, path_ov) else { return .None }
+    let args: Vec<str> = tokens.slice(idx + 1u64, tokens.len())
+    .Some(DirectPlan { program: resolved, args, env_keys, env_vals, via_cmd_shim: via_cmd })
+}
+
+pub fn resolve_direct_or_fallback(
+    raw_cmd: str,
+    cwd: str,
+    extra_path: Option<str>,
+) -> (str, bool, Vec<str>, Vec<str>) needs { SuperviseShim } {
+    if plan_direct_exec(raw_cmd, cwd, extra_path) is .Some(plan) {
+        let cmdline: str = build_win_cmdline(plan.program, plan.args, plan.via_cmd_shim)
+        return (cmdline, !plan.via_cmd_shim, plan.env_keys, plan.env_vals)
+    }
+    if shim_is_windows() {
+        if shim_is_file("C:\\Program Files\\Git\\usr\\bin\\bash.exe") {
+            let b: str = quote_win_arg("C:\\Program Files\\Git\\usr\\bin\\bash.exe")
+            let a: str = quote_win_arg(raw_cmd)
+            return ("$b -c $a", false, [], [])
+        }
+        if shim_is_file("C:\\Program Files\\Git\\bin\\bash.exe") {
+            let b: str = quote_win_arg("C:\\Program Files\\Git\\bin\\bash.exe")
+            let a: str = quote_win_arg(raw_cmd)
+            return ("$b -c $a", false, [], [])
+        }
+        return ("cmd.exe /d /s /c \"$raw_cmd\"", false, [], [])
+    }
+    (raw_cmd.clone(), false, [], [])
+}

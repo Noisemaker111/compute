@@ -15,7 +15,7 @@ Keep local configuration and notes outside the tracked tree. This repository ign
 - **Node.js 24** recommended for checks and the hub
 - **Bun 1.2+** (for `compute-fleet/` and TypeScript test suites)
 - **Git**
-- **Windows** needs Git Bash, Rust with MSVC build tools, and the .NET Framework C# compiler for the native helpers.
+- **Windows** needs Git Bash and the .NET Framework C# compiler for `pc-probe.exe` (zero Rust/Cargo dependency).
 - **Blood `v0.0.19`** (for the [native programs](docs/native-daemons.md) in `tools/*-blood/`; `door` does not test them): on Windows, use `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` with `%USERPROFILE%\.xwin\splat-desktop` (never modify `%USERPROFILE%\.xwin\splat`) and build from a short path (such as a junction under `%USERPROFILE%\.cache\`).
 
 ## Before your first commit
@@ -26,7 +26,7 @@ Keep local configuration in `~/.compute-fleet/`. For additional checks, put a JS
 
 ## Running the Full Check Suite
 
-Run the main check from the repository root. It installs the locked dependencies and can place platform-specific tests on configured machines. The Windows sharing app has [separate Rust tests](apps/compute-give/README.md#commands).
+Run the main check from the repository root. It installs the locked dependencies and can place platform-specific tests on configured machines. The Windows sharing app has [separate Blood tests](apps/compute-give-blood/README.md#commands).
 
 ```bash
 node scripts/check.mjs
@@ -51,8 +51,8 @@ COMPUTE_ALLOW_REAL_CLOUD=0 node --test tools/*.test.mjs tools/compute-pool/*.tes
 # Fleet Hub checks
 cd compute-fleet && bun run check
 
-# Compute Give (Windows Rust app)
-cd apps/compute-give && cargo test
+# Compute Give (Windows Blood app)
+cd apps/compute-give-blood && blood test --release
 ```
 
 ## Hermetic Test Rules (Required)
@@ -91,7 +91,7 @@ If a Tear run finds a failure, it prints a deterministic `tpbt1_...` replay toke
 - `tools/*-blood/` — [Native programs](docs/native-daemons.md): CLI, daemon, worker, door, GPU broker, MCP servers and routers
 - `tools/pc-sandbox/` — Windows Job Object T3 sandbox daemon
 - `compute-fleet/` — Self-hosted Cloudflare Worker, `FleetHub` Durable Object, React dashboard, and worker agent (`worker-agent/`)
-- `apps/compute-give/` — Standalone Rust desktop app for friend sharing on Windows
+- `apps/compute-give-blood/` — Standalone Blood desktop tray app for friend sharing on Windows
 - `docs/` — Public user and architecture documentation
 - `scripts/check.mjs` — Unified verification script
 

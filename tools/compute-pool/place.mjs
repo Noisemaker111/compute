@@ -163,7 +163,7 @@ export function fleetVramGb(limits, vramTotalGb) {
   return Math.min(slider, total, (total * pct) / 100);
 }
 
-// The Give app's names for its profiles (apps/compute-give profiles.rs), so a skip note reads like the switch the owner flipped.
+// The Give app's names for its profiles (apps/compute-give-blood profiles.blood), so a skip note reads like the switch the owner flipped.
 const GIVE_PROFILE_NAMES = { gaming: "Gaming / Off", work: "Light Work", away: "Away / Max" };
 
 /** Why a fleet machine takes no pool job of any kind right now (owner paused it, or a game is up), or null. */

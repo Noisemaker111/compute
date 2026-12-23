@@ -6,7 +6,7 @@ Start with a local command. Continue to the hub sections if you want a shared da
 
 - **Node.js 24** is recommended. The installers accept Node 22.6 or later. Node versions before 22.18 can require experimental TypeScript stripping.
 - **Git** is needed for cloning and workspace sync. On Windows, install Git for Windows with Git Bash for shell commands.
-- **Windows** builds the launcher and probes with the .NET Framework C# compiler. The native job supervisor builds with Cargo and the MSVC linker. Install [Rust](https://rustup.rs/) and Visual Studio Build Tools with the C++ workload before running Windows jobs.
+- **Windows** builds `pc-probe.exe` with the .NET Framework C# compiler and the native job supervisor (`win-supervise.exe`) with Blood `v0.0.19` and Clang/Windows SDK (zero Rust/Cargo dependency).
 - **Bun 1.2+** runs the hub and TypeScript tools such as `compute disk`, `compute host`, `compute migrate` and `compute toolchains`.
 
 ## 1. Install Compute

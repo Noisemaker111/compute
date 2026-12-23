@@ -156,7 +156,7 @@ compute gpu stop
 Only pair with a trusted hub. The hub supplies the worker program. Review [execution boundaries](security.md#execution-boundaries) before sharing.
 
 1. On the hub, use **Share** or run `compute pair mint`. Send the six-digit code privately. It expires after two minutes and is single-use.
-2. On the Windows PC, set resource limits in [Compute Give](../apps/compute-give/README.md). Keep Full PC access off, choose **Allow resource usage** and enter the code.
+2. On the Windows PC, set resource limits in [Compute Give](../apps/compute-give-blood/README.md). Keep Full PC access off, choose **Allow resource usage** and enter the code.
 3. Confirm the sandbox status in the app. On the hub, check `compute pair` and `compute node` for the device and node identifiers.
 4. To stop sharing, revoke in the app or run `compute pair revoke <device>` with the identifier from `compute pair`.
 
@@ -165,10 +165,9 @@ Only pair with a trusted hub. The hub supplies the worker program. Review [execu
 ### Building `compute-give.exe` from Source
 
 ```powershell
-# From the repository root, replace the URL with your trusted hub
-$env:COMPUTE_GIVE_HUB_URL = "https://compute.example.com"
-cargo build --release --manifest-path apps/compute-give/Cargo.toml
-# Output: apps/compute-give/target/release/compute-give.exe
+cd apps/compute-give-blood
+blood build --release -o build/compute-give.exe
+# Output: apps/compute-give-blood/build/compute-give.exe
 ```
 
-If `apps/compute-give/target/release/compute-give.exe` exists when you run `bun run deploy` in `compute-fleet/`, the deploy script stages it automatically for your hub's `/download/compute-give.exe` endpoint.
+If `apps/compute-give-blood/build/compute-give.exe` exists when you run `bun run deploy` in `compute-fleet/`, the deploy script stages it automatically for your hub's `/download/compute-give.exe` endpoint.

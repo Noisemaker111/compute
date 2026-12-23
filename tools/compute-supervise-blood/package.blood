@@ -1,0 +1,17 @@
+Package {
+    name: "compute_supervise"
+    version: "0.1.0"
+    entry: "compute_supervise.main"
+    ffi: Ffi {
+        symbols: ["cs_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+        windows: Link {
+            libs: ["dbghelp", "user32", "psapi", "advapi32"]
+        }
+        linux: Link {
+            libs: ["pthread", "dl"]
+        }
+    }
+}

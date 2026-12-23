@@ -12,7 +12,7 @@ const row = (rel, text) => ({ rel, line: 1, text });
 
 test("a planted `start /low` in another repo's script fails; the same line in compute's supervisor is compute's own", () => {
   assert.equal(scanLines("jgengine", [row("scripts/gate.cmd", "start /low /wait node scripts/check.mjs")]).length, 1);
-  assert.equal(scanLines("compute", [row("tools/compute-supervise/src/win_job.rs", "BELOW_NORMAL_PRIORITY_CLASS")]).length, 0);
+  assert.equal(scanLines("compute", [row("tools/compute-supervise-blood/sys_shim.c", "BELOW_NORMAL_PRIORITY_CLASS")]).length, 0);
   assert.equal(scanLines("compute", [row("tools/compute-pool/inputs.mjs", `"nice -n 10 python3 -c"`)]).length, 1, "compute outside its enforcement files is held to the rule too");
   assert.equal(scanLines("compute", [row("tools/compute-pool/host-guard.mjs", 'const cpuPct = envPct(env, "COMPUTE_WIN_CPU_CAP_PCT", dials.cpuCapPct, 10, 100);')]).length, 1, "the pool-job cap is no longer compute's own");
   assert.equal(scanLines("compute", [row("tools/compute-pool/work-split.mjs", '{"cpuPct":100,"workCpuPct":40}')]).length, 1, "the 40% work cap beside T3");

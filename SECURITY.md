@@ -6,8 +6,8 @@ For an overview of Compute's isolation boundaries, pairing protocol, and threat 
 
 We treat security issues seriously across all components of Compute:
 
-- **Sandbox & isolation escapes:** Windows AppContainer `--wall` (`compute-fleet/worker-agent/worker-exec.cs`), Job Object containment (`tools/compute-supervise/`, `pc-sandbox-supervisor`), and Linux `systemd` / `cgroup v2` isolation.
-- **Friend pairing & credential handling:** 6-digit pairing code validation (`compute-fleet/worker/pair.ts`), rate limiting, DPAPI sealing, timed Full PC access and `compute-give.exe` token handling (`apps/compute-give/`).
+- **Sandbox & isolation escapes:** Windows AppContainer `--wall` (`compute-fleet/worker-agent/worker-exec.cs`), Job Object containment (`tools/compute-supervise-blood/`, `pc-sandbox-supervisor`), and Linux `systemd` / `cgroup v2` isolation.
+- **Friend pairing & credential handling:** 6-digit pairing code validation (`compute-fleet/worker/pair.ts`), rate limiting, DPAPI sealing, timed Full PC access and `compute-give.exe` token handling (`apps/compute-give-blood/`).
 - **Fleet Hub authentication & authorization:** `ADMIN_TOKEN`, `JOIN_TOKEN`, per-device `cg_` tokens, Cloudflare Access JWT verification, and guest View field allowlisting (`compute-fleet/worker/`).
 - **Remote execution & sync:** Command injection, path traversal in workspace sync or `compute.json` `cwd`, or SSH relay framing bugs (`tools/compute-pool/`).
 

@@ -1,0 +1,59 @@
+/// Compute Give (Blood): lightweight Win32 owner tray app for sharing a Windows PC with a trusted Fleet Hub.
+namespace compute_give
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, GiveShim } {
+        let args: Vec<str> = std.os.args()
+        run_cli(args)
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, GiveShim } {
+    let demo: bool = false
+    let config_path: str = ""
+    let pairing_path: str = ""
+    let hub_override: str = ""
+    let runtime_override: str = ""
+    let script_path: str = ""
+    let tree_path: str = ""
+    let realtime: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Compute Give (Blood)\nUsage: compute-give [--demo] [--config PATH] [--script PATH] [--tree PATH] [--realtime]\n"))? } catch { _ => () }
+            return 0u8
+        } else if a == "--demo" {
+            demo = true
+            i += 1u64
+        } else if a == "--realtime" {
+            realtime = true
+            i += 1u64
+        } else if a == "--config" && i + 1u64 < args.len() {
+            config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--config=") {
+            config_path = a[9u64..a.len()].clone()
+            i += 1u64
+        } else if a == "--script" && i + 1u64 < args.len() {
+            script_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--tree" && i + 1u64 < args.len() {
+            tree_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if config_path.is_empty() {
+        if std.sys.Env.var("COMPUTE_GIVE_CONFIG") is .Some(v) { config_path = v }
+    }
+    if std.sys.Env.var("COMPUTE_GIVE_PAIRING") is .Some(v) { pairing_path = v }
+    if std.sys.Env.var("COMPUTE_HUB_URL") is .Some(v) { hub_override = v }
+    if std.sys.Env.var("COMPUTE_GIVE_RUNTIME") is .Some(v) { runtime_override = v }
+
+    let rc: i32 = shim_run_app(demo, config_path, pairing_path, hub_override, runtime_override, script_path, tree_path, realtime)
+    if rc < 0i32 { 1u8 } else { (rc & 255i32).to_u8() }
+}
