@@ -87,19 +87,21 @@ test("system.slice pressure takes precedence and falls back per resource when un
   assert.deepEqual(readPsi(root, host), { psi: { cpu10: 2.42, mem10: 0, io10: 0 }, psiSource: "system.slice" });
 });
 
-test("durable units enforce the 70% CPU / 75% MemoryHigh / IOWeight=50 ceiling with idle game weights", () => {
+test("durable units enforce the 70% CPU / 75% MemoryHigh / 80% MemoryMax / no-swap / IOWeight=50 ceiling with protected game weights", () => {
   const args = { uid: 993, io: true, cores: 8 };
   const units = renderGuardUnits(args);
   assert.deepEqual(Object.keys(units), [
     "/etc/systemd/system/user-993.slice.d/50-compute-guard.conf", "/etc/systemd/user/compute-pool.slice", "/etc/systemd/user/compute.slice",
-    "/etc/systemd/system/ssh.service.d/50-compute-guard.conf", "/etc/systemd/system/compute.slice", "/etc/systemd/system/compute-pool.slice",
+    "/etc/systemd/system/ssh.service.d/50-compute-guard.conf", "/etc/systemd/system/system-ark\\x2dmap.slice.d/50-compute-guard.conf",
+    "/etc/systemd/system/compute.slice", "/etc/systemd/system/compute-pool.slice",
     "/etc/systemd/system/compute-builds.service", "/etc/systemd/system/compute-door.service",
   ]);
   assert.equal(units["/etc/systemd/system/user-993.slice.d/50-compute-guard.conf"], "[Slice]\nCPUWeight=20\nIOWeight=20\n");
-  assert.equal(units["/etc/systemd/user/compute-pool.slice"], "[Unit]\nDescription=Compute pool jobs\n\n[Slice]\nCPUWeight=idle\nCPUQuota=560%\nMemoryHigh=75%\nIOWeight=50\n");
+  assert.equal(units["/etc/systemd/user/compute-pool.slice"], "[Unit]\nDescription=Compute pool jobs\n\n[Slice]\nCPUWeight=idle\nCPUQuota=560%\nMemoryHigh=75%\nMemoryMax=80%\nMemorySwapMax=0\nIOWeight=50\n");
   assert.equal(units["/etc/systemd/system/ssh.service.d/50-compute-guard.conf"], "[Service]\nCPUWeight=10000\nIOWeight=10000\nMemoryMin=256M\n");
+  assert.equal(units["/etc/systemd/system/system-ark\\x2dmap.slice.d/50-compute-guard.conf"], "[Slice]\nCPUWeight=10000\nIOWeight=10000\n");
   assert.throws(() => renderGuardUnits({ ...args, uid: 0 }), /non-root T3 UID/);
-  assert.equal(renderGuardUnits({ uid: 993, cores: 8 })["/etc/systemd/user/compute-pool.slice"], "[Unit]\nDescription=Compute pool jobs\n\n[Slice]\nCPUWeight=idle\nCPUQuota=560%\nMemoryHigh=75%\n");
+  assert.equal(renderGuardUnits({ uid: 993, cores: 8 })["/etc/systemd/user/compute-pool.slice"], "[Unit]\nDescription=Compute pool jobs\n\n[Slice]\nCPUWeight=idle\nCPUQuota=560%\nMemoryHigh=75%\nMemoryMax=80%\nMemorySwapMax=0\n");
 });
 
 test("the build door's pool is idle at the cgroup root, and its holder is the delegated subtree the door writes into", () => {
@@ -109,6 +111,8 @@ test("the build door's pool is idle at the cgroup root, and its holder is the de
   assert.match(units["/etc/systemd/system/compute.slice"], /^CPUWeight=idle$/m);
   assert.match(units["/etc/systemd/system/compute.slice"], /^CPUQuota=560%$/m);
   assert.match(units["/etc/systemd/system/compute.slice"], /^MemoryHigh=75%$/m);
+  assert.match(units["/etc/systemd/system/compute.slice"], /^MemoryMax=80%$/m);
+  assert.match(units["/etc/systemd/system/compute.slice"], /^MemorySwapMax=0$/m);
   assert.match(units["/etc/systemd/system/compute.slice"], /^IOWeight=50$/m);
   assert.match(units["/etc/systemd/user/compute.slice"], /^CPUWeight=idle$/m);
   const holder = units["/etc/systemd/system/compute-builds.service"];

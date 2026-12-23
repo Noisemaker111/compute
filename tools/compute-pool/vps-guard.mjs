@@ -197,6 +197,8 @@ const T3_WEIGHTS = ["CPUWeight=" + T3_WEIGHT, "IOWeight=" + T3_WEIGHT];
  */
 export const SSHD_UNIT = "ssh.service";
 export const SSHD_PROPS = ["CPUWeight=10000", "IOWeight=10000", "MemoryMin=256M"];
+export const GAME_SLICE_UNIT = "system-ark\\x2dmap.slice";
+export const GAME_PROPS = ["CPUWeight=10000", "IOWeight=10000"];
 
 /**
  * The build door (`compute-door` Blood binary, with `door.ts` kept as Bun fallback): builds that skip `compute run`
@@ -262,6 +264,7 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length, do
     "CPUWeight=" + POOL_CPU_WEIGHT,
     "CPUQuota=" + ceil.cpuQuotaPct + "%",
     "MemoryHigh=" + ceil.memHighPct + "%",
+    ...(ceil.memHighPct != null ? ["MemoryMax=" + Math.min(95, ceil.memHighPct + 5) + "%", "MemorySwapMax=0"] : []),
     ...(ioWeight ? ["IOWeight=" + POOL_IO_WEIGHT] : []),
     "",
   ].join("\n");
@@ -270,6 +273,7 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length, do
     ["/etc/systemd/user/" + POOL_SLICE]: idle("Compute pool jobs", io),
     "/etc/systemd/user/compute.slice": idle("Compute pool (idle beside app.slice)", io),
     ["/etc/systemd/system/" + SSHD_UNIT + ".d/50-compute-guard.conf"]: ["[Service]", ...SSHD_PROPS, ""].join("\n"),
+    ["/etc/systemd/system/" + GAME_SLICE_UNIT + ".d/50-compute-guard.conf"]: ["[Slice]", ...GAME_PROPS, ""].join("\n"),
     // The root cgroup always has the io controller, so the system pool always gets its IO weight.
     "/etc/systemd/system/compute.slice": idle("Builds on this box, idle beside system.slice and user.slice", true),
     ["/etc/systemd/system/" + POOL_SLICE]: idle("Builds the compute door caught", true),
@@ -453,6 +457,15 @@ export async function vpsGuardCommand(args, { isVps, getLimits }) {
     run("systemctl", ["daemon-reload"]);
     run("systemctl", ["set-property", "--runtime", "user-" + uid + ".slice", ...T3_WEIGHTS, "CPUQuota=", "MemoryMax=infinity"]);
     run("systemctl", ["set-property", "--runtime", SSHD_UNIT, ...SSHD_PROPS]);
+    run("systemctl", ["set-property", "--runtime", GAME_SLICE_UNIT, ...GAME_PROPS]);
+    // Raise running ASA server services to match ark-map@* without restarting them.
+    try {
+      const asaOut = execFileSync("systemctl", ["list-units", "--type=service", "--state=running", "--no-legend", "--plain", "asa-*server*.service"], { encoding: "utf8" });
+      for (const line of asaOut.split(/\r?\n/)) {
+        const unit = line.trim().split(/\s+/)[0];
+        if (unit) run("systemctl", ["set-property", "--runtime", unit, ...GAME_PROPS]);
+      }
+    } catch {}
     run("systemctl", ["enable", DOOR_UNITS[0]]);
     run("systemctl", ["restart", DOOR_UNITS[0]]); // pools live in compute-builds.service, so a restart drops no build
     userCtl(["daemon-reload"]);

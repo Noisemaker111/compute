@@ -11,8 +11,8 @@ pub const PC_TARGET_PCT: u64 = 70u64
 pub const GUARD_TELEMETRY_STALE_MS: u64 = 45_000u64
 pub const GUARD_GAME_FLOOR_PCT: u64 = 15u64
 pub const GUARD_GAME_CEIL_PCT: u64 = 45u64
-pub const GUARD_IDLE_FLOOR_PCT: u64 = 25u64
-pub const GUARD_IDLE_CEIL_PCT: u64 = 70u64
+pub const GUARD_IDLE_FLOOR_PCT: u64 = 30u64
+pub const GUARD_IDLE_CEIL_PCT: u64 = 75u64
 pub const GUARD_RAMP_UP_STEP: u64 = 4u64
 pub const GUARD_RAISE_DEADBAND: u64 = 2u64
 pub const PC_MINUTES_MAX_BYTES: u64 = 8_388_608u64
@@ -574,7 +574,8 @@ pub fn compute_guard_cap(
     }
     let other_f: f64 = if whole > guard_share { whole - guard_share } else { 0.0 }
     let other_pct: u64 = round_u64(other_f)
-    let diff: i64 = PC_TARGET_PCT.to_i64() - other_pct.to_i64()
+    let effective_target: u64 = if gaming || PC_TARGET_PCT >= ceil { PC_TARGET_PCT } else { ceil }
+    let diff: i64 = effective_target.to_i64() - other_pct.to_i64()
     let raw_pct: u64 = if diff <= 0i64 { floor } else { clamp_u64(diff.to_u64(), floor, ceil) }
 
     let cpu_pct: u64 = raw_pct
@@ -596,7 +597,7 @@ pub fn compute_guard_cap(
     }
     let whole_r: u64 = round_u64(whole)
     let guard_r: u64 = round_u64(guard_share)
-    let reason: str = "${g_label}: PC ${whole_r}%, guard ${guard_r}%, other ${other_pct}% -> target ${PC_TARGET_PCT}% (${raw_pct}% raw, floor ${floor}%, ceil ${ceil}%)"
+    let reason: str = "${g_label}: PC ${whole_r}%, guard ${guard_r}%, other ${other_pct}% -> target ${effective_target}% (${raw_pct}% raw, floor ${floor}%, ceil ${ceil}%)"
     GuardCapDecision {
         cpu_pct,
         affinity_mask,

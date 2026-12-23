@@ -47,13 +47,13 @@ test("computeGuardCap holds whole-PC CPU under 70%, drops immediately on spikes,
   assert.equal(db.rawPct, 22);
   assert.equal(db.cpuPct, 20);
 
-  // No game: opens up to 70% ceiling (Memo #147) and clears affinity mask
-  const idle = computeGuardCap({ pcCpuPct: 12, cores: 24, game: null, guardCpuOneCorePct: 120, prevCpuPct: 70 });
-  assert.equal(idle.cpuPct, 63);
+  // No game: opens up to 75% ceiling (leaving 25% headroom below 100%) and clears affinity mask
+  const idle = computeGuardCap({ pcCpuPct: 12, cores: 24, game: null, guardCpuOneCorePct: 120, prevCpuPct: 75 });
+  assert.equal(idle.cpuPct, 68);
   assert.equal(idle.affinityMask, 0);
-  const idleMax = computeGuardCap({ pcCpuPct: 2, cores: 24, game: null, guardCpuOneCorePct: 48, prevCpuPct: 70 });
+  const idleMax = computeGuardCap({ pcCpuPct: 2, cores: 24, game: null, guardCpuOneCorePct: 48, prevCpuPct: 75 });
   assert.equal(idleMax.cpuPct, GUARD_IDLE_CEIL_PCT);
-  const idleFloor = computeGuardCap({ pcCpuPct: 90, cores: 24, game: null, guardCpuOneCorePct: 240, prevCpuPct: 30 });
+  const idleFloor = computeGuardCap({ pcCpuPct: 90, cores: 24, game: null, guardCpuOneCorePct: 240, prevCpuPct: 35 });
   assert.equal(idleFloor.cpuPct, GUARD_IDLE_FLOOR_PCT);
 
   // Missing CPU reading fails safe to floor, never uncapped
@@ -65,7 +65,7 @@ test("computeGuardCap holds whole-PC CPU under 70%, drops immediately on spikes,
   const skewed = computeGuardCap({ pcCpuPct: 79, cores: 24, game: null, guardCpuOneCorePct: 1445, guardLimitCpuPct: 53, prevCpuPct: 53 });
   assert.equal(skewed.guardCpuPct, 53);
   assert.equal(skewed.otherPct, 26);
-  assert.equal(skewed.cpuPct, 44);
+  assert.equal(skewed.cpuPct, 49);
   const noDoubleDrop = computeGuardCap({ pcCpuPct: 90, cores: 24, game: "ShooterGame.exe", guardCpuOneCorePct: 960, guardLimitCpuPct: 100, prevCpuPct: 20 });
   assert.equal(noDoubleDrop.guardCpuPct, 40);
   assert.equal(noDoubleDrop.cpuPct, 20);

@@ -67,7 +67,14 @@ compute vps-guard --status
 compute vps-guard --dry-run
 ```
 
-**Review the effect on other users before applying.** Running `compute vps-guard --apply` as root changes host-wide systemd settings. The policy can lower the CPU weight of login slices outside Compute, with exceptions for configured game logins. Check the proposed units, account names and cgroup delegation on your host. Installing this guard is optional.
+**Review the effect on other users before applying.** Running `compute vps-guard --apply` as root changes host-wide systemd settings. It puts builds (`compute.slice` and `compute-pool.slice`) at `CPUWeight=idle` with a `CPUQuota`, `MemoryHigh`, hard `MemoryMax`, `MemorySwapMax=0`, and `IOWeight=50` so builds cannot starve live services or push them into swap, while setting `CPUWeight=10000` and `IOWeight=10000` on live game slices/services (`system-ark\x2dmap.slice` and running `asa-*server*.service` units) at runtime with zero restarts. On a shared host, place the worker service itself inside `compute-pool.slice` with `Nice=19` and `IOSchedulingClass=idle` before enabling `"poolWork": true` in `~/.compute-fleet/hosts.json`. Check the proposed units, account names and cgroup delegation on your host. Installing this guard is optional.
+
+### Windows Host Headroom (`guard-cap`)
+
+When `main-t3-guard` (`win-supervise.exe guard`) is active, `compute-daemon` dynamically updates `limits.json` on every `pc meter` tick:
+
+- **No game running:** ceiling `75%` / floor `30%` (leaves >=25% CPU headroom below 100% without choking normal work on brief spikes; clears CPU affinity).
+- **Game running:** whole-PC target `70%`, guard ceiling `45%` / floor `15%`, and upper-half CPU affinity (`JOB_OBJECT_LIMIT_AFFINITY`) so live games keep uncontested cores.
 
 ### Prepare toolchains
 

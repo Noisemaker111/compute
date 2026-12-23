@@ -117,20 +117,20 @@ test "compute_guard_cap matches guard-cap.mjs floors, ceilings, ramp-up, and hal
     assert(half_cpu_mask(24u64) == 0x00FF_F000u64)
     assert(half_cpu_mask(2u64) == 0u64)
 
-    // No game, idle PC: clamps at idle ceiling (70%), affinity 0
-    let d1: GuardCapDecision = compute_guard_cap(.Some(20u64), 24u64, .None, 240.0, .Some(70u64), .None)
-    assert(d1.cpu_pct == 60u64)
+    // No game, idle PC: uses 75% idle target/ceiling, affinity 0
+    let d1: GuardCapDecision = compute_guard_cap(.Some(20u64), 24u64, .None, 240.0, .Some(75u64), .None)
+    assert(d1.cpu_pct == 65u64)
     assert(d1.affinity_mask == 0u64)
 
-    // Game active: ceiling drops to 45%, affinity = upper half
-    let d2: GuardCapDecision = compute_guard_cap(.Some(50u64), 24u64, .Some("ShooterGame.exe"), 240.0, .Some(45u64), .Some(60u64))
+    // Game active: target drops to 70%, ceiling 45%, affinity = upper half
+    let d2: GuardCapDecision = compute_guard_cap(.Some(50u64), 24u64, .Some("ShooterGame.exe"), 240.0, .Some(45u64), .Some(65u64))
     assert(d2.cpu_pct == 30u64)
     assert(d2.affinity_mask == 0x00FF_F000u64)
 
-    // Ramp-up is limited to +4% per tick; deadband <= 2% holds prev
-    let d3: GuardCapDecision = compute_guard_cap(.Some(20u64), 24u64, .None, 0.0, .None, .Some(48u64))
+    // Ramp-up is limited to +4% per tick; deadband <= 2% holds prev (75 - 25 = 50, diff = 2 <= deadband)
+    let d3: GuardCapDecision = compute_guard_cap(.Some(25u64), 24u64, .None, 0.0, .None, .Some(48u64))
     assert(d3.cpu_pct == 48u64) // raw = 50, diff = 2 <= deadband
-    let d4: GuardCapDecision = compute_guard_cap(.Some(10u64), 24u64, .None, 0.0, .None, .Some(48u64))
+    let d4: GuardCapDecision = compute_guard_cap(.Some(15u64), 24u64, .None, 0.0, .None, .Some(48u64))
     assert(d4.cpu_pct == 52u64) // raw = 60, prev + 4 = 52
 }
 

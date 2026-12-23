@@ -19,8 +19,8 @@ export const GUARD_DIR_NAME = "main-t3-guard";
 export const GUARD_TELEMETRY_STALE_MS = 45_000; // 3x the 15 s file interval after guard telemetry rotation
 export const GUARD_GAME_FLOOR_PCT = 15; // ~3.6 of 24 cores: T3 server + chats never freeze during heavy game spikes
 export const GUARD_GAME_CEIL_PCT = 45;  // ~10.8 of 24 cores: keep >=55% unreserved while a game is open
-export const GUARD_IDLE_FLOOR_PCT = 25; // ~6.0 of 24 cores when no game is open
-export const GUARD_IDLE_CEIL_PCT = PC_TARGET_PCT; // 70% whole-PC ceiling (Memo #147)
+export const GUARD_IDLE_FLOOR_PCT = 30; // ~7.2 of 24 cores when no game is open (avoids choking chats on brief spikes)
+export const GUARD_IDLE_CEIL_PCT = 75;  // keep >=25% headroom below 100% when idle; gaming stays at PC_TARGET_PCT (70%)
 export const GUARD_RAMP_UP_STEP = 4;    // slow rise avoids Defender-coupled sawtooth; drops are immediate
 export const GUARD_RAISE_DEADBAND = 2;
 export const GUARD_LOG_MAX_BYTES = 1 << 20;
@@ -125,8 +125,9 @@ export function computeGuardCap({
     ? clamp(Number(guardLimitCpuPct), 5, 100)
     : null;
   const guardShare = activeCap != null ? Math.min(rawGuardShare, activeCap) : rawGuardShare;
+  const effectiveTarget = gaming ? targetPct : Math.max(targetPct, ceil);
   const otherPct = Math.round(Math.max(0, whole - guardShare));
-  const rawPct = clamp(Math.round(targetPct - otherPct), floor, ceil);
+  const rawPct = clamp(Math.round(effectiveTarget - otherPct), floor, ceil);
 
   let cpuPct = rawPct;
   if (prevValid) {
@@ -138,8 +139,8 @@ export function computeGuardCap({
     // Drops are immediate so sudden game/Defender/agent spikes cannot sit near 100%.
   }
   cpuPct = clamp(cpuPct, floor, ceil);
-  const why = `${gaming ? `game ${game}` : "no game"}: PC ${Math.round(whole)}%, guard ${Math.round(guardShare)}%, other ${otherPct}% -> target ${targetPct}% (${rawPct}% raw, floor ${floor}%, ceil ${ceil}%)`;
-  return { cpuPct, affinityMask, targetPct, otherPct, guardCpuPct: Math.round(guardShare), rawPct, gaming, reason: why };
+  const why = `${gaming ? `game ${game}` : "no game"}: PC ${Math.round(whole)}%, guard ${Math.round(guardShare)}%, other ${otherPct}% -> target ${effectiveTarget}% (${rawPct}% raw, floor ${floor}%, ceil ${ceil}%)`;
+  return { cpuPct, affinityMask, targetPct: effectiveTarget, otherPct, guardCpuPct: Math.round(guardShare), rawPct, gaming, reason: why };
 }
 
 function readExistingLimits(file) {
