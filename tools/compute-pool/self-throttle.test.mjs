@@ -132,12 +132,12 @@ test("compute never hands a job on Jon's PC a CPU cap, a lower priority or backg
 
 test("a scheduled task left at Task Scheduler's default priority 7 starts BelowNormal and fails; Normal, vendor and Windows' own pass", () => {
   const sites = taskSites([
-    { name: "Ettin Telemetry Tagger", path: "\\", priority: 7, execute: 'conhost.exe --headless "C:\\Users\\x\\python.exe" tagger.py' },
+    { name: "Telemetry Tagger", path: "\\", priority: 7, execute: 'conhost.exe --headless "C:\\Users\\x\\python.exe" tagger.py' },
     { name: "vps T3 tunnel", path: "\\", priority: 4, execute: "ssh.exe -N" },
     { name: "NvDriverUpdateCheckDaily", path: "\\", priority: 7, execute: '"C:\\Program Files\\NVIDIA Corporation\\nvcontainer.exe"' },
     { name: "QueueReporting", path: "\\Microsoft\\Windows\\Windows Error Reporting\\", priority: 7, execute: "wermgr.exe" },
     { name: "ROBRUN guard on", path: "\\", priority: 7, execute: "powershell.exe -File guard.ps1" },
   ]);
-  assert.deepEqual(sites.map((s) => s.file), ["\\Ettin Telemetry Tagger"]);
+  assert.deepEqual(sites.map((s) => s.file), ["\\Telemetry Tagger"]);
   assert.match(sites[0].what, /priority 7 \(starts BelowNormal/);
 });

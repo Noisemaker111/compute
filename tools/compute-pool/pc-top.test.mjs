@@ -170,27 +170,27 @@ test("the saturation check fails on the real 2026-12-21 01:35-01:48 minutes, and
   assert.equal(saturationVerdict({ minutes: [] }, { remoteIdleCores: 15.8, ceilingPct: 35 }), null);
 });
 
-test("PcMeter tracks per-family I/O bytes and the check fails on old ettin-serve (1,259 GB/d read) and passes on today's (33 GB/d)", async () => {
+test("PcMeter tracks per-family I/O bytes and the check fails on high tagger_daemon read (1,259 GB/d) and passes at 33 GB/d", async () => {
   const { saturationVerdict } = await import("./pc-top.mjs");
   const GiB = 1024 ** 3;
   const bytesForGBd = (gbd, secs) => Math.round((gbd * GiB * secs) / 86400);
 
-  // Old ettin-serve numbers (2026-12-21 baseline before fix): 1,259.3 GB/day reads over 60 s.
+  // Runaway helper read: 1,259.3 GB/day over 60 s exceeds the 100 GB/day ceiling.
   const oldMeter = new PcMeter({ cores: 24, minuteTicks: 1 });
-  oldMeter.apply(frame(0, 0, 0, [[42, 4, "ettin-serve.exe", 100, 0, 1e8, 0, 0]]));
-  oldMeter.apply(frame(60_000, 8.5, 1431.5, [[42, 4, "ettin-serve.exe", 100, 8.5 * S, 1e8, bytesForGBd(1259.3, 60), bytesForGBd(0.1, 60)]]));
+  oldMeter.apply(frame(0, 0, 0, [[42, 4, "tagger_daemon.exe", 100, 0, 1e8, 0, 0]]));
+  oldMeter.apply(frame(60_000, 8.5, 1431.5, [[42, 4, "tagger_daemon.exe", 100, 8.5 * S, 1e8, bytesForGBd(1259.3, 60), bytesForGBd(0.1, 60)]]));
   const oldReport = pcHourReport(oldMeter.history());
   const oldVerdict = saturationVerdict(oldReport, { remoteIdleCores: 0, ceilingPct: 35 });
   assert.equal(oldVerdict.ok, false, "must fail even when PC CPU is low and remote idle cores are 0");
   assert.equal(oldVerdict.ioBad.length, 1);
-  assert.equal(oldVerdict.ioBad[0].name, "ettin-serve");
+  assert.equal(oldVerdict.ioBad[0].name, "tagger_daemon");
   assert.equal(oldVerdict.ioBad[0].kind, "read");
-  assert.match(oldVerdict.lines.join("\n"), /helper I\/O culprit: ettin-serve read 1259\.\d GB\/day \(limit 100 GB\/day\)/);
+  assert.match(oldVerdict.lines.join("\n"), /helper I\/O culprit: tagger_daemon read 1259\.\d GB\/day \(limit 100 GB\/day\)/);
 
-  // Today's ettin-serve numbers (post-upgrade live measurement): 33.2 GB/day reads over 60 s.
+  // Steady-state helper read: 33.2 GB/day over 60 s stays under the ceiling.
   const newMeter = new PcMeter({ cores: 24, minuteTicks: 1 });
-  newMeter.apply(frame(0, 0, 0, [[42, 4, "ettin-serve.exe", 100, 0, 1e8, 0, 0]]));
-  newMeter.apply(frame(60_000, 2.5, 1437.5, [[42, 4, "ettin-serve.exe", 100, 2.5 * S, 1e8, bytesForGBd(33.2, 60), 0]]));
+  newMeter.apply(frame(0, 0, 0, [[42, 4, "tagger_daemon.exe", 100, 0, 1e8, 0, 0]]));
+  newMeter.apply(frame(60_000, 2.5, 1437.5, [[42, 4, "tagger_daemon.exe", 100, 2.5 * S, 1e8, bytesForGBd(33.2, 60), 0]]));
   const newReport = pcHourReport(newMeter.history());
   const newVerdict = saturationVerdict(newReport, { remoteIdleCores: 0, ceilingPct: 35 });
   assert.equal(newVerdict.ok, true);

@@ -36,15 +36,15 @@ test("the daemon's own table passes, and an unlisted scheduled task fails", () =
 
 test("a resident poller is measured live: under budget passes, over budget fails until its owner fixes it", () => {
   const procs = [
-    { pid: 1, cmd: '"C:\\x\\ettin-serve.exe" --port 1', cpuS: 289 * 4, ageH: 4 },
+    { pid: 1, cmd: 'python.exe "C:\\x\\tagger_daemon.py"', cpuS: 289 * 4, ageH: 4 },
     { pid: 2, cmd: "node C:/p/compute/tools/compute-daemon.mjs", cpuS: 19 * 3, ageH: 3 },
     { pid: 3, cmd: "notepad.exe", cpuS: 9999, ageH: 1 },
   ];
   const costs = residentCosts(procs);
-  assert.deepEqual(costs.map((c) => [c.name, c.cpuMsPerHour]), [["compute daemon (PC meter)", 19_000], ["Ettin serve", 289_000]]);
+  assert.deepEqual(costs.map((c) => [c.name, c.cpuMsPerHour]), [["compute daemon (PC meter)", 19_000], ["thread-control tagger", 289_000]]);
   const v = readRecurring({ allowFile: "nonexistent.json", tasks: () => [], residents: () => costs });
   assert.equal(v.rows.find((r) => r.name === "compute daemon (PC meter)").ok, true);
-  const ettin = v.rows.find((r) => r.name === "Ettin serve");
-  assert.equal(ettin.ok, false);
-  assert.match(ettin.problems.join(), /289 s CPU an hour \(budget 60 s\)/);
+  const tagger = v.rows.find((r) => r.name === "thread-control tagger");
+  assert.equal(tagger.ok, false);
+  assert.match(tagger.problems.join(), /289 s CPU an hour \(budget 60 s\)/);
 });

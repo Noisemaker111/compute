@@ -196,7 +196,7 @@ export function scanAll(roots, looseDirs, { exceptions = readExceptions() } = {}
 /**
  * Scheduled tasks on this Windows PC that launch below normal. Task Scheduler gives a task priority 7 unless it says
  * otherwise, and 7-10 start the process BelowNormal or lower (4-6 are Normal), so every service registered with the
- * default quietly throttled itself: 2026-12-21, 15 of the agent stack's tasks (T3's hub and guard, Ettin, Ember, the
+ * default quietly throttled itself: 2026-12-21, 15 of the agent stack's tasks (T3's hub and guard, Ember, the
  * tunnel, compute's console guard). Vendor tasks (an action under Program Files) and Jon's game tooling are not ours.
  * tasks: [{name, path, priority, execute}] (windowsTasks reads them).
  */

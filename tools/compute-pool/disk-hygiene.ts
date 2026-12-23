@@ -64,7 +64,7 @@ export type Opts = {
   pruneReleases?: boolean; pruneUnpacked?: boolean; pruneCaptures?: boolean;
   keepReleases: number; keepCaptures: number; unpackAgeHours: number; captureAgeHours: number; explicitRoots: boolean;
 };
-export type ReleaseEntry = { app: "CustomT3" | "Ettin"; path: string; bytes: number; reasons?: string[] };
+export type ReleaseEntry = { app: "CustomT3"; path: string; bytes: number; reasons?: string[] };
 export type ReleasePlan = { keep: ReleaseEntry[]; remove: ReleaseEntry[] };
 export type ReleaseResult = { kept: ReleaseEntry[]; removed: ReleaseEntry[]; failed: ReleaseEntry[]; freedBytes: number };
 export type UnpackedResult = { removed: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
@@ -707,7 +707,7 @@ export function cacheReport(poolDir?: string, sizes = false): CacheInfo[] {
   return out;
 }
 
-// ---------- release retention (CustomT3 & Ettin) ----------
+// ---------- release retention (CustomT3) ----------
 
 function sha256File(p: string): string {
   try {
@@ -717,35 +717,26 @@ function sha256File(p: string): string {
   }
 }
 
-function defaultEttinTaskText(): string {
-  if (!IS_WIN) return "";
-  const r = sh(["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-ScheduledTask | Where-Object { $_.TaskName -match 'ettin' } | ForEach-Object { $_.Actions[0].Arguments }) -join \"`n\""], undefined, 15_000);
-  return r.code === 0 ? r.out : "";
-}
-
 function procCommandBlob(snap: ProcSnap): string {
   return [...snap.held.map((h) => h.path), ...snap.cmdlines.map((c) => c.cmd)].join("\n").toLowerCase();
 }
 
 /**
- * Decides which versioned releases under CustomT3/releases and Ettin/installs to keep vs remove.
+ * Decides which versioned releases under CustomT3/releases to keep vs remove.
  * Always keeps: newest `keep` (>= 2: live + previous rollback), any release matching the Desktop live launcher hash,
- * any release referenced by a running process or Ettin scheduled task, and (transitively) every CustomT3 release whose
+ * any release referenced by a running process, and (transitively) every CustomT3 release whose
  * `runtime/` is referenced by a kept release's `runtime.txt`.
  */
 export function planReleasePrune(cfg: {
   ct3Root?: string;
-  ettinRoot?: string;
   keep?: number;
   desktopExe?: string;
-  taskText?: string;
   procText?: string;
   snap?: ProcSnap;
 } = {}): ReleasePlan {
   const keepN = Math.max(2, cfg.keep ?? 2);
   const localAppData = process.env.LOCALAPPDATA ?? "";
   const ct3Root = cfg.ct3Root ?? (localAppData ? path.join(localAppData, "CustomT3", "releases") : "");
-  const ettinRoot = cfg.ettinRoot ?? (localAppData ? path.join(localAppData, "Ettin", "installs") : "");
   const procText = (cfg.procText ?? (cfg.snap ? procCommandBlob(cfg.snap) : "")).toLowerCase();
   const keep: ReleaseEntry[] = [];
   const remove: ReleaseEntry[] = [];
@@ -793,31 +784,6 @@ export function planReleasePrune(cfg: {
       const bytes = measureNoJunctions(d);
       if (reasons) keep.push({ app: "CustomT3", path: d, bytes, reasons: [...reasons] });
       else remove.push({ app: "CustomT3", path: d, bytes });
-    }
-  }
-
-  if (ettinRoot && existsSync(ettinRoot)) {
-    const dirs = readdirSync(ettinRoot, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{14}-[0-9a-f]{8}$/.test(e.name))
-      .map((e) => path.join(ettinRoot, e.name))
-      .sort((a, b) => path.basename(b).localeCompare(path.basename(a)));
-    const taskText = (cfg.taskText ?? defaultEttinTaskText()).toLowerCase();
-    const prevFile = path.join(ettinRoot, "previous-upgrade.json");
-    let prevText = "";
-    try {
-      prevText = existsSync(prevFile) ? readFileSync(prevFile, "utf8").toLowerCase() : "";
-    } catch {}
-    for (let i = 0; i < dirs.length; i++) {
-      const d = dirs[i];
-      const name = path.basename(d).toLowerCase();
-      const reasons: string[] = [];
-      if (i < keepN) reasons.push(`newest ${keepN}`);
-      if (taskText && taskText.includes(name)) reasons.push("scheduled task");
-      if (prevText && prevText.includes(name)) reasons.push("previous-upgrade.json");
-      if (procText && procText.includes(name)) reasons.push("running process");
-      const bytes = measureNoJunctions(d);
-      if (reasons.length) keep.push({ app: "Ettin", path: d, bytes, reasons });
-      else remove.push({ app: "Ettin", path: d, bytes });
     }
   }
 
@@ -1442,7 +1408,7 @@ if (import.meta.main) {
       }
       let releases: Report["releases"];
       if (o.pruneReleases || (!o.explicitRoots && !targeted && IS_WIN)) {
-        const plan = await step("plan release retention (CustomT3 & Ettin)", () => planReleasePrune({ keep: o.keepReleases, snap }));
+        const plan = await step("plan release retention (CustomT3)", () => planReleasePrune({ keep: o.keepReleases, snap }));
         releases = { keep: plan.keep, remove: plan.remove };
         if (o.apply && o.pruneReleases && plan.remove.length) {
           releases.result = await step(`remove ${plan.remove.length} old release(s)`, () => applyReleasePrune(plan, { apply: true }));

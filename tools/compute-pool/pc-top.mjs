@@ -239,10 +239,9 @@ export function formatPcHour(r, { label = "pc" } = {}) {
 
 /**
  * Always-on helper I/O ceilings (GiB/day) enforced by `saturationVerdict` (`compute top --check`).
- * Post-fix steady-state: ettin-serve ~33 GB/d read, cli-proxy-api ~0-5 GB/d write (Windows counts loopback HTTP as writes).
+ * Post-fix steady-state: cli-proxy-api ~0-5 GB/d write (Windows counts loopback HTTP as writes).
  */
 export const HELPER_IO_CEILINGS_GBD = {
-  "ettin-serve": { read: 100, write: 25 },
   "cli-proxy-api": { read: 25, write: 25 },
   "tagger_daemon": { read: 100, write: 25 },
   "python": { read: 150, write: 50 },

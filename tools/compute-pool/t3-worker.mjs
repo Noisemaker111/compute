@@ -381,7 +381,7 @@ export function hqLaunchSpec({ environmentId, projectId, title = "Cloud worker t
       "Windows-only builds, MSI/NSIS/Electron Windows packaging, and Windows-only tests (e.g. OpenARK Windows client/payload crates, Win32 Job Objects)",
       "Tasks needing the owner's signed-in Chrome browser (existing web sessions, hosting/billing consoles, Chrome extension flows)",
       "Live game client smoke probes and GPU/rendering work needing the local RTX 3070",
-      "Live Ettin service / PC-local telemetry, T3 desktop UI verification, and operations touching the local statev2.sqlite",
+      "PC-local telemetry, T3 desktop UI verification, and operations touching the local statev2.sqlite",
     ],
   };
 }

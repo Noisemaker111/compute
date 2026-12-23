@@ -85,7 +85,7 @@ delegate_task({
 - Windows-only builds, Windows installers/Electron packaging, and Windows-only tests (OpenARK Windows client/payload crates, Win32 Job Objects).
 - Tasks requiring the owner's signed-in Chrome browser (existing web sessions, hosting/billing consoles, Chrome extensions).
 - Live ARK game client smoke probes and local RTX 3070 GPU/rendering tasks.
-- Live Ettin service, PC-local telemetry, T3 desktop UI verification, and operations reading the local chat store (`statev2.sqlite`).
+- PC-local telemetry, T3 desktop UI verification, and operations reading the local chat store (`statev2.sqlite`).
 
 ## 6. Host Options & Price Comparison (Live 2026-12-22, Including GCP at Real Money)
 

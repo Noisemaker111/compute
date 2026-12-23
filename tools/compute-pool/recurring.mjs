@@ -58,7 +58,6 @@ export const RESIDENT = [
   { name: "compute ssh-mux", match: /ssh-mux\.mjs\s+--daemon/i, owner: "compute" },
   { name: "T3 guard (win-supervise guard)", match: /win-supervise\.exe"?\s+guard\b/i, owner: "compute (samples every 1 s until T3 restarts on the 15 s build)" },
   { name: "work cap", match: /work-cap\.exe"?\s+work-cap/i, owner: "compute (removed: the 40% cap is gone)" },
-  { name: "Ettin serve", match: /ettin-serve\.exe/i, owner: "ettin" },
   { name: "thread-control tagger", match: /tagger_daemon\.py/i, owner: "thread-control" },
   { name: "CLIProxyAPI hub", match: /cli-proxy-api\.exe/i, owner: "tokens-and-context" },
   { name: "home-network probe", match: /netprobe\.exe/i, owner: "home-network" },

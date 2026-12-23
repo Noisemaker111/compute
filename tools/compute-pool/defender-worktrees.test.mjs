@@ -31,7 +31,7 @@ test("worktree-life: --reap clears only landed, clean, file-free worktrees whose
 });
 
 test("worktree-life: --reap never selects a parked branch, by the worktree's branch or its thread's", () => {
-  const parked = "hq/reload-smooth hq/middle-click t3/tame-phone hq/ko-panel-icons hq/weapon-wheel-equipped hq/chat-prompts hq/wireless-power hq/shrink-gate hq/use-other-inv-fix hq/ettin-page hq/next-move-dialogue next-move-learning hq/check-green pre-push-trunk-only t3/e9967b0a t3/remote-first-placement hq/background-waits hq/idle-session-restart hq/cross-project-delegate hq/land-cross-project t3/fcafd6d8 t3/168f23db hq/old-habits".split(" ");
+  const parked = "hq/reload-smooth hq/middle-click t3/tame-phone hq/ko-panel-icons hq/weapon-wheel-equipped hq/chat-prompts hq/wireless-power hq/shrink-gate hq/use-other-inv-fix hq/next-move-dialogue next-move-learning hq/check-green pre-push-trunk-only t3/e9967b0a t3/remote-first-placement hq/background-waits hq/idle-session-restart hq/cross-project-delegate hq/land-cross-project t3/fcafd6d8 t3/168f23db hq/old-habits".split(" ");
   const protect = new Set(parked);
   const root = "C:\\Users\\me\\.t3\\worktrees\\Projects\\t3-p";
   for (const b of parked) {

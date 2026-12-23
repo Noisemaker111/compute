@@ -392,11 +392,10 @@ describe("scan + apply on real fixtures", () => {
 });
 
 describe("release retention and unpacked perf-loop frames", () => {
-  test("keeps newest 2, live launcher, running process, scheduled task, and transitive runtime.txt targets; unlinks junctions without touching target", () => {
+  test("keeps newest 2, live launcher, running process, and transitive runtime.txt targets; unlinks junctions without touching target", () => {
     const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-rel-"));
     try {
       const ct3 = path.join(base, "CustomT3", "releases");
-      const ettin = path.join(base, "Ettin", "installs");
       const sharedNm = path.join(base, "t3code-nm");
       file(path.join(sharedNm, "pkg.txt"), "keep-me-forever");
       const mkCt3 = (name: string, opts: { rt?: string; exe?: string; linkNm?: boolean } = {}) => {
@@ -416,38 +415,26 @@ describe("release retention and unpacked perf-loop frames", () => {
       const desktopExe = path.join(base, "T3 Code.exe");
       file(desktopExe, "live-bytes");
 
-      const eNew = path.join(ettin, "20261222030000-aaaaaaaa");
-      const ePrev = path.join(ettin, "20261222020000-bbbbbbbb");
-      const eTask = path.join(ettin, "20261220010000-cccccccc");
-      const eOld = path.join(ettin, "20261219010000-dddddddd");
-      for (const d of [eNew, ePrev, eTask, eOld]) file(path.join(d, "ettin-serve.exe"), "e");
-
       const plan = planReleasePrune({
         ct3Root: ct3,
-        ettinRoot: ettin,
         keep: 2,
         desktopExe,
         procText: oldProc.toLowerCase(),
-        taskText: path.join(eTask, "ettin-serve.exe"),
       });
       const keptNames = plan.keep.map((k) => path.basename(k.path)).sort();
       const remNames = plan.remove.map((r) => path.basename(r.path)).sort();
       expect(keptNames).toEqual([
         "20261218-150000",
         "20261220-010000",
-        "20261220010000-cccccccc",
         "20261222-020000",
         "20261222-030000",
-        "20261222020000-bbbbbbbb",
-        "20261222030000-aaaaaaaa",
       ]);
-      expect(remNames).toEqual(["20261219-010000", "20261219010000-dddddddd"]);
+      expect(remNames).toEqual(["20261219-010000"]);
 
       const res = applyReleasePrune(plan, { apply: true });
-      expect(res.removed.length).toBe(2);
+      expect(res.removed.length).toBe(1);
       expect(res.failed).toEqual([]);
       expect(existsSync(oldDead)).toBe(false);
-      expect(existsSync(eOld)).toBe(false);
       expect(existsSync(path.join(sharedNm, "pkg.txt"))).toBe(true);
     } finally {
       rmSync(base, { recursive: true, force: true });
