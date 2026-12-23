@@ -1,0 +1,297 @@
+/// JSON encoding/decoding utilities, JS-compatible rounding, and ASCII helpers.
+namespace compute_daemon
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+pub fn is_hex_lower(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+pub fn is_lower_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)
+}
+
+pub fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4u8))
+            out.push_byte(hex_digit(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_str(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_json_str(mut b, s)
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn hex_digit(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        out.push_byte(hex_digit(b >> 4u8))
+        out.push_byte(hex_digit(b & 15u8))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let unreserved: bool =
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(c >> 4u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_upper(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 55u8 + d }
+}
+
+/// JS `Math.round(x)` for non-negative floats (rounds half toward +inf).
+pub fn round_u64(x: f64) -> u64 {
+    if x <= 0.0 { return 0u64 }
+    (x + 0.5).to_u64()
+}
+
+/// JS `Math.round(x)` for signed floats.
+pub fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        (x + 0.5).to_i64()
+    } else {
+        // JS Math.round(-0.5) == 0, Math.round(-1.5) == -1
+        let fl: i64 = (x - 0.5).to_i64()
+        let diff: f64 = x - fl.to_f64()
+        if diff >= 1.5 { fl + 2i64 } else if diff >= 0.5 { fl + 1i64 } else { fl }
+    }
+}
+
+/// Pushes a float rounded to `decimals` (1..3) in JS `Number(x.toFixed(d))` format (no trailing `.0`).
+pub fn push_js_fixed(mut out: std.bytes.Bytes, x: f64, decimals: u64) {
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { -x } else { x }
+    let scale: u64 = if decimals == 1u64 { 10u64 } else if decimals == 2u64 { 100u64 } else { 1000u64 }
+    let scaled: u64 = round_u64(ax * scale.to_f64())
+    if scaled == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    if neg { out.push_byte(45u8) }
+    let whole: u64 = scaled / scale
+    let frac: u64 = scaled % scale
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(46u8)
+    if decimals == 1u64 {
+        out.push_u64(frac)
+    } else if decimals == 2u64 {
+        if frac % 10u64 == 0u64 {
+            out.push_u64(frac / 10u64)
+        } else {
+            if frac < 10u64 { out.push_byte(48u8) }
+            out.push_u64(frac)
+        }
+    } else {
+        if frac % 100u64 == 0u64 {
+            out.push_u64(frac / 100u64)
+        } else if frac % 10u64 == 0u64 {
+            let f2: u64 = frac / 10u64
+            if f2 < 10u64 { out.push_byte(48u8) }
+            out.push_u64(f2)
+        } else {
+            if frac < 10u64 {
+                out.push_str("00")
+            } else if frac < 100u64 {
+                out.push_byte(48u8)
+            }
+            out.push_u64(frac)
+        }
+    }
+}
+
+pub fn fmt_js_fixed(x: f64, decimals: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_js_fixed(mut b, x, decimals)
+    try { b.to_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+pub fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn push_opt_i64(mut out: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .Some(n) => out.push_i64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn push_opt_f64_fixed(mut out: std.bytes.Bytes, v: Option<f64>, decimals: u64) {
+    match v {
+        .Some(n) => push_js_fixed(mut out, n, decimals),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn cursor_raw_str(c: std.json.Cursor) -> Option<str> {
+    try {
+        let raw: [u8] = c.raw()?
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn cursor_field_raw(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        let f_opt: Option<std.json.Cursor> = c.get_field(key)?
+        let .Some(fc) = f_opt else { return .None }
+        if fc.kind()? is std.json.Kind.Null { return .None }
+        cursor_raw_str(fc)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parses an ISO-8601 UTC timestamp like `2026-12-22T05:23:57.988Z` to Unix epoch ms.
+pub fn parse_iso_ms(s: str) -> Option<u64> {
+    if s.len() < 19u64 { return .None }
+    let yr: i64 = try { std.num.parse_i64(s[0u64..4u64])? } catch { _ => return .None }
+    let mo: i64 = try { std.num.parse_i64(s[5u64..7u64])? } catch { _ => return .None }
+    let dy: i64 = try { std.num.parse_i64(s[8u64..10u64])? } catch { _ => return .None }
+    let hr: i64 = try { std.num.parse_i64(s[11u64..13u64])? } catch { _ => return .None }
+    let mn: i64 = try { std.num.parse_i64(s[14u64..16u64])? } catch { _ => return .None }
+    let sc: i64 = try { std.num.parse_i64(s[17u64..19u64])? } catch { _ => return .None }
+    if mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > 31i64 { return .None }
+    let y: i64 = if mo <= 2i64 { yr - 1i64 } else { yr }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let m_adj: i64 = if mo > 2i64 { mo - 3i64 } else { mo + 9i64 }
+    let doy: i64 = (153i64 * m_adj + 2i64) / 5i64 + dy - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    if days < 0i64 { return .None }
+    let secs: i64 = days * 86400i64 + hr * 3600i64 + mn * 60i64 + sc
+    if secs < 0i64 { return .None }
+    let ms_part: u64 = if s.len() >= 23u64 && s.byte(19u64) == 46u8 {
+        try { std.num.parse_u64(s[20u64..23u64])? } catch { _ => 0u64 }
+    } else {
+        0u64
+    }
+    .Some(secs.to_u64() * 1000u64 + ms_part)
+}
+
+pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1u64 }
+        let start: u64 = i
+        while i < n && !is_ws(s.byte(i)) { i += 1u64 }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}

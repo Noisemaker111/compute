@@ -1,0 +1,231 @@
+/// Owner-watch (`POST /own`): keeps a remote compute job tied to its owning CLI socket.
+///
+/// Exact parity with `tools/compute-pool/owner-watch.mjs`:
+/// - Validates registration JSON (job id, hex nonce, safe cache path, allowed place).
+/// - Replies `200 OK` + `"held\n"` immediately while keeping the connection open with no timeout.
+/// - If the client writes `"D"` before closing, nothing is reclaimed.
+/// - If the socket closes without `"D"`, spawns one-shot reclaim (stopping & collecting the job).
+namespace compute_daemon
+
+pub struct OwnerReg {
+    pub id: str,
+    pub nonce: str,
+    pub cache: str,
+    pub place_raw: str,
+    pub label: str,
+    pub canonical_json: str,
+}
+
+pub fn is_valid_job_id(id: str) -> bool {
+    if !id.starts_with("cj-") { return false }
+    let rest_len: u64 = id.len() - 3u64
+    if rest_len < 4u64 || rest_len > 32u64 { return false }
+    for i in 3u64..id.len() {
+        if !is_lower_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_valid_nonce(nonce: str) -> bool {
+    if nonce.len() < 8u64 || nonce.len() > 64u64 { return false }
+    for i in 0..nonce.len() {
+        if !is_hex_lower(nonce.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_valid_cache_path(cache: str) -> bool {
+    if !(cache.starts_with("$$HOME/") || cache.starts_with("/")) { return false }
+    if cache.contains("\"") || cache.contains("`") || cache.contains("\n") || cache.contains("\\") || cache.contains("$$(") {
+        return false
+    }
+    true
+}
+
+pub fn is_valid_owner_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 201u64 { return false }
+    let c0: u8 = s.byte(0u64)
+    let first_ok: bool = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    if !first_ok { return false }
+    for i in 1u64..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool =
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 46u8 || c == 95u8 || c == 64u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_ipv4(s: str) -> bool {
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 || !is_all_digits(p) { return false }
+    }
+    true
+}
+
+/// Validates a `POST /own` registration line matching `checkRegistration` in `owner-watch.mjs`.
+pub fn check_registration(line: str, allow_test: bool) -> Result<OwnerReg, str> {
+    let trimmed: str = line.trim()
+    if !trimmed.starts_with("{") { return .Err("not a registration") }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+        let id: str = c.opt_str("id")? ?? ""
+        if !is_valid_job_id(id) { return .Err("bad job id: ${id}") }
+        let nonce: str = c.opt_str("nonce")? ?? ""
+        if !is_valid_nonce(nonce) { return .Err("bad nonce") }
+        let cache: str = c.opt_str("cache")? ?? ""
+        if !is_valid_cache_path(cache) { return .Err("bad cache path") }
+        let place_opt: Option<std.json.Cursor> = c.get_field("place")?
+        let .Some(pc) = place_opt else { return .Err("bad place: {}") }
+        let place_raw: str = cursor_raw_str(pc) ?? "{}"
+        let kind: str = pc.opt_str("kind")? ?? ""
+        let ok: bool = if kind == "vps" {
+            is_valid_owner_name(pc.opt_str("host")? ?? "")
+        } else if kind == "gcp" {
+            is_valid_ipv4(pc.opt_str("ip")? ?? "")
+        } else if kind == "boat" {
+            is_valid_owner_name(pc.opt_str("sbx")? ?? "")
+        } else if kind == "colab" {
+            is_valid_owner_name(pc.opt_str("session")? ?? "")
+        } else if kind == "test" {
+            allow_test
+        } else {
+            false
+        }
+        if !ok {
+            let clip: str = if place_raw.len() > 120u64 { place_raw[0u64..place_raw.floor_char_boundary(120u64)].clone() } else { place_raw }
+            return .Err("bad place: ${clip}")
+        }
+        let raw_label: str = c.opt_str("label")? ?? ""
+        let label: str = if raw_label.len() > 120u64 { raw_label[0u64..raw_label.floor_char_boundary(120u64)].clone() } else { raw_label }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str("{\"id\":")
+        push_json_str(mut b, id)
+        b.push_str(",\"nonce\":")
+        push_json_str(mut b, nonce)
+        b.push_str(",\"cache\":")
+        push_json_str(mut b, cache)
+        b.push_str(",\"place\":")
+        b.push_str(place_raw)
+        b.push_str(",\"label\":")
+        push_json_str(mut b, label)
+        b.push_byte(125u8)
+        let canonical_json: str = try { b.to_str()? } catch { std.Malformed { .. } => trimmed }
+        .Ok(OwnerReg { id, nonce, cache, place_raw, label, canonical_json })
+    } catch {
+        std.json.Bad { .. } => .Err("invalid registration json"),
+    }
+}
+
+/// Decodes as many complete HTTP/1.1 chunks as are available in `raw` into `decoded`, leaving incomplete tail in `raw`.
+pub struct ChunkDecoder {
+    pub raw: std.bytes.Bytes,
+    pub done: bool,
+    pub bad: bool,
+}
+
+pub fn ChunkDecoder.new() -> ChunkDecoder {
+    ChunkDecoder { raw: std.bytes.Bytes.with_capacity(512u64), done: false, bad: false }
+}
+
+pub fn ChunkDecoder.feed(mut d: ChunkDecoder, incoming: [u8], mut out: std.bytes.Bytes) {
+    if d.done || d.bad { return }
+    d.raw.push_bytes(incoming)
+    loop {
+        let v: [u8] = d.raw.view_of()
+        let crlf_opt: Option<u64> = find_crlf_bytes(v)
+        let .Some(cl) = crlf_opt else { return }
+        let sz_line: str = try { std.text.from_utf8_slice(v[0u64..cl])? } catch { _ => { d.bad = true; return } }
+        let sz_str: str = try {
+            let semi: u64 = sz_line.find(";")?
+            sz_line[0u64..semi].trim()
+        } catch {
+            NotFound {} => sz_line.trim(),
+        }
+        let .Some(sz) = parse_hex_u64_str(sz_str) else { d.bad = true; return }
+        let data_start: u64 = cl + 2u64
+        if sz == 0u64 {
+            if data_start + 2u64 > v.len() { return }
+            d.done = true
+            d.raw.clear()
+            return
+        }
+        let total_need: u64 = data_start + sz + 2u64
+        if v.len() < total_need { return }
+        out.push_bytes(v[data_start..(data_start + sz)])
+        let rem_len: u64 = v.len() - total_need
+        let tail: Vec<u8> = Vec.with_capacity<u8>(rem_len)
+        for i in total_need..v.len() { tail.push(v[i]) }
+        d.raw.clear()
+        d.raw.push_bytes(tail.view_of())
+    }
+}
+
+pub fn find_crlf_bytes(buf: [u8]) -> Option<u64> {
+    if buf.len() < 2u64 { return .None }
+    let lim: u64 = buf.len() - 1u64
+    for i in 0..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn parse_hex_u64_str(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+/// Runs one-shot reclaim when an owning `compute` CLI dies before sending `"D"`.
+/// Delegates to `tools/compute-pool/owner-watch.mjs` if available (100% parity with tar.gz bundle + hub upload, 0 idle RAM).
+pub fn spawn_reclaim_job(reg: OwnerReg) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("compute-daemon: owner of ${reg.id} (${reg.label}) is gone; stopping its job and collecting its output")
+    if is_real_cloud_blocked() { return }
+    let owner_watch_mjs: Option<str> = find_owner_watch_mjs()
+    let .Some(script_path) = owner_watch_mjs else {
+        std.sys.Stdio.eprintln("compute-daemon: could not find owner-watch.mjs to reclaim ${reg.id}")
+        return
+    }
+    let normalized: str = script_path.replace("\\", "/")
+    let url_prefix: str = if normalized.starts_with("/") { "file://${normalized}" } else { "file:///${normalized}" }
+    let code: str = "import('${url_prefix}').then(m => m.reclaimJob(JSON.parse(process.argv[1]))).catch(e => { console.error(e.message); process.exit(1); })"
+    let cmd: std.sys.Command = std.sys.argv_command(["node", "-e", code, reg.canonical_json.clone()])
+    let _ = try {
+        let _out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        ()
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn find_owner_watch_mjs() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_OWNER_WATCH_MJS") is .Some(p) {
+        if !p.is_empty() && fs_exists(p) { return .Some(p) }
+    }
+    let home: str = user_home()
+    let c1: str = std.path.join(std.path.join(std.path.join(std.path.join(home, "Projects"), "compute"), "tools"), "compute-pool")
+    let f1: str = std.path.join(c1, "owner-watch.mjs")
+    if fs_exists(f1) { return .Some(f1) }
+    let c2: str = std.path.join(std.path.join(std.path.join(std.path.join(home, ".local"), "lib"), "compute"), "compute-pool")
+    let f2: str = std.path.join(c2, "owner-watch.mjs")
+    if fs_exists(f2) { return .Some(f2) }
+    .None
+}

@@ -1,0 +1,614 @@
+/// Native Blood entry point for `compute-daemon` (Windows PC meter on :3779 & Linux box daemon on :3777).
+///
+/// Usage:
+///   compute-daemon [--port N] [--tick-ms N] [--probe-exe PATH] [--no-probe] [--no-hub] [--no-runners] [--version]
+namespace compute_daemon
+
+priv fn find_flag(args: Vec<str>, name: str) -> Option<str> {
+    let want: str = "--${name}"
+    for i in 0..args.len() {
+        if args[i] == want && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    let want: str = "--${name}"
+    for a in args {
+        if a == want { return true }
+    }
+    false
+}
+
+priv fn parse_u64_flag(args: Vec<str>, name: str, fallback: u64) -> u64 {
+    let .Some(s) = find_flag(args, name) else { return fallback }
+    try { std.num.parse_u64(s)? } catch { _ => fallback }
+}
+
+priv fn parse_port_for_platform(args: Vec<str>, is_win: bool) -> u16 needs { std.sys.Env } {
+    let default_p: u16 = if is_win { DEFAULT_WIN_PORT } else { DEFAULT_LINUX_PORT }
+    let env_key: str = if is_win { "COMPUTE_PC_DAEMON_PORT" } else { "COMPUTE_DAEMON_PORT" }
+    let raw: Option<str> = match find_flag(args, "port") {
+        .Some(v) => .Some(v),
+        .None => std.sys.Env.var(env_key),
+    }
+    let .Some(s) = raw else { return default_p }
+    try {
+        let n: u64 = std.num.parse_u64(s)?
+        if n <= 65535u64 { n.to_u16() } else { default_p }
+    } catch {
+        _ => default_p,
+    }
+}
+
+priv fn parse_supervisor_pid() -> Option<u64> needs { std.sys.Env } {
+    let .Some(s) = std.sys.Env.var("COMPUTE_PC_METER_SUPERVISED") else { return .None }
+    try {
+        let n: u64 = std.num.parse_u64(s.trim())?
+        if n > 0u64 { .Some(n) } else { .None }
+    } catch {
+        _ => .None,
+    }
+}
+
+// ---------- Windows background workers ----------
+
+priv fn win_probe_pump(
+    ctx: DaemonContext,
+    probe_exe: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, SysShim } {
+    let copied: str = probe_copy_aside(probe_exe)
+    let cmd: std.sys.Command = std.sys.command(copied)
+    std.sys.arg(mut cmd, "cpu")
+    cmd.stderr = std.sys.Stream.Null
+    let child_opt: Option<std.sys.PipeChild> = try {
+        .Some(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                st.probe.error = .Some("failed to spawn pc-probe cpu")
+                st.probe_exited = true
+            })
+            return
+        },
+    }
+    let .Some(child) = move child_opt else { return }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let text_acc: str = ""
+    loop {
+        if ctx.is_stopped() { break }
+        let pending_cmds: Vec<str> = std.sync.Shared.with_mutex<WinShared, Vec<str>>(ctx.win, { mut st =>
+            std.mem.replace<Vec<str>>(mut st.probe_cmds, [])
+        })
+        let write_failed: bool = false
+        for line in pending_cmds {
+            let ok: bool = try {
+                child.write_all(std.bytes.of_str(line).view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok { write_failed = true; break }
+        }
+        if write_failed {
+            std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                if st.probe.error.is_none() { st.probe.error = .Some("pc-probe stdin write failed") }
+                st.probe_exited = true
+            })
+            break
+        }
+        buf.clear()
+        let n: u64 = try {
+            child.read_within(mut buf, 20_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                std.sys.IoKind.TimedOut => continue,
+                std.sys.IoKind.WouldBlock => continue,
+                _ => break,
+            },
+        }
+        if n == 0u64 {
+            std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                if st.probe.error.is_none() { st.probe.error = .Some("pc-probe cpu exited") }
+                st.probe_exited = true
+            })
+            break
+        }
+        let chunk: str = try { buf.to_str()? } catch { _ => "" }
+        text_acc.push(chunk)
+        loop {
+            let nl_opt: Option<u64> = try { .Some(text_buf_find_nl(text_acc)?) } catch { NotFound {} => .None }
+            let .Some(nl) = nl_opt else { break }
+            let line: str = text_acc[0u64..nl].clone()
+            text_acc = text_acc[(nl + 1u64)..text_acc.len()].clone()
+            let now_ns: u64 = os_mono_ns()
+            match parse_pc_probe_cpu_line(line) {
+                .Held { id, ok } => {
+                    std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                        st.held_results.insert(id.clone(), ok)
+                    })
+                },
+                .Cpu(msg) => {
+                    std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                        st.probe_ask_pending = false
+                        st.meter.apply(msg)
+                        st.probe.answers += 1u64
+                        let dt_ms: f64 = if now_ns >= st.probe_asked_ns { (now_ns - st.probe_asked_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+                        st.probe.last_ms = .Some(dt_ms)
+                        if dt_ms > st.probe.max_ms { st.probe.max_ms = dt_ms }
+                    })
+                },
+                .Bad(err) => {
+                    std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                        st.probe_ask_pending = false
+                        st.probe.error = .Some(err.clone())
+                    })
+                },
+            }
+        }
+    }
+    child.abort()
+}
+
+priv fn text_buf_find_nl(s: str) -> u64 fails { NotFound } {
+    s.find("\n")?
+}
+
+priv fn win_reconcile_run_jobs(ctx: DaemonContext) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let run_ids: Vec<str> = std.sync.Shared.with_mutex<WinShared, Vec<str>>(ctx.win, { st =>
+        let ks: [str] = st.run_jobs.jobs.keys_view()
+        let out: Vec<str> = []
+        for i in 0..ks.len() { out.push(ks[i].clone()) }
+        out
+    })
+    if run_ids.is_empty() { return }
+    let db: str = t3_db_path()
+    for run_id in run_ids {
+        match lookup_run_status_completed(db, run_id) {
+            .Err(err) => {
+                std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+                    st.run_jobs.last_error = .Some(err.clone())
+                })
+                return
+            },
+            .Ok(.None) => (),
+            .Ok(.Some((status_s, has_completed))) => {
+                if !has_completed || !is_terminal_run_status(status_s) { continue }
+                let dropped_key: Option<str> = std.sync.Shared.with_mutex<WinShared, Option<str>>(ctx.win, { mut st =>
+                    let .Some(sc) = st.run_jobs.jobs.remove(run_id) else { return .None }
+                    for id in sc.ids {
+                        st.probe_cmds.push("drop ${id}\n")
+                    }
+                    st.run_jobs.released += 1u64
+                    .Some(sc.key)
+                })
+                if dropped_key is .Some(key) {
+                    let _ = try { std.sys.Fs.remove(state_path("ssh-mux-${key}.json"))? } catch { _ => () }
+                }
+            },
+        }
+    }
+}
+
+priv fn win_ask_probe(ctx: DaemonContext) needs { SysShim } {
+    let now_ns: u64 = os_mono_ns()
+    std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+        if st.probe_ask_pending || st.probe_exited { return }
+        st.probe_ask_pending = true
+        st.probe_asked_ns = now_ns
+        st.probe.asked += 1u64
+        st.probe_cmds.push("s\n")
+    })
+}
+
+priv fn win_save_load(
+    ctx: DaemonContext,
+    mut guard_cap: GuardCapController,
+    mut last_written_at: u64,
+    mut last_cpu_saved: Option<u64>,
+    mut last_ram_saved: Option<u64>,
+    force_write: bool,
+) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let (tot_b, avail_b): (u64, u64) = os_mem_bytes() ?? (0u64, 0u64)
+    let total_gb: f64 = round_u64((tot_b.to_f64() / 1_073_741_824.0) * 10.0).to_f64() / 10.0
+    let free_gb: f64 = round_u64((avail_b.to_f64() / 1_073_741_824.0) * 10.0).to_f64() / 10.0
+    let ram_used_pct: Option<u64> = if total_gb > 0.0 {
+        let used: f64 = if total_gb > free_gb { total_gb - free_gb } else { 0.0 }
+        .Some(round_u64((used / total_gb) * 100.0))
+    } else {
+        .None
+    }
+    let (cpu_pct, cores, game, game_cpu, runners_json, runners_at): (Option<u64>, u64, Option<str>, Option<u64>, str, Option<u64>) =
+        std.sync.Shared.with_mutex<WinShared, (Option<u64>, u64, Option<str>, Option<u64>, str, Option<u64>)>(ctx.win, { st =>
+            let g: Option<str> = st.meter.owner_game()
+            let gc: Option<u64> = st.meter.game_cpu_pct(g.clone())
+            (st.meter.last_cpu_pct, st.meter.cores, g, gc, st.runners_json.clone(), st.runners_at)
+        })
+
+    let now_ms: u64 = os_unix_ms()
+    let guard: GuardStatus = guard_cap.tick(cpu_pct, cores, game.clone(), now_ms)
+
+    let cpu_delta: u64 = match last_cpu_saved {
+        .Some(prev) => match cpu_pct {
+            .Some(cur) => if cur >= prev { cur - prev } else { prev - cur },
+            .None => 999u64,
+        },
+        .None => 999u64,
+    }
+    let ram_delta: u64 = match last_ram_saved {
+        .Some(prev) => match ram_used_pct {
+            .Some(cur) => if cur >= prev { cur - prev } else { prev - cur },
+            .None => 999u64,
+        },
+        .None => 999u64,
+    }
+    let should_disk: bool = force_write || last_written_at == 0u64 || (now_ms >= last_written_at && now_ms - last_written_at >= 5_000u64) || cpu_delta >= 5u64 || ram_delta >= 2u64
+    let host: str = os_hostname()
+    let roles: Map<str, str> = read_machine_roles()
+    let policy: GuardPolicy = read_guard_policy()
+    let hl: HostLoad = build_host_load(now_ms, host, "win32", cores, cpu_pct, ram_used_pct, .Some(free_gb), .Some(total_gb), tot_b, policy, roles)
+    let hl_json: str = encode_host_load_json(hl)
+    if should_disk {
+        write_atomic_str(state_path("host-load.json"), hl_json.clone())
+        last_written_at = now_ms
+        last_cpu_saved = cpu_pct
+        last_ram_saved = ram_used_pct
+        write_fleet_load_json(now_ms, cpu_pct, cores, game, game_cpu, guard, runners_json, runners_at)
+    }
+    std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+        st.last_load_json = hl_json.clone()
+        st.last_load = .Some(hl.clone())
+    })
+}
+
+priv fn win_tick_loop(
+    ctx: DaemonContext,
+    tick_ms: u64,
+    hub_cfg: Option<HubConfig>,
+    use_probe: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, SysShim } {
+    let guard_cap: GuardCapController = GuardCapController.new()
+    let last_written_at: u64 = 0u64
+    let last_cpu_saved: Option<u64> = .None
+    let last_ram_saved: Option<u64> = .None
+    let last_min_t0: Option<u64> = .None
+
+    if use_probe { win_ask_probe(ctx) }
+    win_save_load(ctx, mut guard_cap, mut last_written_at, mut last_cpu_saved, mut last_ram_saved, true)
+
+    let push_every_raw: u64 = round_u64(600_000.0 / tick_ms.to_f64())
+    let push_every: u64 = if push_every_raw == 0u64 { 1u64 } else { push_every_raw }
+    let ticks: u64 = 0u64
+
+    while !ctx.is_stopped() {
+        sleep_interruptible(tick_ms, ctx.stopped)
+        if ctx.is_stopped() { break }
+        win_reconcile_run_jobs(ctx)
+        if use_probe { win_ask_probe(ctx) }
+        win_save_load(ctx, mut guard_cap, mut last_written_at, mut last_cpu_saved, mut last_ram_saved, false)
+        std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { st =>
+            log_pc_minute_if_closed(st.meter, mut last_min_t0)
+        })
+        ticks += 1u64
+        if ticks == 1u64 || ticks % push_every == 0u64 {
+            if hub_cfg is .Some(hc) {
+                let hl_opt: Option<HostLoad> = std.sync.Shared.with_mutex<WinShared, Option<HostLoad>>(ctx.win, { st => st.last_load.clone() })
+                let metrics: str = collect_guard_metrics_json(hl_opt, os_unix_ms())
+                post_guard_metrics(hc, metrics)
+            }
+        }
+    }
+}
+
+priv fn win_runner_sampler_loop(
+    ctx: DaemonContext,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, SysShim } {
+    while !ctx.is_stopped() {
+        let (rjson, rat): (str, u64) = sample_door_runners_json()
+        std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st =>
+            st.runners_json = rjson.clone()
+            st.runners_at = .Some(rat)
+        })
+        sleep_interruptible(60_000u64, ctx.stopped)
+    }
+}
+
+// ---------- Linux background sampler ----------
+
+priv fn linux_tick_loop(
+    ctx: DaemonContext,
+    tick_ms: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, SysShim } {
+    let cores: u64 = std.sync.Shared.with_mutex<LinuxShared, u64>(ctx.linux, { st => st.cores })
+    let t3_uid: u64 = std.sync.Shared.with_mutex<LinuxShared, u64>(ctx.linux, { st => st.t3_uid })
+    let logins: Map<str, str> = read_passwd_logins()
+    let cpu_sample: LinuxCpuSample = read_linux_cpu_sample(CGROUP_ROOT, t3_uid)
+    let share_window: Vec<HostUsageReading> = []
+    let last_share_full: Option<bool> = .None
+    let last_share_at: u64 = 0u64
+
+    // Initial top-history sample immediately on startup (matches compute-daemon.mjs keepTop())
+    let first_top: str = take_linux_top_history_sample(CGROUP_ROOT, os_unix_ms())
+    std.sync.Shared.with_mutex<LinuxShared, ()>(ctx.linux, { mut st =>
+        st.top_ring.push(first_top.clone())
+    })
+
+    let tick: u64 = 0u64
+    while !ctx.is_stopped() {
+        sleep_interruptible(tick_ms, ctx.stopped)
+        if ctx.is_stopped() { break }
+
+        let next_cpu: LinuxCpuSample = read_linux_cpu_sample(CGROUP_ROOT, t3_uid)
+        let reading: HostUsageReading = read_host_usage(CGROUP_ROOT, logins)
+        share_window.push(reading)
+        let window_ns: u64 = HOST_SHARE_WINDOW_MS * 1_000_000u64
+        while share_window.len() > 2u64 {
+            let last_ns: u64 = share_window[share_window.len() - 1u64].mono_ns
+            let second_ns: u64 = share_window[1u64].mono_ns
+            if last_ns >= second_ns && (last_ns - second_ns) >= window_ns {
+                let shifted: Vec<HostUsageReading> = []
+                for i in 1u64..share_window.len() { shifted.push(share_window[i].clone()) }
+                share_window = shifted
+            } else {
+                break
+            }
+        }
+        let host_split: Option<HostSplit> = if share_window.len() >= 2u64 {
+            host_split_between(share_window[0u64], share_window[share_window.len() - 1u64], cores, logins)
+        } else {
+            .None
+        }
+        let now_ms: u64 = os_unix_ms()
+        save_host_share_state(host_split.clone(), now_ms, mut last_share_full, mut last_share_at)
+
+        let cpu_st: CpuStatus = cpu_status_between(cpu_sample, next_cpu, cores)
+        cpu_sample = next_cpu
+
+        let host: str = os_hostname()
+        let (ram_tot, ram_av): (f64, f64) = read_linux_mem_gb()
+        let ram_used_pct: Option<u64> = if ram_tot > 0.0 {
+            let used: f64 = if ram_tot > ram_av { ram_tot - ram_av } else { 0.0 }
+            .Some(round_u64((used / ram_tot) * 100.0))
+        } else {
+            .None
+        }
+        let roles: Map<str, str> = read_machine_roles()
+        let policy: GuardPolicy = read_guard_policy()
+        let hl: HostLoad = build_host_load(now_ms, host, "linux", cores, cpu_st.cpu_pct, ram_used_pct, .Some(ram_av), .Some(ram_tot), 0u64, policy, roles)
+        let hl_json: str = encode_host_load_json(hl)
+        write_atomic_str(state_path("host-load.json"), hl_json.clone())
+
+        std.sync.Shared.with_mutex<LinuxShared, ()>(ctx.linux, { mut st =>
+            st.cpu = cpu_st
+            st.host_split = host_split.clone()
+            st.last_load_json = hl_json.clone()
+        })
+
+        tick += 1u64
+        if tick % HISTORY_EVERY_TICKS == 0u64 {
+            let sample_json: str = take_linux_top_history_sample(CGROUP_ROOT, os_unix_ms())
+            std.sync.Shared.with_mutex<LinuxShared, ()>(ctx.linux, { mut st =>
+                st.top_ring.push(sample_json.clone())
+                if st.top_ring.len() > HISTORY_SNAPSHOTS {
+                    let trimmed: Vec<str> = []
+                    let start: u64 = st.top_ring.len() - HISTORY_SNAPSHOTS
+                    for i in start..st.top_ring.len() { trimmed.push(st.top_ring[i].clone()) }
+                    st.top_ring = trimmed
+                }
+            })
+            reap_abandoned_zombies(os_unix_ms())
+        }
+    }
+}
+
+// ---------- Main Entry ----------
+
+priv fn run_daemon(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.Client, http.HostLookup, std.tasks.Tasks, SysShim } {
+    std.sys.Process.ignore_sigpipe()
+    let is_win: bool = std.os.target() is std.os.Os.Windows
+    if is_win {
+        if unsupervised_from_agent() is .Some(msg) {
+            std.sys.Stdio.eprintln(msg)
+            return 64u8
+        }
+    }
+
+    let req_port: u16 = parse_port_for_platform(args, is_win)
+    let default_tick_ms: u64 = if is_win { 5_000u64 } else { 1_000u64 }
+    let tick_ms: u64 = parse_u64_flag(args, "tick-ms", default_tick_ms)
+    let safe_tick_ms: u64 = if tick_ms == 0u64 { default_tick_ms } else { tick_ms }
+    let no_probe: bool = has_flag(args, "no-probe")
+    let no_hub: bool = has_flag(args, "no-hub")
+    let no_runners: bool = has_flag(args, "no-runners")
+    let explicit_probe: Option<str> = find_flag(args, "probe-exe")
+
+    let bound_opt: Option<(std.os.Fd, u16)> = try {
+        .Some(bind_loopback_listener(req_port)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some((listener, actual_port)) = move bound_opt else {
+        std.sys.Stdio.eprintln("compute-daemon: could not listen on 127.0.0.1:${req_port}")
+        return 1u8
+    }
+
+    let cores: u64 = os_cores()
+    let self_pid: u64 = std.sys.Process.pid().to_u64()
+    let started_at: str = os_iso_utc(os_unix_ms())
+    let supervisor: Option<u64> = if is_win { parse_supervisor_pid() } else { .None }
+    let allow_owner_test: bool = match std.sys.Env.var("COMPUTE_OWNER_TEST") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+
+    let hub_cfg: Option<HubConfig> = if no_hub { .None } else { load_hub_config() }
+    let routing: RoutingState = RoutingState.new(hub_cfg.is_some())
+    let minute_ticks_raw: u64 = round_u64(60_000.0 / safe_tick_ms.to_f64())
+    let minute_ticks: u64 = if minute_ticks_raw == 0u64 { 1u64 } else { minute_ticks_raw }
+
+    let logins: Map<str, str> = if is_win { Map.new<str, str>() } else { read_passwd_logins() }
+    let t3_uid: u64 = if is_win { 0u64 } else { find_t3_uid(logins) ?? os_uid() }
+
+    let probe_exe_opt: Option<str> = if is_win && !no_probe { find_pc_probe_exe(explicit_probe) } else { .None }
+    let use_probe: bool = is_win && !no_probe && probe_exe_opt.is_some()
+    let initial_probe_err: Option<str> = if is_win && !no_probe && probe_exe_opt.is_none() {
+        .Some("pc-probe.exe not found")
+    } else {
+        .None
+    }
+
+    let win_shared: WinShared = WinShared {
+        meter: PcMeter.new(cores, minute_ticks, 60u64),
+        probe: ProbeStats { answers: 0u64, last_ms: .None, max_ms: 0.0, error: initial_probe_err, asked: 0u64 },
+        last_load_json: "{}",
+        last_load: .None,
+        run_jobs: RunJobsState.new(),
+        runners_json: "[]",
+        runners_at: .None,
+        probe_cmds: [],
+        probe_ask_pending: false,
+        probe_asked_ns: 0u64,
+        probe_exited: !use_probe,
+        held_results: Map.new<str, bool>(),
+    }
+    let linux_shared: LinuxShared = LinuxShared {
+        cpu: CpuStatus { cpu_pct: .None, pool_cpu_pct: .None },
+        host_split: .None,
+        last_load_json: "{}",
+        top_ring: [],
+        cores,
+        t3_uid,
+    }
+    let ctx: DaemonContext = DaemonContext {
+        is_win,
+        port: actual_port,
+        pid: self_pid,
+        started_at: started_at.clone(),
+        supervisor,
+        allow_owner_test,
+        stopped: StopFlag.new(),
+        routing,
+        win: std.sync.Shared.new_mutex<WinShared>(win_shared),
+        linux: std.sync.Shared.new_mutex<LinuxShared>(linux_shared),
+    }
+    defer ctx.release()
+
+    if is_win {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("compute-daemon (PC meter) listening on 127.0.0.1:${actual_port}\n"))? } catch { _ => () }
+        fleet_emit("daemon.start", "pc-meter port=${actual_port}")
+        let rt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        rt.push_str("{\"pid\":")
+        rt.push_u64(self_pid)
+        rt.push_str(",\"port\":")
+        rt.push_u64(actual_port.to_u64())
+        rt.push_str(",\"startedAt\":")
+        push_json_str(mut rt, started_at)
+        rt.push_str(",\"supervisor\":")
+        push_opt_u64(mut rt, supervisor)
+        rt.push_byte(125u8)
+        if (try rt.to_str()) is .Ok(rt_s) {
+            write_atomic_str(state_path("pc-meter.json"), rt_s)
+        }
+    } else {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("compute-daemon listening on 127.0.0.1:${actual_port}\n"))? } catch { _ => () }
+        fleet_emit("daemon.start", "linux port=${actual_port}")
+    }
+
+    let hub_ch: std.sync.Channel<HubConfig> = std.sync.Channel.new<HubConfig>(1u64)
+    defer std.sync.Channel.release(move hub_ch)
+    let tick_hub_ch: std.sync.Channel<Option<HubConfig>> = std.sync.Channel.new<Option<HubConfig>>(1u64)
+    defer std.sync.Channel.release(move tick_hub_ch)
+    let probe_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(1u64)
+    defer std.sync.Channel.release(move probe_ch)
+
+    if hub_cfg is .Some(hc) {
+        let _ = hub_ch.try_send(hc.clone())
+    }
+    let _ = tick_hub_ch.try_send(hub_cfg.clone())
+    if probe_exe_opt is .Some(pe) {
+        let _ = probe_ch.try_send(pe.clone())
+    }
+    let has_hub_cfg: bool = hub_cfg.is_some()
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if has_hub_cfg {
+            let t_hub: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let c_hub: DaemonContext = ctx.share()
+                defer c_hub.release()
+                if (try hub_ch.recv()) is .Ok(hc) {
+                    run_hub_watcher(hc, c_hub.routing, c_hub.stopped)
+                }
+            }
+            tasks.push_linear(move t_hub)
+        }
+        if is_win {
+            if use_probe {
+                let t_probe: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let c_probe: DaemonContext = ctx.share()
+                    defer c_probe.release()
+                    if (try probe_ch.recv()) is .Ok(p_exe) {
+                        win_probe_pump(c_probe, p_exe)
+                    }
+                }
+                tasks.push_linear(move t_probe)
+            }
+            let t_tick: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let c_tick: DaemonContext = ctx.share()
+                defer c_tick.release()
+                let hc_tick: Option<HubConfig> = try { tick_hub_ch.recv()? } catch { _ => .None }
+                win_tick_loop(c_tick, safe_tick_ms, hc_tick, use_probe)
+            }
+            tasks.push_linear(move t_tick)
+            if !no_runners {
+                let t_run: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let c_run: DaemonContext = ctx.share()
+                    defer c_run.release()
+                    win_runner_sampler_loop(c_run)
+                }
+                tasks.push_linear(move t_run)
+            }
+        } else {
+            let t_ltick: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let c_ltick: DaemonContext = ctx.share()
+                defer c_ltick.release()
+                linux_tick_loop(c_ltick, safe_tick_ms)
+            }
+            tasks.push_linear(move t_ltick)
+        }
+
+        serve_daemon_listener(ctx, move listener, 8u64)
+        ctx.stopped.stop()
+        tasks.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        SysShim,
+    } {
+        let args: Vec<str> = std.os.args()
+        if !args.is_empty() {
+            let a0: str = args[0u64]
+            if a0 == "--version" || a0 == "-V" {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("compute-daemon 0.1.0 (blood)\n"))? } catch { _ => () }
+                return 0u8
+            }
+            if a0 == "--help" || a0 == "-h" {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("usage: compute-daemon [--port N] [--tick-ms N] [--probe-exe PATH] [--no-probe] [--no-hub] [--no-runners] [--version]\n"))? } catch { _ => () }
+                return 0u8
+            }
+        }
+        let env_snap: std.sys.EnvMap = std.sys.Env.snapshot()
+        provide { std.sys.Env.Fixed(move env_snap) } {
+            run_daemon(args)
+        }
+    }
+}

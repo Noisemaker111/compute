@@ -1,0 +1,1002 @@
+/// Linux box daemon (`main`, 127.0.0.1:3777):
+/// - `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `statvfs("/")`, cgroup v2 limits & PSI (`vps-guard.mjs`)
+/// - Rolling 10 s `hostSplit` and `host-share.json` (`host-share.mjs`)
+/// - 61-snapshot cgroup `top-history` ring (`top.mjs`)
+/// - `GET /box`, `GET /load`, `GET /top-history`, `GET /status`
+/// - `reapAbandonedZombies` every 60 ticks
+namespace compute_daemon
+
+pub const DEFAULT_LINUX_PORT: u16 = 3777u16
+pub const CGROUP_ROOT: str = "/sys/fs/cgroup"
+pub const PRESSURE_ROOT: str = "/proc/pressure"
+pub const HISTORY_EVERY_TICKS: u64 = 60u64
+pub const HISTORY_SNAPSHOTS: u64 = 61u64
+pub const HOST_SHARE_WINDOW_MS: u64 = 10_000u64
+pub const HOST_SHARE_HEADROOM_CORES: f64 = 1.0
+pub const ABANDONED_ZOMBIE_MIN_AGE_MS: u64 = 300_000u64
+
+priv fn read_text_trimmed(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)?.trim() } catch { _ => "" }
+}
+
+priv fn read_text_raw(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+// ---------- /etc/passwd & t3 account ----------
+
+pub fn parse_passwd_logins(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let parts: Vec<str> = line.split(":")
+        if parts.len() >= 3u64 && !parts[0u64].is_empty() && is_all_digits(parts[2u64]) {
+            out.insert(parts[2u64].clone(), parts[0u64].clone())
+        }
+    }
+    out
+}
+
+pub fn read_passwd_logins() -> Map<str, str> needs { std.sys.Fs } {
+    parse_passwd_logins(read_text_raw("/etc/passwd"))
+}
+
+pub fn find_t3_uid(logins: Map<str, str>) -> Option<u64> {
+    let keys: [str] = logins.keys_view()
+    for i in 0..keys.len() {
+        let uid_s: str = keys[i].clone()
+        if logins.lookup(uid_s) is .Some(name) {
+            if name == "t3" {
+                return try { .Some(std.num.parse_u64(uid_s)?) } catch { _ => .None }
+            }
+        }
+    }
+    .None
+}
+
+// ---------- CPU & pool cgroup sampler ----------
+
+@derive(Copy)
+pub struct CpuTicks {
+    pub total: u64,
+    pub idle: u64,
+}
+
+pub fn parse_proc_stat_cpu(text: str) -> Option<CpuTicks> {
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        if !line.starts_with("cpu ") { continue }
+        let parts: Vec<str> = split_ws(line)
+        if parts.len() < 5u64 { return .None }
+        let total: u64 = 0u64
+        let lim: u64 = if parts.len() > 9u64 { 9u64 } else { parts.len() }
+        for i in 1u64..lim {
+            let v: u64 = try { std.num.parse_u64(parts[i])? } catch { _ => 0u64 }
+            total += v
+        }
+        let idle: u64 = try { std.num.parse_u64(parts[4u64])? } catch { _ => 0u64 }
+        let iowait: u64 = if parts.len() > 5u64 { try { std.num.parse_u64(parts[5u64])? } catch { _ => 0u64 } } else { 0u64 }
+        return .Some(CpuTicks { total, idle: idle + iowait })
+    }
+    .None
+}
+
+pub fn parse_usage_usec(stat_txt: str) -> Option<u64> {
+    let lines: Vec<str> = stat_txt.lines()
+    for line in lines {
+        if line.starts_with("usage_usec ") {
+            let rest: str = line[11u64..line.len()].trim()
+            return try { .Some(std.num.parse_u64(rest)?) } catch { _ => .None }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct LinuxCpuSample {
+    pub host: Option<CpuTicks>,
+    pub pool_usec: Option<u64>,
+    pub mono_ns: u64,
+}
+
+pub fn read_linux_cpu_sample(cg_root: str, uid: u64) -> LinuxCpuSample needs { std.sys.Fs, SysShim } {
+    let pool_stat_path: str = "${cg_root}/user.slice/user-${uid}.slice/user@${uid}.service/compute.slice/compute-pool.slice/cpu.stat"
+    LinuxCpuSample {
+        host: parse_proc_stat_cpu(read_text_raw("/proc/stat")),
+        pool_usec: parse_usage_usec(read_text_raw(pool_stat_path)),
+        mono_ns: os_mono_ns(),
+    }
+}
+
+@derive(Copy)
+pub struct CpuStatus {
+    pub cpu_pct: Option<u64>,
+    pub pool_cpu_pct: Option<u64>,
+}
+
+pub fn cpu_status_between(before: LinuxCpuSample, after: LinuxCpuSample, cores: u64) -> CpuStatus {
+    let cpu_pct: Option<u64> = match before.host {
+        .Some(bh) => match after.host {
+            .Some(ah) if ah.total > bh.total && ah.idle >= bh.idle => {
+                let dt: f64 = (ah.total - bh.total).to_f64()
+                let di: f64 = (ah.idle - bh.idle).to_f64()
+                let busy_frac: f64 = 1.0 - (di / dt)
+                let clamped: f64 = if busy_frac < 0.0 { 0.0 } else { busy_frac }
+                .Some(round_u64(100.0 * clamped))
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let elapsed_usec: f64 = if after.mono_ns > before.mono_ns { (after.mono_ns - before.mono_ns).to_f64() / 1000.0 } else { 0.0 }
+    let pool_cpu_pct: Option<u64> = match before.pool_usec {
+        .Some(bu) => match after.pool_usec {
+            .Some(au) if au >= bu && elapsed_usec > 0.0 && cores > 0u64 => {
+                let raw: u64 = round_u64((100.0 * (au - bu).to_f64()) / elapsed_usec / cores.to_f64())
+                .Some(if raw > 100u64 { 100u64 } else { raw })
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    CpuStatus { cpu_pct, pool_cpu_pct }
+}
+
+// ---------- Cgroup limits & PSI (`readCgroupStatus`) ----------
+
+@derive(Copy)
+pub struct CgroupPair {
+    pub cores: Option<f64>,
+    pub ram_gb: Option<f64>,
+}
+
+pub fn parse_cgroup_limits(cpu_max: str, mem_max: str) -> CgroupPair {
+    let cp: Vec<str> = split_ws(cpu_max)
+    let cores: Option<f64> = if cp.len() >= 2u64 && is_all_digits(cp[0u64]) && is_all_digits(cp[1u64]) {
+        let q: f64 = try { std.num.parse_u64(cp[0u64])?.to_f64() } catch { _ => 0.0 }
+        let p: f64 = try { std.num.parse_u64(cp[1u64])?.to_f64() } catch { _ => 0.0 }
+        if q > 0.0 && p > 0.0 { .Some(q / p) } else { .None }
+    } else {
+        .None
+    }
+    let mt: str = mem_max.trim()
+    let ram_gb: Option<f64> = if is_all_digits(mt) {
+        try { .Some(std.num.parse_u64(mt)?.to_f64() / 1_073_741_824.0) } catch { _ => .None }
+    } else {
+        .None
+    }
+    CgroupPair { cores, ram_gb }
+}
+
+pub fn parse_psi_avg10(text: str) -> Option<f64> {
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        if !line.starts_with("some") { continue }
+        let parts: Vec<str> = split_ws(line)
+        for p in parts {
+            if p.starts_with("avg10=") {
+                return try { .Some(std.num.parse_f64(p[6u64..p.len()].clone())?) } catch { _ => .None }
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_pool_ram_used_gb(mem_stat: str) -> f64 {
+    let sum: f64 = 0.0
+    let lines: Vec<str> = mem_stat.lines()
+    for line in lines {
+        let parts: Vec<str> = split_ws(line)
+        if parts.len() >= 2u64 && (parts[0u64] == "anon" || parts[0u64] == "shmem") && is_all_digits(parts[1u64]) {
+            let v: u64 = try { std.num.parse_u64(parts[1u64])? } catch { _ => 0u64 }
+            sum += v.to_f64() / 1_073_741_824.0
+        }
+    }
+    sum
+}
+
+pub struct CgroupStatus {
+    pub quota_cores: Option<f64>,
+    pub mem_max_gb: Option<f64>,
+    pub user: CgroupPair,
+    pub pool: CgroupPair,
+    pub pool_cpu_idle: bool,
+    pub pool_ram_used_gb: f64,
+    pub psi_cpu10: Option<f64>,
+    pub psi_mem10: Option<f64>,
+    pub psi_io10: Option<f64>,
+    pub psi_source: str,
+}
+
+priv fn min_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a {
+        .None => b,
+        .Some(av) => match b {
+            .None => .Some(av),
+            .Some(bv) => .Some(if av < bv { av } else { bv }),
+        },
+    }
+}
+
+pub fn read_cgroup_status(cg_root: str, uid: u64, pressure_root: str) -> CgroupStatus needs { std.sys.Fs } {
+    let user_dir: str = "${cg_root}/user.slice/user-${uid}.slice"
+    let pool_dir: str = "${user_dir}/user@${uid}.service/compute.slice/compute-pool.slice"
+    let user_lim: CgroupPair = parse_cgroup_limits(read_text_trimmed("${user_dir}/cpu.max"), read_text_trimmed("${user_dir}/memory.max"))
+    let pool_lim: CgroupPair = parse_cgroup_limits(read_text_trimmed("${pool_dir}/cpu.max"), read_text_trimmed("${pool_dir}/memory.max"))
+    let pool_idle: bool = read_text_trimmed("${pool_dir}/cpu.idle") == "1"
+    let pool_ram: f64 = parse_pool_ram_used_gb(read_text_raw("${pool_dir}/memory.stat"))
+
+    let sys_cpu: Option<f64> = parse_psi_avg10(read_text_raw("${cg_root}/system.slice/cpu.pressure"))
+    let sys_mem: Option<f64> = parse_psi_avg10(read_text_raw("${cg_root}/system.slice/memory.pressure"))
+    let sys_io: Option<f64> = parse_psi_avg10(read_text_raw("${cg_root}/system.slice/io.pressure"))
+    let sys_cnt: u64 = (if sys_cpu.is_some() { 1u64 } else { 0u64 }) + (if sys_mem.is_some() { 1u64 } else { 0u64 }) + (if sys_io.is_some() { 1u64 } else { 0u64 })
+    let cpu10: Option<f64> = match sys_cpu { .Some(v) => .Some(v), .None => parse_psi_avg10(read_text_raw("${pressure_root}/cpu")) }
+    let mem10: Option<f64> = match sys_mem { .Some(v) => .Some(v), .None => parse_psi_avg10(read_text_raw("${pressure_root}/memory")) }
+    let io10: Option<f64> = match sys_io { .Some(v) => .Some(v), .None => parse_psi_avg10(read_text_raw("${pressure_root}/io")) }
+    let psi_source: str = if sys_cnt == 3u64 { "system.slice" } else if sys_cnt == 0u64 { "host" } else { "mixed" }
+
+    CgroupStatus {
+        quota_cores: min_opt_f64(user_lim.cores, pool_lim.cores),
+        mem_max_gb: min_opt_f64(user_lim.ram_gb, pool_lim.ram_gb),
+        user: user_lim,
+        pool: pool_lim,
+        pool_cpu_idle: pool_idle,
+        pool_ram_used_gb: pool_ram,
+        psi_cpu10: cpu10,
+        psi_mem10: mem10,
+        psi_io10: io10,
+        psi_source,
+    }
+}
+
+// ---------- Host share (`host-share.mjs`) ----------
+
+priv fn is_live_game_dir(name: str) -> bool {
+    if name == "system-ark\\x2dmap.slice" { return true }
+    if name.starts_with("asa-") && name.contains("server") && name.ends_with(".service") { return true }
+    false
+}
+
+priv fn is_unit_or_slice_dir(name: str) -> bool {
+    name.ends_with(".slice") || name.ends_with(".service") || name.ends_with(".scope")
+}
+
+priv fn list_subdirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+priv fn walk_leaves(dir: str, rel: str, depth: u64, mut out: Map<str, u64>) needs { std.sys.Fs } {
+    let kids_all: Vec<str> = list_subdirs(dir)
+    let kids: Vec<str> = []
+    for k in kids_all {
+        if is_unit_or_slice_dir(k) { kids.push(k.clone()) }
+    }
+    if kids.is_empty() || depth == 0u64 {
+        if parse_usage_usec(read_text_raw("${dir}/cpu.stat")) is .Some(u) {
+            out.insert(rel.clone(), u)
+        }
+        return
+    }
+    for k in kids {
+        walk_leaves("${dir}/${k}", "${rel}/${k}", depth - 1u64, mut out)
+    }
+}
+
+pub struct SliceEntry {
+    pub slice: str,
+    pub login: str,
+    pub kind: str,
+    pub idle: bool,
+    pub weight: Option<str>,
+}
+
+pub struct HostUsageReading {
+    pub mono_ns: u64,
+    pub game_usec: u64,
+    pub measure_usec: u64,
+    pub system_usec: u64,
+    pub idle_usec: u64,
+    pub slices: Vec<SliceEntry>,
+    pub unit_usec: Map<str, u64>,
+    pub unit_kind: Map<str, str>,
+    pub present: bool,
+}
+
+pub fn read_host_usage(cg_root: str, logins: Map<str, str>) -> HostUsageReading needs { std.sys.Fs, SysShim } {
+    let sys_total_opt: Option<u64> = parse_usage_usec(read_text_raw("${cg_root}/system.slice/cpu.stat"))
+    let sys_game: u64 = 0u64
+    let unit_usec: Map<str, u64> = Map.new<str, u64>()
+    let unit_kind: Map<str, str> = Map.new<str, str>()
+    let slices: Vec<SliceEntry> = []
+
+    let sys_kids: Vec<str> = list_subdirs("${cg_root}/system.slice")
+    for k in sys_kids {
+        if !is_live_game_dir(k) { continue }
+        sys_game += parse_usage_usec(read_text_raw("${cg_root}/system.slice/${k}/cpu.stat")) ?? 0u64
+        let leaves_m: Map<str, u64> = Map.new<str, u64>()
+        walk_leaves("${cg_root}/system.slice/${k}", "system.slice/${k}", 1u64, mut leaves_m)
+        let lkeys: [str] = leaves_m.keys_view()
+        for i in 0..lkeys.len() {
+            let uk: str = lkeys[i].clone()
+            let uv: u64 = leaves_m.lookup(uk) ?? 0u64
+            unit_usec.insert(uk.clone(), uv)
+            unit_kind.insert(uk, "game")
+        }
+    }
+    let sys_total: u64 = sys_total_opt ?? 0u64
+    let system_usec: u64 = if sys_total >= sys_game { sys_total - sys_game } else { 0u64 }
+
+    let measure_usec: u64 = 0u64
+    let idle_usec: u64 = 0u64
+    let user_kids: Vec<str> = list_subdirs("${cg_root}/user.slice")
+    for k in user_kids {
+        if !k.starts_with("user-") || !k.ends_with(".slice") { continue }
+        let uid_s: str = k[5u64..(k.len() - 6u64)].clone()
+        if !is_all_digits(uid_s) { continue }
+        let login: str = logins.lookup(uid_s) ?? "uid${uid_s}"
+        let kind: str = if login == "ark" { "measure" } else { "idle" }
+        let dir: str = "${cg_root}/user.slice/${k}"
+        let u: u64 = parse_usage_usec(read_text_raw("${dir}/cpu.stat")) ?? 0u64
+        if kind == "measure" { measure_usec += u } else { idle_usec += u }
+        let w_raw: str = read_text_trimmed("${dir}/cpu.weight")
+        let weight: Option<str> = if w_raw.is_empty() { .None } else { .Some(w_raw) }
+        slices.push(SliceEntry {
+            slice: k.clone(),
+            login,
+            kind: kind.clone(),
+            idle: read_text_trimmed("${dir}/cpu.idle") == "1",
+            weight,
+        })
+        let leaves_m: Map<str, u64> = Map.new<str, u64>()
+        walk_leaves(dir, "user.slice/${k}", 6u64, mut leaves_m)
+        let lkeys: [str] = leaves_m.keys_view()
+        for i in 0..lkeys.len() {
+            let uk: str = lkeys[i].clone()
+            let uv: u64 = leaves_m.lookup(uk) ?? 0u64
+            unit_usec.insert(uk.clone(), uv)
+            unit_kind.insert(uk, kind.clone())
+        }
+    }
+
+    if parse_usage_usec(read_text_raw("${cg_root}/compute.slice/cpu.stat")) is .Some(pool_u) {
+        idle_usec += pool_u
+        let w_raw: str = read_text_trimmed("${cg_root}/compute.slice/cpu.weight")
+        slices.push(SliceEntry {
+            slice: "compute.slice",
+            login: "compute door",
+            kind: "idle",
+            idle: read_text_trimmed("${cg_root}/compute.slice/cpu.idle") == "1",
+            weight: if w_raw.is_empty() { .None } else { .Some(w_raw) },
+        })
+        let leaves_m: Map<str, u64> = Map.new<str, u64>()
+        walk_leaves("${cg_root}/compute.slice", "compute.slice", 4u64, mut leaves_m)
+        let lkeys: [str] = leaves_m.keys_view()
+        for i in 0..lkeys.len() {
+            let uk: str = lkeys[i].clone()
+            let uv: u64 = leaves_m.lookup(uk) ?? 0u64
+            unit_usec.insert(uk.clone(), uv)
+            unit_kind.insert(uk, "idle")
+        }
+    }
+
+    HostUsageReading {
+        mono_ns: os_mono_ns(),
+        game_usec: sys_game,
+        measure_usec,
+        system_usec,
+        idle_usec,
+        slices,
+        unit_usec,
+        unit_kind,
+        present: sys_total_opt.is_some(),
+    }
+}
+
+priv fn host_share_unit_label(rel: str, logins: Map<str, str>) -> str {
+    let parts: Vec<str> = rel.split("/")
+    let leaf: str = if parts.is_empty() { rel.clone() } else { parts[parts.len() - 1u64].replace("\\x2d", "-") }
+    for p in parts {
+        if p.starts_with("user-") && p.ends_with(".slice") {
+            let uid_s: str = p[5u64..(p.len() - 6u64)].clone()
+            if is_all_digits(uid_s) {
+                let login: str = logins.lookup(uid_s) ?? "uid${uid_s}"
+                return "${login}:${leaf}"
+            }
+        }
+    }
+    leaf
+}
+
+pub struct SplitUnit {
+    pub unit: str,
+    pub cores: f64,
+}
+
+pub struct HostSplit {
+    pub cores: u64,
+    pub window_s: f64,
+    pub game_cores: f64,
+    pub measure_cores: f64,
+    pub system_cores: f64,
+    pub idle_cores: f64,
+    pub game_units: Vec<SplitUnit>,
+    pub measure_units: Vec<SplitUnit>,
+    pub idle_units: Vec<SplitUnit>,
+    pub slices: Vec<SliceEntry>,
+    pub not_idle: Vec<str>,
+}
+
+priv fn round1(x: f64) -> f64 {
+    round_u64(x * 10.0).to_f64() / 10.0
+}
+
+priv fn usec_rate(a: u64, b: u64, sec: f64) -> f64 {
+    if b < a || sec <= 0.0 { 0.0 } else { (b - a).to_f64() / 1_000_000.0 / sec }
+}
+
+priv fn take_top6(xs: Vec<SplitUnit>) -> Vec<SplitUnit> {
+    let out: Vec<SplitUnit> = []
+    let n: u64 = if xs.len() > 6u64 { 6u64 } else { xs.len() }
+    for i in 0..n { out.push(xs[i].clone()) }
+    out
+}
+
+pub fn host_split_between(before: HostUsageReading, after: HostUsageReading, cores: u64, logins: Map<str, str>) -> Option<HostSplit> {
+    if !before.present || !after.present || after.mono_ns <= before.mono_ns { return .None }
+    let sec: f64 = (after.mono_ns - before.mono_ns).to_f64() / 1_000_000_000.0
+    if sec <= 0.0 { return .None }
+    let game_cores: f64 = round1(usec_rate(before.game_usec, after.game_usec, sec))
+    let measure_cores: f64 = round1(usec_rate(before.measure_usec, after.measure_usec, sec))
+    let system_cores: f64 = round1(usec_rate(before.system_usec, after.system_usec, sec))
+    let idle_cores: f64 = round1(usec_rate(before.idle_usec, after.idle_usec, sec))
+
+    let used_game: Vec<SplitUnit> = []
+    let used_measure: Vec<SplitUnit> = []
+    let used_idle: Vec<SplitUnit> = []
+    let ukeys: [str] = after.unit_usec.keys_view()
+    for i in 0..ukeys.len() {
+        let u: str = ukeys[i].clone()
+        let v_after: u64 = after.unit_usec.lookup(u) ?? 0u64
+        let .Some(v_before) = before.unit_usec.lookup(u) else { continue }
+        let x: f64 = usec_rate(v_before, v_after, sec)
+        if x < 0.05 { continue }
+        let su: SplitUnit = SplitUnit { unit: host_share_unit_label(u, logins), cores: round1(x) }
+        let kind: str = after.unit_kind.lookup(u) ?? ""
+        if kind == "game" { used_game.push(su) }
+        else if kind == "measure" { used_measure.push(su) }
+        else if kind == "idle" { used_idle.push(su) }
+    }
+    used_game.sort_by { a, b => if b.cores > a.cores { Ordering.Greater } else if b.cores < a.cores { Ordering.Less } else { Ordering.Equal } }
+    used_measure.sort_by { a, b => if b.cores > a.cores { Ordering.Greater } else if b.cores < a.cores { Ordering.Less } else { Ordering.Equal } }
+    used_idle.sort_by { a, b => if b.cores > a.cores { Ordering.Greater } else if b.cores < a.cores { Ordering.Less } else { Ordering.Equal } }
+
+    let not_idle: Vec<str> = []
+    for s in after.slices {
+        if s.kind == "idle" && !s.idle { not_idle.push(s.slice.clone()) }
+    }
+    .Some(HostSplit {
+        cores,
+        window_s: round1(sec),
+        game_cores,
+        measure_cores,
+        system_cores,
+        idle_cores,
+        game_units: take_top6(used_game),
+        measure_units: take_top6(used_measure),
+        idle_units: take_top6(used_idle),
+        slices: after.slices.clone(),
+        not_idle,
+    })
+}
+
+pub fn push_host_split_json(mut out: std.bytes.Bytes, split_opt: Option<HostSplit>) {
+    let .Some(s) = split_opt else {
+        out.push_str("null")
+        return
+    }
+    out.push_str("{\"cores\":")
+    out.push_u64(s.cores)
+    out.push_str(",\"windowS\":")
+    push_js_fixed(mut out, s.window_s, 1u64)
+    out.push_str(",\"gameCores\":")
+    push_js_fixed(mut out, s.game_cores, 1u64)
+    out.push_str(",\"measureCores\":")
+    push_js_fixed(mut out, s.measure_cores, 1u64)
+    out.push_str(",\"systemCores\":")
+    push_js_fixed(mut out, s.system_cores, 1u64)
+    out.push_str(",\"idleCores\":")
+    push_js_fixed(mut out, s.idle_cores, 1u64)
+    out.push_str(",\"gameUnits\":")
+    push_split_units(mut out, s.game_units)
+    out.push_str(",\"measureUnits\":")
+    push_split_units(mut out, s.measure_units)
+    out.push_str(",\"idleUnits\":")
+    push_split_units(mut out, s.idle_units)
+    out.push_str(",\"slices\":[")
+    for i in 0..s.slices.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let sl: SliceEntry = s.slices[i]
+        out.push_str("{\"slice\":")
+        push_json_str(mut out, sl.slice)
+        out.push_str(",\"login\":")
+        push_json_str(mut out, sl.login)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, sl.kind)
+        out.push_str(",\"idle\":")
+        push_bool(mut out, sl.idle)
+        out.push_str(",\"weight\":")
+        push_opt_str(mut out, sl.weight)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"notIdle\":[")
+    for i in 0..s.not_idle.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, s.not_idle[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn push_split_units(mut out: std.bytes.Bytes, units: Vec<SplitUnit>) {
+    out.push_byte(91u8)
+    for i in 0..units.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"unit\":")
+        push_json_str(mut out, units[i].unit)
+        out.push_str(",\"cores\":")
+        push_js_fixed(mut out, units[i].cores, 1u64)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+}
+
+pub fn save_host_share_state(split_opt: Option<HostSplit>, now_ms: u64, mut last_full: Option<bool>, mut last_at: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(s) = split_opt else { return }
+    let left_raw: f64 = s.cores.to_f64() - s.game_cores - s.measure_cores - s.system_cores - HOST_SHARE_HEADROOM_CORES
+    let share: f64 = if left_raw > 0.0 { round1(left_raw) } else { 0.0 }
+    let full: bool = s.idle_cores + 1.0 > share
+    if last_full is .Some(pf) {
+        if pf == full && now_ms >= last_at && (now_ms - last_at) < 10_000u64 { return }
+    }
+    let g_s: str = fmt_js_fixed(s.game_cores, 1u64)
+    let m_s: str = fmt_js_fixed(s.measure_cores, 1u64)
+    let sy_s: str = fmt_js_fixed(s.system_cores, 1u64)
+    let id_s: str = fmt_js_fixed(s.idle_cores, 1u64)
+    let sh_s: str = fmt_js_fixed(share, 1u64)
+    let parts: str = "game ${g_s} + measurement ${m_s} + system ${sy_s} of ${s.cores} cores, 1 kept free"
+    let reason: str = if full {
+        "game host share full: non-game work ${id_s} + 1 requested > ${sh_s} cores left (${parts})"
+    } else {
+        "game host share: non-game work ${id_s} + 1 requested fits ${sh_s} cores left (${parts})"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"at\":")
+    out.push_u64(now_ms)
+    out.push_str(",\"full\":")
+    push_bool(mut out, full)
+    out.push_str(",\"share\":")
+    push_js_fixed(mut out, share, 1u64)
+    out.push_str(",\"idleCores\":")
+    push_js_fixed(mut out, s.idle_cores, 1u64)
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_byte(125u8)
+    let txt: str = try { out.to_str()? } catch { _ => return }
+    write_atomic_str(state_path("host-share.json"), txt)
+    last_full = .Some(full)
+    last_at = now_ms
+}
+
+// ---------- Linux top-history cgroup snapshot (`top.mjs`) ----------
+
+pub fn parse_io_bytes(stat_txt: str) -> Option<u64> {
+    let sum: u64 = 0u64
+    let seen: bool = false
+    let tokens: Vec<str> = split_ws(stat_txt)
+    for tok in tokens {
+        if tok.starts_with("rbytes=") || tok.starts_with("wbytes=") {
+            let num_s: str = tok[7u64..tok.len()].clone()
+            if is_all_digits(num_s) {
+                let v: u64 = try { std.num.parse_u64(num_s)? } catch { _ => 0u64 }
+                sum += v
+                seen = true
+            }
+        }
+    }
+    if seen { .Some(sum) } else { .None }
+}
+
+priv fn is_user_manager_service(name: str) -> bool {
+    if !name.starts_with("user@") || !name.ends_with(".service") { return false }
+    is_all_digits(name[5u64..(name.len() - 8u64)].clone())
+}
+
+priv fn walk_top_units(cg_root: str, rel: str, depth: u64, mut units: Vec<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = list_subdirs("${cg_root}/${rel}")
+    for name in dirs {
+        let child: str = "${rel}/${name}"
+        if rel.ends_with("/compute-builds.service") {
+            if name != "holder" { units.push(child) }
+        } else if (name.ends_with(".service") || name.ends_with(".scope")) && !is_user_manager_service(name) && name != "compute-builds.service" {
+            units.push(child)
+        } else if depth < 8u64 {
+            walk_top_units(cg_root, child, depth + 1u64, mut units)
+        }
+    }
+}
+
+/// Captures one compact JSON history sample `{ "t": ms, "cg": { rel: [cpuUsec, ioBytes, mem, swap], ... } }`.
+pub fn take_linux_top_history_sample(cg_root: str, now_ms: u64) -> str needs { std.sys.Fs } {
+    let top_dirs: Vec<str> = list_subdirs(cg_root)
+    let has_compute: bool = false
+    let has_init: bool = false
+    for d in top_dirs {
+        if d == "compute.slice" { has_compute = true }
+        if d == "init.scope" { has_init = true }
+    }
+    let rels: Vec<str> = ["system.slice"]
+    let udirs: Vec<str> = list_subdirs("${cg_root}/user.slice")
+    for n in udirs {
+        if n.starts_with("user-") && n.ends_with(".slice") && is_all_digits(n[5u64..(n.len() - 6u64)].clone()) {
+            rels.push("user.slice/${n}")
+        }
+    }
+    if has_compute { rels.push("compute.slice") }
+    walk_top_units(cg_root, "system.slice", 1u64, mut rels)
+    walk_top_units(cg_root, "user.slice", 1u64, mut rels)
+    if has_compute { walk_top_units(cg_root, "compute.slice", 1u64, mut rels) }
+    if has_init { rels.push("init.scope") }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"t\":")
+    out.push_u64(now_ms)
+    out.push_str(",\"cg\":{")
+    for i in 0..rels.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let rel: str = rels[i]
+        let dir: str = "${cg_root}/${rel}"
+        let cpu_u: Option<u64> = parse_usage_usec(read_text_raw("${dir}/cpu.stat"))
+        let io_b: Option<u64> = parse_io_bytes(read_text_raw("${dir}/io.stat"))
+        let mem_s: str = read_text_trimmed("${dir}/memory.current")
+        let mem: Option<u64> = if is_all_digits(mem_s) { try { .Some(std.num.parse_u64(mem_s)?) } catch { _ => .None } } else { .None }
+        let swap_s: str = read_text_trimmed("${dir}/memory.swap.current")
+        let swap: Option<u64> = if is_all_digits(swap_s) { try { .Some(std.num.parse_u64(swap_s)?) } catch { _ => .None } } else { .None }
+        push_json_str(mut out, rel)
+        out.push_str(":[")
+        push_opt_u64(mut out, cpu_u)
+        out.push_byte(44u8)
+        push_opt_u64(mut out, io_b)
+        out.push_byte(44u8)
+        push_opt_u64(mut out, mem)
+        out.push_byte(44u8)
+        push_opt_u64(mut out, swap)
+        out.push_byte(93u8)
+    }
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{\"t\":0,\"cg\":{}}" }
+}
+
+// ---------- /box and /status JSON builders ----------
+
+pub struct LinuxBoxSnapshot {
+    pub host: str,
+    pub load1: f64,
+    pub cpu: CpuStatus,
+    pub host_split: Option<HostSplit>,
+    pub cores: u64,
+    pub ram_total_gb: f64,
+    pub ram_avail_gb: f64,
+    pub disk_total_gb: Option<u64>,
+    pub disk_free_gb: Option<u64>,
+    pub disk_used_pct: Option<u64>,
+    pub cg: CgroupStatus,
+}
+
+pub fn read_linux_mem_gb() -> (f64, f64) needs { std.sys.Fs, SysShim } {
+    let txt: str = read_text_raw("/proc/meminfo")
+    let tot_kb: Option<u64> = .None
+    let av_kb: Option<u64> = .None
+    let lines: Vec<str> = txt.lines()
+    for line in lines {
+        if line.starts_with("MemTotal:") {
+            let p: Vec<str> = split_ws(line)
+            if p.len() >= 2u64 { tot_kb = try { .Some(std.num.parse_u64(p[1u64])?) } catch { _ => .None } }
+        } else if line.starts_with("MemAvailable:") {
+            let p: Vec<str> = split_ws(line)
+            if p.len() >= 2u64 { av_kb = try { .Some(std.num.parse_u64(p[1u64])?) } catch { _ => .None } }
+        }
+    }
+    if tot_kb is .Some(tk) {
+        if av_kb is .Some(ak) {
+            return (round1(tk.to_f64() / 1_048_576.0), round1(ak.to_f64() / 1_048_576.0))
+        }
+    }
+    match os_mem_bytes() {
+        .Some((t, a)) => (round1(t.to_f64() / 1_073_741_824.0), round1(a.to_f64() / 1_073_741_824.0)),
+        .None => (0.0, 0.0),
+    }
+}
+
+pub fn collect_box_view(cpu: CpuStatus, host_split: Option<HostSplit>, cores: u64, t3_uid: u64) -> LinuxBoxSnapshot needs { std.sys.Fs, SysShim } {
+    let host: str = os_hostname()
+    let load1: f64 = os_loadavg1() ?? 0.0
+    let (ram_total_gb, ram_avail_gb): (f64, f64) = read_linux_mem_gb()
+    let disk_total_gb: Option<u64> = .None
+    let disk_free_gb: Option<u64> = .None
+    let disk_used_pct: Option<u64> = .None
+    if os_disk_root_bytes() is .Some((dt, df)) {
+        let tot_g: u64 = round_u64(dt.to_f64() / 1_073_741_824.0)
+        let free_g: u64 = round_u64(df.to_f64() / 1_073_741_824.0)
+        let used_p: u64 = if tot_g > 0u64 && tot_g >= free_g { round_u64(((tot_g - free_g).to_f64() / tot_g.to_f64()) * 100.0) } else { 0u64 }
+        disk_total_gb = .Some(tot_g)
+        disk_free_gb = .Some(free_g)
+        disk_used_pct = .Some(used_p)
+    }
+    let cg: CgroupStatus = read_cgroup_status(CGROUP_ROOT, t3_uid, PRESSURE_ROOT)
+    LinuxBoxSnapshot {
+        host,
+        load1,
+        cpu,
+        host_split: host_split.clone(),
+        cores,
+        ram_total_gb,
+        ram_avail_gb,
+        disk_total_gb,
+        disk_free_gb,
+        disk_used_pct,
+        cg,
+    }
+}
+
+priv fn push_box_view_fields(mut out: std.bytes.Bytes, v: LinuxBoxSnapshot) {
+    out.push_str("\"reachable\":true,\"host\":")
+    push_json_str(mut out, v.host)
+    out.push_str(",\"load1\":")
+    push_js_fixed(mut out, v.load1, 2u64)
+    out.push_str(",\"cpuPct\":")
+    push_opt_u64(mut out, v.cpu.cpu_pct)
+    out.push_str(",\"poolCpuPct\":")
+    push_opt_u64(mut out, v.cpu.pool_cpu_pct)
+    out.push_str(",\"hostSplit\":")
+    push_host_split_json(mut out, v.host_split)
+    out.push_str(",\"cores\":")
+    out.push_u64(v.cores)
+    out.push_str(",\"ramTotalGb\":")
+    push_js_fixed(mut out, v.ram_total_gb, 1u64)
+    out.push_str(",\"ramAvailGb\":")
+    push_js_fixed(mut out, v.ram_avail_gb, 1u64)
+    out.push_str(",\"diskTotalGb\":")
+    push_opt_u64(mut out, v.disk_total_gb)
+    out.push_str(",\"diskFreeGb\":")
+    push_opt_u64(mut out, v.disk_free_gb)
+    out.push_str(",\"diskUsedPct\":")
+    push_opt_u64(mut out, v.disk_used_pct)
+    out.push_str(",\"cgroupQuotaCores\":")
+    push_opt_f64_fixed(mut out, v.cg.quota_cores, 3u64)
+    out.push_str(",\"cgroupMemMaxGb\":")
+    push_opt_f64_fixed(mut out, v.cg.mem_max_gb, 3u64)
+    out.push_str(",\"cgroupLimits\":{\"user\":{\"cores\":")
+    push_opt_f64_fixed(mut out, v.cg.user.cores, 3u64)
+    out.push_str(",\"ramGb\":")
+    push_opt_f64_fixed(mut out, v.cg.user.ram_gb, 3u64)
+    out.push_str("},\"pool\":{\"cores\":")
+    push_opt_f64_fixed(mut out, v.cg.pool.cores, 3u64)
+    out.push_str(",\"ramGb\":")
+    push_opt_f64_fixed(mut out, v.cg.pool.ram_gb, 3u64)
+    out.push_str("}},\"poolCpuIdle\":")
+    push_bool(mut out, v.cg.pool_cpu_idle)
+    out.push_str(",\"poolRamUsedGb\":")
+    push_js_fixed(mut out, v.cg.pool_ram_used_gb, 3u64)
+    out.push_str(",\"psi\":{\"cpu10\":")
+    push_opt_f64_fixed(mut out, v.cg.psi_cpu10, 2u64)
+    out.push_str(",\"mem10\":")
+    push_opt_f64_fixed(mut out, v.cg.psi_mem10, 2u64)
+    out.push_str(",\"io10\":")
+    push_opt_f64_fixed(mut out, v.cg.psi_io10, 2u64)
+    out.push_str("},\"psiSource\":")
+    push_json_str(mut out, v.cg.psi_source)
+}
+
+pub fn encode_box_answer_json(v: LinuxBoxSnapshot, w: WorkerLimitsResult, r: RoutingSnapshot) -> str {
+    let whys: Vec<str> = []
+    if !w.live {
+        if w.why is .Some(ww) { whys.push(ww.clone()) }
+    }
+    if !r.live {
+        let rw: str = r.why ?? "not watched"
+        whys.push("routing: ${rw}")
+    }
+    let why_opt: Option<str> = if whys.is_empty() { .None } else { .Some(std.text.join(whys, "; ")) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(123u8)
+    push_box_view_fields(mut out, v)
+    out.push_str(",\"fleet\":{\"limits\":")
+    match w.limits_raw {
+        .Some(raw) => out.push_str(raw),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"limitsLive\":")
+    push_bool(mut out, w.live)
+    out.push_str(",\"nodeId\":")
+    push_opt_str(mut out, w.node_id)
+    out.push_str(",\"routing\":")
+    match r.policy_raw {
+        .Some(raw) => out.push_str(raw),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"routingLive\":")
+    push_bool(mut out, r.live)
+    out.push_str(",\"why\":")
+    push_opt_str(mut out, why_opt)
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+priv fn safe_exec_trimmed(argv: Vec<str>) -> str needs { std.sys.Process } {
+    if argv.is_empty() { return "" }
+    let cmd: std.sys.Command = std.sys.command(argv[0u64].clone())
+    for k in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv[k].clone())
+    }
+    std.sys.timeout(mut cmd, 2_500_000_000u64)
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        if o.status is std.sys.Exit.Code { code: 0u8 } { o.stdout.trim() } else { "" }
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+pub fn parse_game_services_counts(out: str) -> (u64, u64) {
+    let ark: u64 = 0u64
+    let asa: u64 = 0u64
+    let lines: Vec<str> = out.lines()
+    for line in lines {
+        let parts: Vec<str> = split_ws(line)
+        if parts.is_empty() { continue }
+        let unit: str = parts[0u64]
+        if unit.starts_with("ark-map@") && unit.ends_with(".service") {
+            ark += 1u64
+        } else if unit.starts_with("asa-") && unit.contains("server") && unit.ends_with(".service") {
+            asa += 1u64
+        }
+    }
+    (ark, asa)
+}
+
+pub fn read_local_t3_runs_json() -> str needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let db: str = t3_db_path()
+    if !fs_exists(db) { return "[]" }
+    let sql: str = "SELECT r.thread_id, r.status, r.provider_instance_id, t.title FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON r.thread_id = t.thread_id WHERE r.status IN ('running', 'starting', 'preparing') ORDER BY r.requested_at DESC LIMIT 12"
+    let raw: str = match os_sqlite_query_json(db, sql, []) {
+        .Ok(t) => t,
+        .Err(_) => return "[]",
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(91u8)
+    let first: bool = true
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        loop {
+            let r_opt: Option<std.json.Cursor> = root.next_elem()?
+            let .Some(rc) = r_opt else { break }
+            let .Some(c0) = rc.next_elem()? else { continue }
+            let s0: str = cursor_raw_str(c0) ?? "null"
+            let .Some(c1) = rc.next_elem()? else { continue }
+            let s1: str = cursor_raw_str(c1) ?? "null"
+            let .Some(c2) = rc.next_elem()? else { continue }
+            let s2: str = cursor_raw_str(c2) ?? "null"
+            let .Some(c3) = rc.next_elem()? else { continue }
+            let s3: str = cursor_raw_str(c3) ?? "null"
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"threadId\":")
+            out.push_str(s0)
+            out.push_str(",\"status\":")
+            out.push_str(s1)
+            out.push_str(",\"provider\":")
+            out.push_str(s2)
+            out.push_str(",\"title\":")
+            out.push_str(s3)
+            out.push_byte(125u8)
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    out.push_byte(93u8)
+    try { out.to_str()? } catch { _ => "[]" }
+}
+
+pub fn encode_status_answer_json(v: LinuxBoxSnapshot) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, SysShim } {
+    let games_out: str = safe_exec_trimmed(["systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain", "ark-map@*.service", "asa-*server*.service"])
+    let (ark_maps, asa_servers): (u64, u64) = parse_game_services_counts(games_out)
+    let t3_active: bool = safe_exec_trimmed(["systemctl", "--user", "is-active", "t3.service"]) == "active"
+    let ps_out: str = safe_exec_trimmed(["ps", "-eo", "user:10,pcpu,pmem,comm", "--no-headers", "--sort=-pcpu"])
+    let active_jobs: Vec<str> = []
+    let plines: Vec<str> = ps_out.lines()
+    for line in plines {
+        let parts: Vec<str> = split_ws(line)
+        if parts.len() >= 4u64 && parts[3u64] != "ps" {
+            let pcpu: f64 = try { std.num.parse_f64(parts[1u64])? } catch { _ => 0.0 }
+            if pcpu >= 25.0 {
+                active_jobs.push("${parts[0u64]} ${parts[1u64]}%cpu ${parts[2u64]}%mem ${parts[3u64]}")
+                if active_jobs.len() >= 5u64 { break }
+            }
+        }
+    }
+    let threads_json: str = read_local_t3_runs_json()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(123u8)
+    push_box_view_fields(mut out, v)
+    out.push_str(",\"arkMapsRunning\":")
+    out.push_u64(ark_maps)
+    out.push_str(",\"asaServersRunning\":")
+    out.push_u64(asa_servers)
+    out.push_str(",\"gameServersRunning\":")
+    out.push_u64(ark_maps + asa_servers)
+    out.push_str(",\"t3Active\":")
+    push_bool(mut out, t3_active)
+    out.push_str(",\"activeJobs\":[")
+    for i in 0..active_jobs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, active_jobs[i])
+    }
+    out.push_str("],\"vpsThreads\":")
+    out.push_str(threads_json)
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+// ---------- Abandoned zombie reaper (`reapAbandonedZombies`) ----------
+
+pub fn is_abandoned_zombie_cmd(cmd: str) -> bool {
+    let lo: str = to_lower_ascii(cmd)
+    if lo.contains("kache-engine") || lo.contains("deadbolt") || lo.contains("compute-daemon") ||
+        lo.contains("compute-worker") || lo.contains("shootergameserver") || lo.contains("arkascendedserver") ||
+        lo.contains("ark-server") || lo.contains("mchyper-server") || lo.contains("t3.service") {
+        return false
+    }
+    cmd.contains("Xvfb") || cmd.contains("mchyper-real-client") || cmd.contains("RealClientTest")
+}
+
+pub fn reap_abandoned_zombies(now_ms: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, SysShim } {
+    if !(std.os.target() is std.os.Os.Linux) { return }
+    let uid: u64 = os_uid()
+    if uid == 0u64 { return }
+    let user_dir: str = "${CGROUP_ROOT}/user.slice/user-${uid}.slice"
+    let dirs: Vec<str> = list_subdirs(user_dir)
+    for d in dirs {
+        if !d.starts_with("session-") || !d.ends_with(".scope") { continue }
+        if !is_all_digits(d[8u64..(d.len() - 6u64)].clone()) { continue }
+        let sub_state: str = safe_exec_trimmed(["systemctl", "show", "-p", "SubState", "--value", d.clone()])
+        if sub_state != "abandoned" { continue }
+        let scope_dir: str = "${user_dir}/${d}"
+        if os_file_stat(scope_dir) is .Some(st) {
+            if now_ms >= st.ctime_ms && (now_ms - st.ctime_ms) < ABANDONED_ZOMBIE_MIN_AGE_MS { continue }
+        }
+        let pids_txt: str = read_text_raw("${scope_dir}/cgroup.procs")
+        let parts: Vec<str> = split_ws(pids_txt)
+        for ps in parts {
+            if !is_all_digits(ps) { continue }
+            let pid: u64 = try { std.num.parse_u64(ps)? } catch { _ => continue }
+            if pid <= 1u64 { continue }
+            let raw_cmd: Vec<u8> = try { std.sys.Fs.read("/proc/${pid}/cmdline")? } catch { _ => continue }
+            let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_cmd.len())
+            for k in 0..raw_cmd.len() {
+                clean.push_byte(if raw_cmd[k] == 0u8 { 32u8 } else { raw_cmd[k] })
+            }
+            let cmd_s: str = try { clean.to_str()?.trim() } catch { _ => "" }
+            if cmd_s.is_empty() || !is_abandoned_zombie_cmd(cmd_s) { continue }
+            let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { _ => continue }
+            let clip: str = if cmd_s.len() > 140u64 { cmd_s[0u64..cmd_s.floor_char_boundary(140u64)].clone() } else { cmd_s }
+            std.sys.Stdio.eprintln("compute-daemon: reaped abandoned zombie pid=${pid} scope=${d} (${clip})")
+        }
+    }
+}

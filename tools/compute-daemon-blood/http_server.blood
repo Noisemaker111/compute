@@ -1,0 +1,695 @@
+/// Concurrent loopback HTTP/1.0 + HTTP/1.1 server for `compute-daemon` (both Windows and Linux).
+///
+/// Features:
+/// - Strict loopback security: rejects non-empty `Origin` (403) and non-loopback `Host` (403)
+/// - Zero request timeout on streaming `POST /own` (owner-watch) connections
+/// - Full chunked & Content-Length support
+/// - Zero-spawn fast path for Linux `GET /box` and Windows `GET /load`, `/health`, `/top-history`
+namespace compute_daemon
+
+pub struct HttpReply {
+    pub status: u16,
+    pub content_type: str,
+    pub extra_headers: str,
+    pub body: str,
+}
+
+pub fn json_reply(status: u16, body: str) -> HttpReply {
+    HttpReply { status, content_type: "application/json", extra_headers: "", body: body.clone() }
+}
+
+pub fn is_loopback_host(host_opt: Option<str>) -> bool {
+    let .Some(raw) = host_opt else { return true } // HTTP/1.0 clients may omit Host
+    let lo: str = to_lower_ascii(raw.trim())
+    if lo.is_empty() { return true }
+    if lo == "127.0.0.1" || lo == "localhost" || lo == "[::1]" { return true }
+    let port_part: Option<str> = if lo.starts_with("127.0.0.1:") {
+        .Some(lo[10u64..lo.len()].clone())
+    } else if lo.starts_with("localhost:") {
+        .Some(lo[10u64..lo.len()].clone())
+    } else if lo.starts_with("[::1]:") {
+        .Some(lo[6u64..lo.len()].clone())
+    } else {
+        .None
+    }
+    let .Some(p) = port_part else { return false }
+    is_all_digits(p)
+}
+
+pub fn strip_query(path: str) -> str {
+    try {
+        let idx: u64 = path.find("?")?
+        path[0u64..idx].clone()
+    } catch {
+        NotFound {} => path.clone(),
+    }
+}
+
+// ---------- Shared Daemon State ----------
+
+pub struct WinShared {
+    pub meter: PcMeter,
+    pub probe: ProbeStats,
+    pub last_load_json: str,
+    pub last_load: Option<HostLoad>,
+    pub run_jobs: RunJobsState,
+    pub runners_json: str,
+    pub runners_at: Option<u64>,
+    pub probe_cmds: Vec<str>,
+    pub probe_ask_pending: bool,
+    pub probe_asked_ns: u64,
+    pub probe_exited: bool,
+    pub held_results: Map<str, bool>,
+}
+
+pub struct LinuxShared {
+    pub cpu: CpuStatus,
+    pub host_split: Option<HostSplit>,
+    pub last_load_json: str,
+    pub top_ring: Vec<str>,
+    pub cores: u64,
+    pub t3_uid: u64,
+}
+
+pub struct DaemonContext {
+    pub is_win: bool,
+    pub port: u16,
+    pub pid: u64,
+    pub started_at: str,
+    pub supervisor: Option<u64>,
+    pub allow_owner_test: bool,
+    pub stopped: StopFlag,
+    pub routing: RoutingState,
+    pub win: std.sync.Shared<std.sync.Mutex<WinShared>>,
+    pub linux: std.sync.Shared<std.sync.Mutex<LinuxShared>>,
+}
+
+pub fn DaemonContext.share(ctx: DaemonContext) -> DaemonContext {
+    DaemonContext {
+        is_win: ctx.is_win,
+        port: ctx.port,
+        pid: ctx.pid,
+        started_at: ctx.started_at.clone(),
+        supervisor: ctx.supervisor,
+        allow_owner_test: ctx.allow_owner_test,
+        stopped: ctx.stopped.share(),
+        routing: ctx.routing.share(),
+        win: std.sync.Shared.share<std.sync.Mutex<WinShared>>(ctx.win),
+        linux: std.sync.Shared.share<std.sync.Mutex<LinuxShared>>(ctx.linux),
+    }
+}
+
+pub fn DaemonContext.release(move ctx: DaemonContext) {
+    let DaemonContext { stopped, routing, win, linux, .. } = move ctx
+    stopped.release()
+    routing.release()
+    std.sync.Shared.release_mutex<WinShared>(move win)
+    std.sync.Shared.release_mutex<LinuxShared>(move linux)
+}
+
+pub fn DaemonContext.is_stopped(ctx: DaemonContext) -> bool {
+    ctx.stopped.is_stopped()
+}
+
+/// Sends `hold <id>\n` to `pc-probe.exe cpu` and awaits its `{"held":"<id>","ok":...}` reply (up to 3 s).
+pub fn win_probe_hold(ctx: DaemonContext, id: str) -> bool needs { std.sys.Clock } {
+    let alive: bool = std.sync.Shared.with_mutex<WinShared, bool>(ctx.win, { mut st =>
+        if st.probe_exited { return false }
+        let _ = st.held_results.remove(id)
+        st.probe_cmds.push("hold ${id}\n")
+        true
+    })
+    if !alive { return false }
+    let waited: u64 = 0u64
+    while waited < 3_000u64 {
+        let done: Option<bool> = std.sync.Shared.with_mutex<WinShared, Option<bool>>(ctx.win, { mut st =>
+            if st.held_results.contains(id) {
+                st.held_results.remove(id)
+            } else if st.probe_exited {
+                .Some(false)
+            } else {
+                .None
+            }
+        })
+        if done is .Some(ok) { return ok }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        waited += 5u64
+    }
+    false
+}
+
+pub fn win_handle_run_job(ctx: DaemonContext, thread_opt: Option<str>, native_opt: Option<str>) -> HttpReply needs { std.sys.Clock, std.sys.Random, std.sys.Env, SysShim } {
+    let .Some(thread) = thread_opt else {
+        return HttpReply { status: 409u16, content_type: "text/plain", extra_headers: "Cache-Control: no-store\r\n", body: "" }
+    }
+    let .Some(native) = native_opt else {
+        return HttpReply { status: 409u16, content_type: "text/plain", extra_headers: "Cache-Control: no-store\r\n", body: "" }
+    }
+    if thread.is_empty() || native.is_empty() || thread.len() > 512u64 || native.len() > 512u64 {
+        return HttpReply { status: 409u16, content_type: "text/plain", extra_headers: "Cache-Control: no-store\r\n", body: "" }
+    }
+    let db: str = t3_db_path()
+    let run_id_opt: Option<str> = match lookup_codex_run_id(db, thread, native) {
+        .Ok(r) => {
+            std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st => st.run_jobs.last_error = .None })
+            r
+        },
+        .Err(err) => {
+            std.sync.Shared.with_mutex<WinShared, ()>(ctx.win, { mut st => st.run_jobs.last_error = .Some(err.clone()) })
+            return HttpReply { status: 503u16, content_type: "text/plain", extra_headers: "", body: "" }
+        },
+    }
+    let .Some(run_id) = run_id_opt else {
+        return HttpReply { status: 409u16, content_type: "text/plain", extra_headers: "Cache-Control: no-store\r\n", body: "" }
+    }
+    let id: str = random_hex_16()
+    let new_key: str = random_hex_16()
+    let scope_key: str = std.sync.Shared.with_mutex<WinShared, str>(ctx.win, { mut st =>
+        let sc: RunScope = match st.run_jobs.jobs.lookup(run_id) {
+            .Some(existing) => existing,
+            .None => RunScope { key: new_key.clone(), ids: [] },
+        }
+        let k: str = sc.key.clone()
+        sc.ids.push(id.clone())
+        st.run_jobs.jobs.insert(run_id.clone(), sc)
+        k
+    })
+    let ok: bool = win_probe_hold(ctx, id.clone())
+    let still_present: bool = std.sync.Shared.with_mutex<WinShared, bool>(ctx.win, { mut st =>
+        let .Some(sc) = st.run_jobs.jobs.lookup(run_id) else { return false }
+        if sc.key != scope_key { return false }
+        if ok { return true }
+        let kept: Vec<str> = []
+        for x in sc.ids {
+            if x != id { kept.push(x.clone()) }
+        }
+        if kept.is_empty() {
+            let _ = st.run_jobs.jobs.remove(run_id)
+        } else {
+            st.run_jobs.jobs.insert(run_id.clone(), RunScope { key: sc.key, ids: kept })
+        }
+        st.run_jobs.last_error = .Some("could not create Windows run job")
+        false
+    })
+    if ok && still_present {
+        HttpReply { status: 200u16, content_type: "text/plain", extra_headers: "Cache-Control: no-store\r\n", body: "${id} ${scope_key}" }
+    } else {
+        HttpReply { status: 409u16, content_type: "text/plain", extra_headers: "Cache-Control: no-store\r\n", body: "" }
+    }
+}
+
+pub fn dispatch_http_request(
+    ctx: DaemonContext,
+    method: str,
+    raw_path: str,
+    host: Option<str>,
+    origin: Option<str>,
+    hdr_t3_thread: Option<str>,
+    hdr_codex_thread: Option<str>,
+) -> HttpReply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, SysShim } {
+    if origin is .Some(o) {
+        if !o.is_empty() {
+            return json_reply(403u16, "{\"error\":\"browser requests are refused (local apps only)\"}")
+        }
+    }
+    if !is_loopback_host(host) {
+        return json_reply(403u16, "{\"error\":\"loopback host only\"}")
+    }
+    let path: str = strip_query(raw_path)
+    let mode_tag: str = if ctx.is_win { "pc-meter" } else { "linux" }
+    fleet_emit("http.request", "${method} ${path} (${mode_tag})")
+
+    if ctx.is_win {
+        if method == "POST" && raw_path == "/run-job" {
+            return win_handle_run_job(ctx, hdr_t3_thread, hdr_codex_thread)
+        }
+        if method == "GET" && path == "/top-history" {
+            let body: str = std.sync.Shared.with_mutex<WinShared, str>(ctx.win, { st =>
+                encode_win_top_history(st.meter, st.probe)
+            })
+            return json_reply(200u16, body)
+        }
+        if method == "GET" && path == "/load" {
+            let body: str = std.sync.Shared.with_mutex<WinShared, str>(ctx.win, { st =>
+                if st.last_load_json.is_empty() { "{}" } else { st.last_load_json.clone() }
+            })
+            return json_reply(200u16, body)
+        }
+        if method == "GET" && path == "/health" {
+            let hub_live: bool = ctx.routing.snapshot().live
+            let body: str = std.sync.Shared.with_mutex<WinShared, str>(ctx.win, { st =>
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                b.push_str("{\"ok\":")
+                push_bool(mut b, st.probe.error.is_none())
+                b.push_str(",\"pid\":")
+                b.push_u64(ctx.pid)
+                b.push_str(",\"port\":")
+                b.push_u64(ctx.port.to_u64())
+                b.push_str(",\"startedAt\":")
+                push_json_str(mut b, ctx.started_at)
+                b.push_str(",\"supervisor\":")
+                push_opt_u64(mut b, ctx.supervisor)
+                b.push_str(",\"error\":")
+                push_opt_str(mut b, st.probe.error)
+                b.push_str(",\"hubLive\":")
+                push_bool(mut b, hub_live)
+                b.push_str(",\"runJobs\":{\"held\":")
+                b.push_u64(st.run_jobs.jobs.len())
+                b.push_str(",\"released\":")
+                b.push_u64(st.run_jobs.released)
+                b.push_str(",\"lastError\":")
+                push_opt_str(mut b, st.run_jobs.last_error)
+                b.push_str("}}")
+                try { b.to_str()? } catch { _ => "{}" }
+            })
+            return json_reply(200u16, body)
+        }
+        return json_reply(404u16, "{\"error\":\"not found\"}")
+    }
+
+    // Linux mode endpoints
+    if method == "GET" && path == "/box" {
+        let (cpu, split, cores, t3_uid): (CpuStatus, Option<HostSplit>, u64, u64) =
+            std.sync.Shared.with_mutex<LinuxShared, (CpuStatus, Option<HostSplit>, u64, u64)>(ctx.linux, { st =>
+                (st.cpu, st.host_split.clone(), st.cores, st.t3_uid)
+            })
+        let view: LinuxBoxSnapshot = collect_box_view(cpu, split, cores, t3_uid)
+        let w: WorkerLimitsResult = read_worker_limits()
+        let r: RoutingSnapshot = ctx.routing.snapshot()
+        return json_reply(200u16, encode_box_answer_json(view, w, r))
+    }
+    if method == "GET" && path == "/load" {
+        let body: str = std.sync.Shared.with_mutex<LinuxShared, str>(ctx.linux, { st =>
+            if st.last_load_json.is_empty() { "{}" } else { st.last_load_json.clone() }
+        })
+        return json_reply(200u16, body)
+    }
+    if method == "GET" && path == "/top-history" {
+        let body: str = std.sync.Shared.with_mutex<LinuxShared, str>(ctx.linux, { st =>
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            b.push_str("{\"ring\":[")
+            for i in 0..st.top_ring.len() {
+                if i > 0u64 { b.push_byte(44u8) }
+                b.push_str(st.top_ring[i])
+            }
+            b.push_str("]}")
+            try { b.to_str()? } catch { _ => "{\"ring\":[]}" }
+        })
+        return json_reply(200u16, body)
+    }
+    if method == "GET" && path == "/status" {
+        let (cpu, split, cores, t3_uid): (CpuStatus, Option<HostSplit>, u64, u64) =
+            std.sync.Shared.with_mutex<LinuxShared, (CpuStatus, Option<HostSplit>, u64, u64)>(ctx.linux, { st =>
+                (st.cpu, st.host_split.clone(), st.cores, st.t3_uid)
+            })
+        let view: LinuxBoxSnapshot = collect_box_view(cpu, split, cores, t3_uid)
+        return json_reply(200u16, encode_status_answer_json(view))
+    }
+    json_reply(404u16, "{\"error\":\"not found\"}")
+}
+
+// ---------- Wire HTTP/1.0 + HTTP/1.1 parser & streaming POST /own ----------
+
+priv struct ParsedHead {
+    priv method: str,
+    priv path: str,
+    priv host: Option<str>,
+    priv origin: Option<str>,
+    priv t3_thread: Option<str>,
+    priv codex_thread: Option<str>,
+    priv close: bool,
+    priv content_length: u64,
+    priv is_chunked: bool,
+    priv body_start: u64,
+}
+
+priv enum HeadOutcome {
+    Incomplete,
+    Ready(ParsedHead),
+    Bad(u16, str),
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let lim: u64 = buf.len() - 3u64
+    for i in 0..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_http_head(buf: [u8]) -> HeadOutcome {
+    let .Some(head_end) = find_crlfcrlf(buf) else {
+        if buf.len() > 16384u64 { return .Bad(431u16, "request header too large") }
+        return .Incomplete
+    }
+    let head_str: str = try { std.text.from_utf8_slice(buf[0u64..head_end])? } catch { _ => return .Bad(400u16, "invalid utf-8") }
+    let lines: Vec<str> = head_str.split("\r\n")
+    if lines.is_empty() { return .Bad(400u16, "empty request line") }
+    let parts: Vec<str> = lines[0u64].split(" ")
+    if parts.len() < 3u64 { return .Bad(400u16, "malformed request line") }
+    let method: str = parts[0u64].clone()
+    let path: str = parts[1u64].clone()
+    let version: str = parts[2u64].clone()
+    let close: bool = version == "HTTP/1.0"
+    let host: Option<str> = .None
+    let origin: Option<str> = .None
+    let t3_thread: Option<str> = .None
+    let codex_thread: Option<str> = .None
+    let content_length: u64 = 0u64
+    let is_chunked: bool = false
+
+    for i in 1u64..lines.len() {
+        let line: str = lines[i]
+        if line.is_empty() { continue }
+        let ci_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound {} => .None }
+        let .Some(ci) = ci_opt else { return .Bad(400u16, "malformed header") }
+        let k: str = line[0u64..ci].trim()
+        let v: str = line[(ci + 1u64)..line.len()].trim()
+        if ascii_eq_ignore_case(k, "host") {
+            host = .Some(v)
+        } else if ascii_eq_ignore_case(k, "origin") {
+            origin = .Some(v)
+        } else if ascii_eq_ignore_case(k, "x-t3-thread") {
+            t3_thread = .Some(v)
+        } else if ascii_eq_ignore_case(k, "x-codex-thread") {
+            codex_thread = .Some(v)
+        } else if ascii_eq_ignore_case(k, "content-length") {
+            let n: u64 = try { std.num.parse_u64(v)? } catch { _ => return .Bad(400u16, "invalid content-length") }
+            content_length = n
+        } else if ascii_eq_ignore_case(k, "transfer-encoding") {
+            if to_lower_ascii(v).contains("chunked") { is_chunked = true }
+        } else if ascii_eq_ignore_case(k, "connection") {
+            let lo: str = to_lower_ascii(v)
+            if lo.contains("close") { close = true }
+            if lo.contains("keep-alive") { close = false }
+        }
+    }
+    .Ready(ParsedHead {
+        method,
+        path,
+        host,
+        origin,
+        t3_thread,
+        codex_thread,
+        close,
+        content_length,
+        is_chunked,
+        body_start: head_end + 4u64,
+    })
+}
+
+priv fn status_reason(code: u16) -> str {
+    match code {
+        200u16 => "OK",
+        400u16 => "Bad Request",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        409u16 => "Conflict",
+        413u16 => "Payload Too Large",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        503u16 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+priv fn format_http_reply(reply: HttpReply, close: bool) -> std.bytes.Bytes {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reply.body.len() + 192u64)
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(reply.status.to_u64())
+    tx.push_byte(32u8)
+    tx.push_str(status_reason(reply.status))
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(reply.content_type)
+    tx.push_str("\r\nContent-Length: ")
+    tx.push_u64(reply.body.len())
+    tx.push_str("\r\n")
+    if !reply.extra_headers.is_empty() {
+        tx.push_str(reply.extra_headers)
+    }
+    if close {
+        tx.push_str("Connection: close\r\n\r\n")
+    } else {
+        tx.push_str("Connection: keep-alive\r\n\r\n")
+    }
+    tx.push_str(reply.body)
+    tx
+}
+
+priv fn handle_streaming_own(
+    ctx: DaemonContext,
+    fd: std.os.Fd,
+    head: ParsedHead,
+    initial_tail: [u8],
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
+    if head.origin is .Some(o) {
+        if !o.is_empty() {
+            let tx: std.bytes.Bytes = format_http_reply(json_reply(403u16, "{\"error\":\"browser requests are refused\"}"), true)
+            let _ = try { std.sys.Net.send(fd, tx.view_of())? } catch { _ => () }
+            return
+        }
+    }
+    if !is_loopback_host(head.host) {
+        let tx: std.bytes.Bytes = format_http_reply(json_reply(403u16, "{\"error\":\"loopback host only\"}"), true)
+        let _ = try { std.sys.Net.send(fd, tx.view_of())? } catch { _ => () }
+        return
+    }
+    let mode_tag: str = if ctx.is_win { "pc-meter" } else { "linux" }
+    fleet_emit("http.request", "POST /own (${mode_tag})")
+
+    let decoder: ChunkDecoder = ChunkDecoder.new()
+    let body_acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    if head.is_chunked {
+        decoder.feed(initial_tail, mut body_acc)
+    } else {
+        body_acc.push_bytes(initial_tail)
+    }
+
+    let reg_opt: Option<OwnerReg> = .None
+    let released: bool = false
+    let rx_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let text_buf: str = ""
+
+    loop {
+        if !body_acc.is_empty() {
+            let s: str = try { body_acc.to_str()? } catch { _ => "" }
+            body_acc.clear()
+            text_buf.push(s)
+        }
+        if reg_opt.is_none() {
+            let nl_opt: Option<u64> = try { .Some(text_buf.find("\n")?) } catch { NotFound {} => .None }
+            if nl_opt is .Some(nl) {
+                let first_line: str = text_buf[0u64..nl].clone()
+                text_buf = text_buf[(nl + 1u64)..text_buf.len()].clone()
+                match check_registration(first_line, ctx.allow_owner_test) {
+                    .Err(msg) => {
+                        let tx: std.bytes.Bytes = format_http_reply(json_reply(400u16, "{\"error\":${json_str(msg)}}"), true)
+                        let _ = try { std.sys.Net.send(fd, tx.view_of())? } catch { _ => () }
+                        return
+                    },
+                    .Ok(reg) => {
+                        reg_opt = .Some(reg)
+                        let held_hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nheld\n"
+                        let sent: bool = try {
+                            std.sys.Net.send(fd, std.bytes.of_str(held_hdr).view_of())?
+                            true
+                        } catch { _ => false }
+                        if !sent { break }
+                    },
+                }
+            }
+        }
+        if reg_opt.is_some() && text_buf.contains("D") {
+            released = true
+        }
+        if head.is_chunked && (decoder.done || decoder.bad) { break }
+        if ctx.is_stopped() { break }
+
+        rx_chunk.clear()
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx_chunk)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 { break }
+        if head.is_chunked {
+            decoder.feed(rx_chunk.view_of(), mut body_acc)
+        } else {
+            body_acc.push_bytes(rx_chunk.view_of())
+        }
+    }
+
+    if reg_opt is .Some(reg) {
+        if !released {
+            spawn_reclaim_job(reg)
+        }
+    }
+}
+
+priv fn handle_tcp_connection(
+    ctx: DaemonContext,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, SysShim } {
+    defer std.sys.Net.close_quiet(move fd)
+    // On Windows Winsock2, accepted sockets inherit non-blocking mode from a non-blocking listener.
+    let _ = try { std.sys.Net.set_nonblocking(fd, false)? } catch { std.sys.IoError { .. } => () }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        if ctx.is_stopped() { break }
+        match parse_http_head(rx.view_of()) {
+            .Incomplete => {
+                let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+                if n == 0u64 { break }
+                continue
+            },
+            .Bad(code, msg) => {
+                let tx: std.bytes.Bytes = format_http_reply(json_reply(code, "{\"error\":${json_str(msg)}}"), true)
+                let _ = try { std.sys.Net.send(fd, tx.view_of())? } catch { _ => () }
+                break
+            },
+            .Ready(head) => {
+                if head.method == "POST" && strip_query(head.path) == "/own" {
+                    let v: [u8] = rx.view_of()
+                    handle_streaming_own(ctx, fd, head, v[head.body_start..v.len()])
+                    return
+                }
+                if head.content_length > 1_048_576u64 {
+                    let tx: std.bytes.Bytes = format_http_reply(json_reply(413u16, "{\"error\":\"body too large\"}"), true)
+                    let _ = try { std.sys.Net.send(fd, tx.view_of())? } catch { _ => () }
+                    break
+                }
+                let total_need: u64 = head.body_start + head.content_length
+                if !head.is_chunked && rx.len() < total_need {
+                    let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+                    if n == 0u64 { break }
+                    continue
+                }
+                let consumed: u64 = if head.is_chunked { rx.len() } else { total_need }
+                let tail: Vec<u8> = []
+                let rx_v: [u8] = rx.view_of()
+                for i in consumed..rx_v.len() { tail.push(rx_v[i]) }
+                rx.clear()
+                rx.push_bytes(tail.view_of())
+
+                let reply: HttpReply = dispatch_http_request(
+                    ctx,
+                    head.method,
+                    head.path,
+                    head.host,
+                    head.origin,
+                    head.t3_thread,
+                    head.codex_thread,
+                )
+                let tx: std.bytes.Bytes = format_http_reply(reply, head.close)
+                let ok: bool = try {
+                    std.sys.Net.send(fd, tx.view_of())?
+                    true
+                } catch { _ => false }
+                if !ok || head.close { break }
+            },
+        }
+    }
+}
+
+pub fn bind_loopback_listener(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128i32,
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = std.sys.Net.local_port(listener)?
+    (move listener, actual_port)
+}
+
+priv fn conn_worker_loop(
+    ctx: DaemonContext,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, SysShim } {
+    loop {
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(conn_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(fd) = move fd_opt else { break }
+        handle_tcp_connection(ctx, move fd)
+    }
+}
+
+pub fn serve_daemon_listener(
+    ctx: DaemonContext,
+    move listener: std.os.Fd,
+    workers: u64 = 8u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, std.tasks.Tasks, SysShim } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => () }
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(32u64)
+    defer std.sync.Channel.close_drain(move conn_ch, { move fd => std.sys.Net.close_quiet(move fd) })
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        p
+    }
+    let has_poller: bool = poller_res.is_ok()
+    let poller_opt: Option<std.sys.Poller> = poller_res.ok()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let c_w: DaemonContext = ctx.share()
+                defer c_w.release()
+                conn_worker_loop(c_w, conn_ch)
+            }
+            handles.push_linear(move h)
+        }
+        loop {
+            if ctx.is_stopped() { break }
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { kind, .. } => match kind {
+                    std.sys.IoKind.WouldBlock => {
+                        if has_poller {
+                            if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+                                let _ = try { std.sys.Poll.wait(mut p, mut events, .Some(250_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+                                poller_opt = .Some(p)
+                            }
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(2i64))
+                        }
+                        continue
+                    },
+                    _ => {
+                        if ctx.is_stopped() { break }
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        continue
+                    },
+                },
+            }
+            if move accepted is .Some(conn_fd) {
+                match conn_ch.send(move conn_fd) {
+                    .Ok(()) => (),
+                    .Err(err) => match move err {
+                        std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                        std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+                    },
+                }
+            }
+        }
+        if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+            let _ = try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sync.Channel.close(conn_ch)
+        handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+}

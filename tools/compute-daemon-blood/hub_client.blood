@@ -1,0 +1,397 @@
+/// Fleet Hub client (HTTPS REST + WSS /ws/dashboard routing/guard-policy watcher)
+/// and local fleet worker control API client (`workerLimits`).
+namespace compute_daemon
+
+pub struct HubConfig {
+    pub hub_url: str,
+    pub admin_token: str,
+    pub cf_client_id: Option<str>,
+    pub cf_client_secret: Option<str>,
+}
+
+pub fn load_hub_config() -> Option<HubConfig> needs { std.sys.Fs, std.sys.Env } {
+    let env_url: Option<str> = std.sys.Env.var("COMPUTE_HUB_URL")
+    let env_tok: Option<str> = std.sys.Env.var("COMPUTE_HUB_TOKEN")
+    if env_url is .Some(u) {
+        if env_tok is .Some(t) {
+            if !u.is_empty() && !t.is_empty() {
+                let (cid, csec): (Option<str>, Option<str>) = load_service_token(.None, .None)
+                return .Some(HubConfig { hub_url: strip_trailing_slash(u), admin_token: t, cf_client_id: cid, cf_client_secret: csec })
+            }
+        }
+    }
+    let file: str = match std.sys.Env.var("COMPUTE_HUB_CONFIG") {
+        .Some(f) if !f.is_empty() => f,
+        _ => state_path("hub.json"),
+    }
+    let txt: str = try { std.sys.Fs.read_text(file)? } catch { _ => return .None }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let .Some(u) = c.opt_str("hubUrl")? else { return .None }
+        let .Some(t) = c.opt_str("adminToken")? else { return .None }
+        if u.is_empty() || t.is_empty() { return .None }
+        let cfg_id: Option<str> = c.opt_str("cfAccessClientId")?
+        let cfg_sec: Option<str> = c.opt_str("cfAccessClientSecret")?
+        let (cid, csec): (Option<str>, Option<str>) = load_service_token(cfg_id, cfg_sec)
+        .Some(HubConfig { hub_url: strip_trailing_slash(u), admin_token: t, cf_client_id: cid, cf_client_secret: csec })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn load_service_token(cfg_id: Option<str>, cfg_sec: Option<str>) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("CF_ACCESS_CLIENT_ID") is .Some(eid) {
+        if std.sys.Env.var("CF_ACCESS_CLIENT_SECRET") is .Some(esec) {
+            let a: str = eid.trim()
+            let b: str = esec.trim()
+            if !a.is_empty() && !b.is_empty() { return (.Some(a), .Some(b)) }
+        }
+    }
+    if cfg_id is .Some(cid) {
+        if cfg_sec is .Some(csec) {
+            if !cid.is_empty() && !csec.is_empty() { return (.Some(cid.clone()), .Some(csec.clone())) }
+        }
+    }
+    let file: str = std.path.join(std.path.join(std.path.join(user_home(), ".config"), "cloudflare"), "service-token.json")
+    let txt: str = try { std.sys.Fs.read_text(file)? } catch { _ => return (.None, .None) }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let .Some(id) = c.opt_str("clientId")? else { return (.None, .None) }
+        let .Some(sec) = c.opt_str("clientSecret")? else { return (.None, .None) }
+        let id_t: str = id.trim()
+        let sec_t: str = sec.trim()
+        if !id_t.is_empty() && !sec_t.is_empty() { (.Some(id_t), .Some(sec_t)) } else { (.None, .None) }
+    } catch {
+        std.json.Bad { .. } => (.None, .None),
+    }
+}
+
+pub struct RoutingSnapshot {
+    pub policy_raw: Option<str>,
+    pub live: bool,
+    pub at: Option<u64>,
+    pub why: Option<str>,
+}
+
+pub struct RoutingState {
+    priv inner: std.sync.Shared<std.sync.Mutex<RoutingSnapshot>>,
+}
+
+pub fn RoutingState.new(has_hub: bool) -> RoutingState {
+    let init: RoutingSnapshot = if has_hub {
+        RoutingSnapshot { policy_raw: .None, live: false, at: .None, why: .Some("connecting") }
+    } else {
+        RoutingSnapshot { policy_raw: .None, live: true, at: .None, why: .Some("no hub configured: the built-in order") }
+    }
+    RoutingState { inner: std.sync.Shared.new_mutex<RoutingSnapshot>(init) }
+}
+
+pub fn RoutingState.share(r: RoutingState) -> RoutingState {
+    RoutingState { inner: std.sync.Shared.share<std.sync.Mutex<RoutingSnapshot>>(r.inner) }
+}
+
+pub fn RoutingState.release(move r: RoutingState) {
+    let RoutingState { inner } = move r
+    std.sync.Shared.release_mutex<RoutingSnapshot>(move inner)
+}
+
+pub fn RoutingState.snapshot(r: RoutingState) -> RoutingSnapshot {
+    std.sync.Shared.with_mutex<RoutingSnapshot, RoutingSnapshot>(r.inner, { st =>
+        RoutingSnapshot {
+            policy_raw: st.policy_raw.clone(),
+            live: st.live,
+            at: st.at,
+            why: st.why.clone(),
+        }
+    })
+}
+
+pub fn RoutingState.set_live(r: RoutingState, policy_raw: Option<str>, at_ms: u64, only_if_unpushed: bool, pushed_before: bool) {
+    std.sync.Shared.with_mutex<RoutingSnapshot, ()>(r.inner, { mut st =>
+        if !only_if_unpushed || !pushed_before {
+            st.policy_raw = policy_raw.clone()
+        }
+        st.live = true
+        st.at = .Some(at_ms)
+        st.why = .None
+    })
+}
+
+pub fn RoutingState.set_policy(r: RoutingState, policy_raw: Option<str>, at_ms: u64) {
+    std.sync.Shared.with_mutex<RoutingSnapshot, ()>(r.inner, { mut st =>
+        st.policy_raw = policy_raw.clone()
+        st.at = .Some(at_ms)
+    })
+}
+
+pub fn RoutingState.set_down(r: RoutingState, why: str) {
+    std.sync.Shared.with_mutex<RoutingSnapshot, ()>(r.inner, { mut st =>
+        st.live = false
+        st.why = .Some(why.clone())
+    })
+}
+
+priv fn hub_get_raw(cfg: HubConfig, url_path: str, timeout_ms: u64) -> Result<Option<str>, str> needs { http.Client } {
+    let url: str = "${cfg.hub_url}${url_path}"
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+    req = try { req.with_bearer(cfg.admin_token)? } catch { _ => return .Err("bad token header") }
+    if cfg.cf_client_id is .Some(cid) {
+        if cfg.cf_client_secret is .Some(csec) {
+            req = try { req.with_header("CF-Access-Client-Id", cid)? } catch { _ => return .Err("bad cf id") }
+            req = try { req.with_header("CF-Access-Client-Secret", csec)? } catch { _ => return .Err("bad cf secret") }
+        }
+    }
+    try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        if resp.status == 404u16 { return .Ok(.None) }
+        let body: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { std.Malformed { .. } => "" }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .Err("hub ${url_path}: HTTP ${resp.status}")
+        }
+        let trimmed: str = body.trim()
+        if trimmed.is_empty() || trimmed == "null" { .Ok(.None) } else { .Ok(.Some(trimmed)) }
+    } catch {
+        err => .Err(err.describe()),
+    }
+}
+
+pub fn post_guard_metrics(cfg: HubConfig, payload_json: str) needs { http.Client } {
+    let url: str = "${cfg.hub_url}/api/guard-metrics"
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(payload_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 5_000u64,
+            total_ms: 5_000u64,
+            idle_ms: 5_000u64,
+        })
+    req = try { req.with_bearer(cfg.admin_token)? } catch { _ => return }
+    if cfg.cf_client_id is .Some(cid) {
+        if cfg.cf_client_secret is .Some(csec) {
+            req = try { req.with_header("CF-Access-Client-Id", cid)? } catch { _ => return }
+            req = try { req.with_header("CF-Access-Client-Secret", csec)? } catch { _ => return }
+        }
+    }
+    let _ = try {
+        let _resp: http.ClientResponse = http.Client.execute(req)?
+        ()
+    } catch {
+        _ => (),
+    }
+}
+
+priv fn make_ws_url(cfg: HubConfig) -> str {
+    let base: str = if cfg.hub_url.starts_with("https://") {
+        "wss://${cfg.hub_url[8u64..cfg.hub_url.len()]}"
+    } else if cfg.hub_url.starts_with("http://") {
+        "ws://${cfg.hub_url[7u64..cfg.hub_url.len()]}"
+    } else {
+        cfg.hub_url.clone()
+    }
+    "${base}/ws/dashboard?token=${url_encode_component(cfg.admin_token)}"
+}
+
+/// Long-running background task: maintains `/ws/dashboard` to the Fleet Hub, syncs `/api/routing` and
+/// `/api/guard-policy`, and applies pushed `routing` and `guard-policy` messages in real time.
+pub fn run_hub_watcher(
+    cfg: HubConfig,
+    routing: RoutingState,
+    stopped: StopFlag,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Env, SysShim } {
+    let ws_url: str = make_ws_url(cfg)
+    let allow_insecure: bool = ws_url.starts_with("ws://")
+    let backoff_ms: u64 = 1_000u64
+    let extra_headers: Vec<(str, str)> = []
+    if cfg.cf_client_id is .Some(cid) {
+        if cfg.cf_client_secret is .Some(csec) {
+            extra_headers.push(("CF-Access-Client-Id", cid.clone()))
+            extra_headers.push(("CF-Access-Client-Secret", csec.clone()))
+        }
+    }
+    while !stopped.is_stopped() {
+        let dial_cfg: http.WsDialConfig = http.WsDialConfig {
+            allow_insecure,
+            allow_private_ips: true,
+            connect_timeout_ms: 8_000u64,
+            client: http.WsClientConfig {},
+        }
+        let conn_res: Result<http.WsConn, str> = try {
+            let c: http.WsConn = http.WsConn.connect(ws_url, extra_headers.view_of(), .None, dial_cfg)?
+            .Ok(move c)
+        } catch {
+            err => .Err("hub socket: ${err}"),
+        }
+        match move conn_res {
+            .Err(why) => {
+                routing.set_down(why)
+                sleep_interruptible(backoff_ms, stopped)
+                backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
+            },
+            .Ok(conn) => {
+                let pushed: bool = false
+                match hub_get_raw(cfg, "/api/routing", 5_000u64) {
+                    .Ok(pol_raw) => {
+                        routing.set_live(pol_raw, os_unix_ms(), true, pushed)
+                        backoff_ms = 1_000u64
+                        match hub_get_raw(cfg, "/api/guard-policy", 5_000u64) {
+                            .Ok(.Some(gp_raw)) => write_guard_policy_raw(gp_raw),
+                            _ => (),
+                        }
+                    },
+                    .Err(why) => {
+                        routing.set_down("routing read failed: ${why}")
+                        conn.abort()
+                        sleep_interruptible(backoff_ms, stopped)
+                        backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
+                        continue
+                    },
+                }
+
+                let down_why: str = "hub socket closed"
+                loop {
+                    if stopped.is_stopped() { break }
+                    let deadline: u64 = std.sys.Clock.now() + 500_000_000u64
+                    let ev_res: Result<Option<http.WsEvent>, str> = try {
+                        .Ok(conn.next_event(deadline)?)
+                    } catch {
+                        err => {
+                            let s: str = "${err}"
+                            if s.contains("Timeout") || s.contains("TimedOut") {
+                                .Ok(.None)
+                            } else {
+                                .Err(s)
+                            }
+                        },
+                    }
+                    match ev_res {
+                        .Err(_) => break,
+                        .Ok(.None) => continue,
+                        .Ok(.Some(ev)) => match ev {
+                            http.WsEvent.Message(http.WsMessage.Text(txt)) => {
+                                if txt.contains("\"routing\"") || txt.contains("\"guard-policy\"") {
+                                    handle_hub_ws_text(txt, routing, mut pushed)
+                                }
+                            },
+                            http.WsEvent.Closed(_) => break,
+                            _ => (),
+                        },
+                    }
+                }
+                conn.abort()
+                if !stopped.is_stopped() {
+                    routing.set_down(down_why)
+                    sleep_interruptible(backoff_ms, stopped)
+                    backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
+                }
+            },
+        }
+    }
+}
+
+priv fn handle_hub_ws_text(txt: str, routing: RoutingState, mut pushed: bool) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let msg_type: str = c.opt_str("type")? ?? ""
+        if msg_type == "routing" {
+            pushed = true
+            let pol_raw: Option<str> = cursor_field_raw(c, "routing")
+            routing.set_policy(pol_raw, os_unix_ms())
+        } else if msg_type == "guard-policy" {
+            if cursor_field_raw(c, "guardPolicy") is .Some(gp_raw) {
+                write_guard_policy_raw(gp_raw)
+                routing.set_policy(routing.snapshot().policy_raw, os_unix_ms())
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+}
+
+pub fn sleep_interruptible(ms: u64, stopped: StopFlag) needs { std.sys.Clock } {
+    let rem: u64 = ms
+    while rem > 0u64 && !stopped.is_stopped() {
+        let step: u64 = if rem > 100u64 { 100u64 } else { rem }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+}
+
+// ---------- Local fleet worker control API (`workerLimits` for Linux GET /box) ----------
+
+pub struct WorkerLimitsResult {
+    pub limits_raw: Option<str>,
+    pub live: bool,
+    pub node_id: Option<str>,
+    pub why: Option<str>,
+}
+
+pub fn read_worker_limits() -> WorkerLimitsResult needs { std.sys.Fs, std.sys.Env, http.Client } {
+    let cfg_path: str = match std.sys.Env.var("COMPUTE_WORKER_CONFIG") {
+        .Some(p) if !p.is_empty() => p,
+        _ => std.path.join(std.path.join(user_home(), ".compute-worker"), "config.json"),
+    }
+    let txt: str = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        _ => return WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("no fleet worker on this box") },
+    }
+    let port: u64 = 0u64
+    let token: str = ""
+    let cfg_node_id: Option<str> = .None
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        port = c.opt_u64("controlPort")? ?? 0u64
+        token = c.opt_str("controlToken")? ?? ""
+        cfg_node_id = c.opt_str("nodeId")?
+    } catch {
+        std.json.Bad { .. } => return WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("no fleet worker on this box") },
+    }
+    if port == 0u64 || token.is_empty() {
+        return WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("fleet worker has no control port") }
+    }
+    let url: str = "http://127.0.0.1:${port}/status"
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 1_000u64,
+            headers_ms: 1_000u64,
+            total_ms: 1_000u64,
+            idle_ms: 1_000u64,
+        })
+    req = try { req.with_bearer(token)? } catch { _ => return WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("fleet worker bad token") } }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("fleet worker unreachable (${err.describe()})") },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("fleet worker answered HTTP ${resp.status}") }
+    }
+    let body: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { std.Malformed { .. } => "{}" }
+    try {
+        let sc: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+        let connected: bool = sc.bool_or("connected", false)?
+        let limits_raw: Option<str> = cursor_field_raw(sc, "limits")
+        let resp_node: Option<str> = sc.opt_str("nodeId")?
+        let node_id: Option<str> = match resp_node {
+            .Some(n) => .Some(n),
+            .None => cfg_node_id,
+        }
+        let live: bool = connected && limits_raw.is_some()
+        let why: Option<str> = if connected { .None } else { .Some("fleet worker is not connected to the hub") }
+        WorkerLimitsResult { limits_raw, live, node_id, why }
+    } catch {
+        std.json.Bad { .. } => WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("fleet worker returned invalid json") },
+    }
+}

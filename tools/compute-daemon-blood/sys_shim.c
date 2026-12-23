@@ -1,0 +1,370 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <dlfcn.h>
+#endif
+
+/* Returns hostname length, or 0 on error. */
+int64_t cd_hostname(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return 0;
+#ifdef _WIN32
+    DWORD sz = (DWORD)(cap > 1024 ? 1024 : cap);
+    if (GetComputerNameExA(ComputerNameDnsHostname, (LPSTR)buf, &sz)) {
+        return (int64_t)sz;
+    }
+    sz = (DWORD)(cap > 1024 ? 1024 : cap);
+    if (GetComputerNameA((LPSTR)buf, &sz)) {
+        return (int64_t)sz;
+    }
+    return 0;
+#else
+    size_t n = (size_t)(cap > 1024 ? 1024 : cap);
+    if (gethostname((char *)buf, n) != 0) return 0;
+    buf[n - 1] = 0;
+    return (int64_t)strlen((const char *)buf);
+#endif
+}
+
+/* Logical CPU count across all processor groups. */
+uint32_t cd_cores(void) {
+#ifdef _WIN32
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (n > 0) return (uint32_t)n;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (uint32_t)si.dwNumberOfProcessors : 1u;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint32_t)n : 1u;
+#endif
+}
+
+/* Total and available physical memory in bytes. Returns 1 on success, 0 on failure. */
+int32_t cd_mem_bytes(uint64_t *total_out, uint64_t *avail_out) {
+    if (!total_out || !avail_out) return 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    *total_out = (uint64_t)ms.ullTotalPhys;
+    *avail_out = (uint64_t)ms.ullAvailPhys;
+    return 1;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long avpages = sysconf(_SC_AVPHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || psize <= 0) return 0;
+    *total_out = (uint64_t)pages * (uint64_t)psize;
+    *avail_out = avpages > 0 ? (uint64_t)avpages * (uint64_t)psize : 0;
+    return 1;
+#endif
+}
+
+/* Root filesystem total & free bytes. Returns 1 on success, 0 on failure. */
+int32_t cd_disk_root_bytes(uint64_t *total_out, uint64_t *free_out) {
+    if (!total_out || !free_out) return 0;
+#ifdef _WIN32
+    ULARGE_INTEGER avail, total, free_b;
+    if (!GetDiskFreeSpaceExA("C:\\", &avail, &total, &free_b)) return 0;
+    *total_out = (uint64_t)total.QuadPart;
+    *free_out = (uint64_t)avail.QuadPart;
+    return 1;
+#else
+    struct statvfs st;
+    if (statvfs("/", &st) != 0) return 0;
+    uint64_t bsize = (uint64_t)(st.f_frsize ? st.f_frsize : st.f_bsize);
+    *total_out = (uint64_t)st.f_blocks * bsize;
+    *free_out = (uint64_t)st.f_bavail * bsize;
+    return 1;
+#endif
+}
+
+/* 1-minute load average on Linux (0.0 on Windows). Returns 1 on success. */
+int32_t cd_loadavg1(double *out) {
+    if (!out) return 0;
+#ifdef _WIN32
+    *out = 0.0;
+    return 0;
+#else
+    double av[3];
+    if (getloadavg(av, 1) < 1) {
+        *out = 0.0;
+        return 0;
+    }
+    *out = av[0];
+    return 1;
+#endif
+}
+
+/* Effective UID on Linux, 0 on Windows. */
+uint32_t cd_uid(void) {
+#ifdef _WIN32
+    return 0u;
+#else
+    return (uint32_t)getuid();
+#endif
+}
+
+/* Unix epoch milliseconds. */
+uint64_t cd_unix_ms(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch = 116444736000000000ULL;
+    return t > epoch ? (t - epoch) / 10000ULL : 0ULL;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+/* Monotonic nanoseconds. */
+uint64_t cd_mono_ns(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t s = (uint64_t)(now.QuadPart / freq.QuadPart);
+    uint64_t rem = (uint64_t)(now.QuadPart % freq.QuadPart);
+    return s * 1000000000ULL + (rem * 1000000000ULL) / (uint64_t)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+/* Formats unix ms as ISO-8601 UTC "YYYY-MM-DDTHH:MM:SS.mmmZ". Returns length. */
+int64_t cd_iso_utc(uint64_t ms, uint8_t *buf, uint64_t cap) {
+    if (!buf || cap < 25) return 0;
+    time_t secs = (time_t)(ms / 1000ULL);
+    unsigned rem_ms = (unsigned)(ms % 1000ULL);
+    struct tm t;
+#ifdef _WIN32
+    if (gmtime_s(&t, &secs) != 0) return 0;
+#else
+    if (gmtime_r(&secs, &t) == NULL) return 0;
+#endif
+    int n = snprintf(
+        (char *)buf,
+        (size_t)cap,
+        "%04d-%02d-%02dT%02d:%02d:%02d.%03uZ",
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min,
+        t.tm_sec,
+        rem_ms
+    );
+    return n > 0 ? (int64_t)n : 0;
+}
+
+/* File stat: mtime_ms, size, ctime_ms. Returns 1 on success, 0 if missing/error. */
+int32_t cd_file_stat(const char *path, uint64_t *mtime_ms_out, uint64_t *size_out, uint64_t *ctime_ms_out) {
+    if (!path) return 0;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0) return 0;
+    if (mtime_ms_out) *mtime_ms_out = (uint64_t)st.st_mtime * 1000ULL;
+    if (size_out) *size_out = (uint64_t)(st.st_size >= 0 ? st.st_size : 0);
+    if (ctime_ms_out) *ctime_ms_out = (uint64_t)st.st_ctime * 1000ULL;
+    return 1;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (mtime_ms_out) *mtime_ms_out = (uint64_t)st.st_mtim.tv_sec * 1000ULL + (uint64_t)(st.st_mtim.tv_nsec / 1000000L);
+    if (size_out) *size_out = (uint64_t)(st.st_size >= 0 ? st.st_size : 0);
+    if (ctime_ms_out) *ctime_ms_out = (uint64_t)st.st_ctim.tv_sec * 1000ULL + (uint64_t)(st.st_ctim.tv_nsec / 1000000L);
+    return 1;
+#endif
+}
+
+/* ---------- Dynamic read-only SQLite3 query helper (zero link deps, WAL-safe) ---------- */
+
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+
+typedef int (*fn_open_v2)(const char *, sqlite3 **, int, const char *);
+typedef int (*fn_busy_timeout)(sqlite3 *, int);
+typedef int (*fn_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+typedef int (*fn_bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+typedef int (*fn_step)(sqlite3_stmt *);
+typedef int (*fn_column_count)(sqlite3_stmt *);
+typedef int (*fn_column_type)(sqlite3_stmt *, int);
+typedef const unsigned char *(*fn_column_text)(sqlite3_stmt *, int);
+typedef int (*fn_finalize)(sqlite3_stmt *);
+typedef int (*fn_close)(sqlite3 *);
+
+static int g_sq_loaded = 0;
+static fn_open_v2 g_open_v2 = NULL;
+static fn_busy_timeout g_busy_timeout = NULL;
+static fn_prepare_v2 g_prepare_v2 = NULL;
+static fn_bind_text g_bind_text = NULL;
+static fn_step g_step = NULL;
+static fn_column_count g_column_count = NULL;
+static fn_column_type g_column_type = NULL;
+static fn_column_text g_column_text = NULL;
+static fn_finalize g_finalize = NULL;
+static fn_close g_close = NULL;
+
+static int load_sqlite(void) {
+    if (g_sq_loaded != 0) return g_sq_loaded > 0 ? 1 : 0;
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA("winsqlite3.dll");
+    if (!h) { g_sq_loaded = -1; return 0; }
+    g_open_v2 = (fn_open_v2)GetProcAddress(h, "sqlite3_open_v2");
+    g_busy_timeout = (fn_busy_timeout)GetProcAddress(h, "sqlite3_busy_timeout");
+    g_prepare_v2 = (fn_prepare_v2)GetProcAddress(h, "sqlite3_prepare_v2");
+    g_bind_text = (fn_bind_text)GetProcAddress(h, "sqlite3_bind_text");
+    g_step = (fn_step)GetProcAddress(h, "sqlite3_step");
+    g_column_count = (fn_column_count)GetProcAddress(h, "sqlite3_column_count");
+    g_column_type = (fn_column_type)GetProcAddress(h, "sqlite3_column_type");
+    g_column_text = (fn_column_text)GetProcAddress(h, "sqlite3_column_text");
+    g_finalize = (fn_finalize)GetProcAddress(h, "sqlite3_finalize");
+    g_close = (fn_close)GetProcAddress(h, "sqlite3_close");
+#else
+    void *h = dlopen("libsqlite3.so.0", RTLD_LAZY);
+    if (!h) h = dlopen("libsqlite3.so", RTLD_LAZY);
+    if (!h) { g_sq_loaded = -1; return 0; }
+    g_open_v2 = (fn_open_v2)dlsym(h, "sqlite3_open_v2");
+    g_busy_timeout = (fn_busy_timeout)dlsym(h, "sqlite3_busy_timeout");
+    g_prepare_v2 = (fn_prepare_v2)dlsym(h, "sqlite3_prepare_v2");
+    g_bind_text = (fn_bind_text)dlsym(h, "sqlite3_bind_text");
+    g_step = (fn_step)dlsym(h, "sqlite3_step");
+    g_column_count = (fn_column_count)dlsym(h, "sqlite3_column_count");
+    g_column_type = (fn_column_type)dlsym(h, "sqlite3_column_type");
+    g_column_text = (fn_column_text)dlsym(h, "sqlite3_column_text");
+    g_finalize = (fn_finalize)dlsym(h, "sqlite3_finalize");
+    g_close = (fn_close)dlsym(h, "sqlite3_close");
+#endif
+    if (!g_open_v2 || !g_prepare_v2 || !g_step || !g_column_count || !g_column_type || !g_column_text || !g_finalize || !g_close) {
+        g_sq_loaded = -1;
+        return 0;
+    }
+    g_sq_loaded = 1;
+    return 1;
+}
+
+static int append_ch(uint8_t *buf, uint64_t cap, uint64_t *pos, uint8_t c) {
+    if (*pos >= cap) return 0;
+    buf[(*pos)++] = c;
+    return 1;
+}
+
+static int append_str(uint8_t *buf, uint64_t cap, uint64_t *pos, const char *s) {
+    while (*s) {
+        if (!append_ch(buf, cap, pos, (uint8_t)*s++)) return 0;
+    }
+    return 1;
+}
+
+static int append_json_str(uint8_t *buf, uint64_t cap, uint64_t *pos, const unsigned char *s) {
+    if (!append_ch(buf, cap, pos, '"')) return 0;
+    while (*s) {
+        unsigned char c = *s++;
+        if (c == '"' || c == '\\') {
+            if (!append_ch(buf, cap, pos, '\\') || !append_ch(buf, cap, pos, c)) return 0;
+        } else if (c == '\n') {
+            if (!append_str(buf, cap, pos, "\\n")) return 0;
+        } else if (c == '\r') {
+            if (!append_str(buf, cap, pos, "\\r")) return 0;
+        } else if (c == '\t') {
+            if (!append_str(buf, cap, pos, "\\t")) return 0;
+        } else if (c < 0x20) {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            if (!append_str(buf, cap, pos, esc)) return 0;
+        } else {
+            if (!append_ch(buf, cap, pos, c)) return 0;
+        }
+    }
+    return append_ch(buf, cap, pos, '"');
+}
+
+/*
+ * Executes a read-only SQLite query with up to 2 optional text parameters (pass "" to skip binding
+ * when n_params == 0/1). Encodes rows as JSON array of arrays: [[col0, col1, ...], ...].
+ * Returns bytes written (>= 0) on success, or negative error code on failure.
+ */
+int64_t cd_sqlite_query(
+    const char *db_path,
+    const char *sql,
+    int32_t n_params,
+    const char *p1,
+    const char *p2,
+    uint8_t *out_buf,
+    uint64_t out_cap
+) {
+    if (!db_path || !sql || !out_buf || out_cap < 4) return -1;
+    if (!load_sqlite()) return -2;
+
+    sqlite3 *db = NULL;
+    /* SQLITE_OPEN_READONLY = 1, SQLITE_OPEN_NOMUTEX = 0x00008000 */
+    if (g_open_v2(db_path, &db, 1 | 0x00008000, NULL) != 0 || !db) {
+        if (db) g_close(db);
+        return -3;
+    }
+    if (g_busy_timeout) g_busy_timeout(db, 500);
+
+    sqlite3_stmt *stmt = NULL;
+    if (g_prepare_v2(db, sql, -1, &stmt, NULL) != 0 || !stmt) {
+        g_close(db);
+        return -4;
+    }
+    /* SQLITE_TRANSIENT = (void(*)(void*))-1 */
+    void (*transient_dtor)(void *) = (void (*)(void *))(intptr_t)-1;
+    if (n_params >= 1 && p1 && g_bind_text) {
+        g_bind_text(stmt, 1, p1, -1, transient_dtor);
+    }
+    if (n_params >= 2 && p2 && g_bind_text) {
+        g_bind_text(stmt, 2, p2, -1, transient_dtor);
+    }
+
+    uint64_t pos = 0;
+    if (!append_ch(out_buf, out_cap, &pos, '[')) {
+        g_finalize(stmt);
+        g_close(db);
+        return -5;
+    }
+    int first_row = 1;
+    int cols = g_column_count(stmt);
+    int rc;
+    while ((rc = g_step(stmt)) == 100 /* SQLITE_ROW */) {
+        if (!first_row && !append_ch(out_buf, out_cap, &pos, ',')) break;
+        first_row = 0;
+        if (!append_ch(out_buf, out_cap, &pos, '[')) break;
+        for (int i = 0; i < cols; i++) {
+            if (i > 0 && !append_ch(out_buf, out_cap, &pos, ',')) break;
+            if (g_column_type(stmt, i) == 5 /* SQLITE_NULL */) {
+                if (!append_str(out_buf, out_cap, &pos, "null")) break;
+            } else {
+                const unsigned char *txt = g_column_text(stmt, i);
+                if (!append_json_str(out_buf, out_cap, &pos, txt ? txt : (const unsigned char *)"")) break;
+            }
+        }
+        if (!append_ch(out_buf, out_cap, &pos, ']')) break;
+    }
+    g_finalize(stmt);
+    g_close(db);
+    if (rc != 101 /* SQLITE_DONE */) {
+        return -6;
+    }
+    if (!append_ch(out_buf, out_cap, &pos, ']')) return -5;
+    return (int64_t)pos;
+}

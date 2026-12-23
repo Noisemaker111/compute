@@ -1,0 +1,1330 @@
+/// Windows PC meter (`mainWin`, 127.0.0.1:3779):
+/// - `PcMeter`: exact port of `tools/compute-pool/pc-top.mjs`
+/// - `GuardCapController`: exact port of `tools/compute-pool/guard-cap.mjs`
+/// - `FleetLoadWriter` & `PcMinuteLogger`: exact port of `tools/compute-pool/fleet-load.mjs`
+/// - `RunJobs`: exact port of `tools/compute-pool/run-jobs.mjs` (SQLite via `cd_sqlite_query`)
+/// - `PcProbeLink`: manages the `pc-probe.exe cpu` child process
+namespace compute_daemon
+
+pub const DEFAULT_WIN_PORT: u16 = 3779u16
+pub const PC_TARGET_PCT: u64 = 70u64
+pub const GUARD_TELEMETRY_STALE_MS: u64 = 45_000u64
+pub const GUARD_GAME_FLOOR_PCT: u64 = 15u64
+pub const GUARD_GAME_CEIL_PCT: u64 = 45u64
+pub const GUARD_IDLE_FLOOR_PCT: u64 = 25u64
+pub const GUARD_IDLE_CEIL_PCT: u64 = 70u64
+pub const GUARD_RAMP_UP_STEP: u64 = 4u64
+pub const GUARD_RAISE_DEADBAND: u64 = 2u64
+pub const PC_MINUTES_MAX_BYTES: u64 = 8_388_608u64
+pub const GUARD_LOG_MAX_BYTES: u64 = 1_048_576u64
+
+pub fn is_agent_root(name_lower: str) -> bool {
+    name_lower == "claude.exe" ||
+    name_lower == "codex.exe" ||
+    name_lower == "opencode.exe" ||
+    name_lower == "gemini.exe" ||
+    name_lower == "agy.exe" ||
+    name_lower == "win-supervise.exe" ||
+    name_lower == "compute-supervise.exe" ||
+    name_lower == "worker-exec.exe"
+}
+
+pub fn is_known_game(name_lower: str) -> bool {
+    name_lower == "marathon.exe" ||
+    name_lower == "shootergame.exe" ||
+    name_lower == "factorio.exe" ||
+    name_lower == "subnautica2.exe" ||
+    name_lower == "subnautica.exe" ||
+    name_lower == "borderlands2.exe" ||
+    name_lower == "rob run.exe" ||
+    name_lower == "simulator.exe" ||
+    name_lower == "cs2.exe" ||
+    name_lower == "valorant-win64-shipping.exe" ||
+    name_lower == "eldenring.exe" ||
+    name_lower == "helldivers2.exe"
+}
+
+pub fn family_of(name: str) -> str {
+    let lo: str = to_lower_ascii(name)
+    if lo.is_empty() { return "?" }
+    if lo.ends_with(".exe") && lo.len() > 4u64 {
+        lo[0u64..(lo.len() - 4u64)].clone()
+    } else if lo == ".exe" {
+        "?"
+    } else {
+        lo
+    }
+}
+
+/// Checks `unsupervisedFromAgent` (exact parity with `pc-meter-supervisor.mjs`).
+pub fn unsupervised_from_agent() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_PC_METER_SUPERVISED") is .Some(v) {
+        if !v.is_empty() { return .None }
+    }
+    if std.sys.Env.var("COMPUTE_PC_METER_ANYWHERE") is .Some(v) {
+        if v == "1" { return .None }
+    }
+    let markers: [str; 3] = ["CC_BASH_WORK_JOB", "CC_BASH_SHIM", "CLAUDECODE"]
+    for i in 0..3u64 {
+        let k: str = markers[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            if !v.is_empty() {
+                return .Some("compute-daemon: started from an agent shell (${k} is set), so it would die when that agent session ends (its kill-on-close job; the meter died that way at 2026-12-21 12:52:47Z). Run `compute top start` (the compute-pc-meter scheduled task) instead, or set COMPUTE_PC_METER_ANYWHERE=1 for a throwaway meter.")
+            }
+        }
+    }
+    .None
+}
+
+// ---------- PcMeter ----------
+
+pub struct ProcInfo {
+    pub ppid: u64,
+    pub name: str,
+    pub created: u64,
+    pub cpu: u64,
+    pub ws: u64,
+    pub read_b: u64,
+    pub write_b: u64,
+    pub agent: Option<bool>,
+}
+
+@derive(Copy)
+pub struct FamStats {
+    pub agent_s: f64,
+    pub other_s: f64,
+    pub peak_ws: u64,
+    pub read_b: u64,
+    pub write_b: u64,
+}
+
+pub struct MinuteBucket {
+    pub t0: u64,
+    pub t1: u64,
+    pub secs: f64,
+    pub busy_s: f64,
+    pub agent_s: f64,
+    pub other_s: f64,
+    pub unseen_s: f64,
+    pub fam: Map<str, FamStats>,
+}
+
+pub struct ProbeUpRow {
+    pub pid: u64,
+    pub ppid: u64,
+    pub name: str,
+    pub created: u64,
+    pub cpu: u64,
+    pub ws: u64,
+    pub read_b: u64,
+    pub write_b: u64,
+}
+
+pub struct ProbeCpuMsg {
+    pub t: u64,
+    pub sys_idle: u64,
+    pub sys_kernel: u64,
+    pub sys_user: u64,
+    pub up: Vec<ProbeUpRow>,
+    pub gone: Vec<u64>,
+}
+
+pub struct PcMeter {
+    pub cores: u64,
+    pub minute_ticks: u64,
+    pub max_buckets: u64,
+    pub procs: Map<u64, ProcInfo>,
+    pub has_sys: bool,
+    pub sys_idle: u64,
+    pub sys_kernel: u64,
+    pub sys_user: u64,
+    pub last_t: u64,
+    pub ring: Vec<MinuteBucket>,
+    pub open: Option<MinuteBucket>,
+    pub ticks: u64,
+    pub last_cpu_pct: Option<u64>,
+}
+
+pub fn PcMeter.new(cores: u64, minute_ticks: u64, max_buckets: u64) -> PcMeter {
+    PcMeter {
+        cores: if cores == 0u64 { 1u64 } else { cores },
+        minute_ticks: if minute_ticks == 0u64 { 1u64 } else { minute_ticks },
+        max_buckets: if max_buckets == 0u64 { 60u64 } else { max_buckets },
+        procs: Map.new<u64, ProcInfo>(),
+        has_sys: false,
+        sys_idle: 0u64,
+        sys_kernel: 0u64,
+        sys_user: 0u64,
+        last_t: 0u64,
+        ring: [],
+        open: .None,
+        ticks: 0u64,
+        last_cpu_pct: .None,
+    }
+}
+
+priv fn classify_pid(mut procs: Map<u64, ProcInfo>, pid: u64, depth: u64) -> bool {
+    let .Some(p) = procs.lookup(pid) else { return false }
+    if p.agent is .Some(a) { return a }
+    let agent: bool = is_agent_root(to_lower_ascii(p.name))
+    if !agent && depth < 64u64 && p.ppid != pid {
+        if procs.lookup(p.ppid) is .Some(parent) {
+            if parent.created == 0u64 || p.created == 0u64 || parent.created <= p.created {
+                agent = classify_pid(mut procs, p.ppid, depth + 1u64)
+            }
+        }
+    }
+    p.agent = .Some(agent)
+    procs.insert(pid, p)
+    agent
+}
+
+pub fn PcMeter.apply(mut m: PcMeter, msg: ProbeCpuMsg) {
+    let baseline: bool = !m.has_sys
+    let born: Vec<u64> = []
+    let add_pids: Vec<u64> = []
+    let add_dcpu: Vec<u64> = []
+    let add_dr: Vec<u64> = []
+    let add_dw: Vec<u64> = []
+
+    for row in msg.up {
+        let existing: Option<ProcInfo> = m.procs.lookup(row.pid)
+        let matched: bool = match existing {
+            .Some(was) => was.created == row.created,
+            .None => false,
+        }
+        if matched {
+            let .Some(was) = existing else { continue }
+            let d_cpu: u64 = if row.cpu >= was.cpu { row.cpu - was.cpu } else { 0u64 }
+            let d_r: u64 = if row.read_b >= was.read_b { row.read_b - was.read_b } else { 0u64 }
+            let d_w: u64 = if row.write_b >= was.write_b { row.write_b - was.write_b } else { 0u64 }
+            if d_cpu > 0u64 || d_r > 0u64 || d_w > 0u64 {
+                add_pids.push(row.pid)
+                add_dcpu.push(d_cpu)
+                add_dr.push(d_r)
+                add_dw.push(d_w)
+            }
+            m.procs.insert(row.pid, ProcInfo {
+                ppid: was.ppid,
+                name: was.name,
+                created: was.created,
+                cpu: row.cpu,
+                ws: row.ws,
+                read_b: row.read_b,
+                write_b: row.write_b,
+                agent: was.agent,
+            })
+        } else {
+            m.procs.insert(row.pid, ProcInfo {
+                ppid: row.ppid,
+                name: row.name.clone(),
+                created: row.created,
+                cpu: row.cpu,
+                ws: row.ws,
+                read_b: row.read_b,
+                write_b: row.write_b,
+                agent: .None,
+            })
+            born.push(row.pid)
+            if !baseline && (row.cpu > 0u64 || row.read_b > 0u64 || row.write_b > 0u64) {
+                add_pids.push(row.pid)
+                add_dcpu.push(row.cpu)
+                add_dr.push(row.read_b)
+                add_dw.push(row.write_b)
+            }
+        }
+    }
+    for pid in born {
+        let _ = classify_pid(mut m.procs, pid, 0u64)
+    }
+    for pid in msg.gone {
+        let _ = m.procs.remove(pid)
+    }
+
+    let prev_idle: u64 = m.sys_idle
+    let prev_kernel: u64 = m.sys_kernel
+    let prev_user: u64 = m.sys_user
+    let prev_t: u64 = m.last_t
+    m.sys_idle = msg.sys_idle
+    m.sys_kernel = msg.sys_kernel
+    m.sys_user = msg.sys_user
+    m.last_t = msg.t
+    m.has_sys = true
+    if baseline { return }
+
+    let b: MinuteBucket = match std.mem.replace<Option<MinuteBucket>>(mut m.open, .None) {
+        .Some(existing_b) => existing_b,
+        .None => MinuteBucket {
+            t0: prev_t,
+            t1: prev_t,
+            secs: 0.0,
+            busy_s: 0.0,
+            agent_s: 0.0,
+            other_s: 0.0,
+            unseen_s: 0.0,
+            fam: Map.new<str, FamStats>(),
+        },
+    }
+
+    let dt_ms: f64 = if msg.t >= prev_t { (msg.t - prev_t).to_f64() } else { 0.0 }
+    let dt_s: f64 = dt_ms / 1000.0
+    let dk: i64 = msg.sys_kernel.to_i64() - prev_kernel.to_i64()
+    let du: i64 = msg.sys_user.to_i64() - prev_user.to_i64()
+    let di: i64 = msg.sys_idle.to_i64() - prev_idle.to_i64()
+    let busy_100ns: i64 = dk + du - di
+    let busy: f64 = if busy_100ns > 0i64 { busy_100ns.to_f64() / 10_000_000.0 } else { 0.0 }
+    if dt_s > 0.0 && m.cores > 0u64 {
+        let pct_raw: u64 = round_u64((busy / (dt_s * m.cores.to_f64())) * 100.0)
+        m.last_cpu_pct = .Some(if pct_raw > 100u64 { 100u64 } else { pct_raw })
+    }
+    b.t1 = msg.t
+    b.secs += dt_s
+    b.busy_s += busy
+
+    for idx in 0..add_pids.len() {
+        let pid: u64 = add_pids[idx]
+        let d_cpu: u64 = add_dcpu[idx]
+        let d_r: u64 = add_dr[idx]
+        let d_w: u64 = add_dw[idx]
+        let .Some(p) = m.procs.lookup(pid) else { continue }
+        let s: f64 = d_cpu.to_f64() / 10_000_000.0
+        let fname: str = family_of(p.name)
+        let cur: FamStats = b.fam.lookup(fname) ?? FamStats { agent_s: 0.0, other_s: 0.0, peak_ws: 0u64, read_b: 0u64, write_b: 0u64 }
+        let is_ag: bool = p.agent ?? false
+        if is_ag {
+            cur.agent_s += s
+            b.agent_s += s
+        } else {
+            cur.other_s += s
+            b.other_s += s
+        }
+        cur.read_b += d_r
+        cur.write_b += d_w
+        b.fam.insert(fname, cur)
+    }
+
+    // Peak RAM per family among families present in this bucket
+    let ws_sum: Map<str, u64> = Map.new<str, u64>()
+    let proc_keys: [u64] = m.procs.keys_view()
+    for i in 0..proc_keys.len() {
+        let .Some(p) = m.procs.lookup(proc_keys[i]) else { continue }
+        let k: str = family_of(p.name)
+        if b.fam.contains(k) {
+            let prev_w: u64 = ws_sum.lookup(k) ?? 0u64
+            ws_sum.insert(k, prev_w + p.ws)
+        }
+    }
+    let ws_keys: [str] = ws_sum.keys_view()
+    for i in 0..ws_keys.len() {
+        let k: str = ws_keys[i].clone()
+        let v: u64 = ws_sum.lookup(k) ?? 0u64
+        if b.fam.lookup(k) is .Some(st) {
+            if v > st.peak_ws {
+                st.peak_ws = v
+                b.fam.insert(k, st)
+            }
+        }
+    }
+
+    m.ticks += 1u64
+    if m.ticks % m.minute_ticks == 0u64 {
+        let u: f64 = b.busy_s - b.agent_s - b.other_s
+        b.unseen_s = if u > 0.0 { u } else { 0.0 }
+        m.ring.push(b)
+        if m.ring.len() > m.max_buckets {
+            let trimmed: Vec<MinuteBucket> = []
+            let start: u64 = m.ring.len() - m.max_buckets
+            for i in start..m.ring.len() { trimmed.push(m.ring[i].clone()) }
+            m.ring = trimmed
+        }
+        m.open = .None
+    } else {
+        m.open = .Some(b)
+    }
+}
+
+pub fn PcMeter.owner_game(m: PcMeter) -> Option<str> {
+    let keys: [u64] = m.procs.keys_view()
+    for i in 0..keys.len() {
+        let .Some(p) = m.procs.lookup(keys[i]) else { continue }
+        if is_known_game(to_lower_ascii(p.name)) && !(p.agent ?? false) {
+            return .Some(p.name)
+        }
+    }
+    .None
+}
+
+pub fn PcMeter.game_cpu_pct(m: PcMeter, game: Option<str>) -> Option<u64> {
+    let .Some(gname) = game else { return .None }
+    if m.ring.is_empty() || m.cores == 0u64 { return .None }
+    let b: MinuteBucket = m.ring[m.ring.len() - 1u64]
+    if b.secs <= 0.0 { return .None }
+    let fname: str = family_of(gname)
+    let .Some(f) = b.fam.lookup(fname) else { return .Some(0u64) }
+    .Some(round_u64(((f.agent_s + f.other_s) / (b.secs * m.cores.to_f64())) * 100.0))
+}
+
+priv fn push_rounded_bucket(mut out: std.bytes.Bytes, b: MinuteBucket, compute_unseen: bool) {
+    let unseen: f64 = if compute_unseen {
+        let u: f64 = b.busy_s - b.agent_s - b.other_s
+        if u > 0.0 { u } else { 0.0 }
+    } else {
+        b.unseen_s
+    }
+    out.push_str("{\"t0\":")
+    out.push_u64(b.t0)
+    out.push_str(",\"t1\":")
+    out.push_u64(b.t1)
+    out.push_str(",\"secs\":")
+    push_js_fixed(mut out, b.secs, 3u64)
+    out.push_str(",\"busyS\":")
+    push_js_fixed(mut out, b.busy_s, 3u64)
+    out.push_str(",\"agentS\":")
+    push_js_fixed(mut out, b.agent_s, 3u64)
+    out.push_str(",\"otherS\":")
+    push_js_fixed(mut out, b.other_s, 3u64)
+    out.push_str(",\"unseenS\":")
+    push_js_fixed(mut out, unseen, 3u64)
+    out.push_str(",\"fam\":{")
+    let keys: [str] = b.fam.keys_view()
+    let first: bool = true
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let .Some(f) = b.fam.lookup(k) else { continue }
+        if f.agent_s + f.other_s < 0.01 && f.read_b + f.write_b < 1_048_576u64 { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        push_json_str(mut out, k)
+        out.push_str(":[")
+        push_js_fixed(mut out, f.agent_s, 3u64)
+        out.push_byte(44u8)
+        push_js_fixed(mut out, f.other_s, 3u64)
+        out.push_byte(44u8)
+        out.push_u64(f.peak_ws)
+        if f.read_b > 0u64 || f.write_b > 0u64 {
+            out.push_byte(44u8)
+            out.push_u64(f.read_b)
+            out.push_byte(44u8)
+            out.push_u64(f.write_b)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("}}")
+}
+
+pub struct ProbeStats {
+    pub answers: u64,
+    pub last_ms: Option<f64>,
+    pub max_ms: f64,
+    pub error: Option<str>,
+    pub asked: u64,
+}
+
+pub fn encode_win_top_history(m: PcMeter, ps: ProbeStats) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"kind\":\"win\",\"cores\":")
+    b.push_u64(m.cores)
+    b.push_str(",\"ring\":[")
+    for i in 0..m.ring.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        push_rounded_bucket(mut b, m.ring[i], false)
+    }
+    b.push_str("],\"open\":")
+    match m.open {
+        .Some(ob) => push_rounded_bucket(mut b, ob, true),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"probe\":{\"answers\":")
+    b.push_u64(ps.answers)
+    b.push_str(",\"lastMs\":")
+    push_opt_f64_fixed(mut b, ps.last_ms, 3u64)
+    b.push_str(",\"maxMs\":")
+    push_js_fixed(mut b, ps.max_ms, 3u64)
+    b.push_str(",\"error\":")
+    push_opt_str(mut b, ps.error)
+    b.push_str(",\"asked\":")
+    b.push_u64(ps.asked)
+    b.push_str("}}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Parses one NDJSON line from `pc-probe.exe cpu`.
+pub enum ProbeLine {
+    Cpu(ProbeCpuMsg),
+    Held { id: str, ok: bool },
+    Bad(str),
+}
+
+pub fn parse_pc_probe_cpu_line(line: str) -> ProbeLine {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        if c.opt_str("held")? is .Some(hid) {
+            let ok: bool = c.bool_or("ok", false)?
+            return .Held { id: hid, ok }
+        }
+        let t: u64 = c.opt_u64("t")? ?? 0u64
+        let sys_idle: u64 = 0u64
+        let sys_kernel: u64 = 0u64
+        let sys_user: u64 = 0u64
+        if c.get_field("sys")? is .Some(sc) {
+            if sc.next_elem()? is .Some(e0) { sys_idle = e0.as_u64()? }
+            if sc.next_elem()? is .Some(e1) { sys_kernel = e1.as_u64()? }
+            if sc.next_elem()? is .Some(e2) { sys_user = e2.as_u64()? }
+        }
+        let up: Vec<ProbeUpRow> = []
+        if c.get_field("up")? is .Some(uc) {
+            loop {
+                let row_opt: Option<std.json.Cursor> = uc.next_elem()?
+                let .Some(rc) = row_opt else { break }
+                let .Some(c0) = rc.next_elem()? else { continue }
+                let pid: u64 = c0.as_u64()?
+                let .Some(c1) = rc.next_elem()? else { continue }
+                let ppid: u64 = c1.as_u64()?
+                let .Some(c2) = rc.next_elem()? else { continue }
+                let name: str = c2.as_str()?
+                let .Some(c3) = rc.next_elem()? else { continue }
+                let created: u64 = c3.as_u64()?
+                let .Some(c4) = rc.next_elem()? else { continue }
+                let cpu: u64 = c4.as_u64()?
+                let .Some(c5) = rc.next_elem()? else { continue }
+                let ws: u64 = c5.as_u64()?
+                let read_b: u64 = if rc.next_elem()? is .Some(c6) { try { c6.as_u64()? } catch { _ => 0u64 } } else { 0u64 }
+                let write_b: u64 = if rc.next_elem()? is .Some(c7) { try { c7.as_u64()? } catch { _ => 0u64 } } else { 0u64 }
+                up.push(ProbeUpRow { pid, ppid, name, created, cpu, ws, read_b, write_b })
+            }
+        }
+        let gone: Vec<u64> = []
+        if c.get_field("gone")? is .Some(gc) {
+            loop {
+                let e_opt: Option<std.json.Cursor> = gc.next_elem()?
+                let .Some(ec) = e_opt else { break }
+                gone.push(ec.as_u64()?)
+            }
+        }
+        .Cpu(ProbeCpuMsg { t, sys_idle, sys_kernel, sys_user, up, gone })
+    } catch {
+        std.json.Bad { .. } => .Bad("invalid probe json"),
+    }
+}
+
+// ---------- GuardCapController (exact port of guard-cap.mjs) ----------
+
+pub fn half_cpu_mask(cores: u64) -> u64 {
+    if cores < 4u64 || cores > 52u64 { return 0u64 }
+    let half: u64 = cores / 2u64
+    let mask: u64 = 0u64
+    for i in half..cores {
+        mask = mask | (1u64 << i)
+    }
+    mask
+}
+
+pub struct GuardCapDecision {
+    pub cpu_pct: u64,
+    pub affinity_mask: u64,
+    pub other_pct: Option<u64>,
+    pub guard_cpu_pct: Option<u64>,
+    pub raw_pct: u64,
+    pub gaming: bool,
+    pub reason: str,
+}
+
+pub fn compute_guard_cap(
+    pc_cpu_pct: Option<u64>,
+    cores: u64,
+    game: Option<str>,
+    guard_cpu_one_core_pct: f64,
+    guard_limit_cpu_pct: Option<u64>,
+    prev_cpu_pct: Option<u64>,
+) -> GuardCapDecision {
+    let gaming: bool = game.is_some()
+    let floor: u64 = if gaming { GUARD_GAME_FLOOR_PCT } else { GUARD_IDLE_FLOOR_PCT }
+    let ceil: u64 = if gaming { GUARD_GAME_CEIL_PCT } else { GUARD_IDLE_CEIL_PCT }
+    let affinity_mask: u64 = if gaming { half_cpu_mask(cores) } else { 0u64 }
+
+    let .Some(pc_cpu) = pc_cpu_pct else {
+        return GuardCapDecision {
+            cpu_pct: floor,
+            affinity_mask,
+            other_pct: .None,
+            guard_cpu_pct: .None,
+            raw_pct: floor,
+            gaming,
+            reason: "no live PC CPU reading; holding safe ${floor}% floor",
+        }
+    }
+    let c: f64 = if cores == 0u64 { 1.0 } else { cores.to_f64() }
+    let whole: f64 = clamp_f64(pc_cpu.to_f64(), 0.0, 100.0)
+    let raw_guard_share: f64 = if guard_cpu_one_core_pct > 0.0 {
+        clamp_f64(guard_cpu_one_core_pct / c, 0.0, whole)
+    } else {
+        0.0
+    }
+    let guard_share: f64 = match guard_limit_cpu_pct {
+        .Some(lim) => {
+            let active_cap: f64 = clamp_u64(lim, 5u64, 100u64).to_f64()
+            if raw_guard_share < active_cap { raw_guard_share } else { active_cap }
+        },
+        .None => raw_guard_share,
+    }
+    let other_f: f64 = if whole > guard_share { whole - guard_share } else { 0.0 }
+    let other_pct: u64 = round_u64(other_f)
+    let diff: i64 = PC_TARGET_PCT.to_i64() - other_pct.to_i64()
+    let raw_pct: u64 = if diff <= 0i64 { floor } else { clamp_u64(diff.to_u64(), floor, ceil) }
+
+    let cpu_pct: u64 = raw_pct
+    if prev_cpu_pct is .Some(pv) {
+        let prev: u64 = clamp_u64(pv, 5u64, 100u64)
+        if raw_pct > prev {
+            if raw_pct - prev <= GUARD_RAISE_DEADBAND {
+                cpu_pct = prev
+            } else {
+                let stepped: u64 = prev + GUARD_RAMP_UP_STEP
+                cpu_pct = if raw_pct < stepped { raw_pct } else { stepped }
+            }
+        }
+    }
+    cpu_pct = clamp_u64(cpu_pct, floor, ceil)
+    let g_label: str = match game {
+        .Some(g) => "game ${g}",
+        .None => "no game",
+    }
+    let whole_r: u64 = round_u64(whole)
+    let guard_r: u64 = round_u64(guard_share)
+    let reason: str = "${g_label}: PC ${whole_r}%, guard ${guard_r}%, other ${other_pct}% -> target ${PC_TARGET_PCT}% (${raw_pct}% raw, floor ${floor}%, ceil ${ceil}%)"
+    GuardCapDecision {
+        cpu_pct,
+        affinity_mask,
+        other_pct: .Some(other_pct),
+        guard_cpu_pct: .Some(guard_r),
+        raw_pct,
+        gaming,
+        reason,
+    }
+}
+
+@derive(Copy)
+pub struct GuardStatus {
+    pub enabled: bool,
+    pub guard_cpu_pct: Option<f64>,
+    pub guard_cap_pct: Option<u64>,
+    pub guard_procs: Option<u64>,
+    pub guard_affinity_mask: u64,
+}
+
+priv struct GuardLimitsFile {
+    priv cpu_pct: u64,
+    priv ram_mb: u64,
+    priv affinity_mask: u64,
+}
+
+priv struct GuardSnap {
+    priv fresh: bool,
+    priv cpu_pct_one_core: Option<f64>,
+    priv active: Option<u64>,
+    priv limit_cpu_pct: Option<u64>,
+    priv limit_affinity_mask: u64,
+}
+
+priv fn read_guard_snapshot(dir: str, now_ms: u64) -> Option<GuardSnap> needs { std.sys.Fs, SysShim } {
+    let tele: str = std.path.join(dir, "telemetry.jsonl")
+    let .Some(st) = os_file_stat(tele) else { return .None }
+    if st.size == 0u64 { return .None }
+    let read_len: u64 = if st.size > 262_144u64 { 262_144u64 } else { st.size }
+    let offset: u64 = st.size - read_len
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(tele, std.sys.OpenHow.Read)?) } catch { _ => .None }
+    let .Some(fd) = move fd_opt else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, offset, read_len)? } catch { _ => return .None }
+    let text: str = try { std.text.from_utf8(bytes)? } catch { _ => return .None }
+    let lines: Vec<str> = text.lines()
+    let min_i: u64 = if offset > 0u64 { 1u64 } else { 0u64 }
+    let idx: u64 = lines.len()
+    while idx > min_i {
+        idx -= 1u64
+        let line: str = lines[idx].trim()
+        if !line.contains("\"type\":\"tick\"") { continue }
+        try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+            if (c.opt_str("type")? ?? "") != "tick" { continue }
+            let .Some(t_ms) = c.opt_u64("t")? else { continue }
+            let fresh: bool = now_ms >= t_ms && (now_ms - t_ms) <= GUARD_TELEMETRY_STALE_MS
+            let lim_cpu: Option<u64> = .None
+            let lim_aff: u64 = 0u64
+            if c.get_field("limits")? is .Some(lc) {
+                lim_cpu = lc.opt_u64("cpuPct")?
+                lim_aff = lc.opt_u64("affinityMask")? ?? 0u64
+            }
+            return .Some(GuardSnap {
+                fresh,
+                cpu_pct_one_core: c.opt_f64("cpuPct")?,
+                active: c.opt_u64("active")?,
+                limit_cpu_pct: lim_cpu,
+                limit_affinity_mask: lim_aff,
+            })
+        } catch {
+            std.json.Bad { .. } => (),
+        }
+    }
+    .None
+}
+
+priv fn read_existing_guard_limits(file: str) -> Option<GuardLimitsFile> needs { std.sys.Fs } {
+    let txt: str = try { std.sys.Fs.read_text(file)? } catch { _ => return .None }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let .Some(cpu) = c.opt_u64("cpuPct")? else { return .None }
+        let ram: u64 = c.opt_u64("ramMb")? ?? 0u64
+        let aff: u64 = c.opt_u64("affinityMask")? ?? 0u64
+        .Some(GuardLimitsFile { cpu_pct: cpu, ram_mb: ram, affinity_mask: aff })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub struct GuardCapController {
+    pub dir: str,
+    pub last_written: Option<GuardLimitsFile>,
+}
+
+pub fn GuardCapController.new() -> GuardCapController needs { std.sys.Fs, std.sys.Env } {
+    let dir: str = state_path("main-t3-guard")
+    let existing: Option<GuardLimitsFile> = read_existing_guard_limits(std.path.join(dir, "limits.json"))
+    GuardCapController { dir, last_written: existing }
+}
+
+pub fn GuardCapController.tick(mut ctrl: GuardCapController, pc_cpu_pct: Option<u64>, cores: u64, game: Option<str>, now_ms: u64) -> GuardStatus needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let limits_file: str = std.path.join(ctrl.dir, "limits.json")
+    let tele_file: str = std.path.join(ctrl.dir, "telemetry.jsonl")
+    let log_file: str = std.path.join(ctrl.dir, "guard-cap.jsonl")
+    let snap: Option<GuardSnap> = read_guard_snapshot(ctrl.dir, now_ms)
+    let guard_cpu_pct: Option<f64> = match snap {
+        .Some(s) if s.fresh && cores > 0u64 => match s.cpu_pct_one_core {
+            .Some(v) => .Some(round_u64((v / cores.to_f64()) * 10.0).to_f64() / 10.0),
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let enabled_env: bool = match std.sys.Env.var("COMPUTE_GUARD_CAP") {
+        .Some(v) => v.trim() != "0",
+        .None => true,
+    }
+    let guard_procs: Option<u64> = match snap {
+        .Some(s) if s.fresh => s.active,
+        _ => .None,
+    }
+    if !enabled_env || !fs_exists(tele_file) {
+        let cap: Option<u64> = match ctrl.last_written {
+            .Some(w) => .Some(w.cpu_pct),
+            .None => match snap { .Some(s) => s.limit_cpu_pct, .None => .None },
+        }
+        let aff: u64 = match ctrl.last_written {
+            .Some(w) => w.affinity_mask,
+            .None => match snap { .Some(s) => s.limit_affinity_mask, .None => 0u64 },
+        }
+        return GuardStatus { enabled: false, guard_cpu_pct, guard_cap_pct: cap, guard_procs, guard_affinity_mask: aff }
+    }
+
+    let existing: Option<GuardLimitsFile> = match read_existing_guard_limits(limits_file) {
+        .Some(e) => .Some(e),
+        .None => ctrl.last_written.clone(),
+    }
+    let g_one: f64 = match snap { .Some(s) if s.fresh => s.cpu_pct_one_core ?? 0.0, _ => 0.0 }
+    let g_lim: Option<u64> = match snap { .Some(s) if s.fresh => s.limit_cpu_pct, _ => .None }
+    let prev_cpu: Option<u64> = match existing { .Some(e) => .Some(e.cpu_pct), .None => .None }
+    let decision: GuardCapDecision = compute_guard_cap(pc_cpu_pct, cores, game.clone(), g_one, g_lim, prev_cpu)
+    let ram_mb: u64 = match existing { .Some(e) => e.ram_mb, .None => 0u64 }
+    let next: GuardLimitsFile = GuardLimitsFile { cpu_pct: decision.cpu_pct, ram_mb, affinity_mask: decision.affinity_mask }
+    let changed: bool = match existing {
+        .None => true,
+        .Some(e) => e.cpu_pct != next.cpu_pct || e.affinity_mask != next.affinity_mask || e.ram_mb != next.ram_mb,
+    }
+    if changed {
+        let j: str = "{\"cpuPct\":${next.cpu_pct},\"ramMb\":${next.ram_mb},\"affinityMask\":${next.affinity_mask}}"
+        write_atomic_str(limits_file, j)
+        ctrl.last_written = .Some(next)
+        if os_file_stat(log_file) is .Some(st) {
+            if st.size > GUARD_LOG_MAX_BYTES {
+                let _ = try { std.sys.Fs.rename(log_file, "${log_file}.1")? } catch { _ => () }
+            }
+        }
+        let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        lb.push_str("{\"t\":")
+        push_json_str(mut lb, os_iso_utc(now_ms))
+        lb.push_str(",\"cpuPct\":")
+        lb.push_u64(decision.cpu_pct)
+        lb.push_str(",\"ramMb\":")
+        lb.push_u64(ram_mb)
+        lb.push_str(",\"affinityMask\":")
+        lb.push_u64(decision.affinity_mask)
+        lb.push_str(",\"pcCpuPct\":")
+        push_opt_u64(mut lb, pc_cpu_pct)
+        lb.push_str(",\"guardCpuPct\":")
+        push_opt_f64_fixed(mut lb, guard_cpu_pct, 1u64)
+        lb.push_str(",\"game\":")
+        push_opt_str(mut lb, game)
+        lb.push_str(",\"why\":")
+        push_json_str(mut lb, decision.reason)
+        lb.push_str("}\n")
+        let line: str = try { lb.to_str()? } catch { _ => "" }
+        if !line.is_empty() { append_line_file(log_file, line) }
+    }
+    GuardStatus {
+        enabled: true,
+        guard_cpu_pct,
+        guard_cap_pct: .Some(decision.cpu_pct),
+        guard_procs,
+        guard_affinity_mask: decision.affinity_mask,
+    }
+}
+
+// ---------- PcMinuteLogger & FleetLoadWriter ----------
+
+pub fn log_pc_minute_if_closed(meter: PcMeter, mut last_t0: Option<u64>) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    if meter.ring.is_empty() || meter.cores == 0u64 { return }
+    let b: MinuteBucket = meter.ring[meter.ring.len() - 1u64]
+    if b.secs <= 0.0 { return }
+    if last_t0 is .Some(prev) {
+        if prev == b.t0 { return }
+    }
+    last_t0 = .Some(b.t0)
+
+    let denom: f64 = b.secs * meter.cores.to_f64()
+    let game: Option<str> = meter.owner_game()
+    let game_pct: Option<f64> = match game {
+        .Some(g) => match b.fam.lookup(family_of(g)) {
+            .Some(f) => .Some(((f.agent_s + f.other_s) / denom) * 100.0),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let def_pct: f64 = match b.fam.lookup("msmpeng") {
+        .Some(f) => (f.other_s / denom) * 100.0,
+        .None => 0.0,
+    }
+    let fams: Vec<(str, f64)> = []
+    let ios: Vec<(str, u64, u64)> = []
+    let keys: [str] = b.fam.keys_view()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let .Some(f) = b.fam.lookup(k) else { continue }
+        fams.push((k.clone(), f.agent_s + f.other_s))
+        if f.read_b + f.write_b > 0u64 {
+            ios.push((k, f.read_b, f.write_b))
+        }
+    }
+    fams.sort_by { a, c =>
+        if c.1 > a.1 { Ordering.Greater } else if c.1 < a.1 { Ordering.Less } else { Ordering.Equal }
+    }
+    ios.sort_by { a, c =>
+        let sa: u64 = a.1 + a.2
+        let sc: u64 = c.1 + c.2
+        if sc > sa { Ordering.Greater } else if sc < sa { Ordering.Less } else { Ordering.Equal }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"t\":")
+    push_json_str(mut out, os_iso_utc(b.t1))
+    out.push_str(",\"cpuPct\":")
+    push_js_fixed(mut out, (b.busy_s / denom) * 100.0, 1u64)
+    out.push_str(",\"agentPct\":")
+    push_js_fixed(mut out, (b.agent_s / denom) * 100.0, 1u64)
+    out.push_str(",\"game\":")
+    push_opt_str(mut out, game)
+    out.push_str(",\"gamePct\":")
+    push_opt_f64_fixed(mut out, game_pct, 1u64)
+    out.push_str(",\"defenderPct\":")
+    push_js_fixed(mut out, def_pct, 1u64)
+    out.push_str(",\"top\":{")
+    let n_top: u64 = if fams.len() > 5u64 { 5u64 } else { fams.len() }
+    for i in 0..n_top {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, fams[i].0)
+        out.push_byte(58u8)
+        push_js_fixed(mut out, fams[i].1, 1u64)
+    }
+    out.push_byte(125u8)
+    if !ios.is_empty() {
+        out.push_str(",\"topIo\":{")
+        let n_io: u64 = if ios.len() > 3u64 { 3u64 } else { ios.len() }
+        for i in 0..n_io {
+            if i > 0u64 { out.push_byte(44u8) }
+            let r_gbd: f64 = (ios[i].1.to_f64() * 86400.0) / b.secs / 1_073_741_824.0
+            let w_gbd: f64 = (ios[i].2.to_f64() * 86400.0) / b.secs / 1_073_741_824.0
+            push_json_str(mut out, ios[i].0)
+            out.push_str(":{\"rGBd\":")
+            push_js_fixed(mut out, r_gbd, 1u64)
+            out.push_str(",\"wGBd\":")
+            push_js_fixed(mut out, w_gbd, 1u64)
+            out.push_byte(125u8)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("}\n")
+    let file: str = state_path("pc-minutes.jsonl")
+    if os_file_stat(file) is .Some(st) {
+        if st.size > PC_MINUTES_MAX_BYTES {
+            let _ = try { std.sys.Fs.rename(file, "${file}.1")? } catch { _ => () }
+        }
+    }
+    let line: str = try { out.to_str()? } catch { _ => return }
+    append_line_file(file, line)
+}
+
+priv fn read_boat_summary_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    let txt: str = try { std.sys.Fs.read_text(state_path("boat-status.json"))? } catch { _ => return "null" }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let read_at: Option<u64> = root.opt_u64("readAt")?
+        let .Some(bc) = root.get_field("boat")? else { return "null" }
+        let .Some(sc) = bc.get_field("sandboxes")? else { return "null" }
+        let total: u64 = 0u64
+        let idle_large: u64 = 0u64
+        let idle_default: u64 = 0u64
+        let busy_count: u64 = 0u64
+        loop {
+            let e_opt: Option<std.json.Cursor> = sc.next_elem()?
+            let .Some(e) = e_opt else { break }
+            total += 1u64
+            let st: str = e.opt_str("state")? ?? ""
+            let tp: str = e.opt_str("type")? ?? ""
+            if st == "idle" && tp == "large" { idle_large += 1u64 }
+            else if st == "idle" && tp == "default" { idle_default += 1u64 }
+            else if st == "running" || st == "cloning" || st == "provisioned" { busy_count += 1u64 }
+        }
+        let plan_hours: Option<f64> = bc.opt_f64("planHoursLeft")?
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+        b.push_str("{\"readAt\":")
+        push_opt_u64(mut b, read_at)
+        b.push_str(",\"total\":")
+        b.push_u64(total)
+        b.push_str(",\"idleLarge\":")
+        b.push_u64(idle_large)
+        b.push_str(",\"idleDefault\":")
+        b.push_u64(idle_default)
+        b.push_str(",\"busyCount\":")
+        b.push_u64(busy_count)
+        b.push_str(",\"planHoursLeft\":")
+        push_opt_f64_fixed(mut b, plan_hours, 2u64)
+        b.push_byte(125u8)
+        try { b.to_str()? } catch { _ => "null" }
+    } catch {
+        std.json.Bad { .. } => "null",
+    }
+}
+
+pub fn write_fleet_load_json(
+    now_ms: u64,
+    cpu_pct: Option<u64>,
+    cores: u64,
+    game: Option<str>,
+    game_cpu: Option<u64>,
+    guard: GuardStatus,
+    runners_json: str,
+    runners_at: Option<u64>,
+) needs { std.sys.Fs, std.sys.Env } {
+    let boat_json: str = read_boat_summary_json()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + runners_json.len())
+    b.push_str("{\"at\":")
+    b.push_u64(now_ms)
+    b.push_str(",\"pc\":{\"cpuPct\":")
+    push_opt_u64(mut b, cpu_pct)
+    b.push_str(",\"cores\":")
+    b.push_u64(cores)
+    b.push_str(",\"game\":")
+    push_opt_str(mut b, game)
+    b.push_str(",\"gameCpuPct\":")
+    push_opt_u64(mut b, game_cpu)
+    b.push_str(",\"targetPct\":")
+    b.push_u64(PC_TARGET_PCT)
+    b.push_str(",\"guardCpuPct\":")
+    push_opt_f64_fixed(mut b, guard.guard_cpu_pct, 1u64)
+    b.push_str(",\"guardCapPct\":")
+    push_opt_u64(mut b, guard.guard_cap_pct)
+    b.push_str(",\"guardProcs\":")
+    push_opt_u64(mut b, guard.guard_procs)
+    b.push_str(",\"guardAffinityMask\":")
+    b.push_u64(guard.guard_affinity_mask)
+    b.push_str(",\"at\":")
+    b.push_u64(now_ms)
+    b.push_str("},\"boat\":")
+    b.push_str(boat_json)
+    b.push_str(",\"runners\":")
+    b.push_str(runners_json)
+    b.push_str(",\"runnersAt\":")
+    push_opt_u64(mut b, runners_at)
+    b.push_byte(125u8)
+    let out: str = try { b.to_str()? } catch { _ => return }
+    write_atomic_str(state_path("fleet-load.json"), out)
+}
+
+/// Samples door runners from `~/.door/config.json` (`runners` or `runner`) matching `fleet-load.mjs`.
+pub fn sample_door_runners_json() -> (str, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, SysShim } {
+    let at_done: u64 = os_unix_ms()
+    if is_real_cloud_blocked() { return ("[]", at_done) }
+    let cfg_path: str = std.path.join(std.path.join(user_home(), ".door"), "config.json")
+    let txt: str = try { std.sys.Fs.read_text(cfg_path)? } catch { _ => return ("[]", at_done) }
+    let specs: Vec<str> = []
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        if root.get_field("runners")? is .Some(rc) {
+            loop {
+                let e_opt: Option<std.json.Cursor> = rc.next_elem()?
+                let .Some(e) = e_opt else { break }
+                let s: str = try { e.as_str()? } catch { _ => continue }
+                if !s.is_empty() { specs.push(s) }
+            }
+        } else if root.opt_str("runner")? is .Some(r1) {
+            if !r1.is_empty() { specs.push(r1) }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    if specs.is_empty() { return ("[]", os_unix_ms()) }
+    let load_cmd: str = "nproc --all; cat /proc/loadavg; grep '^cpu[0-9]' /proc/stat; echo --; sleep 1; grep '^cpu[0-9]' /proc/stat"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_byte(91u8)
+    for i in 0..specs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let spec: str = specs[i]
+        let row_json: str = sample_one_runner(spec, load_cmd)
+        b.push_str(row_json)
+    }
+    b.push_byte(93u8)
+    let out: str = try { b.to_str()? } catch { _ => "[]" }
+    (out, os_unix_ms())
+}
+
+priv fn parse_cpu_lines_map(lines: Vec<str>, start: u64, end_idx: u64) -> Map<u64, (u64, u64)> {
+    let m: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+    for i in start..end_idx {
+        let t: str = lines[i].trim()
+        if !t.starts_with("cpu") { continue }
+        let parts: Vec<str> = split_ws(t)
+        if parts.len() < 5u64 { continue }
+        let id_s: str = parts[0u64][3u64..parts[0u64].len()].clone()
+        if !is_all_digits(id_s) { continue }
+        let cid: u64 = try { std.num.parse_u64(id_s)? } catch { _ => continue }
+        let total: u64 = 0u64
+        let lim: u64 = if parts.len() > 9u64 { 9u64 } else { parts.len() }
+        for k in 1u64..lim {
+            let v: u64 = try { std.num.parse_u64(parts[k])? } catch { _ => 0u64 }
+            total += v
+        }
+        let idle3: u64 = try { std.num.parse_u64(parts[4u64])? } catch { _ => 0u64 }
+        let iow4: u64 = if parts.len() > 5u64 { try { std.num.parse_u64(parts[5u64])? } catch { _ => 0u64 } } else { 0u64 }
+        m.insert(cid, (total, idle3 + iow4))
+    }
+    m
+}
+
+priv fn busy_pct_range(a: Map<u64, (u64, u64)>, b: Map<u64, (u64, u64)>, lo: u64, hi: u64) -> Option<u64> {
+    let all: u64 = 0u64
+    let busy: u64 = 0u64
+    for c in lo..hi {
+        let .Some((ta, ia)) = a.lookup(c) else { return .None }
+        let .Some((tb, ib)) = b.lookup(c) else { return .None }
+        if tb < ta || ib < ia { return .None }
+        let dt: u64 = tb - ta
+        let di: u64 = ib - ia
+        all += dt
+        if dt > di { busy += dt - di }
+    }
+    if all == 0u64 { return .None }
+    .Some(round_u64((busy.to_f64() / all.to_f64()) * 100.0))
+}
+
+priv fn format_runner_load(spec: str, text: str, at: u64, fallback_cores: Option<u64>) -> str {
+    let lines: Vec<str> = text.trim().lines()
+    if lines.len() < 2u64 {
+        return format_runner_err(spec, fallback_cores, "unreachable", at, "empty load output")
+    }
+    let split_idx: Option<u64> = .None
+    for i in 2u64..lines.len() {
+        if lines[i].trim() == "--" { split_idx = .Some(i); break }
+    }
+    let a: Map<u64, (u64, u64)> = match split_idx {
+        .Some(si) => parse_cpu_lines_map(lines, 2u64, si),
+        .None => Map.new<u64, (u64, u64)>(),
+    }
+    let b_map: Map<u64, (u64, u64)> = match split_idx {
+        .Some(si) => parse_cpu_lines_map(lines, si + 1u64, lines.len()),
+        .None => Map.new<u64, (u64, u64)>(),
+    }
+    let cores: u64 = if a.len() > 0u64 {
+        a.len()
+    } else {
+        try { std.num.parse_u64(lines[0u64].trim())? } catch { _ => 0u64 }
+    }
+    let lp: Vec<str> = split_ws(lines[1u64])
+    let load1_opt: Option<f64> = if lp.len() >= 1u64 { try { .Some(std.num.parse_f64(lp[0u64])?) } catch { _ => .None } } else { .None }
+    let load5_opt: Option<f64> = if lp.len() >= 2u64 { try { .Some(std.num.parse_f64(lp[1u64])?) } catch { _ => .None } } else { .None }
+    let .Some(load1) = load1_opt else { return format_runner_err(spec, fallback_cores, "unreachable", at, "bad loadavg") }
+    if cores == 0u64 { return format_runner_err(spec, fallback_cores, "unreachable", at, "zero cores") }
+    let busy_pct: Option<u64> = busy_pct_range(a, b_map, 0u64, cores)
+    let k: u64 = if cores >= 2u64 {
+        let q: u64 = cores / 4u64
+        if q == 0u64 { 1u64 } else { q }
+    } else { 0u64 }
+    let door_busy: Option<u64> = if cores >= 2u64 { busy_pct_range(a, b_map, k, cores) } else { .None }
+    let after_busy: Option<u64> = if cores >= 2u64 { busy_pct_range(a, b_map, 0u64, k) } else { .None }
+    let load_pct: u64 = round_u64((load1 / cores.to_f64()) * 100.0)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"name\":")
+    push_json_str(mut out, spec)
+    out.push_str(",\"cores\":")
+    out.push_u64(cores)
+    out.push_str(",\"load1\":")
+    push_js_fixed(mut out, load1, 2u64)
+    out.push_str(",\"load5\":")
+    push_opt_f64_fixed(mut out, load5_opt, 2u64)
+    out.push_str(",\"busyPct\":")
+    push_opt_u64(mut out, busy_pct)
+    out.push_str(",\"doorBusyPct\":")
+    push_opt_u64(mut out, door_busy)
+    out.push_str(",\"afterBusyPct\":")
+    push_opt_u64(mut out, after_busy)
+    out.push_str(",\"loadPct\":")
+    out.push_u64(load_pct)
+    out.push_str(",\"state\":\"up\",\"at\":")
+    out.push_u64(at)
+    out.push_str(",\"error\":null}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+priv fn format_runner_err(spec: str, cores: Option<u64>, state: str, at: u64, err: str) -> str {
+    let clipped: str = if err.len() > 160u64 { err[0u64..err.floor_char_boundary(160u64)].clone() } else { err.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"name\":")
+    push_json_str(mut out, spec)
+    out.push_str(",\"cores\":")
+    push_opt_u64(mut out, cores)
+    out.push_str(",\"load1\":null,\"loadPct\":null,\"state\":")
+    push_json_str(mut out, state)
+    out.push_str(",\"at\":")
+    out.push_u64(at)
+    out.push_str(",\"error\":")
+    push_json_str(mut out, clipped)
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+priv fn find_boat_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("DOOR_BOAT") is .Some(b) {
+        if !b.is_empty() { return b }
+    }
+    let exe: str = if std.os.target() is std.os.Os.Windows { "boat.exe" } else { "boat" }
+    let p: str = std.path.join(std.path.join(std.path.join(user_home(), ".ascii"), "bin"), exe)
+    if fs_exists(p) { return p }
+    "boat"
+}
+
+priv fn make_capture_cmd(argv: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(if argv.is_empty() { "" } else { argv[0u64].clone() })
+    for k in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv[k].clone())
+    }
+    cmd
+}
+
+priv fn sample_one_runner(spec: str, load_cmd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, SysShim } {
+    let at: u64 = os_unix_ms()
+    if !spec.starts_with("boat:") {
+        let cmd: std.sys.Command = make_capture_cmd(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", spec.clone(), load_cmd.clone()])
+        std.sys.timeout(mut cmd, 20_000_000_000u64)
+        let res: Result<std.sys.Output, str> = try {
+            .Ok(std.sys.Process.run_status(cmd)?)
+        } catch {
+            std.sys.IoError { .. } => .Err("ssh spawn failed"),
+        }
+        return match res {
+            .Ok(o) if o.status is std.sys.Exit.Code { code: 0u8 } => format_runner_load(spec, o.stdout, at, .None),
+            .Ok(o) => format_runner_err(spec, .None, "unreachable", at, if !o.stderr.trim().is_empty() { o.stderr.trim() } else { "ssh failed" }),
+            .Err(e) => format_runner_err(spec, .None, "unreachable", at, e),
+        }
+    }
+    let bname: str = spec[5u64..spec.len()].clone()
+    let boat: str = find_boat_bin()
+    let ls_cmd: std.sys.Command = make_capture_cmd([boat.clone(), "list", "--filter", "rsp", "--json"])
+    std.sys.timeout(mut ls_cmd, 30_000_000_000u64)
+    let ls_out: str = try {
+        let o: std.sys.Output = std.sys.Process.run_status(ls_cmd)?
+        o.stdout
+    } catch { _ => "" }
+    let box_id: Option<str> = .None
+    let box_state: Option<str> = .None
+    let box_vcpu: Option<u64> = .None
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(ls_out).view_of())
+        if root.get_field("sandboxes")? is .Some(sc) {
+            loop {
+                let e_opt: Option<std.json.Cursor> = sc.next_elem()?
+                let .Some(e) = e_opt else { break }
+                if (e.opt_str("name")? ?? "") != bname { continue }
+                let st: str = e.opt_str("state")? ?? ""
+                let id: str = e.opt_str("id")? ?? ""
+                let vcpu: Option<u64> = e.opt_u64("vcpu")?
+                let prefer: bool = st == "ready" || st == "idle" || st == "running"
+                if box_id.is_none() || prefer {
+                    box_id = .Some(id)
+                    box_state = .Some(st)
+                    box_vcpu = vcpu
+                    if prefer { break }
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    let .Some(bid) = box_id else {
+        return format_runner_err(spec, .None, "missing", at, "no sandbox by that name")
+    }
+    let st_s: str = box_state ?? "unknown"
+    if st_s != "running" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+        out.push_str("{\"name\":")
+        push_json_str(mut out, spec)
+        out.push_str(",\"cores\":")
+        push_opt_u64(mut out, box_vcpu)
+        out.push_str(",\"load1\":0,\"load5\":0,\"loadPct\":0,\"busyPct\":0,\"doorBusyPct\":0,\"afterBusyPct\":0,\"state\":")
+        push_json_str(mut out, st_s)
+        out.push_str(",\"at\":")
+        out.push_u64(at)
+        out.push_str(",\"error\":null}")
+        return try { out.to_str()? } catch { _ => "{}" }
+    }
+    let ssh_cmd: std.sys.Command = make_capture_cmd([boat, "ssh", bid, load_cmd.clone()])
+    std.sys.timeout(mut ssh_cmd, 30_000_000_000u64)
+    let res: Result<std.sys.Output, str> = try {
+        .Ok(std.sys.Process.run_status(ssh_cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("boat ssh failed"),
+    }
+    match res {
+        .Ok(o) if o.status is std.sys.Exit.Code { code: 0u8 } => format_runner_load(spec, o.stdout, at, box_vcpu),
+        .Ok(o) => format_runner_err(spec, box_vcpu, "unreachable", at, if !o.stderr.trim().is_empty() { o.stderr.trim() } else { "boat ssh failed" }),
+        .Err(e) => format_runner_err(spec, box_vcpu, "unreachable", at, e),
+    }
+}
+
+// ---------- RunJobs (exact port of run-jobs.mjs) ----------
+
+pub struct RunScope {
+    pub key: str,
+    pub ids: Vec<str>,
+}
+
+pub struct RunJobsState {
+    pub jobs: Map<str, RunScope>,
+    pub released: u64,
+    pub last_error: Option<str>,
+}
+
+pub fn RunJobsState.new() -> RunJobsState {
+    RunJobsState { jobs: Map.new<str, RunScope>(), released: 0u64, last_error: .None }
+}
+
+pub fn t3_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_T3_DB") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    std.path.join(std.path.join(std.path.join(user_home(), ".t3"), "userdata"), "statev2.sqlite")
+}
+
+pub fn is_terminal_run_status(s: str) -> bool {
+    s == "completed" || s == "interrupted" || s == "cancelled" || s == "failed"
+}
+
+pub fn random_hex_16() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch { _ => [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8] }
+    bytes_to_hex(raw.view_of())
+}
+
+/// Queries `statev2.sqlite` for the single running Codex run matching `(thread_id, native_id)`.
+pub fn lookup_codex_run_id(db_path: str, thread_id: str, native_id: str) -> Result<Option<str>, str> needs { SysShim } {
+    let sql: str = "SELECT r.run_id FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id, thread_id) WHERE r.thread_id=? AND r.status='running' AND r.completed_at IS NULL AND r.provider='codex' AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=? LIMIT 2"
+    let json_txt: str = match os_sqlite_query_json(db_path, sql, [thread_id.clone(), native_id.clone()]) {
+        .Ok(t) => t,
+        .Err(code) => return .Err("sqlite query failed (${code})"),
+    }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(json_txt).view_of())
+        let rows: Vec<str> = []
+        loop {
+            let r_opt: Option<std.json.Cursor> = root.next_elem()?
+            let .Some(rc) = r_opt else { break }
+            if rc.next_elem()? is .Some(c0) {
+                if (try c0.as_str()) is .Ok(s) {
+                    rows.push(s)
+                }
+            }
+        }
+        if rows.len() == 1u64 { .Ok(.Some(rows[0u64].clone())) } else { .Ok(.None) }
+    } catch {
+        std.json.Bad { .. } => .Err("invalid sqlite json"),
+    }
+}
+
+pub fn lookup_run_status_completed(db_path: str, run_id: str) -> Result<Option<(str, bool)>, str> needs { SysShim } {
+    let sql: str = "SELECT status, completed_at FROM orchestration_v2_projection_runs WHERE run_id=?"
+    let json_txt: str = match os_sqlite_query_json(db_path, sql, [run_id.clone()]) {
+        .Ok(t) => t,
+        .Err(code) => return .Err("sqlite query failed (${code})"),
+    }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(json_txt).view_of())
+        let .Some(rc) = root.next_elem()? else { return .Ok(.None) }
+        let .Some(c0) = rc.next_elem()? else { return .Ok(.None) }
+        let status_s: str = try { c0.as_str()? } catch { _ => "" }
+        let .Some(c1) = rc.next_elem()? else { return .Ok(.None) }
+        let has_completed: bool = !(c1.kind()? is std.json.Kind.Null)
+        .Ok(.Some((status_s, has_completed)))
+    } catch {
+        std.json.Bad { .. } => .Err("invalid sqlite json"),
+    }
+}
+
+// ---------- pc-probe.exe discovery & copy-aside ----------
+
+pub fn find_pc_probe_exe(explicit: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if explicit is .Some(p) {
+        if !p.is_empty() && fs_exists(p) { return .Some(p.clone()) }
+    }
+    if std.sys.Env.var("COMPUTE_PC_PROBE_EXE") is .Some(p) {
+        if !p.is_empty() && fs_exists(p) { return .Some(p) }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(self_p) {
+        try {
+            let dir1: str = std.path.parent(self_p)?
+            let cand1: str = std.path.join(dir1, "pc-probe.exe")
+            if fs_exists(cand1) { return .Some(cand1) }
+            let dir2: str = std.path.parent(dir1)?
+            let cand2: str = std.path.join(std.path.join(dir2, "compute"), "pc-probe.exe")
+            if fs_exists(cand2) { return .Some(cand2) }
+        } catch { NotFound {} => () }
+    }
+    let home: str = user_home()
+    let cand3: str = std.path.join(std.path.join(std.path.join(std.path.join(home, "Projects"), "compute"), "tools"), "compute")
+    let f3: str = std.path.join(cand3, "pc-probe.exe")
+    if fs_exists(f3) { return .Some(f3) }
+    .None
+}
+
+pub fn probe_copy_aside(exe: str) -> str needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let .Some(st) = os_file_stat(exe) else { return exe.clone() }
+    let tmp_root: str = match std.sys.Env.var("TEMP") {
+        .Some(t) if !t.is_empty() => t,
+        _ => match std.sys.Env.var("TMP") {
+            .Some(t) if !t.is_empty() => t,
+            _ => ".",
+        },
+    }
+    let dir: str = std.path.join(tmp_root, "compute-pc-meter")
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let copy: str = std.path.join(dir, "pc-probe-${st.mtime_ms}-${st.size}.exe")
+    if !fs_exists(copy) {
+        let _ = try { std.sys.Fs.copy_file(exe, copy)? } catch { _ => return exe.clone() }
+    }
+    copy
+}

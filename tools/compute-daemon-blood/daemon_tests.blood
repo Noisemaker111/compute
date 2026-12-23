@@ -1,0 +1,180 @@
+/// Unit and protocol parity tests for `compute_daemon`.
+namespace compute_daemon
+
+test "json number formatting matches JS Number(x.toFixed(d))" {
+    assert(fmt_js_fixed(12.0, 1u64) == "12")
+    assert(fmt_js_fixed(12.5, 1u64) == "12.5")
+    assert(fmt_js_fixed(1.664, 2u64) == "1.66")
+    assert(fmt_js_fixed(1.600, 2u64) == "1.6")
+    assert(fmt_js_fixed(0.0, 3u64) == "0")
+    assert(fmt_js_fixed(0.016, 3u64) == "0.016")
+    assert(fmt_js_fixed(60.098, 3u64) == "60.098")
+    assert(fmt_js_fixed(1.250, 3u64) == "1.25")
+}
+
+test "loopback Host header validation rejects DNS rebinding" {
+    assert(is_loopback_host(.None))
+    assert(is_loopback_host(.Some("127.0.0.1")))
+    assert(is_loopback_host(.Some("127.0.0.1:3779")))
+    assert(is_loopback_host(.Some("localhost:3777")))
+    assert(is_loopback_host(.Some("[::1]:3779")))
+    assert(!is_loopback_host(.Some("evil.example.com")))
+    assert(!is_loopback_host(.Some("127.0.0.1.evil.com:3779")))
+    assert(!is_loopback_host(.Some("127.0.0.1:abc")))
+}
+
+test "owner registration validation rejects command injection and bad places" {
+    let ok_vps: str = "{\"id\":\"cj-1a2b3c\",\"nonce\":\"0123abcd\",\"cache\":\"$$HOME/.cache/compute-pool\",\"place\":{\"kind\":\"vps\",\"host\":\"game-host\"}}"
+    assert(check_registration(ok_vps, false).is_ok())
+
+    let ok_gcp: str = "{\"id\":\"cj-1a2b3c\",\"nonce\":\"0123abcd\",\"cache\":\"/tmp/c\",\"place\":{\"kind\":\"gcp\",\"ip\":\"34.1.2.3\"}}"
+    assert(check_registration(ok_gcp, false).is_ok())
+
+    let test_only: str = "{\"id\":\"cj-1a2b3c\",\"nonce\":\"0123abcd\",\"cache\":\"/x\",\"place\":{\"kind\":\"test\"}}"
+    assert(check_registration(test_only, false).is_err())
+    assert(check_registration(test_only, true).is_ok())
+
+    let bad_host: str = "{\"id\":\"cj-1a2b3c\",\"nonce\":\"0123abcd\",\"cache\":\"/x\",\"place\":{\"kind\":\"vps\",\"host\":\"-oProxyCommand=id\"}}"
+    assert(check_registration(bad_host, false).is_err())
+
+    let bad_ip: str = "{\"id\":\"cj-1a2b3c\",\"nonce\":\"0123abcd\",\"cache\":\"/x\",\"place\":{\"kind\":\"gcp\",\"ip\":\"1.2.3.4; reboot\"}}"
+    assert(check_registration(bad_ip, false).is_err())
+
+    let bad_id: str = "{\"id\":\"../../etc\",\"nonce\":\"0123abcd\",\"cache\":\"/x\",\"place\":{\"kind\":\"vps\",\"host\":\"h\"}}"
+    assert(check_registration(bad_id, false).is_err())
+
+    let bad_cache: str = "{\"id\":\"cj-1a2b3c\",\"nonce\":\"0123abcd\",\"cache\":\"$$(reboot)\",\"place\":{\"kind\":\"vps\",\"host\":\"h\"}}"
+    assert(check_registration(bad_cache, false).is_err())
+}
+
+test "incremental chunked decoder handles split chunks and final zero chunk" {
+    let dec: ChunkDecoder = ChunkDecoder.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    dec.feed(std.bytes.of_str("5\r\nhello\r\n2\r\n").view_of(), mut out)
+    assert(!dec.done)
+    assert(!dec.bad)
+    dec.feed(std.bytes.of_str("D\n\r\n0\r\n\r\n").view_of(), mut out)
+    assert(dec.done)
+    assert(!dec.bad)
+    let txt: str = out.to_str()?
+    assert(txt == "helloD\n")
+}
+
+test "PcMeter folds pc-probe cpu answers, classifies agent descendants, and detects owner game" {
+    let meter: PcMeter = PcMeter.new(24u64, 2u64, 60u64)
+    let base_line: str = "{\"t\":1000,\"sys\":[100000000,200000000,50000000],\"up\":[[10,1,\"claude.exe\",100,10000000,50000000,0,0],[20,10,\"rustc.exe\",200,5000000,100000000,0,0],[30,1,\"ShooterGame.exe\",300,20000000,2000000000,0,0]],\"gone\":[]}"
+    match parse_pc_probe_cpu_line(base_line) {
+        .Cpu(msg) => meter.apply(msg),
+        _ => assert(false),
+    }
+    assert(meter.last_cpu_pct.is_none())
+    assert(meter.owner_game() == .Some("ShooterGame.exe"))
+
+    // 1 second later: busy = (250M - 200M) + (120M - 50M) - (160M - 100M) = 60M * 100ns = 6.0 core-s / 24 cores = 25%
+    let tick1: str = "{\"t\":2000,\"sys\":[160000000,250000000,120000000],\"up\":[[20,10,\"rustc.exe\",200,25000000,150000000,2097152,0],[30,1,\"ShooterGame.exe\",300,50000000,2100000000,0,0]],\"gone\":[]}"
+    match parse_pc_probe_cpu_line(tick1) {
+        .Cpu(msg) => meter.apply(msg),
+        _ => assert(false),
+    }
+    assert(meter.last_cpu_pct == .Some(25u64))
+    assert(meter.ring.is_empty())
+    assert(meter.open.is_some())
+
+    // 2nd tick closes minute bucket (minute_ticks=2)
+    let tick2: str = "{\"t\":3000,\"sys\":[220000000,300000000,190000000],\"up\":[[20,10,\"rustc.exe\",200,45000000,160000000,2097152,1048576]],\"gone\":[]}"
+    match parse_pc_probe_cpu_line(tick2) {
+        .Cpu(msg) => meter.apply(msg),
+        _ => assert(false),
+    }
+    assert(meter.ring.len() == 1u64)
+    assert(meter.open.is_none())
+    let hist: str = encode_win_top_history(meter, ProbeStats { answers: 3u64, last_ms: .Some(1.5), max_ms: 2.0, error: .None, asked: 3u64 })
+    assert(hist.contains("\"kind\":\"win\""))
+    assert(hist.contains("\"rustc\":[4,0,160000000,2097152,1048576]"))
+    assert(hist.contains("\"shootergame\":[0,3,2100000000]"))
+}
+
+test "compute_guard_cap matches guard-cap.mjs floors, ceilings, ramp-up, and half-CPU mask" {
+    assert(half_cpu_mask(24u64) == 0x00FF_F000u64)
+    assert(half_cpu_mask(2u64) == 0u64)
+
+    // No game, idle PC: clamps at idle ceiling (70%), affinity 0
+    let d1: GuardCapDecision = compute_guard_cap(.Some(20u64), 24u64, .None, 240.0, .Some(70u64), .None)
+    assert(d1.cpu_pct == 60u64)
+    assert(d1.affinity_mask == 0u64)
+
+    // Game active: ceiling drops to 45%, affinity = upper half
+    let d2: GuardCapDecision = compute_guard_cap(.Some(50u64), 24u64, .Some("ShooterGame.exe"), 240.0, .Some(45u64), .Some(60u64))
+    assert(d2.cpu_pct == 30u64)
+    assert(d2.affinity_mask == 0x00FF_F000u64)
+
+    // Ramp-up is limited to +4% per tick; deadband <= 2% holds prev
+    let d3: GuardCapDecision = compute_guard_cap(.Some(20u64), 24u64, .None, 0.0, .None, .Some(48u64))
+    assert(d3.cpu_pct == 48u64) // raw = 50, diff = 2 <= deadband
+    let d4: GuardCapDecision = compute_guard_cap(.Some(10u64), 24u64, .None, 0.0, .None, .Some(48u64))
+    assert(d4.cpu_pct == 52u64) // raw = 60, prev + 4 = 52
+}
+
+test "Linux cgroup, PSI, /proc/stat, game services, and zombie filter parsers match JS" {
+    let stat_a: Option<CpuTicks> = parse_proc_stat_cpu("cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0 0 0\n")
+    let stat_b: Option<CpuTicks> = parse_proc_stat_cpu("cpu  150 0 150 900 0 0 0 0 0 0\n")
+    let s1: LinuxCpuSample = LinuxCpuSample { host: stat_a, pool_usec: .Some(1_000_000u64), mono_ns: 1_000_000_000u64 }
+    let s2: LinuxCpuSample = LinuxCpuSample { host: stat_b, pool_usec: .Some(3_000_000u64), mono_ns: 2_000_000_000u64 }
+    let cs: CpuStatus = cpu_status_between(s1, s2, 8u64)
+    assert(cs.cpu_pct == .Some(50u64))
+    assert(cs.pool_cpu_pct == .Some(25u64))
+
+    let lim: CgroupPair = parse_cgroup_limits("560000 100000", "47244640256")
+    assert(lim.cores is .Some(c) && fmt_js_fixed(c, 1u64) == "5.6")
+    assert(lim.ram_gb is .Some(r) && fmt_js_fixed(r, 1u64) == "44")
+
+    assert(parse_psi_avg10("some avg10=3.50 avg60=1.00 avg300=0.00 total=10\n") == .Some(3.5))
+    assert(parse_io_bytes("8:0 rbytes=10 wbytes=5 rios=1\n8:16 rbytes=1 wbytes=0") == .Some(16u64))
+    assert(parse_io_bytes("").is_none())
+
+    let games_out: str = "ark-map@Gen2.service loaded active running\nark-map@Genesis.service loaded active running\nasa-wave9-server.service loaded active running\n"
+    let (ark, asa): (u64, u64) = parse_game_services_counts(games_out)
+    assert(ark == 2u64 && asa == 1u64)
+
+    assert(is_abandoned_zombie_cmd("/usr/bin/Xvfb :99 -screen 0 1024x768x24"))
+    assert(!is_abandoned_zombie_cmd("/usr/bin/node compute-daemon.mjs"))
+    assert(!is_abandoned_zombie_cmd("./ShooterGameServer TheIsland"))
+}
+
+test "host-load builder and guard-policy parser match host-guard.mjs" {
+    let roles: Map<str, str> = Map.new<str, str>()
+    let pol: GuardPolicy = default_guard_policy()
+    let hl: HostLoad = build_host_load(
+        1798009892156u64,
+        "test-pc",
+        "win32",
+        24u64,
+        .Some(75u64),
+        .Some(40u64),
+        .Some(38.1),
+        .Some(63.9),
+        68_624_564_224u64,
+        pol,
+        roles,
+    )
+    assert(hl.host_key == "pc")
+    assert(hl.overloaded)
+    assert(hl.reason == .Some("host CPU 75% >= 70%"))
+    assert(hl.enforced_cpu_cap_pct.is_none())
+    assert(hl.enforced_ram_cap_mb == .Some(39267u64))
+    let js: str = encode_host_load_json(hl)
+    assert(js.contains("\"hostKey\":\"pc\""))
+    assert(js.contains("\"enforcedRamCapMb\":39267"))
+    assert(js.contains("\"overloaded\":true"))
+}
+
+test "sys_shim returns valid hostname, cores, memory, and UTC ISO timestamp" {
+    provide { SysShim } {
+        let h: str = os_hostname()
+        assert(!h.is_empty())
+        assert(os_cores() >= 1u64)
+        assert(os_unix_ms() > 1_700_000_000_000u64)
+        let iso: str = os_iso_utc(0u64)
+        assert(iso == "1970-01-01T00:00:00.000Z")
+    }
+}

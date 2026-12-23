@@ -1,0 +1,775 @@
+/// State directories, machines.json role mapping, guard-policy.json, host-load.json,
+/// fleet telemetry event emission, and 48 h guard-metrics collection.
+namespace compute_daemon
+
+pub const WIN_CPU_CAP_PCT: u64 = 70u64
+pub const WIN_RAM_CAP_PCT: u64 = 60u64
+pub const LINUX_CPU_CAP_PCT: u64 = 70u64
+pub const LINUX_MEM_HIGH_PCT: u64 = 75u64
+pub const SPILL_CPU_PCT: u64 = 70u64
+pub const SPILL_RAM_PCT: u64 = 75u64
+pub const PARALLELISM_CORE_RATIO_PCT: u64 = 60u64
+pub const HOST_LOAD_STALE_MS: u64 = 15_000u64
+pub const POOL_BOX_ROLE: str = "pool-box"
+
+pub fn user_home() -> str needs { std.sys.Env } {
+    if std.os.target() is std.os.Os.Windows {
+        match std.sys.Env.var("USERPROFILE") {
+            .Some(h) if !h.is_empty() => h,
+            _ => std.sys.Env.var("HOME") ?? ".",
+        }
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(h) if !h.is_empty() => h,
+            _ => std.sys.Env.var("USERPROFILE") ?? ".",
+        }
+    }
+}
+
+pub fn compute_state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_STATE_DIR") is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    std.path.join(user_home(), ".compute-fleet")
+}
+
+pub fn state_path(leaf: str) -> str needs { std.sys.Env } {
+    std.path.join(compute_state_dir(), leaf)
+}
+
+pub fn is_real_cloud_blocked() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("COMPUTE_ALLOW_REAL_CLOUD") {
+        .Some(v) => v.trim() == "0",
+        .None => false,
+    }
+}
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub struct StopFlag {
+    priv inner: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+pub fn StopFlag.new() -> StopFlag {
+    StopFlag { inner: std.sync.Shared.new_mutex<bool>(false) }
+}
+
+pub fn StopFlag.share(f: StopFlag) -> StopFlag {
+    StopFlag { inner: std.sync.Shared.share<std.sync.Mutex<bool>>(f.inner) }
+}
+
+pub fn StopFlag.release(move f: StopFlag) {
+    let StopFlag { inner } = move f
+    std.sync.Shared.release_mutex<bool>(move inner)
+}
+
+pub fn StopFlag.is_stopped(f: StopFlag) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(f.inner, { v => v })
+}
+
+pub fn StopFlag.stop(f: StopFlag) {
+    std.sync.Shared.with_mutex<bool, ()>(f.inner, { mut v => v = true })
+}
+
+pub fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } {
+    try {
+        let parent: str = std.path.parent(file_path)?
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        }
+    } catch {
+        NotFound {} => (),
+    }
+}
+
+pub fn write_atomic_str(file_path: str, content: str) needs { std.sys.Fs } {
+    ensure_parent_dir(file_path)
+    let _ = try {
+        std.sys.Fs.write_atomic(file_path, std.bytes.of_str(content).view_of())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn append_line_file(file_path: str, line: str) needs { std.sys.Fs } {
+    ensure_parent_dir(file_path)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(file_path, std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = move fd_opt else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Appends one event to the local fleet telemetry store; never fails the daemon.
+pub fn fleet_emit(event: str, note: str) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let store: str = match std.sys.Env.var("FLEET_TELEMETRY_STORE") {
+        .Some(s) if !s.is_empty() => s,
+        _ => std.path.join(std.path.join(std.path.join(std.path.join(user_home(), ".local"), "share"), "fleet-telemetry"), "events.jsonl"),
+    }
+    let clipped: str = if note.len() > 200u64 { note[0u64..note.floor_char_boundary(200u64)].clone() } else { note.clone() }
+    let ts: str = os_iso_utc(os_unix_ms())
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64 + clipped.len())
+    b.push_str("{\"v\":1,\"ts\":")
+    push_json_str(mut b, ts)
+    b.push_str(",\"project\":\"Compute\",\"event\":")
+    push_json_str(mut b, event)
+    b.push_str(",\"note\":")
+    push_json_str(mut b, clipped)
+    b.push_str("}\n")
+    let line: str = try { b.to_str()? } catch { std.Malformed { .. } => return }
+    append_line_file(store, line)
+}
+
+// ---------- machines.json ----------
+
+pub fn read_machine_roles() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let file: str = match std.sys.Env.var("COMPUTE_MACHINES_FILE") {
+        .Some(p) if !p.is_empty() => p,
+        _ => state_path("machines.json"),
+    }
+    let out: Map<str, str> = Map.new<str, str>()
+    let txt: str = try { std.sys.Fs.read_text(file)? } catch { _ => return out }
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let roles_opt: Option<std.json.Cursor> = root.get_field("roles")?
+        let .Some(rc) = roles_opt else { return out }
+        loop {
+            let f_opt: Option<std.json.Field> = rc.next_field()?
+            let .Some(f) = f_opt else { break }
+            let k: str = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+            let v: str = try { f.value.as_str()? } catch { _ => continue }
+            let vt: str = v.trim()
+            if !vt.is_empty() {
+                out.insert(k, vt)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    out
+}
+
+pub fn machine_name(role: str, roles: Map<str, str>) -> str {
+    match roles.lookup(role) {
+        .Some(v) if !v.is_empty() => v,
+        _ => role.clone(),
+    }
+}
+
+pub fn canonical_host_key(key: str, roles: Map<str, str>) -> str {
+    let k: str = to_lower_ascii(key.trim())
+    if k.is_empty() { return "" }
+    if k == "game-host" || k == "pool-box" || k == "door-runner" { return k }
+    let keys: [str] = roles.keys_view()
+    for i in 0..keys.len() {
+        let role: str = keys[i].clone()
+        if roles.lookup(role) is .Some(real) {
+            if to_lower_ascii(real) == k { return role }
+        }
+    }
+    k
+}
+
+pub fn local_host_key(platform: str, hostname: str, roles: Map<str, str>) -> str {
+    if platform == "win32" { return "pc" }
+    let h: str = to_lower_ascii(hostname)
+    let pool: str = to_lower_ascii(machine_name(POOL_BOX_ROLE, roles))
+    if !pool.is_empty() && h.contains(pool) { return POOL_BOX_ROLE }
+    "vps"
+}
+
+// ---------- guard-policy.json ----------
+
+@derive(Copy)
+pub struct HostDials {
+    pub cpu_cap_pct: u64,
+    pub ram_cap_pct: u64,
+    pub spill_cpu_pct: u64,
+    pub spill_ram_pct: u64,
+    pub thread_cap_pct: u64,
+}
+
+pub fn default_host_dials(host: str) -> HostDials {
+    if host == "pc" {
+        return HostDials {
+            cpu_cap_pct: WIN_CPU_CAP_PCT,
+            ram_cap_pct: WIN_RAM_CAP_PCT,
+            spill_cpu_pct: SPILL_CPU_PCT,
+            spill_ram_pct: SPILL_RAM_PCT,
+            thread_cap_pct: PARALLELISM_CORE_RATIO_PCT,
+        }
+    }
+    if host == "cloud" {
+        return HostDials {
+            cpu_cap_pct: LINUX_CPU_CAP_PCT,
+            ram_cap_pct: LINUX_MEM_HIGH_PCT,
+            spill_cpu_pct: 100u64,
+            spill_ram_pct: 100u64,
+            thread_cap_pct: PARALLELISM_CORE_RATIO_PCT,
+        }
+    }
+    HostDials {
+        cpu_cap_pct: LINUX_CPU_CAP_PCT,
+        ram_cap_pct: LINUX_MEM_HIGH_PCT,
+        spill_cpu_pct: SPILL_CPU_PCT,
+        spill_ram_pct: SPILL_RAM_PCT,
+        thread_cap_pct: PARALLELISM_CORE_RATIO_PCT,
+    }
+}
+
+pub struct GuardPolicy {
+    pub normalizer_mode: str,
+    pub hosts: Map<str, HostDials>,
+    pub pinned_local: Vec<str>,
+    pub updated_at: str,
+}
+
+pub fn default_guard_policy() -> GuardPolicy {
+    let hosts: Map<str, HostDials> = Map.new<str, HostDials>()
+    hosts.insert("pc", default_host_dials("pc"))
+    hosts.insert("vps", default_host_dials("vps"))
+    hosts.insert(POOL_BOX_ROLE.clone(), default_host_dials(POOL_BOX_ROLE))
+    hosts.insert("cloud", default_host_dials("cloud"))
+    GuardPolicy {
+        normalizer_mode: "active",
+        hosts,
+        pinned_local: [],
+        updated_at: "1970-01-01T00:00:00.000Z",
+    }
+}
+
+pub fn guard_policy_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("COMPUTE_GUARD_POLICY_FILE") {
+        .Some(p) if !p.is_empty() => p,
+        _ => state_path("guard-policy.json"),
+    }
+}
+
+priv fn parse_dials_obj(c: std.json.Cursor, fb: HostDials) -> HostDials {
+    let cpu: u64 = try {
+        match c.opt_f64("cpuCapPct")? {
+            .Some(v) => clamp_u64(round_u64(v), 30u64, 100u64),
+            .None => fb.cpu_cap_pct,
+        }
+    } catch { _ => fb.cpu_cap_pct }
+    let ram: u64 = try {
+        match c.opt_f64("ramCapPct")? {
+            .Some(v) => clamp_u64(round_u64(v), 30u64, 100u64),
+            .None => fb.ram_cap_pct,
+        }
+    } catch { _ => fb.ram_cap_pct }
+    let scpu: u64 = try {
+        match c.opt_f64("spillCpuPct")? {
+            .Some(v) => clamp_u64(round_u64(v), 40u64, 100u64),
+            .None => fb.spill_cpu_pct,
+        }
+    } catch { _ => fb.spill_cpu_pct }
+    let sram: u64 = try {
+        match c.opt_f64("spillRamPct")? {
+            .Some(v) => clamp_u64(round_u64(v), 40u64, 100u64),
+            .None => fb.spill_ram_pct,
+        }
+    } catch { _ => fb.spill_ram_pct }
+    let thr: u64 = try {
+        match c.opt_f64("threadCapPct")? {
+            .Some(v) => clamp_u64(round_u64(v), 25u64, 100u64),
+            .None => fb.thread_cap_pct,
+        }
+    } catch { _ => fb.thread_cap_pct }
+    HostDials { cpu_cap_pct: cpu, ram_cap_pct: ram, spill_cpu_pct: scpu, spill_ram_pct: sram, thread_cap_pct: thr }
+}
+
+pub fn parse_guard_policy_json(txt: str, roles: Map<str, str>) -> GuardPolicy {
+    let base: GuardPolicy = default_guard_policy()
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        if root.opt_str("normalizerMode")? is .Some(m) {
+            if m == "off" || m == "log-only" || m == "active" {
+                base.normalizer_mode = m
+            }
+        }
+        if root.opt_str("updatedAt")? is .Some(u) {
+            if !u.is_empty() { base.updated_at = u }
+        }
+        if root.get_field("hosts")? is .Some(hc) {
+            loop {
+                let f_opt: Option<std.json.Field> = hc.next_field()?
+                let .Some(f) = f_opt else { break }
+                let raw_k: str = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+                let k: str = canonical_host_key(raw_k, roles)
+                let fb: HostDials = base.hosts.lookup(k) ?? default_host_dials(k)
+                let parsed: HostDials = parse_dials_obj(f.value, fb)
+                base.hosts.insert(k, parsed)
+            }
+        }
+        if root.get_field("pinnedLocal")? is .Some(pc) {
+            let seen: Set<str> = Set.new<str>()
+            loop {
+                let e_opt: Option<std.json.Cursor> = pc.next_elem()?
+                let .Some(e) = e_opt else { break }
+                let s: str = try { e.as_str()?.trim() } catch { _ => continue }
+                if !s.is_empty() && seen.insert(s.clone()) {
+                    base.pinned_local.push(s)
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    base
+}
+
+pub fn read_guard_policy() -> GuardPolicy needs { std.sys.Fs, std.sys.Env } {
+    let roles: Map<str, str> = read_machine_roles()
+    let txt: str = try { std.sys.Fs.read_text(guard_policy_path())? } catch { _ => return default_guard_policy() }
+    parse_guard_policy_json(txt, roles)
+}
+
+pub fn encode_guard_policy_json(p: GuardPolicy) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\n  \"normalizerMode\": ")
+    push_json_str(mut b, p.normalizer_mode)
+    b.push_str(",\n  \"hosts\": {\n")
+    let keys: [str] = p.hosts.keys_view()
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let .Some(d) = p.hosts.lookup(k) else { continue }
+        if i > 0u64 { b.push_str(",\n") }
+        b.push_str("    ")
+        push_json_str(mut b, k)
+        b.push_str(": {\n      \"cpuCapPct\": ")
+        b.push_u64(d.cpu_cap_pct)
+        b.push_str(",\n      \"ramCapPct\": ")
+        b.push_u64(d.ram_cap_pct)
+        b.push_str(",\n      \"spillCpuPct\": ")
+        b.push_u64(d.spill_cpu_pct)
+        b.push_str(",\n      \"spillRamPct\": ")
+        b.push_u64(d.spill_ram_pct)
+        b.push_str(",\n      \"threadCapPct\": ")
+        b.push_u64(d.thread_cap_pct)
+        b.push_str("\n    }")
+    }
+    b.push_str("\n  },\n  \"pinnedLocal\": [")
+    for i in 0..p.pinned_local.len() {
+        if i > 0u64 { b.push_str(", ") }
+        push_json_str(mut b, p.pinned_local[i])
+    }
+    b.push_str("],\n  \"updatedAt\": ")
+    push_json_str(mut b, p.updated_at)
+    b.push_str("\n}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}\n" }
+}
+
+pub fn write_guard_policy_raw(raw_json: str) needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let roles: Map<str, str> = read_machine_roles()
+    let p: GuardPolicy = parse_guard_policy_json(raw_json, roles)
+    if p.updated_at == "1970-01-01T00:00:00.000Z" {
+        p.updated_at = os_iso_utc(os_unix_ms())
+    }
+    write_atomic_str(guard_policy_path(), encode_guard_policy_json(p))
+}
+
+pub fn dials_for_host(host_key: str, p: GuardPolicy, roles: Map<str, str>) -> HostDials {
+    let k: str = canonical_host_key(host_key, roles)
+    if p.hosts.lookup(k) is .Some(d) { return d }
+    if k.starts_with("fleet:") && k.len() > 6u64 {
+        let bare: str = canonical_host_key(k[6u64..k.len()].clone(), roles)
+        if p.hosts.lookup(bare) is .Some(d) { return d }
+        if p.hosts.lookup(POOL_BOX_ROLE) is .Some(d) { return d }
+    }
+    default_host_dials(k)
+}
+
+pub fn win_ram_cap_mb(total_bytes: u64, pct: u64) -> u64 {
+    if pct >= 100u64 { return 0u64 }
+    if total_bytes == 0u64 { return 4096u64 }
+    let cp: u64 = clamp_u64(pct, 20u64, 99u64)
+    let mb: u64 = ((total_bytes.to_f64() / 1_048_576.0) * (cp.to_f64() / 100.0)).to_u64()
+    if mb < 512u64 { 512u64 } else { mb }
+}
+
+// ---------- host-load.json ----------
+
+pub struct HostLoad {
+    pub at: u64,
+    pub host: str,
+    pub host_key: str,
+    pub platform: str,
+    pub cores: u64,
+    pub cpu_pct: Option<u64>,
+    pub ram_used_pct: Option<u64>,
+    pub ram_free_gb: Option<f64>,
+    pub ram_total_gb: Option<f64>,
+    pub enforced_cpu_cap_pct: Option<u64>,
+    pub enforced_ram_cap_mb: Option<u64>,
+    pub overloaded: bool,
+    pub reason: Option<str>,
+}
+
+pub fn build_host_load(
+    at: u64,
+    host: str,
+    platform: str,
+    cores: u64,
+    cpu_pct: Option<u64>,
+    ram_used_pct: Option<u64>,
+    ram_free_gb: Option<f64>,
+    ram_total_gb: Option<f64>,
+    total_mem_bytes: u64,
+    policy: GuardPolicy,
+    roles: Map<str, str>,
+) -> HostLoad {
+    let hk: str = local_host_key(platform, host, roles)
+    let dials: HostDials = dials_for_host(hk, policy, roles)
+    let reasons: Vec<str> = []
+    if dials.spill_cpu_pct < 100u64 {
+        if cpu_pct is .Some(c) {
+            if c >= dials.spill_cpu_pct {
+                reasons.push("host CPU ${c}% >= ${dials.spill_cpu_pct}%")
+            }
+        }
+    }
+    if dials.spill_ram_pct < 100u64 {
+        if ram_used_pct is .Some(r) {
+            if r >= dials.spill_ram_pct {
+                reasons.push("host RAM ${r}% >= ${dials.spill_ram_pct}%")
+            }
+        }
+    }
+    let overloaded: bool = !reasons.is_empty()
+    let reason: Option<str> = if overloaded { .Some(std.text.join(reasons, "; ")) } else { .None }
+    let enforced_cpu: Option<u64> = if platform == "win32" { .None } else { .Some(dials.cpu_cap_pct) }
+    let enforced_ram: Option<u64> = if platform == "win32" { .Some(win_ram_cap_mb(total_mem_bytes, dials.ram_cap_pct)) } else { .None }
+    HostLoad {
+        at,
+        host: host.clone(),
+        host_key: hk,
+        platform: platform.clone(),
+        cores,
+        cpu_pct,
+        ram_used_pct,
+        ram_free_gb,
+        ram_total_gb,
+        enforced_cpu_cap_pct: enforced_cpu,
+        enforced_ram_cap_mb: enforced_ram,
+        overloaded,
+        reason,
+    }
+}
+
+pub fn encode_host_load_json(hl: HostLoad) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+    b.push_str("{\"at\":")
+    b.push_u64(hl.at)
+    b.push_str(",\"host\":")
+    push_json_str(mut b, hl.host)
+    b.push_str(",\"hostKey\":")
+    push_json_str(mut b, hl.host_key)
+    b.push_str(",\"platform\":")
+    push_json_str(mut b, hl.platform)
+    b.push_str(",\"cores\":")
+    b.push_u64(hl.cores)
+    b.push_str(",\"cpuPct\":")
+    push_opt_u64(mut b, hl.cpu_pct)
+    b.push_str(",\"ramUsedPct\":")
+    push_opt_u64(mut b, hl.ram_used_pct)
+    b.push_str(",\"ramFreeGb\":")
+    push_opt_f64_fixed(mut b, hl.ram_free_gb, 1u64)
+    b.push_str(",\"ramTotalGb\":")
+    push_opt_f64_fixed(mut b, hl.ram_total_gb, 1u64)
+    b.push_str(",\"wakeP99Ms\":null,\"droppedFrames\":null,\"enforcedCpuCapPct\":")
+    push_opt_u64(mut b, hl.enforced_cpu_cap_pct)
+    b.push_str(",\"enforcedRamCapMb\":")
+    push_opt_u64(mut b, hl.enforced_ram_cap_mb)
+    b.push_str(",\"overloaded\":")
+    push_bool(mut b, hl.overloaded)
+    b.push_str(",\"reason\":")
+    push_opt_str(mut b, hl.reason)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn write_host_load(hl: HostLoad) needs { std.sys.Fs, std.sys.Env } {
+    write_atomic_str(state_path("host-load.json"), encode_host_load_json(hl))
+}
+
+// ---------- 48 h GuardMetrics collector (for Windows periodic push to Fleet Hub) ----------
+
+priv fn read_tail_lines(file_path: str, max_bytes: u64) -> Vec<str> needs { std.sys.Fs, SysShim } {
+    let out: Vec<str> = []
+    let .Some(st) = os_file_stat(file_path) else { return out }
+    if st.size == 0u64 { return out }
+    let read_len: u64 = if st.size > max_bytes { max_bytes } else { st.size }
+    let offset: u64 = st.size - read_len
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?) } catch { _ => .None }
+    let .Some(fd) = move fd_opt else { return out }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, offset, read_len)? } catch { _ => return out }
+    let text: str = try { std.text.from_utf8(bytes)? } catch { _ => return out }
+    let raw_lines: Vec<str> = text.lines()
+    let start_idx: u64 = if offset > 0u64 && raw_lines.len() > 1u64 { 1u64 } else { 0u64 }
+    for i in start_idx..raw_lines.len() {
+        let l: str = raw_lines[i].trim()
+        if l.starts_with("{") { out.push(l) }
+    }
+    out
+}
+
+priv struct PlaceAgg {
+    priv place: str,
+    priv jobs: u64,
+    priv failed: u64,
+    priv env_failed: u64,
+    priv sync_ms: Vec<u64>,
+    priv wall_ms: Vec<u64>,
+}
+
+priv struct AuditEntry {
+    priv ts: str,
+    priv ts_ms: u64,
+    priv event: str,
+    priv host: str,
+    priv place: str,
+    priv cmd: str,
+    priv normalized_cmd: Option<str>,
+    priv reason: Option<str>,
+    priv wall_ms: Option<f64>,
+    priv exit_code: Option<i64>,
+}
+
+priv fn percentile_u64(vals: Vec<u64>, num: u64, den: u64) -> Option<u64> {
+    if vals.is_empty() { return .None }
+    let s: Vec<u64> = vals.clone()
+    s.sort()
+    let idx: u64 = (s.len() * num) / den
+    let safe_idx: u64 = if idx >= s.len() { s.len() - 1u64 } else { idx }
+    .Some(s[safe_idx])
+}
+
+/// Builds GuardMetricsSnapshot JSON matching `collectGuardMetrics` in `host-guard.mjs`.
+pub fn collect_guard_metrics_json(host_load_opt: Option<HostLoad>, now_ms: u64) -> str needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let dir: str = compute_state_dir()
+    let window_hours: u64 = 48u64
+    let cutoff: u64 = if now_ms > window_hours * 3_600_000u64 { now_ms - window_hours * 3_600_000u64 } else { 0u64 }
+    let ledger_lines: Vec<str> = read_tail_lines(std.path.join(dir, "ledger.jsonl"), 1_048_576u64)
+    let hist_lines: Vec<str> = read_tail_lines(std.path.join(dir, "cmd-history.jsonl"), 1_048_576u64)
+
+    let place_idx: Map<str, u64> = Map.new<str, u64>()
+    let places: Vec<PlaceAgg> = []
+    let total_jobs: u64 = 0u64
+    let env_fail_count: u64 = 0u64
+    let audits: Vec<AuditEntry> = []
+
+    for line in ledger_lines {
+        try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+            let ts_str: str = match c.opt_str("ts")? {
+                .Some(s) => s,
+                .None => c.opt_str("t")? ?? "",
+            }
+            let .Some(t_ms) = parse_iso_ms(ts_str) else { continue }
+            if t_ms < cutoff { continue }
+            total_jobs += 1u64
+            let place_full: str = c.opt_str("place")? ?? "?"
+            let cls: str = try {
+                let ci: u64 = place_full.find(":")?
+                place_full[0u64..ci].clone()
+            } catch {
+                NotFound {} => place_full.clone(),
+            }
+            let idx: u64 = match place_idx.lookup(cls) {
+                .Some(i) => i,
+                .None => {
+                    let ni: u64 = places.len()
+                    place_idx.insert(cls.clone(), ni)
+                    places.push(PlaceAgg { place: cls.clone(), jobs: 0u64, failed: 0u64, env_failed: 0u64, sync_ms: [], wall_ms: [] })
+                    ni
+                },
+            }
+            places[idx].jobs += 1u64
+            let exit_opt: Option<i64> = c.opt_i64("exit")?
+            if exit_opt is .Some(ex) {
+                if ex != 0i64 { places[idx].failed += 1u64 }
+                if ex == 69i64 || ex == 126i64 || ex == 127i64 {
+                    places[idx].env_failed += 1u64
+                    env_fail_count += 1u64
+                    let cmd_s: str = c.opt_str("cmd")? ?? ""
+                    let cmd_clip: str = if cmd_s.len() > 180u64 { cmd_s[0u64..cmd_s.floor_char_boundary(180u64)].clone() } else { cmd_s }
+                    let rsn: str = if ex == 127i64 {
+                        "command not found (exit 127)"
+                    } else if ex == 126i64 {
+                        "not executable (exit 126)"
+                    } else {
+                        "pool unavailable (exit 69)"
+                    }
+                    audits.push(AuditEntry {
+                        ts: ts_str.clone(),
+                        ts_ms: t_ms,
+                        event: "env-failure",
+                        host: c.opt_str("host")? ?? "?",
+                        place: place_full.clone(),
+                        cmd: cmd_clip,
+                        normalized_cmd: .None,
+                        reason: .Some(rsn),
+                        wall_ms: c.opt_f64("wallMs")?,
+                        exit_code: .Some(ex),
+                    })
+                }
+            }
+            if c.get_field("split")? is .Some(sc) {
+                if sc.opt_f64("syncMs")? is .Some(sm) {
+                    if sm >= 0.0 { places[idx].sync_ms.push(round_u64(sm)) }
+                }
+            }
+            if c.opt_f64("wallMs")? is .Some(wm) {
+                if wm >= 0.0 { places[idx].wall_ms.push(round_u64(wm)) }
+            }
+        } catch {
+            std.json.Bad { .. } => (),
+        }
+    }
+
+    let clamped_count: u64 = 0u64
+    let spilled_count: u64 = 0u64
+    let normalized_count: u64 = 0u64
+    for line in hist_lines {
+        if !line.contains("\"compute-guard\"") { continue }
+        try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+            let src: str = c.opt_str("src")? ?? ""
+            if src != "compute-guard" { continue }
+            let ts_str: str = c.opt_str("ts")? ?? ""
+            let .Some(t_ms) = parse_iso_ms(ts_str) else { continue }
+            if t_ms < cutoff { continue }
+            let ev: str = c.opt_str("event")? ?? ""
+            if ev == "os-clamp" { clamped_count += 1u64 }
+            else if ev == "spillover" { spilled_count += 1u64 }
+            else if ev == "os-normalize" { normalized_count += 1u64 }
+            let cmd_s: str = c.opt_str("cmd")? ?? ""
+            let cmd_clip: str = if cmd_s.len() > 180u64 { cmd_s[0u64..cmd_s.floor_char_boundary(180u64)].clone() } else { cmd_s }
+            audits.push(AuditEntry {
+                ts: ts_str,
+                ts_ms: t_ms,
+                event: ev,
+                host: c.opt_str("host")? ?? "?",
+                place: c.opt_str("place")? ?? "?",
+                cmd: cmd_clip,
+                normalized_cmd: c.opt_str("normalizedCmd")?,
+                reason: c.opt_str("reason")?,
+                wall_ms: c.opt_f64("wallMs")?,
+                exit_code: c.opt_i64("exit")?,
+            })
+        } catch {
+            std.json.Bad { .. } => (),
+        }
+    }
+
+    places.sort_by { a, b =>
+        if b.jobs > a.jobs { Ordering.Greater } else if b.jobs < a.jobs { Ordering.Less } else { Ordering.Equal }
+    }
+    audits.sort_by { a, b =>
+        if b.ts_ms > a.ts_ms { Ordering.Greater } else if b.ts_ms < a.ts_ms { Ordering.Less } else { Ordering.Equal }
+    }
+
+    let cal_raw: Option<str> = try {
+        let s: str = std.sys.Fs.read_text(std.path.join(dir, "guard-calibration.json"))?.trim()
+        if s.starts_with("{") { .Some(s) } else { .None }
+    } catch { _ => .None }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"updatedAt\":")
+    push_json_str(mut b, os_iso_utc(now_ms))
+    b.push_str(",\"windowHours\":48,\"totalJobs\":")
+    b.push_u64(total_jobs)
+    b.push_str(",\"clampedCount\":")
+    b.push_u64(clamped_count)
+    b.push_str(",\"spilledCount\":")
+    b.push_u64(spilled_count)
+    b.push_str(",\"normalizedCount\":")
+    b.push_u64(normalized_count)
+    b.push_str(",\"envFailCount\":")
+    b.push_u64(env_fail_count)
+    b.push_str(",\"hostLoads\":{")
+    if host_load_opt is .Some(hl) {
+        push_json_str(mut b, hl.host_key)
+        b.push_str(":{\"host\":")
+        push_json_str(mut b, hl.host)
+        b.push_str(",\"platform\":")
+        push_json_str(mut b, hl.platform)
+        b.push_str(",\"cores\":")
+        b.push_u64(hl.cores)
+        b.push_str(",\"cpuPct\":")
+        push_opt_u64(mut b, hl.cpu_pct)
+        b.push_str(",\"ramUsedPct\":")
+        push_opt_u64(mut b, hl.ram_used_pct)
+        b.push_str(",\"wakeP99Ms\":null,\"droppedFrames\":null,\"enforcedCpuCapPct\":")
+        push_opt_u64(mut b, hl.enforced_cpu_cap_pct)
+        b.push_str(",\"enforcedRamCapMb\":")
+        push_opt_u64(mut b, hl.enforced_ram_cap_mb)
+        b.push_str(",\"at\":")
+        b.push_u64(hl.at)
+        b.push_byte(125u8)
+    }
+    b.push_str("},\"byPlace\":[")
+    for i in 0..places.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let p: PlaceAgg = places[i]
+        b.push_str("{\"place\":")
+        push_json_str(mut b, p.place)
+        b.push_str(",\"jobs\":")
+        b.push_u64(p.jobs)
+        b.push_str(",\"failed\":")
+        b.push_u64(p.failed)
+        b.push_str(",\"envFailed\":")
+        b.push_u64(p.env_failed)
+        b.push_str(",\"syncP50Ms\":")
+        push_opt_u64(mut b, percentile_u64(p.sync_ms, 1u64, 2u64))
+        b.push_str(",\"wallP50Ms\":")
+        push_opt_u64(mut b, percentile_u64(p.wall_ms, 1u64, 2u64))
+        b.push_str(",\"wallP95Ms\":")
+        push_opt_u64(mut b, percentile_u64(p.wall_ms, 95u64, 100u64))
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"recentAudit\":[")
+    let max_a: u64 = if audits.len() > 40u64 { 40u64 } else { audits.len() }
+    for i in 0..max_a {
+        if i > 0u64 { b.push_byte(44u8) }
+        let a: AuditEntry = audits[i]
+        b.push_str("{\"ts\":")
+        push_json_str(mut b, a.ts)
+        b.push_str(",\"event\":")
+        push_json_str(mut b, a.event)
+        b.push_str(",\"host\":")
+        push_json_str(mut b, a.host)
+        b.push_str(",\"place\":")
+        push_json_str(mut b, a.place)
+        b.push_str(",\"cmd\":")
+        push_json_str(mut b, a.cmd)
+        b.push_str(",\"normalizedCmd\":")
+        push_opt_str(mut b, a.normalized_cmd)
+        b.push_str(",\"reason\":")
+        push_opt_str(mut b, a.reason)
+        b.push_str(",\"wallMs\":")
+        push_opt_f64_fixed(mut b, a.wall_ms, 1u64)
+        b.push_str(",\"exit\":")
+        push_opt_i64(mut b, a.exit_code)
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"calibration\":")
+    match cal_raw {
+        .Some(raw) => b.push_str(raw),
+        .None => b.push_str("null"),
+    }
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
