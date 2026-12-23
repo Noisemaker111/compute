@@ -1,0 +1,390 @@
+/// Win32 C11 shim service bindings for `win-mcp-blood`.
+namespace win_mcp
+
+pub shareable extern service WinShim {
+    fn wm_is_windows() -> i32 = "wm_is_windows";
+    fn wm_init_dpi() = "wm_init_dpi";
+    fn wm_unix_ms() -> u64 = "wm_unix_ms";
+    fn wm_install_stop_handler() -> i32 = "wm_install_stop_handler";
+    fn wm_stop_requested() -> i32 = "wm_stop_requested";
+    fn wm_request_stop() = "wm_request_stop";
+    fn wm_trim_working_set() = "wm_trim_working_set";
+    fn wm_ct_eq(a: [u8], b: [u8]) -> i32 = "wm_ct_eq";
+    fn wm_random_bytes(mut buf: [u8]) -> i32 = "wm_random_bytes";
+    fn wm_try_lock_singleton(win_mutex: std.ffi.CStr, posix_path: std.ffi.CStr) -> i64 = "wm_try_lock_singleton";
+    fn wm_unlock_singleton(h: i64) = "wm_unlock_singleton";
+
+    fn wm_cursor_pos(mut x: i32, mut y: i32) -> i32 = "wm_cursor_pos";
+    fn wm_display_inventory(mut buf: [u8]) -> i64 = "wm_display_inventory";
+    fn wm_screenshot_png(
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+        grid_w: i32,
+        grid_h: i32,
+        boxes_nl: std.ffi.CStr,
+        mut out_buf: [u8],
+    ) -> i64 = "wm_screenshot_png";
+    fn wm_snapshot_uia(
+        filter_region: i32,
+        rl: i32,
+        rt: i32,
+        rr: i32,
+        rb: i32,
+        use_ui_tree: i32,
+        use_dom: i32,
+        mut out_buf: [u8],
+    ) -> i64 = "wm_snapshot_uia";
+
+    fn wm_mouse_move(x: i32, y: i32) -> i32 = "wm_mouse_move";
+    fn wm_mouse_click(x: i32, y: i32, button: i32, clicks: i32) -> i32 = "wm_mouse_click";
+    fn wm_mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: i32) -> i32 = "wm_mouse_drag";
+    fn wm_mouse_scroll(has_loc: i32, x: i32, y: i32, horizontal: i32, delta: i32) -> i32 = "wm_mouse_scroll";
+    fn wm_type_text(text: std.ffi.CStr, clear_first: i32, caret_mode: i32, press_enter: i32) -> i32 = "wm_type_text";
+    fn wm_shortcut(combo: std.ffi.CStr) -> i32 = "wm_shortcut";
+    fn wm_key_ctrl(down: i32) = "wm_key_ctrl";
+
+    fn wm_clipboard_get(mut out_buf: [u8]) -> i64 = "wm_clipboard_get";
+    fn wm_clipboard_set(text: std.ffi.CStr) -> i32 = "wm_clipboard_set";
+
+    fn wm_process_list(name_filter: std.ffi.CStr, sort_by: std.ffi.CStr, limit: i32, mut out_buf: [u8]) -> i64 = "wm_process_list";
+    fn wm_process_kill(pid: u32, name_filter: std.ffi.CStr, force: i32, mut out_buf: [u8]) -> i64 = "wm_process_kill";
+
+    fn wm_registry_op(
+        mode: std.ffi.CStr,
+        path: std.ffi.CStr,
+        name: std.ffi.CStr,
+        value: std.ffi.CStr,
+        reg_type: std.ffi.CStr,
+        mut out_buf: [u8],
+    ) -> i64 = "wm_registry_op";
+
+    fn wm_run_powershell(
+        encoded_cmd: std.ffi.CStr,
+        timeout_ms: u32,
+        mut out_buf: [u8],
+        mut exit_code_out: i32,
+    ) -> i64 = "wm_run_powershell";
+
+    fn wm_app_launch(name: std.ffi.CStr) -> i32 = "wm_app_launch";
+    fn wm_app_launch_exec(exe: std.ffi.CStr, args_nl: std.ffi.CStr, cwd: std.ffi.CStr, mut pid_out: u32) -> i32 = "wm_app_launch_exec";
+    fn wm_app_switch(name: std.ffi.CStr) -> i32 = "wm_app_switch";
+    fn wm_app_resize(name: std.ffi.CStr, has_loc: i32, x: i32, y: i32, has_size: i32, w: i32, h: i32) -> i32 = "wm_app_resize";
+
+    fn wm_fs_op(
+        mode: std.ffi.CStr,
+        path: std.ffi.CStr,
+        dest: std.ffi.CStr,
+        pattern: std.ffi.CStr,
+        recursive: i32,
+        overwrite: i32,
+        show_hidden: i32,
+        mut out_buf: [u8],
+    ) -> i64 = "wm_fs_op";
+
+    fn wm_http_get(url: std.ffi.CStr, mut out_buf: [u8]) -> i64 = "wm_http_get";
+}
+
+pub fn os_is_windows() -> bool needs { WinShim } { WinShim.wm_is_windows() != 0i32 }
+pub fn os_init_dpi() needs { WinShim } { WinShim.wm_init_dpi() }
+pub fn os_unix_ms() -> u64 needs { WinShim } { WinShim.wm_unix_ms() }
+pub fn os_install_stop_handler() -> bool needs { WinShim } { WinShim.wm_install_stop_handler() != 0i32 }
+pub fn os_stop_requested() -> bool needs { WinShim } { WinShim.wm_stop_requested() != 0i32 }
+pub fn os_request_stop() needs { WinShim } { WinShim.wm_request_stop() }
+pub fn os_trim_working_set() needs { WinShim } { WinShim.wm_trim_working_set() }
+
+pub fn os_ct_eq_str(a: str, b: str) -> bool needs { WinShim } {
+    let av: Vec<u8> = std.bytes.of_str(a)
+    let bv: Vec<u8> = std.bytes.of_str(b)
+    WinShim.wm_ct_eq(av.view_of(), bv.view_of()) == 1i32
+}
+
+pub fn os_try_lock_singleton(win_mutex: str, posix_path: str) -> i64 needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cw: std.ffi.CStr = try { std.ffi.CStr.from_str(win_mutex)? } catch { std.Malformed { .. } => return -10i64 }
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(posix_path)? } catch { std.Malformed { .. } => return -11i64 }
+        WinShim.wm_try_lock_singleton(cw, cp)
+    }
+}
+
+pub fn os_unlock_singleton(h: i64) needs { WinShim } { WinShim.wm_unlock_singleton(h) }
+
+pub fn os_cursor_pos() -> (i32, i32) needs { WinShim } {
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let _ = WinShim.wm_cursor_pos(mut x, mut y)
+    (x, y)
+}
+
+pub fn os_display_inventory() -> str needs { WinShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(8192u64)
+    for _ in 0..8192u64 { buf.push(0u8) }
+    let n: i64 = WinShim.wm_display_inventory(mut buf.items.slice_mut(0u64, 8192u64))
+    if n <= 0i64 { return "[]" }
+    let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    r.ok() ?? "[]"
+}
+
+pub struct ScreenshotReq {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub grid_w: i32,
+    pub grid_h: i32,
+    pub boxes_nl: str,
+}
+
+pub fn os_screenshot_png(req: ScreenshotReq) -> Option<Vec<u8>> needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cb: std.ffi.CStr = try { std.ffi.CStr.from_str(req.boxes_nl)? } catch { std.Malformed { .. } => return .None }
+        let cap: u64 = 16_777_216u64 // 16 MiB max PNG buffer
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = WinShim.wm_screenshot_png(
+            req.left, req.top, req.width, req.height, req.grid_w, req.grid_h, cb,
+            mut buf.items.slice_mut(0u64, cap),
+        )
+        if n <= 0i64 { return .None }
+        .Some(buf.slice(0u64, n.to_u64()))
+    }
+}
+
+@derive(Copy)
+pub struct SnapshotReq {
+    pub filter_region: bool,
+    pub rl: i32,
+    pub rt: i32,
+    pub rr: i32,
+    pub rb: i32,
+    pub use_ui_tree: bool,
+    pub use_dom: bool,
+}
+
+pub fn os_snapshot_uia(req: SnapshotReq) -> str needs { WinShim } {
+    let cap: u64 = 131_072u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = WinShim.wm_snapshot_uia(
+        if req.filter_region { 1i32 } else { 0i32 },
+        req.rl, req.rt, req.rr, req.rb,
+        if req.use_ui_tree { 1i32 } else { 0i32 },
+        if req.use_dom { 1i32 } else { 0i32 },
+        mut buf.items.slice_mut(0u64, cap),
+    )
+    if n <= 0i64 { return "{\"windows\":[],\"elements\":[]}" }
+    let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    r.ok() ?? "{\"windows\":[],\"elements\":[]}"
+}
+
+pub fn os_clipboard_get() -> Result<Option<str>, str> needs { WinShim } {
+    let cap: u64 = 262_144u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = WinShim.wm_clipboard_get(mut buf.items.slice_mut(0u64, cap))
+    if n == -2i64 { return .Err("Clipboard is unavailable: another application is holding it open. Retry later.") }
+    if n < 0i64 { return .Ok(.None) }
+    let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    .Ok(.Some(r.ok() ?? ""))
+}
+
+pub fn os_clipboard_set(text: str) -> Result<(), str> needs { WinShim } {
+    provide { std.mem.Arena } {
+        let ct: std.ffi.CStr = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => return .Err("Invalid text (contains NUL)") }
+        let rc: i32 = WinShim.wm_clipboard_set(ct)
+        if rc == 1i32 { return .Ok(()) }
+        if rc == -2i32 { return .Err("Clipboard is unavailable: another application is holding it open. Retry later.") }
+        .Err("Failed to set clipboard text.")
+    }
+}
+
+pub fn os_process_list(name_filter: str, sort_by: str, limit: i32) -> str needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(name_filter)? } catch { std.Malformed { .. } => return "Error: invalid filter." }
+        let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(sort_by)? } catch { std.Malformed { .. } => return "Error: invalid sort_by." }
+        let cap: u64 = 65_536u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = WinShim.wm_process_list(cn, cs, limit, mut buf.items.slice_mut(0u64, cap))
+        if n <= 0i64 { return "No matching processes found." }
+        let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+        r.ok() ?? "No matching processes found."
+    }
+}
+
+pub fn os_process_kill(pid: u32, name_filter: str, force: bool) -> str needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(name_filter)? } catch { std.Malformed { .. } => return "Error: invalid name." }
+        let cap: u64 = 4096u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = WinShim.wm_process_kill(pid, cn, if force { 1i32 } else { 0i32 }, mut buf.items.slice_mut(0u64, cap))
+        if n <= 0i64 { return "Error: process kill failed." }
+        let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+        r.ok() ?? "Error: process kill failed."
+    }
+}
+
+pub struct RegOpReq {
+    pub mode: str,
+    pub path: str,
+    pub name: str,
+    pub value: str,
+    pub reg_type: str,
+}
+
+pub fn os_registry_op(req: RegOpReq) -> str needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cm: std.ffi.CStr = try { std.ffi.CStr.from_str(req.mode)? } catch { std.Malformed { .. } => return "Error: invalid mode." }
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(req.path)? } catch { std.Malformed { .. } => return "Error: invalid path." }
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(req.name)? } catch { std.Malformed { .. } => return "Error: invalid name." }
+        let cv: std.ffi.CStr = try { std.ffi.CStr.from_str(req.value)? } catch { std.Malformed { .. } => return "Error: invalid value." }
+        let ct: std.ffi.CStr = try { std.ffi.CStr.from_str(req.reg_type)? } catch { std.Malformed { .. } => return "Error: invalid type." }
+        let cap: u64 = 65_536u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = WinShim.wm_registry_op(cm, cp, cn, cv, ct, mut buf.items.slice_mut(0u64, cap))
+        if n <= 0i64 { return "Error: registry operation failed." }
+        let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+        r.ok() ?? "Error: registry operation failed."
+    }
+}
+
+pub fn os_run_powershell(encoded_b64: str, timeout_ms: u32) -> (str, i32) needs { WinShim } {
+    provide { std.mem.Arena } {
+        let ce: std.ffi.CStr = try { std.ffi.CStr.from_str(encoded_b64)? } catch { std.Malformed { .. } => return ("Error: invalid command", -1i32) }
+        let cap: u64 = 524_288u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let ec: i32 = -1i32
+        let n: i64 = WinShim.wm_run_powershell(ce, timeout_ms, mut buf.items.slice_mut(0u64, cap), mut ec)
+        let txt: str = if n > 0i64 {
+            let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+            r.ok() ?? ""
+        } else {
+            ""
+        }
+        (txt, ec)
+    }
+}
+
+pub struct FsOpReq {
+    pub mode: str,
+    pub path: str,
+    pub dest: str,
+    pub pattern: str,
+    pub recursive: bool,
+    pub overwrite: bool,
+    pub show_hidden: bool,
+}
+
+pub fn os_fs_op(req: FsOpReq) -> str needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cm: std.ffi.CStr = try { std.ffi.CStr.from_str(req.mode)? } catch { std.Malformed { .. } => return "Error: invalid mode." }
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(req.path)? } catch { std.Malformed { .. } => return "Error: invalid path." }
+        let cd: std.ffi.CStr = try { std.ffi.CStr.from_str(req.dest)? } catch { std.Malformed { .. } => return "Error: invalid dest." }
+        let cpat: std.ffi.CStr = try { std.ffi.CStr.from_str(req.pattern)? } catch { std.Malformed { .. } => return "Error: invalid pattern." }
+        let cap: u64 = 131_072u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = WinShim.wm_fs_op(
+            cm, cp, cd, cpat,
+            if req.recursive { 1i32 } else { 0i32 },
+            if req.overwrite { 1i32 } else { 0i32 },
+            if req.show_hidden { 1i32 } else { 0i32 },
+            mut buf.items.slice_mut(0u64, cap),
+        )
+        if n <= 0i64 { return "Error: filesystem operation failed." }
+        let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+        r.ok() ?? "Error: filesystem operation failed."
+    }
+}
+
+pub fn os_http_get(url: str) -> Result<str, str> needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cu: std.ffi.CStr = try { std.ffi.CStr.from_str(url)? } catch { std.Malformed { .. } => return .Err("Invalid URL") }
+        let cap: u64 = 524_288u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+        for _ in 0..cap { buf.push(0u8) }
+        let n: i64 = WinShim.wm_http_get(cu, mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 { return .Err("HTTP request failed (code ${n})") }
+        if n == 0i64 { return .Ok("") }
+        let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+        .Ok(r.ok() ?? "")
+    }
+}
+
+pub struct TypeTextReq {
+    pub text: str,
+    pub clear_first: bool,
+    pub caret_mode: i32,
+    pub press_enter: bool,
+}
+
+pub fn os_type_text(req: TypeTextReq) -> bool needs { WinShim } {
+    provide { std.mem.Arena } {
+        let ct: std.ffi.CStr = try { std.ffi.CStr.from_str(req.text)? } catch { std.Malformed { .. } => return false }
+        WinShim.wm_type_text(ct, if req.clear_first { 1i32 } else { 0i32 }, req.caret_mode, if req.press_enter { 1i32 } else { 0i32 }) == 1i32
+    }
+}
+
+pub fn os_shortcut(combo: str) -> bool needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cc: std.ffi.CStr = try { std.ffi.CStr.from_str(combo)? } catch { std.Malformed { .. } => return false }
+        WinShim.wm_shortcut(cc) == 1i32
+    }
+}
+
+pub fn os_app_launch(name: str) -> bool needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return false }
+        WinShim.wm_app_launch(cn) == 1i32
+    }
+}
+
+pub struct ExecLaunchSpec {
+    pub exe: str,
+    pub args_nl: str,
+    pub cwd: str,
+}
+
+pub fn os_app_launch_exec(spec: ExecLaunchSpec) -> Option<u32> needs { WinShim } {
+    provide { std.mem.Arena } {
+        let ce: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.exe)? } catch { std.Malformed { .. } => return .None }
+        let ca: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.args_nl)? } catch { std.Malformed { .. } => return .None }
+        let cc: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.cwd)? } catch { std.Malformed { .. } => return .None }
+        let pid: u32 = 0u32
+        if WinShim.wm_app_launch_exec(ce, ca, cc, mut pid) == 1i32 { .Some(pid) } else { .None }
+    }
+}
+
+pub fn os_app_switch(name: str) -> bool needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return false }
+        WinShim.wm_app_switch(cn) == 1i32
+    }
+}
+
+pub struct ResizeSpec {
+    pub name: str,
+    pub has_loc: bool,
+    pub x: i32,
+    pub y: i32,
+    pub has_size: bool,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub fn os_app_resize(spec: ResizeSpec) -> bool needs { WinShim } {
+    provide { std.mem.Arena } {
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.name)? } catch { std.Malformed { .. } => return false }
+        WinShim.wm_app_resize(
+            cn,
+            if spec.has_loc { 1i32 } else { 0i32 },
+            spec.x, spec.y,
+            if spec.has_size { 1i32 } else { 0i32 },
+            spec.w, spec.h,
+        ) == 1i32
+    }
+}

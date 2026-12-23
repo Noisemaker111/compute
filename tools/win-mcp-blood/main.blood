@@ -1,0 +1,144 @@
+/// Entry point for `win-mcp`: native Blood v0.0.19 drop-in replacement for `windows-mcp` on `:8765`.
+namespace win_mcp
+
+pub struct CliOpts {
+    pub show_help: bool,
+    pub show_version: bool,
+    pub host: str,
+    pub port: u16,
+    pub stateless_http: bool,
+    pub auth_key: Option<str>,
+    pub no_singleton: bool,
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliOpts, str> {
+    let opts: CliOpts = CliOpts {
+        show_help: false,
+        show_version: false,
+        host: "127.0.0.1",
+        port: 8765u16,
+        stateless_http: true,
+        auth_key: .None,
+        no_singleton: false,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "serve" {
+            // Compatible with `windows-mcp serve --transport streamable-http --host ... --port ...`
+        } else if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+        } else if a == "--stateless-http" {
+            opts.stateless_http = true
+        } else if a == "--no-control" || a == "--control" {
+            // Accepted for CLI parity; control hooks are disabled for 0% idle CPU.
+        } else if a == "--no-singleton" {
+            opts.no_singleton = true
+        } else if a == "--transport" {
+            i += 1u64
+            if i >= args.len() { return .Err("--transport requires a value") }
+        } else if a == "--host" {
+            i += 1u64
+            if i >= args.len() { return .Err("--host requires a value") }
+            opts.host = args[i].clone()
+        } else if a == "--port" {
+            i += 1u64
+            if i >= args.len() { return .Err("--port requires a value") }
+            let p: u64 = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --port") }
+            if p > 65535u64 { return .Err("--port out of range") }
+            opts.port = p.to_u16()
+        } else if a == "--auth-key" {
+            i += 1u64
+            if i >= args.len() { return .Err("--auth-key requires a value") }
+            opts.auth_key = .Some(args[i].clone())
+        } else {
+            return .Err("unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+    .Ok(opts)
+}
+
+priv fn resolve_home() -> str needs { std.sys.Env, WinShim } {
+    if os_is_windows() {
+        if std.sys.Env.var("USERPROFILE") is .Some(u) {
+            if !u.is_empty() { return u }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    "."
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let txt: str = "win-mcp 0.1.0 (Blood native Windows-MCP Streamable HTTP server)\n\n"
+    txt.push("Usage: win-mcp [serve] [--transport streamable-http] [--host 127.0.0.1] [--port 8765]\n")
+    txt.push("               [--stateless-http] [--auth-key <token>] [--no-singleton]\n")
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(txt).view_of())? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinShim } {
+        let opts: CliOpts = match parse_cli_args(std.os.args()) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("win-mcp: ${msg}")
+                return 2u8
+            },
+        }
+        if opts.show_help {
+            print_usage()
+            return 0u8
+        }
+        if opts.show_version {
+            let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("win-mcp 0.1.0 (windows-mcp 4.2.7 compat)\n").view_of())? }
+            return 0u8
+        }
+
+        os_init_dpi()
+        let _ = os_install_stop_handler()
+        let home: str = resolve_home()
+
+        let lock_h: i64 = 0i64
+        if !opts.no_singleton {
+            let win_name: str = "Local\\WinMcpBlood_${opts.port}"
+            let posix_lock: str = "${home}/.win-mcp-${opts.port}.lock"
+            lock_h = os_try_lock_singleton(win_name, posix_lock)
+            if lock_h == 0i64 {
+                std.sys.Stdio.eprintln("win-mcp: another instance already holds port ${opts.port}; exiting")
+                return 0u8
+            }
+        }
+        defer {
+            if lock_h > 0i64 { os_unlock_singleton(lock_h) }
+        }
+
+        let bind_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_listener(opts.host, opts.port)? }
+        let .Ok((listener, actual_port)) = move bind_res else {
+            std.sys.Stdio.eprintln("win-mcp: failed to bind ${opts.host}:${opts.port}")
+            return 1u8
+        }
+
+        let ctx: ServerContext = ServerContext {
+            cfg: ServerConfig {
+                host: opts.host.clone(),
+                port: actual_port,
+                home_dir: home,
+                auth_key: opts.auth_key,
+                stateless_http: opts.stateless_http,
+            },
+            stopped: std.sync.Shared.new_mutex<bool>(false),
+            desktop: std.sync.Shared.new_mutex<DesktopState>(DesktopState.new(os_unix_ms())),
+        }
+        defer ctx.release()
+
+        std.sys.Stdio.eprintln("win-mcp listening on http://${ctx.cfg.host}:${actual_port}/mcp")
+        os_trim_working_set()
+        serve_http(ctx, move listener, 6u64)
+        ctx.request_stop()
+        0u8
+    }
+}

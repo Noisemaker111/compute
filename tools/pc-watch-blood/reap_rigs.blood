@@ -1,0 +1,267 @@
+/// Expired OpenARK acceptance rig reaper (`pc-watch reap-rigs`).
+/// Exact behavioral parity with `tools/compute/expired-ark-rigs.ps1`, without spawning PowerShell.
+namespace pc_watch
+
+pub struct ReapOpts {
+    pub root_override: Option<str>,
+    pub self_test: bool,
+    pub no_schedule: bool,
+    pub exe_path_override: Option<str>,
+}
+
+pub struct RigProcess {
+    pub pid: u64,
+    pub start_ms: u64,
+    pub path: str,
+}
+
+pub struct RigLease {
+    pub pid: u64,
+    pub slot: str,
+    pub expires_ms: Option<u64>,
+}
+
+pub struct RigState {
+    pub pid: u64,
+    pub slot: str,
+    pub started_ms: Option<u64>,
+}
+
+pub fn expected_rig_exe(slot_root: str) -> str {
+    join_path_os(slot_root, "ARK (Stream)\\ShooterGame\\Binaries\\Win64\\ShooterGame.exe", true)
+}
+
+/// Pure decision function matching `Test-ExpiredRig` in `expired-ark-rigs.ps1`.
+pub fn is_expired_rig(
+    proc: RigProcess,
+    lease: RigLease,
+    state: RigState,
+    slot: str,
+    slot_root: str,
+    now_ms: u64,
+) -> bool {
+    let expected: str = expected_rig_exe(slot_root)
+    if !eq_ignore_ascii_case(proc.path, expected) { return false }
+    if state.slot != slot || lease.slot != slot { return false }
+    if proc.pid != state.pid || proc.pid != lease.pid { return false }
+    let .Some(exp_ms) = lease.expires_ms else { return false }
+    if exp_ms >= now_ms { return false }
+    let .Some(start_ms) = state.started_ms else { return false }
+    let diff: u64 = if proc.start_ms >= start_ms { proc.start_ms - start_ms } else { start_ms - proc.start_ms }
+    diff < 30_000u64
+}
+
+pub fn parse_lease_json(raw: str) -> Option<RigLease> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let pid: u64 = try { cur.field("pid")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    let slot: str = try { cur.field("slot")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let expires_ms: Option<u64> = try {
+        let exp_s: str = cur.field("expires")?.as_str()?
+        parse_iso8601_utc_ms(exp_s)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    .Some(RigLease { pid, slot, expires_ms })
+}
+
+pub fn parse_state_json(raw: str) -> Option<RigState> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let pid: u64 = try { cur.field("pid")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    let slot: str = try { cur.field("slot")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let started_ms: Option<u64> = try {
+        let st_s: str = cur.field("startedAt")?.as_str()?
+        parse_iso8601_utc_ms(st_s)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    .Some(RigState { pid, slot, started_ms })
+}
+
+pub fn parse_proc_lines(raw: str) -> Vec<RigProcess> {
+    let out: Vec<RigProcess> = []
+    for line in raw.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts: Vec<str> = trimmed.split("\t")
+        if parts.len() < 3u64 { continue }
+        let pid_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[0u64])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        let start_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1u64])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        let .Some(pid) = pid_opt else { continue }
+        let .Some(start_ms) = start_opt else { continue }
+        out.push(RigProcess { pid, start_ms, path: parts[2u64].clone() })
+    }
+    out
+}
+
+/// Exact 5 decision self-tests from `expired-ark-rigs.ps1 -SelfTest`.
+pub fn run_reap_self_test() -> bool {
+    let root: str = "C:\\Users\\Test\\AppData\\Local\\OpenARK-accept\\rig-2"
+    let now: u64 = 1_798_000_000_000u64
+    let exe: str = expected_rig_exe(root)
+    let proc: RigProcess = RigProcess { pid: 42u64, start_ms: now, path: exe.clone() }
+    let state: RigState = RigState { pid: 42u64, slot: "rig-2", started_ms: .Some(now) }
+    let lease: RigLease = RigLease { pid: 42u64, slot: "rig-2", expires_ms: .Some(now - 60_000u64) }
+
+    // 1. Expired rig matching all fields -> true
+    if !is_expired_rig(proc, lease, state, "rig-2", root, now) { return false }
+    // 2. Lease expires in the future -> false
+    let lease_future: RigLease = RigLease { pid: 42u64, slot: "rig-2", expires_ms: .Some(now + 600_000u64) }
+    if is_expired_rig(proc, lease_future, state, "rig-2", root, now) { return false }
+    // 3. Mismatched lease PID -> false
+    let lease_pid: RigLease = RigLease { pid: 43u64, slot: "rig-2", expires_ms: .Some(now - 60_000u64) }
+    if is_expired_rig(proc, lease_pid, state, "rig-2", root, now) { return false }
+    // 4. Process start time drifted > 30s (recycled PID) -> false
+    let proc_old: RigProcess = RigProcess { pid: 42u64, start_ms: now + 3_600_000u64, path: exe }
+    if is_expired_rig(proc_old, lease, state, "rig-2", root, now) { return false }
+    // 5. Wrong executable path (e.g. Jon's real Steam ARK) -> false
+    let proc_other: RigProcess = RigProcess { pid: 42u64, start_ms: now, path: "C:\\Games\\ShooterGame.exe" }
+    if is_expired_rig(proc_other, lease, state, "rig-2", root, now) { return false }
+    true
+}
+
+priv fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn build_oneshot_task_xml(start_local_iso: str, exe_path: str) -> str {
+    let escaped_exe: str = xml_escape(exe_path)
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+    out.push("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n")
+    out.push("  <Triggers>\r\n")
+    out.push("    <TimeTrigger>\r\n")
+    out.push("      <StartBoundary>${start_local_iso}</StartBoundary>\r\n")
+    out.push("      <Enabled>true</Enabled>\r\n")
+    out.push("    </TimeTrigger>\r\n")
+    out.push("  </Triggers>\r\n")
+    out.push("  <Settings>\r\n")
+    out.push("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+    out.push("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
+    out.push("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
+    out.push("    <StartWhenAvailable>true</StartWhenAvailable>\r\n")
+    out.push("    <Enabled>true</Enabled>\r\n")
+    out.push("    <Hidden>true</Hidden>\r\n")
+    out.push("  </Settings>\r\n")
+    out.push("  <Actions Context=\"Author\">\r\n")
+    out.push("    <Exec>\r\n")
+    out.push("      <Command>C:\\Windows\\System32\\conhost.exe</Command>\r\n")
+    out.push("      <Arguments>--headless &quot;${escaped_exe}&quot; reap-rigs</Arguments>\r\n")
+    out.push("    </Exec>\r\n")
+    out.push("  </Actions>\r\n")
+    out.push("</Task>\r\n")
+    out
+}
+
+priv fn schedule_next_oneshot(next_ms_opt: Option<u64>, self_exe: str, tmp_dir: str) needs { std.sys.Fs, PwShim } {
+    if !os_is_windows() { return }
+    let .Some(next_ms) = next_ms_opt else {
+        let _ = os_run_hidden("schtasks.exe", "/Delete\n/TN\nComputeExpiredArkRigsAt\n/F")
+        return
+    }
+    let start_local: str = os_iso_local_sec(next_ms)
+    let xml: str = build_oneshot_task_xml(start_local, self_exe)
+    let xml_path: str = join_path_os(tmp_dir, "pc-watch-reap-at-${os_pid()}.xml", true)
+    // Task Scheduler /XML expects UTF-16LE with BOM when encoding="UTF-16"
+    let utf16: Vec<u8> = [0xFFu8, 0xFEu8]
+    for i in 0..xml.len() {
+        utf16.push(xml.byte(i))
+        utf16.push(0u8)
+    }
+    let write_ok: bool = try {
+        std.sys.Fs.write(xml_path, utf16)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok { return }
+    let _ = os_run_hidden("schtasks.exe", "/Create\n/TN\nComputeExpiredArkRigsAt\n/XML\n${xml_path}\n/F")
+    let _rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(xml_path)? }
+}
+
+pub fn run_reap_rigs(opts: ReapOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, PwShim } {
+    if opts.self_test {
+        if run_reap_self_test() {
+            let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("Five cleanup decisions passed\n").view_of())? }
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("pc-watch reap-rigs: self-test FAILED")
+        return 1u8
+    }
+
+    let root: str = match opts.root_override {
+        .Some(r) => r,
+        .None => match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(la) => join_path_os(la, "OpenARK-accept", true),
+            .None => {
+                std.sys.Stdio.eprintln("pc-watch reap-rigs: LOCALAPPDATA not set")
+                return 1u8
+            },
+        },
+    }
+
+    let slots: Vec<str> = ["rig-1", "rig-2"]
+    let procs_raw: str = os_list_procs_by_name("ShooterGame.exe") ?? ""
+    let procs: Vec<RigProcess> = parse_proc_lines(procs_raw)
+    let now_ms: u64 = os_unix_ms()
+
+    for proc in procs {
+        for slot in slots {
+            let slot_root: str = join_path_os(root, slot, true)
+            if !eq_ignore_ascii_case(proc.path, expected_rig_exe(slot_root)) { continue }
+            let lease_path: str = join_path_os(slot_root, "lease.json", true)
+            let state_path: str = join_path_os(slot_root, "rig.json", true)
+            let lock_h: i64 = os_lock_file_read(lease_path)
+            if lock_h <= 0i64 { continue }
+            defer os_unlock_file(lock_h)
+
+            let lease_txt: Option<str> = try { .Some(std.sys.Fs.read_text(lease_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let state_txt: Option<str> = try { .Some(std.sys.Fs.read_text(state_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let .Some(lt) = lease_txt else { continue }
+            let .Some(st) = state_txt else { continue }
+            let .Some(lease) = parse_lease_json(lt) else { continue }
+            let .Some(state) = parse_state_json(st) else { continue }
+
+            if is_expired_rig(proc, lease, state, slot, slot_root, now_ms) {
+                if os_kill_verified_pid(proc.pid, proc.start_ms) {
+                    let ts: str = os_iso_utc_sec(os_unix_ms())
+                    let log_p: str = join_path_os(root, "cleanup.log", true)
+                    let _ = os_append_flushed_rotate(log_p, "${ts} expired ${slot} pid=${proc.pid}\n", 0u64)
+                }
+            }
+        }
+    }
+
+    if !opts.no_schedule {
+        let earliest: Option<u64> = .None
+        let cur_now: u64 = os_unix_ms()
+        for slot in slots {
+            let slot_root: str = join_path_os(root, slot, true)
+            let lease_path: str = join_path_os(slot_root, "lease.json", true)
+            let lease_txt: Option<str> = try { .Some(std.sys.Fs.read_text(lease_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let .Some(lt) = lease_txt else { continue }
+            let .Some(lease) = parse_lease_json(lt) else { continue }
+            let .Some(exp_ms) = lease.expires_ms else { continue }
+            let at_ms: u64 = exp_ms + 5_000u64
+            if at_ms > cur_now && os_is_pid_alive(lease.pid) {
+                let take: bool = match earliest {
+                    .Some(prev) => at_ms < prev,
+                    .None => true,
+                }
+                if take { earliest = .Some(at_ms) }
+            }
+        }
+        let self_exe: str = match opts.exe_path_override {
+            .Some(e) => e,
+            .None => os_self_exe() ?? "",
+        }
+        let tmp_dir: str = match std.sys.Env.var("TEMP") {
+            .Some(t) => if !t.is_empty() { t } else { root.clone() },
+            .None => root.clone(),
+        }
+        if !self_exe.is_empty() {
+            schedule_next_oneshot(earliest, self_exe, tmp_dir)
+        }
+    }
+    0u8
+}

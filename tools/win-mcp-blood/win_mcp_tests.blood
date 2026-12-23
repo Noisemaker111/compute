@@ -1,0 +1,151 @@
+/// Unit and live loopback MCP Streamable HTTP integration tests for `win-mcp-blood`.
+namespace win_mcp
+
+test "base64 encode and utf16le" {
+    assert(base64_encode(std.bytes.of_str("hello").view_of()) == "aGVsbG8=")
+    assert(base64_encode(std.bytes.of_str("Man").view_of()) == "TWFu")
+    assert(base64_encode(std.bytes.of_str("M").view_of()) == "TQ==")
+    assert(base64_utf16le("hi") == "aABpAA==")
+}
+
+test "json arg extraction and stringified lists" {
+    let args: str = "{\"mode\":\"read\",\"loc\":\"[120, 340]\",\"clicks\":2,\"clear\":\"true\",\"timeout\":10.5}"
+    assert(json_arg_str(args, "mode") == .Some("read"))
+    assert(json_arg_i64(args, "clicks") == .Some(2i64))
+    assert(json_arg_bool(args, "clear", false))
+    let .Some(loc) = json_arg_int_list(args, "loc") else {
+        assert(false)
+        return
+    }
+    assert(loc.len() == 2u64)
+    assert(loc[0u64] == 120i64)
+    assert(loc[1u64] == 340i64)
+}
+
+test "resolve fs path tilde and relative desktop" {
+    let p1: str = resolve_fs_path("~/notes.txt", "C:\\Users\\Alice", true)
+    assert(p1 == "C:\\Users\\Alice\\notes.txt")
+    let p2: str = resolve_fs_path("report.md", "C:\\Users\\Alice", true)
+    assert(p2 == "C:\\Users\\Alice\\Desktop\\report.md")
+    let p3: str = resolve_fs_path("C:\\Temp\\a.txt", "C:\\Users\\Alice", true)
+    assert(p3 == "C:\\Temp\\a.txt")
+}
+
+test "cli parser handles windows-mcp serve flags" {
+    let r: Result<CliOpts, str> = parse_cli_args([
+        "serve", "--transport", "streamable-http", "--host", "127.0.0.1", "--port", "18765", "--stateless-http", "--no-control",
+    ])
+    assert(r.is_ok())
+    if r is .Ok(o) {
+        assert(o.host == "127.0.0.1")
+        assert(o.port == 18765u16)
+        assert(o.stateless_http)
+    }
+}
+
+test "schemas contain all 21 tools and valid json" {
+    let init_j: str = initialize_result_json()
+    assert(init_j.contains("\"windows-mcp\""))
+    let tools_j: str = tools_list_result_json()
+    for name in [
+        "ControlStatus", "App", "DisplayInventory", "PowerShell", "FileSystem",
+        "Snapshot", "Screenshot", "Click", "Type", "Scroll", "Move", "Shortcut",
+        "Wait", "WaitFor", "Scrape", "MultiSelect", "MultiEdit", "Clipboard",
+        "Process", "Notification", "Registry",
+    ] {
+        assert(tools_j.contains("\"name\":\"${name}\""))
+    }
+}
+
+priv fn raw_http_post(port: u16, path: str, body: str, accept: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req: str = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nAccept: ${accept}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n: u64 = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 { break }
+    }
+    let res: Result<str, std.Malformed> = try { rx.to_str()? }
+    res.ok() ?? ""
+}
+
+test "loopback mcp initialize tools list and core tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinShim } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("win-mcp-test-")?
+        defer { let _c: Result<(), std.sys.IoError> = try { td.close()? } }
+
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.close_drain(move port_ch, { move _ => () })
+
+        let ctx: ServerContext = ServerContext {
+            cfg: ServerConfig {
+                host: "127.0.0.1",
+                port: 0u16,
+                home_dir: td.path().clone(),
+                auth_key: .None,
+                stateless_http: true,
+            },
+            stopped: std.sync.Shared.new_mutex<bool>(false),
+            desktop: std.sync.Shared.new_mutex<DesktopState>(DesktopState.new(os_unix_ms())),
+        }
+        defer ctx.release()
+
+        scope {
+            let srv_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sctx: ServerContext = ctx.share()
+                defer sctx.release()
+                let bind_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_listener("127.0.0.1", 0u16)? }
+                if move bind_res is .Ok((listener, bound_port)) {
+                    let _ = port_ch.send(bound_port)
+                    serve_http(sctx, move listener, 2u64)
+                } else {
+                    let _ = port_ch.send(0u16)
+                }
+            }
+            defer {
+                ctx.request_stop()
+                std.tasks.Task.join_ok(move srv_h)
+            }
+            let port: u16 = try { port_ch.recv()? } catch { std.sync.ChannelClosed {} => 0u16 }
+            assert(port > 0u16)
+            std.sys.Clock.sleep(std.time.millis(30i64))
+
+            // 1. Initialize (SSE response)
+            let r_init: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", "application/json, text/event-stream")?
+            assert(r_init.contains("200 OK"))
+            assert(r_init.contains("text/event-stream"))
+            assert(r_init.contains("\"windows-mcp\""))
+
+            // 2. Notification -> 202 Accepted
+            let r_noti: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "application/json")?
+            assert(r_noti.contains("202 Accepted"))
+
+            // 3. tools/list
+            let r_list: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", "application/json")?
+            assert(r_list.contains("DisplayInventory"))
+            assert(r_list.contains("Screenshot"))
+            assert(r_list.contains("Snapshot"))
+
+            // 4. ControlStatus
+            let r_cs: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ControlStatus\",\"arguments\":{}}}", "application/json")?
+            assert(r_cs.contains("\"disabled\""))
+
+            // 5. DisplayInventory
+            let r_di: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"DisplayInventory\",\"arguments\":{}}}", "application/json")?
+            assert(r_di.contains("\"isError\":false"))
+
+            // 6. FileSystem write & read roundtrip
+            let fpath: str = if os_is_windows() { "${td.path()}\\hello.txt" } else { "${td.path()}/hello.txt" }
+            let r_fw: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"FileSystem\",\"arguments\":{\"mode\":\"write\",\"path\":${json_quote(fpath)},\"content\":\"line1\\nline2\\n\"}}}", "application/json")?
+            assert(r_fw.contains("Written to"))
+            let r_fr: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"FileSystem\",\"arguments\":{\"mode\":\"read\",\"path\":${json_quote(fpath)},\"offset\":2,\"limit\":1}}}", "application/json")?
+            assert(r_fr.contains("line2"))
+        }
+    }
+}

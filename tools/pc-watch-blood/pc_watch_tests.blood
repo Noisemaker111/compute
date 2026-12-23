@@ -1,0 +1,145 @@
+/// Unit & integration tests for `pc-watch-blood`.
+namespace pc_watch
+
+test "parse iso8601 utc and offsets" {
+    let a: Option<u64> = parse_iso8601_utc_ms("1970-01-01T00:00:00Z")
+    assert(a == .Some(0u64))
+
+    let b: Option<u64> = parse_iso8601_utc_ms("2026-12-23T19:48:03.708Z")
+    let c: Option<u64> = parse_iso8601_utc_ms("2026-12-23T14:48:03.708-05:00")
+    assert(b == c)
+    assert(b.is_some())
+
+    let d: Option<u64> = parse_iso8601_utc_ms("2026-12-23T21:48:03+02:00")
+    let e: Option<u64> = parse_iso8601_utc_ms("2026-12-23T19:48:03Z")
+    assert(d == e)
+
+    assert(parse_iso8601_utc_ms("not-a-date").is_none())
+    assert(parse_iso8601_utc_ms("2026-13-01T00:00:00Z").is_none())
+}
+
+test "reap self test five decisions" {
+    assert(run_reap_self_test())
+}
+
+test "parse lease and state json" {
+    let lease_raw: str = "{\"slot\":\"rig-1\",\"owner\":\"blood-ark-join\",\"pid\":23556,\"expires\":\"2026-12-23T19:48:03.708Z\"}"
+    let .Some(lease) = parse_lease_json(lease_raw) else {
+        assert(false)
+        return
+    }
+    assert(lease.pid == 23556u64)
+    assert(lease.slot == "rig-1")
+    assert(lease.expires_ms.is_some())
+
+    let state_raw: str = "{\"pid\":23556,\"startedAt\":\"2026-12-23T19:18:05.434Z\",\"slot\":\"rig-1\"}"
+    let .Some(state) = parse_state_json(state_raw) else {
+        assert(false)
+        return
+    }
+    assert(state.pid == 23556u64)
+    assert(state.slot == "rig-1")
+    assert(state.started_ms.is_some())
+}
+
+test "case insensitive rig exe match" {
+    let root: str = "C:\\Users\\Test\\AppData\\Local\\OpenARK-accept\\rig-1"
+    let now: u64 = 1_800_000_000_000u64
+    let proc: RigProcess = RigProcess {
+        pid: 100u64,
+        start_ms: now + 5_000u64,
+        path: "c:\\users\\test\\appdata\\local\\openark-accept\\rig-1\\ark (stream)\\shootergame\\binaries\\win64\\shootergame.exe",
+    }
+    let state: RigState = RigState { pid: 100u64, slot: "rig-1", started_ms: .Some(now) }
+    let lease: RigLease = RigLease { pid: 100u64, slot: "rig-1", expires_ms: .Some(now - 1_000u64) }
+    assert(is_expired_rig(proc, lease, state, "rig-1", root, now))
+}
+
+test "supervise backoff progression" {
+    assert(next_backoff_ms(5_000u64, 1_000u64, 5_000u64, 30_000u64, 30_000u64) == 10_000u64)
+    assert(next_backoff_ms(20_000u64, 1_000u64, 5_000u64, 30_000u64, 30_000u64) == 30_000u64)
+    assert(next_backoff_ms(30_000u64, 60_000u64, 5_000u64, 30_000u64, 30_000u64) == 5_000u64)
+}
+
+test "parse cli modes" {
+    let c1: Result<Command, str> = parse_args(["supervise", "--cmd", "C:\\app.exe", "--cwd", "C:\\dir", "--", "-config", "a.yaml"])
+    assert(c1.is_ok())
+    if c1 is .Ok(.Supervise { opts }) {
+        assert(opts.cmd == "C:\\app.exe")
+        assert(opts.cwd == "C:\\dir")
+        assert(opts.args.len() == 2u64)
+        assert(opts.args[0u64] == "-config")
+        assert(opts.args[1u64] == "a.yaml")
+    }
+
+    let c2: Result<Command, str> = parse_args(["freeze-record", "--interval", "10", "--once"])
+    assert(c2.is_ok())
+    if c2 is .Ok(.FreezeRecord { opts }) {
+        assert(opts.interval_sec == 10u64)
+        assert(opts.once)
+    }
+
+    let c3: Result<Command, str> = parse_args(["reap-rigs", "--self-test", "--no-schedule"])
+    assert(c3.is_ok())
+    if c3 is .Ok(.ReapRigs { opts }) {
+        assert(opts.self_test)
+        assert(opts.no_schedule)
+    }
+}
+
+test "oneshot xml escaping" {
+    let xml: str = build_oneshot_task_xml("2026-12-23T14:50:00", "C:\\Program Files\\pc-watch.exe")
+    assert(xml.contains("<StartBoundary>2026-12-23T14:50:00</StartBoundary>"))
+    assert(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"))
+    assert(xml.contains("reap-rigs"))
+}
+
+test "freeze sampler live json" {
+    provide { std.sys.Host, PwShim } {
+        let h: i64 = os_freeze_init()
+        assert(h > 0i64)
+        defer os_freeze_close(h)
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        let .Some(line) = os_freeze_sample(h) else {
+            assert(false)
+            return
+        }
+        assert(line.starts_with("{\"ts\":\""))
+        assert(line.contains("\"cpuPct\":"))
+        assert(line.contains("\"ramAvailGB\":"))
+        assert(line.contains("\"commitGB\":"))
+        assert(line.contains("\"gpu\":"))
+        assert(line.contains("\"top\":["))
+        assert(line.contains("\"diskQueue\":"))
+        let bytes: Vec<u8> = std.bytes.of_str(line)
+        let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+        let ts_ok: bool = try {
+            let ts: str = cur.field("ts")?.as_str()?
+            ts.ends_with("Z")
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert(ts_ok)
+    }
+}
+
+test "append flushed rotate" {
+    provide { std.sys.Host, PwShim } {
+        let td_res: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("pc-watch-rot-")? }
+        let .Ok(td) = move td_res else {
+            assert(false)
+            return
+        }
+        defer { let _c: Result<(), std.sys.IoError> = try { td.close()? } }
+        let p: str = join_path_os(td.path(), "test.jsonl", os_is_windows())
+        assert(os_append_flushed_rotate(p, "line-one-payload\n", 16u64))
+        assert(os_append_flushed_rotate(p, "line-two\n", 16u64))
+        let bak: str = "${p}.1"
+        let bak_exists: bool = std.sys.Fs.exists(bak)?
+        assert(bak_exists)
+        let cur_txt: str = std.sys.Fs.read_text(p)?
+        let bak_txt: str = std.sys.Fs.read_text(bak)?
+        assert(cur_txt == "line-two\n")
+        assert(bak_txt == "line-one-payload\n")
+    }
+}

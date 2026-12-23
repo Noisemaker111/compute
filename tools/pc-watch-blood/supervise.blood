@@ -1,0 +1,160 @@
+/// Process supervisor mode (`pc-watch supervise`) — replaces `run-hub.ps1` (~30.7 MB PowerShell -> ~2 MB native).
+namespace pc_watch
+
+pub struct SuperviseOpts {
+    pub cmd: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub log_path: Option<str>,
+    pub name: Option<str>,
+    pub restart_ms: u64,
+    pub max_backoff_ms: u64,
+    pub reset_after_ms: u64,
+    pub max_restarts: u64,
+    pub no_singleton: bool,
+}
+
+pub fn next_backoff_ms(
+    current_ms: u64,
+    elapsed_ms: u64,
+    base_ms: u64,
+    max_ms: u64,
+    reset_after_ms: u64,
+) -> u64 {
+    let base: u64 = if base_ms == 0u64 { 1000u64 } else { base_ms }
+    let cap: u64 = if max_ms < base { base } else { max_ms }
+    if elapsed_ms >= reset_after_ms {
+        return base
+    }
+    let doubled: u64 = if current_ms >= cap { cap } else { current_ms * 2u64 }
+    if doubled > cap { cap } else { doubled }
+}
+
+priv fn log_supervise(log_path: Option<str>, msg: str) needs { PwShim } {
+    let .Some(p) = log_path else { return }
+    let ts: str = os_iso_utc_sec(os_unix_ms())
+    let _ = os_append_flushed_rotate(p, "${ts} [pc-watch] ${msg}\n", 10_485_760u64)
+}
+
+priv fn join_args_nl(args: Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    std.text.join(args, "\n")
+}
+
+priv fn sleep_interruptible(total_ms: u64) needs { std.sys.Clock, PwShim } {
+    let rem: u64 = total_ms
+    while rem > 0u64 {
+        if os_stop_requested() { return }
+        let step: u64 = if rem > 200u64 { 200u64 } else { rem }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+}
+
+pub fn run_supervise(opts: SuperviseOpts, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PwShim } {
+    if opts.cmd.is_empty() {
+        std.sys.Stdio.eprintln("pc-watch supervise: --cmd is required")
+        return 2u8
+    }
+
+    if opts.log_path is .Some(lp) {
+        if parent_dir_os(lp) is .Some(pd) {
+            let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+        }
+    }
+
+    let lock_handle: i64 = 0i64
+    if !opts.no_singleton {
+        if opts.name is .Some(sname) {
+            if !sname.is_empty() {
+                let win_name: str = "Local\\PcWatch_Supervise_${sname}"
+                let posix_path: str = join_path_os(home, ".pc-watch-supervise-${sname}.lock", false)
+                lock_handle = os_try_lock_singleton(win_name, posix_path)
+                if lock_handle == 0i64 {
+                    log_supervise(opts.log_path, "supervisor '${sname}' already running; exiting")
+                    return 0u8
+                }
+            }
+        }
+    }
+    defer {
+        if lock_handle > 0i64 {
+            os_unlock_singleton(lock_handle)
+        }
+    }
+
+    let args_nl: str = join_args_nl(opts.args)
+    let log_str: str = match opts.log_path {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+    let backoff: u64 = if opts.restart_ms == 0u64 { 5_000u64 } else { opts.restart_ms }
+    let restarts: u64 = 0u64
+
+    loop {
+        if os_stop_requested() { break }
+        let started_ms: u64 = os_mono_ms()
+        let h: i64 = os_proc_spawn(SpawnSpec {
+            exe: opts.cmd.clone(),
+            args_nl: args_nl.clone(),
+            cwd: opts.cwd.clone(),
+            log_path: log_str.clone(),
+        })
+        if h <= 0i64 {
+            log_supervise(opts.log_path, "failed to spawn ${opts.cmd}; retrying in ${backoff}ms")
+            if opts.max_restarts > 0u64 {
+                restarts += 1u64
+                if restarts >= opts.max_restarts { return 1u8 }
+            }
+            os_trim_working_set()
+            sleep_interruptible(backoff)
+            backoff = next_backoff_ms(backoff, 0u64, opts.restart_ms, opts.max_backoff_ms, opts.reset_after_ms)
+            continue
+        }
+
+        let pid: u64 = os_proc_pid(h)
+        log_supervise(opts.log_path, "started pid=${pid} cmd=${opts.cmd}")
+        os_trim_working_set()
+
+        let exit_code: i32 = 0i32
+        let stop_hit: bool = false
+        let trim_ticks: u64 = 0u64
+        loop {
+            if os_stop_requested() {
+                stop_hit = true
+                os_proc_kill(h)
+                break
+            }
+            if os_proc_wait_slice(h, 200u32) is .Some(ec) {
+                exit_code = ec
+                break
+            }
+            trim_ticks += 1u64
+            if trim_ticks >= 300u64 {
+                trim_ticks = 0u64
+                os_trim_working_set()
+            }
+        }
+        os_proc_free(h)
+
+        if stop_hit || os_stop_requested() {
+            log_supervise(opts.log_path, "stopped supervisor for ${opts.cmd}")
+            break
+        }
+
+        let now_ms: u64 = os_mono_ms()
+        let elapsed_ms: u64 = if now_ms >= started_ms { now_ms - started_ms } else { 0u64 }
+        let wait_ms: u64 = if elapsed_ms >= opts.reset_after_ms { opts.restart_ms } else { backoff }
+        log_supervise(opts.log_path, "pid=${pid} exited code=${exit_code} after ${elapsed_ms}ms; restarting in ${wait_ms}ms")
+
+        if opts.max_restarts > 0u64 {
+            restarts += 1u64
+            if restarts >= opts.max_restarts { break }
+        }
+
+        os_trim_working_set()
+        sleep_interruptible(wait_ms)
+        backoff = next_backoff_ms(wait_ms, elapsed_ms, opts.restart_ms, opts.max_backoff_ms, opts.reset_after_ms)
+    }
+    0u8
+}

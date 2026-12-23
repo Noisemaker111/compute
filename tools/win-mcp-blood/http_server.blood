@@ -1,0 +1,576 @@
+/// Concurrent loopback HTTP/1.1 server implementing MCP Streamable HTTP (stateless & session compatible).
+namespace win_mcp
+
+pub const MAX_HEADER_BYTES: u64 = 65_536u64
+pub const MAX_BODY_BYTES: u64 = 8_388_608u64 // 8 MiB
+
+pub struct ServerConfig {
+    pub host: str,
+    pub port: u16,
+    pub home_dir: str,
+    pub auth_key: Option<str>,
+    pub stateless_http: bool,
+}
+
+pub struct ServerContext {
+    pub cfg: ServerConfig,
+    pub stopped: std.sync.Shared<std.sync.Mutex<bool>>,
+    pub desktop: std.sync.Shared<std.sync.Mutex<DesktopState>>,
+}
+
+pub fn ServerConfig.clone_cfg(c: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        host: c.host.clone(),
+        port: c.port,
+        home_dir: c.home_dir.clone(),
+        auth_key: match c.auth_key {
+            .Some(k) => .Some(k.clone()),
+            .None => .None,
+        },
+        stateless_http: c.stateless_http,
+    }
+}
+
+pub fn ServerContext.share(ctx: ServerContext) -> ServerContext {
+    ServerContext {
+        cfg: ctx.cfg.clone_cfg(),
+        stopped: std.sync.Shared.share<std.sync.Mutex<bool>>(ctx.stopped),
+        desktop: std.sync.Shared.share<std.sync.Mutex<DesktopState>>(ctx.desktop),
+    }
+}
+
+pub fn ServerContext.release(move ctx: ServerContext) {
+    let ServerContext { stopped, desktop, .. } = move ctx
+    std.sync.Shared.release_mutex<bool>(move stopped)
+    std.sync.Shared.release_mutex<DesktopState>(move desktop)
+}
+
+pub fn ServerContext.is_stopped(ctx: ServerContext) -> bool needs { WinShim } {
+    let s: bool = std.sync.Shared.with_mutex<bool, bool>(ctx.stopped, { v => v })
+    s || os_stop_requested()
+}
+
+pub fn ServerContext.request_stop(ctx: ServerContext) {
+    std.sync.Shared.with_mutex<bool, ()>(ctx.stopped, { mut v => v = true })
+}
+
+// ---------- HTTP Parsing ----------
+
+pub struct HttpHead {
+    pub method: str,
+    pub path: str,
+    pub auth: Option<str>,
+    pub accept: Option<str>,
+    pub content_length: u64,
+    pub is_chunked: bool,
+    pub body_start: u64,
+}
+
+pub enum HeadParse {
+    Incomplete,
+    Bad { code: u16, msg: str },
+    Ready { head: HttpHead },
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let lim: u64 = buf.len() - 3u64
+    for i in 0..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn strip_query(url: str) -> str {
+    try {
+        let idx: u64 = url.find("?")?
+        url[0u64..idx].clone()
+    } catch {
+        NotFound {} => url.clone(),
+    }
+}
+
+pub fn parse_http_head(buf: [u8]) -> HeadParse {
+    let .Some(hdr_end) = find_crlfcrlf(buf) else {
+        if buf.len() > MAX_HEADER_BYTES {
+            return HeadParse.Bad { code: 431u16, msg: "Headers too large" }
+        }
+        return HeadParse.Incomplete
+    }
+    let head_txt: str = try {
+        std.text.from_utf8_slice(buf[0u64..hdr_end])?
+    } catch {
+        std.Malformed { .. } => return HeadParse.Bad { code: 400u16, msg: "Malformed headers" },
+    }
+    let lines: Vec<str> = head_txt.split("\r\n")
+    if lines.is_empty() { return HeadParse.Bad { code: 400u16, msg: "Empty request" } }
+    let req_parts: Vec<str> = lines[0u64].split(" ")
+    if req_parts.len() < 2u64 { return HeadParse.Bad { code: 400u16, msg: "Malformed request line" } }
+    let method: str = req_parts[0u64].clone()
+    let path: str = strip_query(req_parts[1u64])
+
+    let auth: Option<str> = .None
+    let accept: Option<str> = .None
+    let content_length: u64 = 0u64
+    let is_chunked: bool = false
+
+    for i in 1..lines.len() {
+        let ln: str = lines[i]
+        let col_opt: Option<u64> = try { .Some(ln.find(":")?) } catch { NotFound {} => .None }
+        let .Some(col) = col_opt else { continue }
+        let k: str = to_lower_ascii(ln[0u64..col].trim())
+        let v: str = ln[(col + 1u64)..ln.len()].trim()
+        if k == "authorization" {
+            auth = .Some(v)
+        } else if k == "accept" {
+            accept = .Some(v)
+        } else if k == "content-length" {
+            let cl_opt: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            let .Some(cl) = cl_opt else { return HeadParse.Bad { code: 400u16, msg: "Invalid Content-Length" } }
+            content_length = cl
+        } else if k == "transfer-encoding" {
+            if to_lower_ascii(v).contains("chunked") { is_chunked = true }
+        }
+    }
+
+    HeadParse.Ready {
+        head: HttpHead {
+            method,
+            path,
+            auth,
+            accept,
+            content_length,
+            is_chunked,
+            body_start: hdr_end + 4u64,
+        },
+    }
+}
+
+priv fn try_decode_chunked(raw: [u8]) -> Option<Result<Vec<u8>, str>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    loop {
+        let line_end_opt: Option<u64> = .None
+        if pos + 1u64 < raw.len() {
+            let lim: u64 = raw.len() - 1u64
+            for i in pos..lim {
+                if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+                    line_end_opt = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(line_end) = line_end_opt else { return .None }
+        let sz_txt: str = try { std.text.from_utf8_slice(raw[pos..line_end])? } catch { std.Malformed { .. } => return .Some(.Err("bad chunk")) }
+        let semi: u64 = try { sz_txt.find(";")? } catch { NotFound {} => sz_txt.len() }
+        let hex_s: str = sz_txt[0u64..semi].trim()
+        if hex_s.is_empty() { return .Some(.Err("empty chunk")) }
+        let chunk_len: u64 = 0u64
+        for j in 0..hex_s.len() {
+            let c: u8 = hex_s.byte(j)
+            let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+                else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+                else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+                else { return .Some(.Err("invalid hex")) }
+            if chunk_len > MAX_BODY_BYTES { return .Some(.Err("body too large")) }
+            chunk_len = (chunk_len << 4u64) | d
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            if pos + 2u64 > raw.len() { return .None }
+            return .Some(.Ok(out))
+        }
+        if out.len() + chunk_len > MAX_BODY_BYTES { return .Some(.Err("body too large")) }
+        if pos + chunk_len + 2u64 > raw.len() { return .None }
+        for k in 0..chunk_len { out.push(raw[pos + k]) }
+        pos = pos + chunk_len + 2u64
+    }
+}
+
+// ---------- HTTP Response Helpers ----------
+
+priv fn status_text(code: u16) -> str {
+    match code {
+        200u16 => "OK",
+        202u16 => "Accepted",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        413u16 => "Payload Too Large",
+        431u16 => "Request Header Fields Too Large",
+        _ => "OK",
+    }
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn send_response(fd: std.os.Fd, code: u16, content_type: str, extra_headers: str, body: str) -> bool needs { std.sys.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    b.push_str("HTTP/1.1 ")
+    b.push_u64(code.to_u64())
+    b.push_str(" ")
+    b.push_str(status_text(code))
+    b.push_str("\r\n")
+    if !content_type.is_empty() {
+        b.push_str("Content-Type: ")
+        b.push_str(content_type)
+        b.push_str("\r\n")
+    }
+    if !extra_headers.is_empty() { b.push_str(extra_headers) }
+    b.push_str("Content-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    send_all(fd, b.view_of())
+}
+
+priv fn send_sse_single(fd: std.os.Fd, json_payload: str) -> bool needs { std.sys.Net } {
+    let frame: str = "event: message\ndata: ${json_payload}\n\n"
+    let extra: str = "Cache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\n"
+    send_response(fd, 200u16, "text/event-stream", extra, frame)
+}
+
+// ---------- JSON-RPC Dispatch ----------
+
+priv fn handle_single_rpc(
+    ctx: ServerContext,
+    msg_json: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, WinShim } {
+    let method_opt: Option<str> = json_arg_str(msg_json, "method")
+    let id_opt: Option<str> = json_obj_raw_field(msg_json, "id")
+    let .Some(method) = method_opt else {
+        return .None
+    }
+    let .Some(id_raw) = id_opt else {
+        // Notification (e.g., notifications/initialized, notifications/cancelled) -> no response
+        return .None
+    }
+
+    if method == "initialize" {
+        return .Some(json_rpc_result_body(id_raw, initialize_result_json()))
+    }
+    if method == "ping" {
+        return .Some(json_rpc_result_body(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(json_rpc_result_body(id_raw, tools_list_result_json()))
+    }
+    if method == "prompts/list" {
+        return .Some(json_rpc_result_body(id_raw, "{\"prompts\":[]}"))
+    }
+    if method == "resources/list" {
+        return .Some(json_rpc_result_body(id_raw, "{\"resources\":[]}"))
+    }
+    if method == "tools/call" {
+        let params: str = json_obj_raw_field(msg_json, "params") ?? "{}"
+        let .Some(tname) = json_arg_str(params, "name") else {
+            return .Some(json_rpc_error_body(id_raw, -32602i64, "Missing params.name"))
+        }
+        let targs: str = json_obj_raw_field(params, "arguments") ?? "{}"
+        let res: ToolResult = dispatch_tool_call(ctx.desktop, ctx.cfg.home_dir, tname, targs)
+        return .Some(json_rpc_result_body(id_raw, format_tool_call_result(res)))
+    }
+
+    .Some(json_rpc_error_body(id_raw, -32601i64, "Method not found: ${method}"))
+}
+
+priv fn is_authorized(auth_hdr: Option<str>, key_opt: Option<str>) -> bool needs { WinShim } {
+    let .Some(expected) = key_opt else { return true }
+    if expected.is_empty() { return true }
+    let .Some(hdr) = auth_hdr else { return false }
+    if !hdr.starts_with("Bearer ") { return false }
+    os_ct_eq_str(hdr[7u64..hdr.len()], expected)
+}
+
+priv fn handle_connection(
+    ctx: ServerContext,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, WinShim } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, false)? }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let head_opt: Option<HttpHead> = .None
+    loop {
+        if ctx.is_stopped() { return }
+        match parse_http_head(rx.view_of()) {
+            .Incomplete => {
+                let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => return }
+                if n == 0u64 { return }
+            },
+            .Bad { code, msg } => {
+                let _ = send_response(fd, code, "application/json", "", json_rpc_error_body("null", -32700i64, msg))
+                return
+            },
+            .Ready { head } => {
+                head_opt = .Some(head)
+                break
+            },
+        }
+    }
+    let .Some(head) = head_opt else { return }
+
+    if head.path == "/healthz" {
+        let _ = send_response(fd, 200u16, "text/plain", "", "ok")
+        return
+    }
+    if head.method == "OPTIONS" {
+        let _ = send_response(fd, 200u16, "", "", "")
+        return
+    }
+    if !head.path.starts_with("/mcp") {
+        let _ = send_response(fd, 404u16, "text/plain", "", "Not Found")
+        return
+    }
+    if !is_authorized(head.auth, ctx.cfg.auth_key) {
+        let _ = send_response(fd, 401u16, "", "WWW-Authenticate: Bearer\r\n", "")
+        return
+    }
+    if head.method == "DELETE" {
+        let _ = send_response(fd, 200u16, "", "", "")
+        return
+    }
+    if head.method == "GET" {
+        let _ = send_response(fd, 405u16, "application/json", "Allow: POST, DELETE, OPTIONS\r\n", json_rpc_error_body("null", -32000i64, "Method Not Allowed"))
+        return
+    }
+    if head.method != "POST" {
+        let _ = send_response(fd, 405u16, "application/json", "Allow: POST, DELETE, OPTIONS\r\n", json_rpc_error_body("null", -32000i64, "Method Not Allowed"))
+        return
+    }
+
+    if !head.is_chunked && head.content_length > MAX_BODY_BYTES {
+        let _ = send_response(fd, 413u16, "application/json", "", json_rpc_error_body("null", -32000i64, "Body too large"))
+        return
+    }
+    let body_bytes: Vec<u8> = []
+    if head.is_chunked {
+        loop {
+            if ctx.is_stopped() { return }
+            let v: [u8] = rx.view_of()
+            if v.len() > head.body_start {
+                match try_decode_chunked(v[head.body_start..v.len()]) {
+                    .Some(.Ok(dec)) => { body_bytes = dec; break },
+                    .Some(.Err(msg)) => {
+                        let _ = send_response(fd, 400u16, "application/json", "", json_rpc_error_body("null", -32700i64, msg))
+                        return
+                    },
+                    .None => (),
+                }
+            }
+            let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => return }
+            if n == 0u64 { return }
+        }
+    } else {
+        let total_need: u64 = head.body_start + head.content_length
+        while rx.len() < total_need {
+            if ctx.is_stopped() { return }
+            let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => return }
+            if n == 0u64 { break }
+        }
+        let v: [u8] = rx.view_of()
+        let end: u64 = if total_need <= v.len() { total_need } else { v.len() }
+        for i in head.body_start..end { body_bytes.push(v[i]) }
+    }
+
+    let body_str: str = try {
+        std.text.from_utf8(body_bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let _ = send_response(fd, 400u16, "application/json", "", json_rpc_error_body("null", -32700i64, "Invalid UTF-8"))
+            return
+        },
+    }
+    let trimmed: str = body_str.trim()
+    let wants_sse: bool = match head.accept {
+        .Some(a) => to_lower_ascii(a).contains("text/event-stream"),
+        .None => false,
+    }
+
+    if trimmed.starts_with("[") {
+        let .Some(elems) = json_array_elements(trimmed) else {
+            let _ = send_response(fd, 400u16, "application/json", "", json_rpc_error_body("null", -32700i64, "Invalid JSON batch"))
+            return
+        }
+        let resps: Vec<str> = []
+        for el in elems {
+            if handle_single_rpc(ctx, el) is .Some(r) { resps.push(r) }
+        }
+        if resps.is_empty() {
+            let _ = send_response(fd, 202u16, "", "", "")
+            return
+        }
+        if wants_sse {
+            let sse: str = ""
+            for r in resps { sse.push("event: message\ndata: ${r}\n\n") }
+            let _ = send_response(fd, 200u16, "text/event-stream", "Cache-Control: no-cache, no-transform\r\n", sse)
+        } else {
+            let joined: str = std.text.join(resps, ",")
+            let _ = send_response(fd, 200u16, "application/json", "", "[${joined}]")
+        }
+        return
+    }
+
+    if !trimmed.starts_with("{") {
+        let _ = send_response(fd, 400u16, "application/json", "", json_rpc_error_body("null", -32700i64, "Invalid JSON"))
+        return
+    }
+
+    match handle_single_rpc(ctx, trimmed) {
+        .None => { let _ = send_response(fd, 202u16, "", "", "") },
+        .Some(resp_json) => {
+            if wants_sse {
+                let _ = send_sse_single(fd, resp_json)
+            } else {
+                let _ = send_response(fd, 200u16, "application/json", "", resp_json)
+            }
+        },
+    }
+}
+
+// ---------- Listener & Worker Pool ----------
+
+pub fn parse_ipv4(host: str) -> u32 {
+    if host == "localhost" { return 0x7f00_0001u32 }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return 0x7f00_0001u32 }
+    let out: u32 = 0u32
+    for i in 0..4u64 {
+        let n: u64 = try { std.num.parse_u64(parts[i])? } catch { std.Malformed { .. } => return 0x7f00_0001u32, std.Overflow { .. } => return 0x7f00_0001u32 }
+        if n > 255u64 { return 0x7f00_0001u32 }
+        out = (out << 8u32) | n.to_u32()
+    }
+    out
+}
+
+pub fn bind_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: parse_ipv4(host) },
+        port,
+    }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128i32,
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = std.sys.Net.local_port(listener)?
+    (move listener, actual_port)
+}
+
+priv fn worker_loop(
+    ctx: ServerContext,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, WinShim } {
+    loop {
+        let fd_opt: Option<std.os.Fd> = try { .Some(conn_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(fd) = move fd_opt else { break }
+        handle_connection(ctx, move fd)
+    }
+}
+
+priv fn idle_trimmer_loop(ctx: ServerContext) needs { std.sys.Clock, WinShim } {
+    let elapsed: u64 = 0u64
+    loop {
+        if ctx.is_stopped() { break }
+        std.sys.Clock.sleep(std.time.millis(250i64))
+        elapsed += 250u64
+        if elapsed >= 15_000u64 {
+            elapsed = 0u64
+            os_trim_working_set()
+        }
+    }
+}
+
+pub fn serve_http(
+    ctx: ServerContext,
+    move listener: std.os.Fd,
+    workers: u64 = 6u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, WinShim } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(listener, true)? }
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(32u64)
+    defer std.sync.Channel.close_drain(move conn_ch, { move fd => std.sys.Net.close_quiet(move fd) })
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        p
+    }
+    let has_poller: bool = poller_res.is_ok()
+    let poller_opt: Option<std.sys.Poller> = poller_res.ok()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+
+    os_trim_working_set()
+
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wcount: u64 = if workers == 0u64 { 1u64 } else { workers }
+        for _ in 0..wcount {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let cw: ServerContext = ctx.share()
+                defer cw.release()
+                worker_loop(cw, conn_ch)
+            }
+            handles.push_linear(move h)
+        }
+        let trim_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let ct: ServerContext = ctx.share()
+            defer ct.release()
+            idle_trimmer_loop(ct)
+        }
+        handles.push_linear(move trim_h)
+
+        loop {
+            if ctx.is_stopped() { break }
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { kind, .. } => match kind {
+                    std.sys.IoKind.WouldBlock => {
+                        if has_poller {
+                            if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+                                let _ = try { std.sys.Poll.wait(mut p, mut events, .Some(200_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+                                poller_opt = .Some(p)
+                            }
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(5i64))
+                        }
+                        continue
+                    },
+                    _ => {
+                        if ctx.is_stopped() { break }
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        continue
+                    },
+                },
+            }
+            if move accepted is .Some(conn_fd) {
+                match conn_ch.send(move conn_fd) {
+                    .Ok(()) => (),
+                    .Err(err) => match move err {
+                        std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                        std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+                    },
+                }
+            }
+        }
+
+        if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+            let _cl: Result<(), std.sys.IoError> = try { std.sys.Poll.close(mut p)? }
+        }
+        std.sync.Channel.close(conn_ch)
+        handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+}

@@ -1,0 +1,212 @@
+/// Entry point for `pc-watch`: multi-mode native Blood v0.0.19 system daemon replacing
+/// PowerShell (`run-hub.ps1`, `expired-ark-rigs.ps1`) and Python (`pc-freeze-recorder.py`) wrappers.
+namespace pc_watch
+
+pub enum Command {
+    Help,
+    Version,
+    Supervise { opts: SuperviseOpts },
+    FreezeRecord { opts: FreezeOpts },
+    ReapRigs { opts: ReapOpts },
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Command, str> {
+    if args.is_empty() {
+        return .Ok(Command.Help)
+    }
+    let sub: str = args[0u64]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        return .Ok(Command.Help)
+    }
+    if sub == "-V" || sub == "--version" || sub == "version" {
+        return .Ok(Command.Version)
+    }
+    if sub == "supervise" {
+        let opts: SuperviseOpts = SuperviseOpts {
+            cmd: "",
+            args: [],
+            cwd: "",
+            log_path: .None,
+            name: .None,
+            restart_ms: 5_000u64,
+            max_backoff_ms: 30_000u64,
+            reset_after_ms: 30_000u64,
+            max_restarts: 0u64,
+            no_singleton: false,
+        }
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i]
+            if a == "--" {
+                i += 1u64
+                while i < args.len() {
+                    opts.args.push(args[i].clone())
+                    i += 1u64
+                }
+                break
+            } else if a == "-h" || a == "--help" {
+                return .Ok(Command.Help)
+            } else if a == "--cmd" {
+                i += 1u64
+                if i >= args.len() { return .Err("--cmd requires a value") }
+                opts.cmd = args[i].clone()
+            } else if a == "--arg" {
+                i += 1u64
+                if i >= args.len() { return .Err("--arg requires a value") }
+                opts.args.push(args[i].clone())
+            } else if a == "--cwd" {
+                i += 1u64
+                if i >= args.len() { return .Err("--cwd requires a value") }
+                opts.cwd = args[i].clone()
+            } else if a == "--log" {
+                i += 1u64
+                if i >= args.len() { return .Err("--log requires a value") }
+                opts.log_path = .Some(args[i].clone())
+            } else if a == "--name" {
+                i += 1u64
+                if i >= args.len() { return .Err("--name requires a value") }
+                opts.name = .Some(args[i].clone())
+            } else if a == "--restart-ms" {
+                i += 1u64
+                if i >= args.len() { return .Err("--restart-ms requires a value") }
+                opts.restart_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --restart-ms") }
+            } else if a == "--max-backoff-ms" {
+                i += 1u64
+                if i >= args.len() { return .Err("--max-backoff-ms requires a value") }
+                opts.max_backoff_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --max-backoff-ms") }
+            } else if a == "--reset-after-ms" {
+                i += 1u64
+                if i >= args.len() { return .Err("--reset-after-ms requires a value") }
+                opts.reset_after_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --reset-after-ms") }
+            } else if a == "--max-restarts" {
+                i += 1u64
+                if i >= args.len() { return .Err("--max-restarts requires a value") }
+                opts.max_restarts = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --max-restarts") }
+            } else if a == "--no-singleton" {
+                opts.no_singleton = true
+            } else {
+                return .Err("unknown supervise argument: ${a}")
+            }
+            i += 1u64
+        }
+        return .Ok(Command.Supervise { opts })
+    }
+    if sub == "freeze-record" {
+        let opts: FreezeOpts = FreezeOpts {
+            out_path: .None,
+            interval_sec: 10u64,
+            max_bytes: DEFAULT_MAX_BYTES,
+            once: false,
+            no_singleton: false,
+        }
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i]
+            if a == "-h" || a == "--help" {
+                return .Ok(Command.Help)
+            } else if a == "--out" {
+                i += 1u64
+                if i >= args.len() { return .Err("--out requires a value") }
+                opts.out_path = .Some(args[i].clone())
+            } else if a == "--interval" {
+                i += 1u64
+                if i >= args.len() { return .Err("--interval requires a value") }
+                opts.interval_sec = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --interval") }
+                if opts.interval_sec == 0u64 { opts.interval_sec = 1u64 }
+            } else if a == "--max-bytes" {
+                i += 1u64
+                if i >= args.len() { return .Err("--max-bytes requires a value") }
+                opts.max_bytes = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --max-bytes") }
+            } else if a == "--once" {
+                opts.once = true
+            } else if a == "--no-singleton" {
+                opts.no_singleton = true
+            } else {
+                return .Err("unknown freeze-record argument: ${a}")
+            }
+            i += 1u64
+        }
+        return .Ok(Command.FreezeRecord { opts })
+    }
+    if sub == "reap-rigs" {
+        let opts: ReapOpts = ReapOpts {
+            root_override: .None,
+            self_test: false,
+            no_schedule: false,
+            exe_path_override: .None,
+        }
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i]
+            if a == "-h" || a == "--help" {
+                return .Ok(Command.Help)
+            } else if a == "--root" {
+                i += 1u64
+                if i >= args.len() { return .Err("--root requires a value") }
+                opts.root_override = .Some(args[i].clone())
+            } else if a == "--self-test" {
+                opts.self_test = true
+            } else if a == "--no-schedule" {
+                opts.no_schedule = true
+            } else if a == "--exe-path" {
+                i += 1u64
+                if i >= args.len() { return .Err("--exe-path requires a value") }
+                opts.exe_path_override = .Some(args[i].clone())
+            } else {
+                return .Err("unknown reap-rigs argument: ${a}")
+            }
+            i += 1u64
+        }
+        return .Ok(Command.ReapRigs { opts })
+    }
+    .Err("unknown subcommand: ${sub}")
+}
+
+priv fn resolve_home() -> str needs { std.sys.Env, PwShim } {
+    if os_is_windows() {
+        if std.sys.Env.var("USERPROFILE") is .Some(u) {
+            if !u.is_empty() { return u }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    "."
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let txt: str = "pc-watch 0.1.0 (Blood native Windows system watcher & supervisor)\n\n"
+    txt.push("Usage:\n")
+    txt.push("  pc-watch supervise --cmd <exe> [--cwd <dir>] [--log <file>] [--name <id>]\n")
+    txt.push("                     [--restart-ms 5000] [--max-backoff-ms 30000] [-- <args...>]\n")
+    txt.push("  pc-watch freeze-record [--out <path>] [--interval 10] [--max-bytes 10485760] [--once]\n")
+    txt.push("  pc-watch reap-rigs [--root <dir>] [--self-test] [--no-schedule]\n")
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(txt).view_of())? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, PwShim } {
+        let cmd: Command = match parse_args(std.os.args()) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("pc-watch: ${msg}")
+                return 2u8
+            },
+        }
+        let _ = os_install_stop_handler()
+        let home: str = resolve_home()
+        match cmd {
+            .Help => {
+                print_usage()
+                0u8
+            },
+            .Version => {
+                let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("pc-watch 0.1.0\n").view_of())? }
+                0u8
+            },
+            .Supervise { opts } => run_supervise(opts, home),
+            .FreezeRecord { opts } => run_freeze_record(opts, home),
+            .ReapRigs { opts } => run_reap_rigs(opts),
+        }
+    }
+}

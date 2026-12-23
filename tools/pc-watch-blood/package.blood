@@ -1,0 +1,14 @@
+Package {
+    name: "pc_watch"
+    version: "0.1.0"
+    entry: "pc_watch.main"
+    ffi: Ffi {
+        symbols: ["pw_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+        windows: Link {
+            libs: ["psapi"]
+        }
+    }
+}

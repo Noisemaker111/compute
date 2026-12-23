@@ -1,0 +1,288 @@
+/// JSON encoding & lenient MCP argument extraction utilities.
+namespace win_mcp
+
+pub fn hex_nibble(v: u8) -> u8 {
+    let x: u8 = v & 15u8
+    if x < 10u8 { 48u8 + x } else { 87u8 + x }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    let r: Result<str, std.Malformed> = try { out.to_str()? }
+    r.ok() ?? s.clone()
+}
+
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble(c >> 4u8))
+            out.push_byte(hex_nibble(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_quote(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    push_json_escaped(mut b, s)
+    let r: Result<str, std.Malformed> = try { b.to_str()? }
+    r.ok() ?? "\"\""
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn skip_ws(s: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < s.len() && is_ws(s[i]) { i += 1u64 }
+    i
+}
+
+priv fn skip_json_string(s: [u8], pos: u64) -> Option<u64> {
+    if pos >= s.len() || s[pos] != 34u8 { return .None }
+    let i: u64 = pos + 1u64
+    while i < s.len() {
+        let c: u8 = s[i]
+        if c == 92u8 {
+            i += 2u64
+            if i > s.len() { return .None }
+        } else if c == 34u8 {
+            return .Some(i + 1u64)
+        } else if c < 32u8 {
+            return .None
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn skip_json_value(s: [u8], pos: u64, depth: u64) -> Option<u64> {
+    if depth > 64u64 || pos >= s.len() { return .None }
+    let c: u8 = s[pos]
+    if c == 34u8 { return skip_json_string(s, pos) }
+    if c == 123u8 {
+        let i: u64 = skip_ws(s, pos + 1u64)
+        if i >= s.len() { return .None }
+        if s[i] == 125u8 { return .Some(i + 1u64) }
+        loop {
+            let .Some(k_end) = skip_json_string(s, i) else { return .None }
+            let col: u64 = skip_ws(s, k_end)
+            if col >= s.len() || s[col] != 58u8 { return .None }
+            let val_start: u64 = skip_ws(s, col + 1u64)
+            let .Some(v_end) = skip_json_value(s, val_start, depth + 1u64) else { return .None }
+            let next: u64 = skip_ws(s, v_end)
+            if next >= s.len() { return .None }
+            if s[next] == 125u8 { return .Some(next + 1u64) }
+            if s[next] != 44u8 { return .None }
+            i = skip_ws(s, next + 1u64)
+        }
+    }
+    if c == 91u8 {
+        let i: u64 = skip_ws(s, pos + 1u64)
+        if i >= s.len() { return .None }
+        if s[i] == 93u8 { return .Some(i + 1u64) }
+        loop {
+            let .Some(v_end) = skip_json_value(s, i, depth + 1u64) else { return .None }
+            let next: u64 = skip_ws(s, v_end)
+            if next >= s.len() { return .None }
+            if s[next] == 93u8 { return .Some(next + 1u64) }
+            if s[next] != 44u8 { return .None }
+            i = skip_ws(s, next + 1u64)
+        }
+    }
+    if c == 116u8 {
+        if pos + 4u64 <= s.len() && s[pos + 1u64] == 114u8 && s[pos + 2u64] == 117u8 && s[pos + 3u64] == 101u8 { return .Some(pos + 4u64) }
+        return .None
+    }
+    if c == 102u8 {
+        if pos + 5u64 <= s.len() && s[pos + 1u64] == 97u8 && s[pos + 2u64] == 108u8 && s[pos + 3u64] == 115u8 && s[pos + 4u64] == 101u8 { return .Some(pos + 5u64) }
+        return .None
+    }
+    if c == 110u8 {
+        if pos + 4u64 <= s.len() && s[pos + 1u64] == 117u8 && s[pos + 2u64] == 108u8 && s[pos + 3u64] == 108u8 { return .Some(pos + 4u64) }
+        return .None
+    }
+    let i: u64 = pos
+    if s[i] == 45u8 { i += 1u64 }
+    if i >= s.len() || s[i] < 48u8 || s[i] > 57u8 { return .None }
+    while i < s.len() && s[i] >= 48u8 && s[i] <= 57u8 { i += 1u64 }
+    if i < s.len() && s[i] == 46u8 {
+        i += 1u64
+        if i >= s.len() || s[i] < 48u8 || s[i] > 57u8 { return .None }
+        while i < s.len() && s[i] >= 48u8 && s[i] <= 57u8 { i += 1u64 }
+    }
+    if i < s.len() && (s[i] == 101u8 || s[i] == 69u8) {
+        i += 1u64
+        if i < s.len() && (s[i] == 43u8 || s[i] == 45u8) { i += 1u64 }
+        if i >= s.len() || s[i] < 48u8 || s[i] > 57u8 { return .None }
+        while i < s.len() && s[i] >= 48u8 && s[i] <= 57u8 { i += 1u64 }
+    }
+    .Some(i)
+}
+
+pub fn decode_json_str(raw_quoted: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw_quoted)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Extracts raw JSON substring for a top-level field of a JSON object string, or `.None` if missing/null.
+pub fn json_obj_raw_field(obj_json: str, target_key: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(obj_json)
+    let s: [u8] = bytes.view_of()
+    let start: u64 = skip_ws(s, 0u64)
+    if start >= s.len() || s[start] != 123u8 { return .None }
+    let i: u64 = skip_ws(s, start + 1u64)
+    if i >= s.len() || s[i] == 125u8 { return .None }
+    loop {
+        let .Some(k_end) = skip_json_string(s, i) else { return .None }
+        let k_raw: str = try { std.text.from_utf8_slice(s[i..k_end])? } catch { std.Malformed { .. } => return .None }
+        let col: u64 = skip_ws(s, k_end)
+        if col >= s.len() || s[col] != 58u8 { return .None }
+        let val_start: u64 = skip_ws(s, col + 1u64)
+        let .Some(v_end) = skip_json_value(s, val_start, 0u64) else { return .None }
+        if decode_json_str(k_raw) is .Some(k) {
+            if k == target_key {
+                let raw_val: str = try { std.text.from_utf8_slice(s[val_start..v_end])? } catch { std.Malformed { .. } => return .None }
+                if raw_val == "null" { return .None }
+                return .Some(raw_val)
+            }
+        }
+        let next: u64 = skip_ws(s, v_end)
+        if next >= s.len() || s[next] == 125u8 { return .None }
+        if s[next] != 44u8 { return .None }
+        i = skip_ws(s, next + 1u64)
+    }
+}
+
+pub fn json_arg_str(args_json: str, key: str) -> Option<str> {
+    let .Some(raw) = json_obj_raw_field(args_json, key) else { return .None }
+    if raw.starts_with("\"") {
+        return decode_json_str(raw)
+    }
+    .Some(raw)
+}
+
+pub fn json_arg_bool(args_json: str, key: str, default_val: bool) -> bool {
+    let .Some(raw) = json_obj_raw_field(args_json, key) else { return default_val }
+    let s: str = if raw.starts_with("\"") {
+        to_lower_ascii((decode_json_str(raw) ?? "").trim())
+    } else {
+        to_lower_ascii(raw.trim())
+    }
+    if s == "true" || s == "1" || s == "yes" { return true }
+    if s == "false" || s == "0" || s == "no" { return false }
+    default_val
+}
+
+pub fn json_arg_i64(args_json: str, key: str) -> Option<i64> {
+    let .Some(raw) = json_obj_raw_field(args_json, key) else { return .None }
+    let s: str = if raw.starts_with("\"") { (decode_json_str(raw) ?? "").trim() } else { raw.trim() }
+    if s.is_empty() { return .None }
+    // Support integer or float like "10.0"
+    let dot_opt: Option<u64> = try { .Some(s.find(".")?) } catch { NotFound {} => .None }
+    let int_part: str = match dot_opt {
+        .Some(idx) => s[0u64..idx].clone(),
+        .None => s,
+    }
+    try { .Some(std.num.parse_i64(int_part)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+pub fn json_arg_f64(args_json: str, key: str) -> Option<f64> {
+    let .Some(raw) = json_obj_raw_field(args_json, key) else { return .None }
+    let s: str = if raw.starts_with("\"") { (decode_json_str(raw) ?? "").trim() } else { raw.trim() }
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Splits a top-level JSON array string into its raw element JSON strings.
+/// Also unwraps a JSON-stringified array like `"[100, 200]"` (Claude Desktop compat).
+pub fn json_array_elements(raw_in: str) -> Option<Vec<str>> {
+    let raw: str = if raw_in.starts_with("\"") {
+        decode_json_str(raw_in) ?? ""
+    } else {
+        raw_in.clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let s: [u8] = bytes.view_of()
+    let pos: u64 = skip_ws(s, 0u64)
+    if pos >= s.len() || s[pos] != 91u8 { return .None }
+    let out: Vec<str> = []
+    let i: u64 = skip_ws(s, pos + 1u64)
+    if i >= s.len() { return .None }
+    if s[i] == 93u8 { return .Some(out) }
+    loop {
+        let .Some(v_end) = skip_json_value(s, i, 0u64) else { return .None }
+        let elem: str = try { std.text.from_utf8_slice(s[i..v_end])? } catch { std.Malformed { .. } => return .None }
+        out.push(elem)
+        let next: u64 = skip_ws(s, v_end)
+        if next >= s.len() { return .None }
+        if s[next] == 93u8 { return .Some(out) }
+        if s[next] != 44u8 { return .None }
+        i = skip_ws(s, next + 1u64)
+    }
+}
+
+pub fn json_arg_int_list(args_json: str, key: str) -> Option<Vec<i64>> {
+    let .Some(raw) = json_obj_raw_field(args_json, key) else { return .None }
+    let .Some(elems) = json_array_elements(raw) else { return .None }
+    let out: Vec<i64> = []
+    for e in elems {
+        let s: str = if e.starts_with("\"") { (decode_json_str(e) ?? "").trim() } else { e.trim() }
+        let dot_opt: Option<u64> = try { .Some(s.find(".")?) } catch { NotFound {} => .None }
+        let int_part: str = match dot_opt {
+            .Some(idx) => s[0u64..idx].clone(),
+            .None => s,
+        }
+        let v: i64 = try { std.num.parse_i64(int_part)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+pub fn json_arg_str_list(args_json: str, key: str) -> Option<Vec<str>> {
+    let .Some(raw) = json_obj_raw_field(args_json, key) else { return .None }
+    let .Some(elems) = json_array_elements(raw) else { return .None }
+    let out: Vec<str> = []
+    for e in elems {
+        if e.starts_with("\"") {
+            let .Some(s) = decode_json_str(e) else { return .None }
+            out.push(s)
+        } else {
+            out.push(e.clone())
+        }
+    }
+    .Some(out)
+}
+
+pub fn json_rpc_error_body(id_raw: str, code: i64, message: str) -> str {
+    let id_part: str = if id_raw.is_empty() { "null" } else { id_raw }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":{\"code\":${code},\"message\":${json_quote(message)}}}"
+}
+
+pub fn json_rpc_result_body(id_raw: str, result_json: str) -> str {
+    let id_part: str = if id_raw.is_empty() { "null" } else { id_raw }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"result\":${result_json}}"
+}

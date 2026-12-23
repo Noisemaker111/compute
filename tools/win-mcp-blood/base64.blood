@@ -1,0 +1,67 @@
+/// Fast Base64 encoding for PNG screenshots and PowerShell UTF-16LE `-EncodedCommand`.
+namespace win_mcp
+
+priv fn b64_char(idx: u8) -> u8 {
+    if idx < 26u8 { return 65u8 + idx }
+    if idx < 52u8 { return 97u8 + (idx - 26u8) }
+    if idx < 62u8 { return 48u8 + (idx - 52u8) }
+    if idx == 62u8 { return 43u8 }
+    47u8
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let n: u64 = data.len()
+    if n == 0u64 { return "" }
+    let out_len: u64 = ((n + 2u64) / 3u64) * 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out_len)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let b2: u32 = data[i + 2u64].to_u32()
+        let triple: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(b64_char(((triple >> 18u32) & 63u32).to_u8()))
+        out.push_byte(b64_char(((triple >> 12u32) & 63u32).to_u8()))
+        out.push_byte(b64_char(((triple >> 6u32) & 63u32).to_u8()))
+        out.push_byte(b64_char((triple & 63u32).to_u8()))
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let b0: u32 = data[i].to_u32()
+        out.push_byte(b64_char(((b0 >> 2u32) & 63u32).to_u8()))
+        out.push_byte(b64_char(((b0 << 4u32) & 63u32).to_u8()))
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let pair: u32 = (b0 << 8u32) | b1
+        out.push_byte(b64_char(((pair >> 10u32) & 63u32).to_u8()))
+        out.push_byte(b64_char(((pair >> 4u32) & 63u32).to_u8()))
+        out.push_byte(b64_char(((pair << 2u32) & 63u32).to_u8()))
+        out.push_byte(61u8)
+    }
+    let r: Result<str, std.Malformed> = try { out.to_str()? }
+    r.ok() ?? ""
+}
+
+/// Encodes a UTF-8 string as UTF-16LE bytes and then Base64 (for `pwsh -EncodedCommand`).
+pub fn base64_utf16le(text: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(text.len() * 2u64)
+    for cp in text.chars() {
+        if cp <= 0xFFFFu32 {
+            raw.push((cp & 0xFFu32).to_u8())
+            raw.push(((cp >> 8u32) & 0xFFu32).to_u8())
+        } else {
+            let v: u32 = cp - 0x10000u32
+            let hi: u32 = 0xD800u32 + (v >> 10u32)
+            let lo: u32 = 0xDC00u32 + (v & 0x3FFu32)
+            raw.push((hi & 0xFFu32).to_u8())
+            raw.push(((hi >> 8u32) & 0xFFu32).to_u8())
+            raw.push((lo & 0xFFu32).to_u8())
+            raw.push(((lo >> 8u32) & 0xFFu32).to_u8())
+        }
+    }
+    base64_encode(raw.view_of())
+}

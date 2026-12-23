@@ -1,0 +1,993 @@
+/// Dispatches all 21 Windows-MCP tools natively via Blood + Win32 C11 shim.
+namespace win_mcp
+
+@derive(Copy)
+pub struct ElementCoord {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub struct DesktopState {
+    pub labels: Map<i64, ElementCoord>,
+    pub last_uia_ms: u64,
+    pub started_ms: u64,
+}
+
+pub fn DesktopState.new(now_ms: u64) -> DesktopState {
+    DesktopState {
+        labels: Map.new<i64, ElementCoord>(),
+        last_uia_ms: now_ms,
+        started_ms: now_ms,
+    }
+}
+
+pub struct ToolResult {
+    pub content_json: str,
+    pub structured_json: Option<str>,
+    pub is_error: bool,
+}
+
+priv fn ok_text(text: str) -> ToolResult {
+    let q: str = json_quote(text)
+    ToolResult {
+        content_json: "[{\"type\":\"text\",\"text\":${q}}]",
+        structured_json: .Some("{\"result\":${q}}"),
+        is_error: false,
+    }
+}
+
+priv fn err_text(text: str) -> ToolResult {
+    let q: str = json_quote(text)
+    ToolResult {
+        content_json: "[{\"type\":\"text\",\"text\":${q}}]",
+        structured_json: .None,
+        is_error: true,
+    }
+}
+
+pub fn format_tool_call_result(res: ToolResult) -> str {
+    let err_s: str = if res.is_error { "true" } else { "false" }
+    match res.structured_json {
+        .Some(sc) => "{\"content\":${res.content_json},\"isError\":${err_s},\"structuredContent\":${sc}}",
+        .None => "{\"content\":${res.content_json},\"isError\":${err_s}}",
+    }
+}
+
+// ---------- Path Resolution & FileSystem Helpers ----------
+
+pub fn resolve_fs_path(raw: str, home_dir: str, is_win: bool) -> str {
+    let p: str = raw.trim()
+    let sep: str = if is_win { "\\" } else { "/" }
+    if p == "~" {
+        return home_dir.clone()
+    }
+    if p.starts_with("~/") || p.starts_with("~\\") {
+        let rest: str = p[2u64..p.len()].clone()
+        let base: str = if home_dir.ends_with("\\") || home_dir.ends_with("/") {
+            "${home_dir}${rest}"
+        } else {
+            "${home_dir}${sep}${rest}"
+        }
+        return if is_win { base.replace("/", "\\") } else { base }
+    }
+    let is_abs: bool = if is_win {
+        (p.len() >= 2u64 && p.byte(1u64) == 58u8) || p.starts_with("\\\\")
+    } else {
+        p.starts_with("/")
+    }
+    if is_abs {
+        return if is_win { p.replace("/", "\\") } else { p }
+    }
+    let desktop: str = if home_dir.ends_with("\\") || home_dir.ends_with("/") {
+        "${home_dir}Desktop"
+    } else {
+        "${home_dir}${sep}Desktop"
+    }
+    let joined: str = "${desktop}${sep}${p}"
+    if is_win { joined.replace("/", "\\") } else { joined }
+}
+
+priv fn parent_dir_os(path: str) -> Option<str> {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = path.byte(i)
+        if c == 92u8 || c == 47u8 {
+            if i == 0u64 { return .None }
+            return .Some(path[0u64..i].clone())
+        }
+    }
+    .None
+}
+
+priv fn handle_filesystem(args_json: str, home_dir: str) -> ToolResult needs { std.sys.Fs, WinShim } {
+    let .Some(mode) = json_arg_str(args_json, "mode") else {
+        return err_text("Error: mode parameter is required.")
+    }
+    let .Some(raw_path) = json_arg_str(args_json, "path") else {
+        return err_text("Error: path parameter is required.")
+    }
+    let is_win: bool = os_is_windows()
+    let path: str = resolve_fs_path(raw_path, home_dir, is_win)
+    let m: str = to_lower_ascii(mode)
+
+    if m == "read" {
+        let offset_opt: Option<i64> = json_arg_i64(args_json, "offset")
+        let limit_opt: Option<i64> = json_arg_i64(args_json, "limit")
+        if offset_opt is .Some(o) { if o < 1i64 { return ok_text("Error: offset must be at least 1.") } }
+        if limit_opt is .Some(l) { if l < 1i64 { return ok_text("Error: limit must be at least 1.") } }
+
+        let txt: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => return ok_text("Error: File not found or unreadable: ${path}"),
+            std.Malformed { .. } => return ok_text("Error: Unable to read file as UTF-8 text: ${path}"),
+        }
+        // Strip UTF-8 BOM if present
+        let clean: str = if txt.len() >= 3u64 && txt.byte(0u64) == 0xEFu8 && txt.byte(1u64) == 0xBBu8 && txt.byte(2u64) == 0xBFu8 {
+            txt[3u64..txt.len()].clone()
+        } else {
+            txt
+        }
+        if offset_opt.is_some() || limit_opt.is_some() {
+            let lines: Vec<str> = clean.lines()
+            let total: u64 = lines.len()
+            let start0: u64 = match offset_opt {
+                .Some(o) => if o > 1i64 { (o - 1i64).to_u64() } else { 0u64 },
+                .None => 0u64,
+            }
+            let end_ex: u64 = match limit_opt {
+                .Some(l) => {
+                    let e: u64 = start0 + l.to_u64()
+                    if e > total { total } else { e }
+                },
+                .None => total,
+            }
+            let out: str = "File: ${path}\nLines ${start0 + 1u64}-${end_ex} of ${total}:\n"
+            let idx: u64 = start0
+            while idx < end_ex {
+                out.push(lines[idx])
+                out.push("\n")
+                idx += 1u64
+            }
+            return ok_text(out)
+        }
+        return ok_text("File: ${path}\n${clean}")
+    }
+
+    if m == "write" {
+        let .Some(content) = json_arg_str(args_json, "content") else {
+            return ok_text("Error: content parameter is required for write mode.")
+        }
+        let append: bool = json_arg_bool(args_json, "append", false)
+        if parent_dir_os(path) is .Some(pd) {
+            let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+        }
+        let final_txt: str = if append {
+            let ex_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            let existing: str = ex_opt ?? ""
+            "${existing}${content}"
+        } else {
+            content
+        }
+        let wres: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write(path, std.bytes.of_str(final_txt))?
+        }
+        if wres.is_err() {
+            return ok_text("Error writing file: ${path}")
+        }
+        let action: str = if append { "Appended to" } else { "Written to" }
+        return ok_text("${action} ${path} (${final_txt.len()} bytes)")
+    }
+
+    if m == "copy" || m == "move" {
+        let .Some(raw_dest) = json_arg_str(args_json, "destination") else {
+            return ok_text("Error: destination parameter is required for ${m} mode.")
+        }
+        let dest: str = resolve_fs_path(raw_dest, home_dir, is_win)
+        let ov: bool = json_arg_bool(args_json, "overwrite", false)
+        return ok_text(os_fs_op(FsOpReq {
+            mode: m,
+            path,
+            dest,
+            pattern: "",
+            recursive: true,
+            overwrite: ov,
+            show_hidden: false,
+        }))
+    }
+
+    if m == "delete" || m == "list" || m == "search" || m == "info" {
+        let pat: str = json_arg_str(args_json, "pattern") ?? ""
+        if m == "search" && pat.is_empty() {
+            return ok_text("Error: pattern parameter is required for search mode.")
+        }
+        let rec: bool = json_arg_bool(args_json, "recursive", false)
+        let sh: bool = json_arg_bool(args_json, "show_hidden", false)
+        return ok_text(os_fs_op(FsOpReq {
+            mode: m,
+            path,
+            dest: "",
+            pattern: pat,
+            recursive: rec,
+            overwrite: false,
+            show_hidden: sh,
+        }))
+    }
+
+    ok_text("Error: Unknown mode \"${mode}\". Use: read, write, copy, move, delete, list, search, info.")
+}
+
+// ---------- Display Geometry & Screenshot / Snapshot ----------
+
+pub struct DisplayRect {
+    pub index: i64,
+    pub device: str,
+    pub primary: bool,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub fn parse_displays(inv_json: str) -> Vec<DisplayRect> {
+    let out: Vec<DisplayRect> = []
+    let .Some(elems) = json_array_elements(inv_json) else { return out }
+    for el in elems {
+        let idx: i64 = json_arg_i64(el, "index") ?? out.len().to_i64()
+        let dev: str = json_arg_str(el, "device") ?? "\\\\.\\DISPLAY"
+        let prim: bool = json_arg_bool(el, "primary", false)
+        let .Some(b_raw) = json_obj_raw_field(el, "bounds") else { continue }
+        let l: i32 = (json_arg_i64(b_raw, "left") ?? 0i64).to_i32()
+        let t: i32 = (json_arg_i64(b_raw, "top") ?? 0i64).to_i32()
+        let r: i32 = (json_arg_i64(b_raw, "right") ?? 1920i64).to_i32()
+        let b: i32 = (json_arg_i64(b_raw, "bottom") ?? 1080i64).to_i32()
+        out.push(DisplayRect { index: idx, device: dev, primary: prim, left: l, top: t, right: r, bottom: b })
+    }
+    out
+}
+
+priv fn compute_capture_rect(
+    displays: Vec<DisplayRect>,
+    display_sel: Option<Vec<i64>>,
+    region_sel: Option<Vec<i64>>,
+) -> Result<(i32, i32, i32, i32, bool, str), str> {
+    if region_sel is .Some(rg) {
+        if rg.len() != 4u64 { return .Err("region must be [left, top, right, bottom]") }
+        let l: i32 = rg[0u64].to_i32()
+        let t: i32 = rg[1u64].to_i32()
+        let r: i32 = rg[2u64].to_i32()
+        let b: i32 = rg[3u64].to_i32()
+        if r <= l || b <= t { return .Err("region right/bottom must exceed left/top") }
+        return .Ok((l, t, r, b, true, "region"))
+    }
+    if displays.is_empty() {
+        return .Ok((0i32, 0i32, 1920i32, 1080i32, false, "all"))
+    }
+    if display_sel is .Some(sel) {
+        if !sel.is_empty() {
+            let have: bool = false
+            let min_l: i32 = 0i32
+            let min_t: i32 = 0i32
+            let max_r: i32 = 0i32
+            let max_b: i32 = 0i32
+            let sel_names: Vec<str> = []
+            for idx in sel {
+                let matched: bool = false
+                for d in displays {
+                    if d.index == idx {
+                        matched = true
+                        sel_names.push("${idx}")
+                        if !have {
+                            min_l = d.left; min_t = d.top; max_r = d.right; max_b = d.bottom
+                            have = true
+                        } else {
+                            if d.left < min_l { min_l = d.left }
+                            if d.top < min_t { min_t = d.top }
+                            if d.right > max_r { max_r = d.right }
+                            if d.bottom > max_b { max_b = d.bottom }
+                        }
+                    }
+                }
+                if !matched {
+                    return .Err("Display index ${idx} not found")
+                }
+            }
+            if have {
+                return .Ok((min_l, min_t, max_r, max_b, true, std.text.join(sel_names, ",")))
+            }
+        }
+    }
+    let min_l: i32 = displays[0u64].left
+    let min_t: i32 = displays[0u64].top
+    let max_r: i32 = displays[0u64].right
+    let max_b: i32 = displays[0u64].bottom
+    for i in 1..displays.len() {
+        if displays[i].left < min_l { min_l = displays[i].left }
+        if displays[i].top < min_t { min_t = displays[i].top }
+        if displays[i].right > max_r { max_r = displays[i].right }
+        if displays[i].bottom > max_b { max_b = displays[i].bottom }
+    }
+    .Ok((min_l, min_t, max_r, max_b, false, "all"))
+}
+
+priv fn format_visible_displays(displays: Vec<DisplayRect>) -> str {
+    let parts: Vec<str> = []
+    for d in displays {
+        let pfx: str = if d.primary { " primary" } else { "" }
+        parts.push("${d.index}:${d.device} (${d.left},${d.top},${d.right},${d.bottom})${pfx}")
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn save_png_if_requested(png: Vec<u8>, save_path_opt: Option<str>) -> Result<Option<str>, str> needs { std.sys.Fs, WinShim } {
+    let .Some(sp_raw) = save_path_opt else { return .Ok(.None) }
+    let sp: str = sp_raw.trim()
+    if sp.is_empty() { return .Ok(.None) }
+    let exists_already: bool = try { std.sys.Fs.exists(sp)? } catch { std.sys.IoError { .. } => false }
+    if exists_already {
+        return .Err("Refusing to overwrite existing file: ${sp}")
+    }
+    if parent_dir_os(sp) is .Some(pd) {
+        let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+    }
+    let wres: Result<(), std.sys.IoError> = try { std.sys.Fs.write(sp, png)? }
+    if wres.is_err() { return .Err("Failed to save screenshot to ${sp}") }
+    .Ok(.Some(sp))
+}
+
+priv fn handle_screenshot(args_json: str) -> ToolResult needs { std.sys.Fs, WinShim } {
+    let inv_json: str = os_display_inventory()
+    let displays: Vec<DisplayRect> = parse_displays(inv_json)
+    let disp_sel: Option<Vec<i64>> = json_arg_int_list(args_json, "display")
+    let reg_sel: Option<Vec<i64>> = json_arg_int_list(args_json, "region")
+    let rect_res: Result<(i32, i32, i32, i32, bool, str), str> = compute_capture_rect(displays, disp_sel, reg_sel)
+    let .Ok((l, t, r, b, _, sel_desc)) = rect_res else {
+        let msg: str = match rect_res { .Err(e) => e, .Ok(_) => "invalid capture rect" }
+        return ok_text("Error capturing screenshot: ${msg}")
+    }
+    let w: i32 = r - l
+    let h: i32 = b - t
+    let gw: i32 = (json_arg_i64(args_json, "width_reference_line") ?? 0i64).to_i32()
+    let gh: i32 = (json_arg_i64(args_json, "height_reference_line") ?? 0i64).to_i32()
+
+    let .Some(png) = os_screenshot_png(ScreenshotReq {
+        left: l, top: t, width: w, height: h,
+        grid_w: gw, grid_h: gh, boxes_nl: "",
+    }) else {
+        return ok_text("Error capturing screenshot: GDI/WIC capture failed.")
+    }
+
+    let save_path_opt: Option<str> = json_arg_str(args_json, "save_path")
+    let saved_note: str = match save_png_if_requested(png, save_path_opt) {
+        .Ok(.Some(sp)) => "\nSaved Screenshot: ${sp}",
+        .Ok(.None) => "",
+        .Err(e) => return ok_text("Error saving screenshot: ${e}"),
+    }
+
+    let (cx, cy) = os_cursor_pos()
+    let vis_d: str = format_visible_displays(displays)
+    let summary: str = "\n    Cursor Position: (${cx}, ${cy})\nScreenshot Size: (${w},${h})\nVisible Displays: ${vis_d}\nSelected Displays: ${sel_desc}\nScreenshot Region: (${l},${t},${r},${b})\nCoordinate Space: Virtual desktop coordinates\nScreenshot Backend: gdi-wic${saved_note}\nUI Tree: Skipped for fast screenshot-only capture. Call Snapshot when you need interactive or scrollable elements.\n\n    Active Desktop:\n    Name\n---------\nDesktop 1\n\n    Focused Window:\n    Not listed: Screenshot skips window enumeration. Call Snapshot for windows.\n"
+
+    let b64: str = base64_encode(png.view_of())
+    let content: str = "[{\"type\":\"text\",\"text\":${json_quote(summary)}},{\"type\":\"image\",\"data\":${json_quote(b64)},\"mimeType\":\"image/png\"}]"
+    ToolResult { content_json: content, structured_json: .None, is_error: false }
+}
+
+priv fn handle_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<DesktopState>>,
+    args_json: str,
+) -> ToolResult needs { std.sys.Fs, WinShim } {
+    let inv_json: str = os_display_inventory()
+    let displays: Vec<DisplayRect> = parse_displays(inv_json)
+    let disp_sel: Option<Vec<i64>> = json_arg_int_list(args_json, "display")
+    let reg_sel: Option<Vec<i64>> = json_arg_int_list(args_json, "region")
+    let rect_res: Result<(i32, i32, i32, i32, bool, str), str> = compute_capture_rect(displays, disp_sel, reg_sel)
+    let .Ok((l, t, r, b, filtered, sel_desc)) = rect_res else {
+        let msg: str = match rect_res { .Err(e) => e, .Ok(_) => "invalid capture rect" }
+        return ok_text("Error capturing desktop state: ${msg}")
+    }
+    let save_path_opt: Option<str> = json_arg_str(args_json, "save_path")
+    let use_vision: bool = json_arg_bool(args_json, "use_vision", false) || save_path_opt.is_some()
+    let use_dom: bool = json_arg_bool(args_json, "use_dom", false)
+    let use_annotation: bool = json_arg_bool(args_json, "use_annotation", true)
+    let use_ui_tree: bool = json_arg_bool(args_json, "use_ui_tree", true)
+
+    let uia_json: str = os_snapshot_uia(SnapshotReq {
+        filter_region: filtered,
+        rl: l, rt: t, rr: r, rb: b,
+        use_ui_tree,
+        use_dom,
+    })
+
+    let now_ms: u64 = os_unix_ms()
+    let boxes_nl: str = ""
+    let focused_lines: str = ""
+    let opened_lines: str = ""
+    let elem_lines: str = ""
+
+    if json_obj_raw_field(uia_json, "windows") is .Some(w_arr) {
+        if json_array_elements(w_arr) is .Some(wins) {
+            for wobj in wins {
+                let wname: str = json_arg_str(wobj, "name") ?? ""
+                let depth: i64 = json_arg_i64(wobj, "depth") ?? 0i64
+                let st: str = json_arg_str(wobj, "status") ?? "Normal"
+                let ww: i64 = json_arg_i64(wobj, "width") ?? 0i64
+                let wh: i64 = json_arg_i64(wobj, "height") ?? 0i64
+                let whnd: i64 = json_arg_i64(wobj, "handle") ?? 0i64
+                let is_fg: bool = json_arg_bool(wobj, "focused", false)
+                let row: str = "${wname}  depth=${depth}  status=${st}  size=${ww}x${wh}  handle=${whnd}\n"
+                if is_fg {
+                    focused_lines.push(row)
+                } else {
+                    opened_lines.push(row)
+                }
+            }
+        }
+    }
+
+    let new_labels: Map<i64, ElementCoord> = Map.new<i64, ElementCoord>()
+    if json_obj_raw_field(uia_json, "elements") is .Some(e_arr) {
+        if json_array_elements(e_arr) is .Some(elems) {
+            for eobj in elems {
+                let id: i64 = json_arg_i64(eobj, "id") ?? 0i64
+                let etype: str = json_arg_str(eobj, "type") ?? "control"
+                let ename: str = json_arg_str(eobj, "name") ?? ""
+                let ewin: str = json_arg_str(eobj, "window") ?? ""
+                let ex: i32 = (json_arg_i64(eobj, "x") ?? 0i64).to_i32()
+                let ey: i32 = (json_arg_i64(eobj, "y") ?? 0i64).to_i32()
+                let el: i32 = (json_arg_i64(eobj, "l") ?? 0i64).to_i32()
+                let et: i32 = (json_arg_i64(eobj, "t") ?? 0i64).to_i32()
+                let er: i32 = (json_arg_i64(eobj, "r") ?? 0i64).to_i32()
+                let eb: i32 = (json_arg_i64(eobj, "b") ?? 0i64).to_i32()
+                let foc: bool = json_arg_bool(eobj, "focused", false)
+                new_labels.insert(id, ElementCoord { x: ex, y: ey })
+                let foc_tag: str = if foc { "  [focused]" } else { "" }
+                elem_lines.push("    [#${id}] (${ex},${ey}) ${etype} \"${ename}\"  [window:\"${ewin}\"]${foc_tag}\n")
+                if use_annotation {
+                    boxes_nl.push("${id},${el},${et},${er},${eb}\n")
+                }
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex<DesktopState, ()>(state, { mut st =>
+        st.labels = new_labels
+        st.last_uia_ms = now_ms
+    })
+
+    let (cx, cy) = os_cursor_pos()
+    let vis_d: str = format_visible_displays(displays)
+    let w: i32 = r - l
+    let h: i32 = b - t
+
+    let img_b64_opt: Option<str> = .None
+    let saved_note: str = ""
+    if use_vision {
+        let gw: i32 = (json_arg_i64(args_json, "width_reference_line") ?? 0i64).to_i32()
+        let gh: i32 = (json_arg_i64(args_json, "height_reference_line") ?? 0i64).to_i32()
+        if os_screenshot_png(ScreenshotReq {
+            left: l, top: t, width: w, height: h,
+            grid_w: gw, grid_h: gh,
+            boxes_nl: if use_annotation { boxes_nl } else { "" },
+        }) is .Some(png) {
+            match save_png_if_requested(png, save_path_opt) {
+                .Ok(.Some(sp)) => saved_note = "\nSaved Screenshot: ${sp}",
+                .Ok(.None) => (),
+                .Err(e) => return ok_text("Error saving screenshot: ${e}"),
+            }
+            img_b64_opt = .Some(base64_encode(png.view_of()))
+        }
+    }
+
+    let foc_sec: str = if focused_lines.is_empty() { "(none)\n" } else { focused_lines }
+    let open_sec: str = if opened_lines.is_empty() { "(none)\n" } else { opened_lines }
+    let elem_sec: str = if elem_lines.is_empty() { "    (none)\n" } else { elem_lines }
+    let summary: str = "\n    Cursor Position: (${cx}, ${cy})\nVisible Displays: ${vis_d}\nSelected Displays: ${sel_desc}\nScreenshot Region: (${l},${t},${r},${b})\nCoordinate Space: Virtual desktop coordinates${saved_note}\n\n    Active Desktop:\n    Desktop 1\n\n    Focused Window:\n    ${foc_sec}\n    Opened Windows:\n    ${open_sec}\n    List of Interactive Elements:\n${elem_sec}"
+
+    if img_b64_opt is .Some(b64) {
+        let content: str = "[{\"type\":\"text\",\"text\":${json_quote(summary)}},{\"type\":\"image\",\"data\":${json_quote(b64)},\"mimeType\":\"image/png\"}]"
+        return ToolResult { content_json: content, structured_json: .None, is_error: false }
+    }
+    ok_text(summary)
+}
+
+// ---------- Label / Coordinate Resolution ----------
+
+priv fn resolve_point(
+    state: std.sync.Shared<std.sync.Mutex<DesktopState>>,
+    args_json: str,
+) -> Result<(i32, i32), str> {
+    if json_arg_i64(args_json, "label") is .Some(lbl) {
+        let found: Option<ElementCoord> = std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
+            match st.labels.lookup(lbl) {
+                .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
+                .None => .None,
+            }
+        })
+        let .Some(c) = found else {
+            return .Err("Failed to find element with label ${lbl}. Call Snapshot first.")
+        }
+        return .Ok((c.x, c.y))
+    }
+    let .Some(loc) = json_arg_int_list(args_json, "loc") else {
+        return .Err("Either loc or label must be provided.")
+    }
+    if loc.len() != 2u64 {
+        return .Err("Location must be a list of exactly 2 integers [x, y]")
+    }
+    .Ok((loc[0u64].to_i32(), loc[1u64].to_i32()))
+}
+
+priv fn cap_output(text: str, max_output: u64) -> str {
+    if max_output == 0u64 || text.len() <= max_output { return text.clone() }
+    if max_output < 64u64 {
+        let cut: u64 = text.floor_char_boundary(max_output)
+        return text[0u64..cut].clone()
+    }
+    let head_len: u64 = text.floor_char_boundary((max_output * 2u64) / 5u64)
+    let tail_budget: u64 = max_output - head_len - 48u64
+    let tail_start: u64 = if text.len() > tail_budget { text.floor_char_boundary(text.len() - tail_budget) } else { head_len }
+    let omitted: u64 = if tail_start > head_len { tail_start - head_len } else { 0u64 }
+    "${text[0u64..head_len]}\n...[Output truncated: ${omitted} bytes omitted]...\n${text[tail_start..text.len()]}"
+}
+
+priv fn strip_html_basic(html: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(html.len())
+    let in_tag: bool = false
+    let last_ws: bool = true
+    for i in 0..html.len() {
+        let c: u8 = html.byte(i)
+        if c == 60u8 {
+            in_tag = true
+        } else if c == 62u8 {
+            in_tag = false
+            if !last_ws { out.push_byte(10u8); last_ws = true }
+        } else if !in_tag {
+            if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+                if !last_ws { out.push_byte(32u8); last_ws = true }
+            } else {
+                out.push_byte(c)
+                last_ws = false
+            }
+        }
+    }
+    let r: Result<str, std.Malformed> = try { out.to_str()? }
+    r.ok() ?? html.clone()
+}
+
+// ---------- Main 21-Tool Dispatcher ----------
+
+pub fn dispatch_tool_call(
+    state: std.sync.Shared<std.sync.Mutex<DesktopState>>,
+    home_dir: str,
+    tool_name: str,
+    args_json: str,
+) -> ToolResult needs { std.sys.Fs, std.sys.Clock, WinShim } {
+    if tool_name == "ControlStatus" {
+        let now_ms: u64 = os_unix_ms()
+        let last_ms: u64 = std.sync.Shared.with_mutex<DesktopState, u64>(state, { st => st.last_uia_ms })
+        let age_ms: u64 = if now_ms >= last_ms { now_ms - last_ms } else { 0u64 }
+        let age_s: u64 = age_ms / 1000u64
+        let age_frac: u64 = age_ms % 1000u64
+        let payload: str = "{\"state\":\"disabled\",\"generation\":0,\"wait_seconds\":0.0,\"enabled\":false,\"policy\":\"relaxed\",\"idle_timeout_seconds\":10.0,\"ui_busy\":false,\"uia_worker\":{\"busy\":false,\"busy_seconds\":0.0,\"abandoned_calls\":0,\"queued_calls\":0,\"last_completed_age_seconds\":${age_s}.${age_frac}}}"
+        return ToolResult {
+            content_json: "[{\"type\":\"text\",\"text\":${json_quote(payload)}}]",
+            structured_json: .Some(payload),
+            is_error: false,
+        }
+    }
+
+    if tool_name == "DisplayInventory" {
+        let inv: str = os_display_inventory()
+        return ToolResult {
+            content_json: "[{\"type\":\"text\",\"text\":${json_quote(inv)}}]",
+            structured_json: .Some("{\"result\":${inv}}"),
+            is_error: false,
+        }
+    }
+
+    if tool_name == "Screenshot" {
+        return handle_screenshot(args_json)
+    }
+
+    if tool_name == "Snapshot" {
+        return handle_snapshot(state, args_json)
+    }
+
+    if tool_name == "FileSystem" {
+        return handle_filesystem(args_json, home_dir)
+    }
+
+    if tool_name == "Process" {
+        let .Some(mode) = json_arg_str(args_json, "mode") else {
+            return ok_text("Error: mode must be either \"list\" or \"kill\".")
+        }
+        let m: str = to_lower_ascii(mode)
+        if m == "list" {
+            let nf: str = json_arg_str(args_json, "name") ?? ""
+            let sb: str = json_arg_str(args_json, "sort_by") ?? "memory"
+            let lim: i32 = (json_arg_i64(args_json, "limit") ?? 20i64).to_i32()
+            return ok_text(os_process_list(nf, sb, lim))
+        }
+        if m == "kill" {
+            let pid_v: u32 = (json_arg_i64(args_json, "pid") ?? 0i64).to_u32()
+            let nf: str = json_arg_str(args_json, "name") ?? ""
+            let force: bool = json_arg_bool(args_json, "force", false)
+            return ok_text(os_process_kill(pid_v, nf, force))
+        }
+        return ok_text("Error: mode must be either \"list\" or \"kill\".")
+    }
+
+    if tool_name == "Clipboard" {
+        let .Some(mode) = json_arg_str(args_json, "mode") else {
+            return ok_text("Error: mode must be either \"get\" or \"set\".")
+        }
+        let m: str = to_lower_ascii(mode)
+        if m == "get" {
+            return match os_clipboard_get() {
+                .Ok(.Some(txt)) => ok_text("Clipboard content:\n${txt}"),
+                .Ok(.None) => ok_text("Clipboard is empty or contains non-text data."),
+                .Err(e) => err_text(e),
+            }
+        }
+        if m == "set" {
+            let .Some(txt) = json_arg_str(args_json, "text") else {
+                return ok_text("Error: text parameter required for set mode.")
+            }
+            return match os_clipboard_set(txt) {
+                .Ok(()) => {
+                    let preview: str = if txt.len() > 100u64 {
+                        let cut: u64 = txt.floor_char_boundary(100u64)
+                        "${txt[0u64..cut]}..."
+                    } else {
+                        txt
+                    }
+                    ok_text("Clipboard set to: ${preview}")
+                },
+                .Err(e) => err_text(e),
+            }
+        }
+        return ok_text("Error: mode must be either \"get\" or \"set\".")
+    }
+
+    if tool_name == "Registry" {
+        let .Some(mode) = json_arg_str(args_json, "mode") else {
+            return ok_text("Error: mode must be \"get\", \"set\", \"delete\", or \"list\".")
+        }
+        let .Some(path) = json_arg_str(args_json, "path") else {
+            return ok_text("Error: path parameter is required.")
+        }
+        let name: str = json_arg_str(args_json, "name") ?? ""
+        let val: str = json_arg_str(args_json, "value") ?? ""
+        let rtype: str = json_arg_str(args_json, "type") ?? "String"
+        return ok_text(os_registry_op(RegOpReq { mode, path, name, value: val, reg_type: rtype }))
+    }
+
+    if tool_name == "PowerShell" {
+        let .Some(cmd) = json_arg_str(args_json, "command") else {
+            return err_text("Error: command parameter is required.")
+        }
+        let timeout_s: i64 = json_arg_i64(args_json, "timeout") ?? 30i64
+        let timeout_ms: u32 = if timeout_s <= 0i64 { 30_000u32 } else { (timeout_s * 1000i64).to_u32() }
+        let max_out: u64 = (json_arg_i64(args_json, "max_output") ?? 20_000i64).to_u64()
+        let wrapped: str = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($$false); ${cmd}"
+        let enc: str = base64_utf16le(wrapped)
+        let (out_txt, rc) = os_run_powershell(enc, timeout_ms)
+        let status_s: str = if rc == -999i32 { "timed out" } else { "${rc}" }
+        return ok_text("Response: ${cap_output(out_txt, max_out)}\nStatus Code: ${status_s}")
+    }
+
+    if tool_name == "Click" {
+        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json)
+        let .Ok((x, y)) = pt_res else {
+            let msg: str = match pt_res { .Err(e) => e, .Ok(_) => "invalid loc" }
+            return err_text(msg)
+        }
+        let btn_s: str = to_lower_ascii(json_arg_str(args_json, "button") ?? "left")
+        let btn: i32 = if btn_s == "right" { 1i32 } else if btn_s == "middle" { 2i32 } else { 0i32 }
+        let clicks: i32 = (json_arg_i64(args_json, "clicks") ?? 1i64).to_i32()
+        if clicks < 0i32 { return err_text("clicks must be 0 or more") }
+        let _ = WinShim.wm_mouse_click(x, y, btn, clicks)
+        let kind: str = if clicks == 0i32 { "Hover" } else if clicks == 1i32 { "Single" } else if clicks == 2i32 { "Double" } else { "${clicks}x" }
+        return ok_text("${kind} ${btn_s} clicked at (${x},${y}).")
+    }
+
+    if tool_name == "Move" {
+        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json)
+        let .Ok((x, y)) = pt_res else {
+            let msg: str = match pt_res { .Err(e) => e, .Ok(_) => "invalid loc" }
+            return err_text(msg)
+        }
+        let drag: bool = json_arg_bool(args_json, "drag", false)
+        if drag {
+            let (sx, sy) = match json_arg_int_list(args_json, "from_loc") {
+                .Some(fl) => if fl.len() == 2u64 { (fl[0u64].to_i32(), fl[1u64].to_i32()) } else { os_cursor_pos() },
+                .None => os_cursor_pos(),
+            }
+            let dur_s: f64 = json_arg_f64(args_json, "duration") ?? 0.2
+            let dur_ms: i32 = (dur_s * 1000.0).to_i64().to_i32()
+            let _ = WinShim.wm_mouse_drag(sx, sy, x, y, dur_ms)
+            return ok_text("Dragged from (${sx},${sy}) to (${x},${y}).")
+        }
+        let _ = WinShim.wm_mouse_move(x, y)
+        return ok_text("Moved the mouse pointer to (${x},${y}).")
+    }
+
+    if tool_name == "Type" {
+        let .Some(text) = json_arg_str(args_json, "text") else {
+            return err_text("text parameter is required")
+        }
+        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json)
+        let .Ok((x, y)) = pt_res else {
+            let msg: str = match pt_res { .Err(e) => e, .Ok(_) => "invalid loc" }
+            return err_text(msg)
+        }
+        let clear: bool = json_arg_bool(args_json, "clear", false)
+        let enter: bool = json_arg_bool(args_json, "press_enter", false)
+        let caret_s: str = to_lower_ascii(json_arg_str(args_json, "caret_position") ?? "idle")
+        let caret_mode: i32 = if caret_s == "start" { 1i32 } else if caret_s == "end" { 2i32 } else { 0i32 }
+        let _ = WinShim.wm_mouse_click(x, y, 0i32, 1i32)
+        std.sys.Clock.sleep(std.time.millis(30i64))
+        let _ = os_type_text(TypeTextReq { text: text.clone(), clear_first: clear, caret_mode, press_enter: enter })
+        return ok_text("Typed ${text} at (${x},${y}).")
+    }
+
+    if tool_name == "Scroll" {
+        let has_loc: bool = false
+        let lx: i32 = 0i32
+        let ly: i32 = 0i32
+        if json_obj_raw_field(args_json, "loc").is_some() || json_obj_raw_field(args_json, "label").is_some() {
+            match resolve_point(state, args_json) {
+                .Ok((px, py)) => { has_loc = true; lx = px; ly = py },
+                .Err(e) => return err_text(e),
+            }
+        }
+        let stype: str = to_lower_ascii(json_arg_str(args_json, "type") ?? "vertical")
+        let dir: str = to_lower_ascii(json_arg_str(args_json, "direction") ?? "down")
+        let times: i32 = (json_arg_i64(args_json, "wheel_times") ?? 1i64).to_i32()
+        let horiz: bool = stype == "horizontal" || dir == "left" || dir == "right"
+        let sign: i32 = if dir == "up" || dir == "right" { 1i32 } else { -1i32 }
+        let _ = WinShim.wm_mouse_scroll(if has_loc { 1i32 } else { 0i32 }, lx, ly, if horiz { 1i32 } else { 0i32 }, sign * times * 120i32)
+        let where_s: str = if has_loc { "(${lx},${ly})" } else { "the current mouse position" }
+        return ok_text("Scrolled ${stype} ${dir} by ${times} wheel times at ${where_s}.")
+    }
+
+    if tool_name == "Shortcut" {
+        let .Some(sc) = json_arg_str(args_json, "shortcut") else {
+            return err_text("shortcut parameter is required")
+        }
+        if !os_shortcut(sc) {
+            return err_text("Invalid shortcut: ${sc}")
+        }
+        return ok_text("Pressed ${sc}.")
+    }
+
+    if tool_name == "Wait" {
+        let dur: i64 = json_arg_i64(args_json, "duration") ?? 1i64
+        let rem_ms: i64 = if dur > 0i64 { dur * 1000i64 } else { 0i64 }
+        while rem_ms > 0i64 {
+            if os_stop_requested() { break }
+            let step: i64 = if rem_ms > 250i64 { 250i64 } else { rem_ms }
+            std.sys.Clock.sleep(std.time.millis(step))
+            rem_ms -= step
+        }
+        return ok_text("Waited for ${dur} seconds.")
+    }
+
+    if tool_name == "WaitFor" {
+        let .Some(cond_raw) = json_arg_str(args_json, "condition") else {
+            return err_text("condition parameter is required")
+        }
+        let cond: str = to_lower_ascii(cond_raw).replace("-", "_")
+        let needle_txt: str = to_lower_ascii(json_arg_str(args_json, "text") ?? "")
+        let needle_win: str = to_lower_ascii(json_arg_str(args_json, "window_name") ?? "")
+        let timeout_s: f64 = json_arg_f64(args_json, "timeout") ?? 10.0
+        let interval_s: f64 = json_arg_f64(args_json, "interval") ?? 0.25
+        let use_dom: bool = json_arg_bool(args_json, "use_dom", false)
+        let start_ms: u64 = os_unix_ms()
+        let deadline_ms: u64 = start_ms + (timeout_s * 1000.0).to_i64().to_u64()
+        let sleep_ms: i64 = (interval_s * 1000.0).to_i64()
+        if sleep_ms < 50i64 { sleep_ms = 50i64 }
+        let attempts: u64 = 0u64
+
+        loop {
+            attempts += 1u64
+            let snap: str = os_snapshot_uia(SnapshotReq {
+                filter_region: false, rl: 0i32, rt: 0i32, rr: 0i32, rb: 0i32,
+                use_ui_tree: cond != "active_window",
+                use_dom,
+            })
+            let low_snap: str = to_lower_ascii(snap)
+            let matched: bool = if cond == "active_window" || cond == "window" {
+                let target: str = if !needle_win.is_empty() { needle_win } else { needle_txt }
+                !target.is_empty() && low_snap.contains(target) && low_snap.contains("\"focused\":true")
+            } else {
+                let ok_t: bool = needle_txt.is_empty() || low_snap.contains(needle_txt)
+                let ok_w: bool = needle_win.is_empty() || low_snap.contains(needle_win)
+                ok_t && ok_w
+            }
+            if matched {
+                let el_ms: u64 = os_unix_ms() - start_ms
+                return ok_text("WaitFor condition '${cond}' satisfied after ${el_ms}ms and ${attempts} attempt(s).")
+            }
+            if os_unix_ms() >= deadline_ms || os_stop_requested() {
+                return err_text("Timed out waiting for '${cond}' after ${attempts} attempt(s).")
+            }
+            std.sys.Clock.sleep(std.time.millis(sleep_ms))
+        }
+    }
+
+    if tool_name == "App" {
+        let mode: str = to_lower_ascii(json_arg_str(args_json, "mode") ?? "launch")
+        if mode == "launch_executable" {
+            let .Some(exe) = json_arg_str(args_json, "executable") else {
+                return err_text("executable is required for mode=\"launch_executable\"")
+            }
+            let args_vec: Vec<str> = json_arg_str_list(args_json, "args") ?? []
+            let cwd: str = json_arg_str(args_json, "cwd") ?? ""
+            let .Some(pid) = os_app_launch_exec(ExecLaunchSpec {
+                exe: exe.clone(),
+                args_nl: std.text.join(args_vec, "\n"),
+                cwd: cwd.clone(),
+            }) else {
+                return err_text("Failed to launch executable: ${exe}")
+            }
+            let cwd_j: str = if cwd.is_empty() { "null" } else { json_quote(cwd) }
+            return ok_text("{\"pid\":${pid},\"executable\":${json_quote(exe)},\"cwd\":${cwd_j}}")
+        }
+        let name: str = json_arg_str(args_json, "name") ?? ""
+        if mode == "launch" {
+            if name.is_empty() { return err_text("name is required for mode=\"launch\"") }
+            if os_app_launch(name) { return ok_text("Launched ${name}.") }
+            return err_text("Failed to launch ${name}.")
+        }
+        if mode == "switch" {
+            if name.is_empty() { return err_text("name is required for mode=\"switch\"") }
+            if os_app_switch(name) { return ok_text("Switched to ${name}.") }
+            return err_text("Window not found: ${name}")
+        }
+        if mode == "resize" {
+            let wloc: Option<Vec<i64>> = json_arg_int_list(args_json, "window_loc")
+            let wsz: Option<Vec<i64>> = json_arg_int_list(args_json, "window_size")
+            let (has_loc, x, y) = match wloc {
+                .Some(v) => if v.len() == 2u64 { (true, v[0u64].to_i32(), v[1u64].to_i32()) } else { (false, 0i32, 0i32) },
+                .None => (false, 0i32, 0i32),
+            }
+            let (has_sz, w, h) = match wsz {
+                .Some(v) => if v.len() == 2u64 { (true, v[0u64].to_i32(), v[1u64].to_i32()) } else { (false, 0i32, 0i32) },
+                .None => (false, 0i32, 0i32),
+            }
+            if os_app_resize(ResizeSpec { name: name.clone(), has_loc, x, y, has_size: has_sz, w, h }) {
+                return ok_text("Resized window.")
+            }
+            return err_text("Failed to resize window.")
+        }
+        return err_text("Unknown App mode: ${mode}")
+    }
+
+    if tool_name == "MultiSelect" {
+        let press_ctrl: bool = json_arg_bool(args_json, "press_ctrl", true)
+        let pts: Vec<(i32, i32)> = []
+        if json_obj_raw_field(args_json, "locs") is .Some(raw_locs) {
+            if json_array_elements(raw_locs) is .Some(items) {
+                for item in items {
+                    if json_array_elements(item) is .Some(pair) {
+                        if pair.len() == 2u64 {
+                            let xo: Option<i64> = try { .Some(std.num.parse_i64(pair[0u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                            let yo: Option<i64> = try { .Some(std.num.parse_i64(pair[1u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                            if xo is .Some(xv) {
+                                if yo is .Some(yv) { pts.push((xv.to_i32(), yv.to_i32())) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if json_arg_int_list(args_json, "labels") is .Some(lbls) {
+            for lbl in lbls {
+                let found: Option<ElementCoord> = std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
+                    match st.labels.lookup(lbl) {
+                        .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
+                        .None => .None,
+                    }
+                })
+                if found is .Some(c) { pts.push((c.x, c.y)) }
+            }
+        }
+        if pts.is_empty() { return err_text("Either locs or labels must be provided.") }
+        if press_ctrl { WinShim.wm_key_ctrl(1i32) }
+        defer { if press_ctrl { WinShim.wm_key_ctrl(0i32) } }
+        let out: str = "Multi-selected elements at:\n"
+        for (px, py) in pts {
+            let _ = WinShim.wm_mouse_click(px, py, 0i32, 1i32)
+            std.sys.Clock.sleep(std.time.millis(30i64))
+            out.push("(${px},${py})\n")
+        }
+        return ok_text(out)
+    }
+
+    if tool_name == "MultiEdit" {
+        let edits_done: Vec<str> = []
+        if json_obj_raw_field(args_json, "locs") is .Some(raw_locs) {
+            if json_array_elements(raw_locs) is .Some(items) {
+                for item in items {
+                    if json_array_elements(item) is .Some(triple) {
+                        if triple.len() == 3u64 {
+                            let xo: Option<i64> = try { .Some(std.num.parse_i64(triple[0u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                            let yo: Option<i64> = try { .Some(std.num.parse_i64(triple[1u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                            let .Some(xv) = xo else { continue }
+                            let .Some(yv) = yo else { continue }
+                            let x: i32 = xv.to_i32()
+                            let y: i32 = yv.to_i32()
+                            let txt: str = decode_json_str(triple[2u64]) ?? triple[2u64].clone()
+                            let _ = WinShim.wm_mouse_click(x, y, 0i32, 1i32)
+                            std.sys.Clock.sleep(std.time.millis(25i64))
+                            let _ = os_type_text(TypeTextReq { text: txt.clone(), clear_first: false, caret_mode: 0i32, press_enter: false })
+                            edits_done.push("(${x},${y}) with text '${txt}'")
+                        }
+                    }
+                }
+            }
+        }
+        if json_obj_raw_field(args_json, "labels") is .Some(raw_lbls) {
+            if json_array_elements(raw_lbls) is .Some(items) {
+                for item in items {
+                    if json_array_elements(item) is .Some(pair) {
+                        if pair.len() == 2u64 {
+                            let lo: Option<i64> = try { .Some(std.num.parse_i64(pair[0u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                            let .Some(lbl) = lo else { continue }
+                            let txt: str = decode_json_str(pair[1u64]) ?? pair[1u64].clone()
+                            let found: Option<ElementCoord> = std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
+                                match st.labels.lookup(lbl) {
+                                    .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
+                                    .None => .None,
+                                }
+                            })
+                            if found is .Some(c) {
+                                let _ = WinShim.wm_mouse_click(c.x, c.y, 0i32, 1i32)
+                                std.sys.Clock.sleep(std.time.millis(25i64))
+                                let _ = os_type_text(TypeTextReq { text: txt.clone(), clear_first: false, caret_mode: 0i32, press_enter: false })
+                                edits_done.push("(${c.x},${c.y}) with text '${txt}'")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if edits_done.is_empty() { return err_text("Either locs or labels must be provided.") }
+        let joined_edits: str = std.text.join(edits_done, ", ")
+        return ok_text("Multi-edited elements at: ${joined_edits}")
+    }
+
+    if tool_name == "Notification" {
+        let .Some(title) = json_arg_str(args_json, "title") else { return err_text("title is required") }
+        let .Some(message) = json_arg_str(args_json, "message") else { return err_text("message is required") }
+        let app_id: str = json_arg_str(args_json, "app_id") ?? "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+        let esc_t: str = title.replace("'", "''").replace("&", "&amp;").replace("<", "&lt;")
+        let esc_m: str = message.replace("'", "''").replace("&", "&amp;").replace("<", "&lt;")
+        let esc_a: str = app_id.replace("'", "''")
+        let ps: str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; $$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">${esc_t}</text><text id=\"2\">${esc_m}</text></binding></visual></toast>'); $$toast = [Windows.UI.Notifications.ToastNotification]::new($$xml); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${esc_a}').Show($$toast)"
+        let (_, rc) = os_run_powershell(base64_utf16le(ps), 10_000u32)
+        if rc == 0i32 { return ok_text("Notification sent: ${title}") }
+        return ok_text("Notification attempted (exit ${rc}): ${title}")
+    }
+
+    if tool_name == "Scrape" {
+        let .Some(url) = json_arg_str(args_json, "url") else { return err_text("url parameter is required") }
+        let use_dom: bool = json_arg_bool(args_json, "use_dom", false)
+        if use_dom {
+            let snap: str = os_snapshot_uia(SnapshotReq {
+                filter_region: false, rl: 0i32, rt: 0i32, rr: 0i32, rb: 0i32,
+                use_ui_tree: true, use_dom: true,
+            })
+            return ok_text("URL: ${url}\nContent:\n${snap}")
+        }
+        return match os_http_get(url) {
+            .Ok(body) => ok_text("URL: ${url}\nContent:\n${cap_output(strip_html_basic(body), 20_000u64)}"),
+            .Err(e) => err_text("Error scraping ${url}: ${e}"),
+        }
+    }
+
+    err_text("Unknown tool: ${tool_name}")
+}

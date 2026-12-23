@@ -1,0 +1,196 @@
+/// OS primitives backed by `sys_shim.c`.
+namespace pc_watch
+
+pub shareable extern service PwShim {
+    fn pw_is_windows() -> i32 = "pw_is_windows";
+    fn pw_pid() -> u32 = "pw_pid";
+    fn pw_unix_ms() -> u64 = "pw_unix_ms";
+    fn pw_mono_ms() -> u64 = "pw_mono_ms";
+    fn pw_iso_utc_sec(ms: u64, mut buf: [u8]) -> i64 = "pw_iso_utc_sec";
+    fn pw_iso_local_sec(ms: u64, mut buf: [u8]) -> i64 = "pw_iso_local_sec";
+    fn pw_self_exe(mut buf: [u8]) -> i64 = "pw_self_exe";
+    fn pw_install_stop_handler() -> i32 = "pw_install_stop_handler";
+    fn pw_stop_requested() -> i32 = "pw_stop_requested";
+    fn pw_request_stop() = "pw_request_stop";
+    fn pw_trim_working_set() = "pw_trim_working_set";
+    fn pw_try_lock_singleton(win_mutex: std.ffi.CStr, posix_path: std.ffi.CStr) -> i64 = "pw_try_lock_singleton";
+    fn pw_unlock_singleton(handle: i64) = "pw_unlock_singleton";
+    fn pw_append_flushed_rotate(path: std.ffi.CStr, data: [u8], max_bytes: u64) -> i32 = "pw_append_flushed_rotate";
+    fn pw_proc_spawn(exe: std.ffi.CStr, args_nl: std.ffi.CStr, cwd: std.ffi.CStr, log_path: std.ffi.CStr) -> i64 = "pw_proc_spawn";
+    fn pw_proc_pid(handle: i64) -> u32 = "pw_proc_pid";
+    fn pw_proc_wait_slice(handle: i64, timeout_ms: u32, mut exit_code_out: i32) -> i32 = "pw_proc_wait_slice";
+    fn pw_proc_kill(handle: i64) = "pw_proc_kill";
+    fn pw_proc_free(handle: i64) = "pw_proc_free";
+    fn pw_freeze_init() -> i64 = "pw_freeze_init";
+    fn pw_freeze_sample(handle: i64, mut buf: [u8]) -> i64 = "pw_freeze_sample";
+    fn pw_freeze_close(handle: i64) = "pw_freeze_close";
+    fn pw_list_procs_by_name(exe_name: std.ffi.CStr, mut buf: [u8]) -> i64 = "pw_list_procs_by_name";
+    fn pw_is_pid_alive(pid: u32) -> i32 = "pw_is_pid_alive";
+    fn pw_lock_file_read(path: std.ffi.CStr) -> i64 = "pw_lock_file_read";
+    fn pw_unlock_file(handle: i64) = "pw_unlock_file";
+    fn pw_kill_verified_pid(pid: u32, expected_start_ms: u64) -> i32 = "pw_kill_verified_pid";
+    fn pw_run_hidden(exe: std.ffi.CStr, args_nl: std.ffi.CStr) -> i32 = "pw_run_hidden";
+}
+
+pub fn os_is_windows() -> bool needs { PwShim } {
+    PwShim.pw_is_windows() != 0i32
+}
+
+pub fn os_pid() -> u64 needs { PwShim } {
+    PwShim.pw_pid().to_u64()
+}
+
+pub fn os_unix_ms() -> u64 needs { PwShim } {
+    PwShim.pw_unix_ms()
+}
+
+pub fn os_mono_ms() -> u64 needs { PwShim } {
+    PwShim.pw_mono_ms()
+}
+
+pub fn os_iso_utc_sec(ms: u64) -> str needs { PwShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = PwShim.pw_iso_utc_sec(ms, mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "1970-01-01T00:00:00Z" }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "1970-01-01T00:00:00Z" }
+}
+
+pub fn os_iso_local_sec(ms: u64) -> str needs { PwShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = PwShim.pw_iso_local_sec(ms, mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "1970-01-01T00:00:00" }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "1970-01-01T00:00:00" }
+}
+
+pub fn os_self_exe() -> Option<str> needs { PwShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    for _ in 0..1024u64 { buf.push(0u8) }
+    let n: i64 = PwShim.pw_self_exe(mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0i64 { return .None }
+    try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn os_install_stop_handler() -> bool needs { PwShim } {
+    PwShim.pw_install_stop_handler() != 0i32
+}
+
+pub fn os_stop_requested() -> bool needs { PwShim } {
+    PwShim.pw_stop_requested() != 0i32
+}
+
+pub fn os_trim_working_set() needs { PwShim } {
+    PwShim.pw_trim_working_set()
+}
+
+pub fn os_try_lock_singleton(win_mutex: str, posix_path: str) -> i64 needs { PwShim } {
+    provide { std.mem.Arena } {
+        let cw: std.ffi.CStr = try { std.ffi.CStr.from_str(win_mutex)? } catch { std.Malformed { .. } => return -10i64 }
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(posix_path)? } catch { std.Malformed { .. } => return -11i64 }
+        PwShim.pw_try_lock_singleton(cw, cp)
+    }
+}
+
+pub fn os_unlock_singleton(handle: i64) needs { PwShim } {
+    PwShim.pw_unlock_singleton(handle)
+}
+
+pub fn os_append_flushed_rotate(path: str, text: str, max_bytes: u64) -> bool needs { PwShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        PwShim.pw_append_flushed_rotate(cp, bytes.view_of(), max_bytes) == 1i32
+    }
+}
+
+pub struct SpawnSpec {
+    pub exe: str,
+    pub args_nl: str,
+    pub cwd: str,
+    pub log_path: str,
+}
+
+pub fn os_proc_spawn(spec: SpawnSpec) -> i64 needs { PwShim } {
+    provide { std.mem.Arena } {
+        let ce: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.exe)? } catch { std.Malformed { .. } => return 0i64 }
+        let ca: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.args_nl)? } catch { std.Malformed { .. } => return 0i64 }
+        let cc: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.cwd)? } catch { std.Malformed { .. } => return 0i64 }
+        let cl: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.log_path)? } catch { std.Malformed { .. } => return 0i64 }
+        PwShim.pw_proc_spawn(ce, ca, cc, cl)
+    }
+}
+
+pub fn os_proc_pid(handle: i64) -> u64 needs { PwShim } {
+    PwShim.pw_proc_pid(handle).to_u64()
+}
+
+pub fn os_proc_wait_slice(handle: i64, timeout_ms: u32) -> Option<i32> needs { PwShim } {
+    let code: i32 = 0i32
+    let done: i32 = PwShim.pw_proc_wait_slice(handle, timeout_ms, mut code)
+    if done == 1i32 { .Some(code) } else { .None }
+}
+
+pub fn os_proc_kill(handle: i64) needs { PwShim } {
+    PwShim.pw_proc_kill(handle)
+}
+
+pub fn os_proc_free(handle: i64) needs { PwShim } {
+    PwShim.pw_proc_free(handle)
+}
+
+pub fn os_freeze_init() -> i64 needs { PwShim } {
+    PwShim.pw_freeze_init()
+}
+
+pub fn os_freeze_sample(handle: i64) -> Option<str> needs { PwShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(8192u64)
+    for _ in 0..8192u64 { buf.push(0u8) }
+    let n: i64 = PwShim.pw_freeze_sample(handle, mut buf.items.slice_mut(0u64, 8192u64))
+    if n <= 0i64 { return .None }
+    try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn os_freeze_close(handle: i64) needs { PwShim } {
+    PwShim.pw_freeze_close(handle)
+}
+
+pub fn os_list_procs_by_name(exe_name: str) -> Option<str> needs { PwShim } {
+    provide { std.mem.Arena } {
+        let cn: std.ffi.CStr = try { std.ffi.CStr.from_str(exe_name)? } catch { std.Malformed { .. } => return .None }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+        for _ in 0..16384u64 { buf.push(0u8) }
+        let n: i64 = PwShim.pw_list_procs_by_name(cn, mut buf.items.slice_mut(0u64, 16384u64))
+        if n <= 0i64 { return .None }
+        try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+    }
+}
+
+pub fn os_is_pid_alive(pid: u64) -> bool needs { PwShim } {
+    if pid == 0u64 || pid > 4_294_967_295u64 { return false }
+    PwShim.pw_is_pid_alive(pid.to_u32()) == 1i32
+}
+
+pub fn os_lock_file_read(path: str) -> i64 needs { PwShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0i64 }
+        PwShim.pw_lock_file_read(cp)
+    }
+}
+
+pub fn os_unlock_file(handle: i64) needs { PwShim } {
+    PwShim.pw_unlock_file(handle)
+}
+
+pub fn os_kill_verified_pid(pid: u64, expected_start_ms: u64) -> bool needs { PwShim } {
+    if pid <= 4u64 || pid > 4_294_967_295u64 { return false }
+    PwShim.pw_kill_verified_pid(pid.to_u32(), expected_start_ms) == 1i32
+}
+
+pub fn os_run_hidden(exe: str, args_nl: str) -> i32 needs { PwShim } {
+    provide { std.mem.Arena } {
+        let ce: std.ffi.CStr = try { std.ffi.CStr.from_str(exe)? } catch { std.Malformed { .. } => return -1i32 }
+        let ca: std.ffi.CStr = try { std.ffi.CStr.from_str(args_nl)? } catch { std.Malformed { .. } => return -1i32 }
+        PwShim.pw_run_hidden(ce, ca)
+    }
+}

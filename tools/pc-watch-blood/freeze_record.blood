@@ -1,0 +1,91 @@
+/// Flushed Windows PC freeze black-box recorder (`pc-watch freeze-record`).
+/// Exact JSONL output parity with `tokens-and-context/tools/pc-freeze-recorder.py`,
+/// using native Win32 + dynamic PDH + dynamic NVML (zero Python, zero child nvidia-smi).
+namespace pc_watch
+
+pub const DEFAULT_MAX_BYTES: u64 = 10_485_760u64 // 10 MiB
+
+pub struct FreezeOpts {
+    pub out_path: Option<str>,
+    pub interval_sec: u64,
+    pub max_bytes: u64,
+    pub once: bool,
+    pub no_singleton: bool,
+}
+
+pub fn default_blackbox_path(home: str, is_win: bool) -> str {
+    let t3: str = join_path_os(home, ".t3", is_win)
+    let ud: str = join_path_os(t3, "userdata", is_win)
+    join_path_os(ud, "pc-freeze-blackbox.jsonl", is_win)
+}
+
+priv fn sleep_interval_interruptible(interval_sec: u64) -> bool needs { std.sys.Clock, PwShim } {
+    let rem_ms: u64 = (if interval_sec == 0u64 { 1u64 } else { interval_sec }) * 1000u64
+    while rem_ms > 0u64 {
+        if os_stop_requested() { return false }
+        let step: u64 = if rem_ms > 200u64 { 200u64 } else { rem_ms }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem_ms -= step
+    }
+    !os_stop_requested()
+}
+
+pub fn run_freeze_record(opts: FreezeOpts, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, PwShim } {
+    let is_win: bool = os_is_windows()
+    let out_path: str = match opts.out_path {
+        .Some(p) => p,
+        .None => default_blackbox_path(home, is_win),
+    }
+    if parent_dir_os(out_path) is .Some(pd) {
+        let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+    }
+
+    let lock_handle: i64 = 0i64
+    if !opts.once && !opts.no_singleton {
+        let win_name: str = "Local\\PcWatch_FreezeRecord"
+        let posix_path: str = join_path_os(home, ".pc-watch-freeze.lock", false)
+        lock_handle = os_try_lock_singleton(win_name, posix_path)
+        if lock_handle == 0i64 {
+            std.sys.Stdio.eprintln("pc-watch freeze-record: already running; exiting")
+            return 0u8
+        }
+    }
+    defer {
+        if lock_handle > 0i64 {
+            os_unlock_singleton(lock_handle)
+        }
+    }
+
+    let sampler: i64 = os_freeze_init()
+    if sampler <= 0i64 {
+        std.sys.Stdio.eprintln("pc-watch freeze-record: failed to initialize sampler")
+        return 1u8
+    }
+    defer os_freeze_close(sampler)
+
+    if opts.once {
+        // Brief window so CPU, per-process CPU, and PDH disk deltas are populated.
+        std.sys.Clock.sleep(std.time.millis(300i64))
+        let .Some(line) = os_freeze_sample(sampler) else {
+            std.sys.Stdio.eprintln("pc-watch freeze-record: failed to capture sample")
+            return 1u8
+        }
+        let ok: bool = os_append_flushed_rotate(out_path, "${line}\n", opts.max_bytes)
+        let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("${line}\n").view_of())? }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    os_trim_working_set()
+    let ticks: u64 = 0u64
+    while sleep_interval_interruptible(opts.interval_sec) {
+        if os_freeze_sample(sampler) is .Some(line) {
+            let _ = os_append_flushed_rotate(out_path, "${line}\n", opts.max_bytes)
+        }
+        ticks += 1u64
+        if ticks >= 30u64 {
+            ticks = 0u64
+            os_trim_working_set()
+        }
+    }
+    0u8
+}
