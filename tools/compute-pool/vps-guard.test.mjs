@@ -2,11 +2,11 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { cpuPctBetween, cpuStatusBetween, findAbandonedZombies, ioDelegated, parseCgroupLimits, parseGameServices, parsePsi, poolSliceIsSet, poolSystemdArgs, readCgroupStatus, readCpuTicks, readPsi, renderGuardUnits, slicePath, doorStatus } from "./vps-guard.mjs";
+import { cpuPctBetween, cpuStatusBetween, DOOR_BIN_DEST, DOOR_BUN_EXEC, doorStatus, findAbandonedZombies, installDoorBinary, ioDelegated, parseCgroupLimits, parseGameServices, parsePsi, poolSliceIsSet, poolSystemdArgs, readCgroupStatus, readCpuTicks, readPsi, renderGuardUnits, resolveDoorBinary, slicePath } from "./vps-guard.mjs";
 
 test("aggregate /proc/stat CPU delta excludes guest double-counting and includes I/O wait in idle", () => {
   const before = readCpuTicks("cpu 100 10 30 100 20 1 2 3 10 4\ncpu0 1 2 3 4");
@@ -114,11 +114,48 @@ test("the build door's pool is idle at the cgroup root, and its holder is the de
   const holder = units["/etc/systemd/system/compute-builds.service"];
   for (const line of ["Slice=compute-pool.slice", "Delegate=yes", "DelegateSubgroup=holder"]) assert.match(holder, new RegExp("^" + line + "$", "m"));
   const door = units["/etc/systemd/system/compute-door.service"];
-  assert.match(door, /^ExecStart=\/usr\/local\/bin\/bun \/usr\/local\/lib\/compute\/door\.ts$/m);
+  assert.match(door, /^ExecStart=\/usr\/local\/bin\/compute-door$/m);
   assert.doesNotMatch(door, /^Slice=/m); // the door itself stays in system.slice at normal weight
+  const fallbackDoor = renderGuardUnits({ uid: 993, cores: 8, doorExecStart: DOOR_BUN_EXEC })["/etc/systemd/system/compute-door.service"];
+  assert.match(fallbackDoor, /^ExecStart=\/usr\/local\/bin\/bun \/usr\/local\/lib\/compute\/door\.ts$/m);
   assert.deepEqual(doorStatus({ active: "active\n", mirrors: JSON.stringify({ "t3-x-1a2b": { origin: "/user.slice/x", moved: 3, since: 1 } }) }),
     { door: "active", pools: [{ name: "t3-x-1a2b", origin: "/user.slice/x", moved: 3 }] });
   assert.deepEqual(doorStatus({ mirrors: "garbage" }), { door: "unknown", pools: [] });
+});
+
+test("resolveDoorBinary prefers Blood binary (env > staged > installed) and falls back to Bun when absent or unhealthy", () => {
+  const home = "/srv/t3";
+  const staged = path.join(home, ".cache", "blood-bins", "compute-door");
+  const envBin = "/opt/custom/compute-door";
+  assert.deepEqual(
+    resolveDoorBinary({ home, env: { COMPUTE_DOOR_BIN: envBin }, probe: (p) => p === envBin || p === staged }),
+    { kind: "blood", src: envBin, dest: DOOR_BIN_DEST, execStart: DOOR_BIN_DEST },
+  );
+  assert.deepEqual(
+    resolveDoorBinary({ home, env: {}, probe: (p) => p === staged || p === DOOR_BIN_DEST }),
+    { kind: "blood", src: staged, dest: DOOR_BIN_DEST, execStart: DOOR_BIN_DEST },
+  );
+  assert.deepEqual(
+    resolveDoorBinary({ home, env: {}, probe: (p) => p === DOOR_BIN_DEST }),
+    { kind: "blood", src: DOOR_BIN_DEST, dest: DOOR_BIN_DEST, execStart: DOOR_BIN_DEST },
+  );
+  const fallback = resolveDoorBinary({ home, env: {}, probe: () => false });
+  assert.equal(fallback.kind, "bun");
+  assert.equal(fallback.execStart, DOOR_BUN_EXEC);
+});
+
+test("installDoorBinary writes atomically without leaving temp files behind", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-door-install-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const src = path.join(dir, "staged-door");
+  const dest = path.join(dir, "bin", "compute-door");
+  writeFileSync(src, "ELF-mock-blood-binary-v1");
+  installDoorBinary(src, dest);
+  assert.equal(readFileSync(dest, "utf8"), "ELF-mock-blood-binary-v1");
+  writeFileSync(src, "ELF-mock-blood-binary-v2");
+  installDoorBinary(src, dest);
+  assert.equal(readFileSync(dest, "utf8"), "ELF-mock-blood-binary-v2");
+  assert.deepEqual(readdirSync(path.dirname(dest)), ["compute-door"]);
 });
 
 test("compute exposes the VPS guard subcommand and validates flags before probing", () => {

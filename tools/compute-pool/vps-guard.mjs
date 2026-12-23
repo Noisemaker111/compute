@@ -1,6 +1,6 @@
 // compute vps-guard: inspect system.slice PSI and pool cgroup usage, or install fluid systemd weights for the VPS.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sampleInterval } from "node:timers/promises";
@@ -199,18 +199,61 @@ export const SSHD_UNIT = "ssh.service";
 export const SSHD_PROPS = ["CPUWeight=10000", "IOWeight=10000", "MemoryMin=256M"];
 
 /**
- * The build door (door.ts): builds that skip `compute run` (plain ssh, agents' cargo, services) are moved by a root daemon
- * into compute.slice, which sits beside system.slice and user.slice at the ROOT of the cgroup tree with CPUWeight=idle, so
- * they get every core nothing else wants and yield to the maps, sshd, T3 and shells on every wakeup. A cgroup's idle flag
- * only ranks it against its siblings, which is why the pool has to be at the root (and why the user pool's parent,
- * user@<uid>.service/compute.slice, is made idle too: its only sibling that matters is app.slice, where t3.service runs).
- * compute-builds.service holds the delegated subtree the door writes into; stopping it kills every caught build.
+ * The build door (`compute-door` Blood binary, with `door.ts` kept as Bun fallback): builds that skip `compute run`
+ * (plain ssh, agents' cargo, services) are moved by a root daemon into compute.slice, which sits beside system.slice
+ * and user.slice at the ROOT of the cgroup tree with CPUWeight=idle, so they get every core nothing else wants and
+ * yield to the maps, sshd, T3 and shells on every wakeup. A cgroup's idle flag only ranks it against its siblings,
+ * which is why the pool has to be at the root (and why the user pool's parent, user@<uid>.service/compute.slice, is
+ * made idle too: its only sibling that matters is app.slice, where t3.service runs). compute-builds.service holds the
+ * delegated subtree the door writes into; stopping it kills every caught build.
  */
 export const DOOR_SRC = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "door.ts");
 export const DOOR_DEST = "/usr/local/lib/compute/door.ts";
+export const DOOR_BIN_DEST = "/usr/local/bin/compute-door";
+export const DOOR_BUN_EXEC = "/usr/local/bin/bun " + DOOR_DEST;
 export const DOOR_UNITS = ["compute-door.service", "compute-builds.service"];
 
-export function renderGuardUnits({ uid, io = false, cores = os.cpus().length }) {
+export function probeDoorBinary(bin) {
+  if (!bin || !existsSync(bin)) return false;
+  try {
+    const out = execFileSync(bin, ["--version"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
+    return out.trim().startsWith("compute-door ");
+  } catch {
+    return false;
+  }
+}
+
+/** Prefer a healthy staged/installed native Blood `compute-door` binary; fall back to Bun + `door.ts`. */
+export function resolveDoorBinary({ home = "", env = process.env, dest = DOOR_BIN_DEST, probe = probeDoorBinary } = {}) {
+  const candidates = [
+    env?.COMPUTE_DOOR_BIN || "",
+    home ? path.join(home, ".cache", "blood-bins", "compute-door") : "",
+    dest,
+  ];
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    if (probe(cand)) return { kind: "blood", src: cand, dest, execStart: dest };
+  }
+  return { kind: "bun", src: DOOR_SRC, dest: DOOR_DEST, execStart: DOOR_BUN_EXEC };
+}
+
+/** Atomically install the root-owned `compute-door` binary (temp file + rename avoids ETXTBSY while running). */
+export function installDoorBinary(src, dest = DOOR_BIN_DEST) {
+  mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.tmp.${process.pid}`;
+  try {
+    copyFileSync(src, tmp);
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, dest);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+export function renderGuardUnits({ uid, io = false, cores = os.cpus().length, doorExecStart = DOOR_BIN_DEST }) {
   if (!Number.isSafeInteger(uid) || uid <= 0) throw new Error("A non-root T3 UID is required");
   const ceil = linuxSliceCeiling({ cores });
   const idle = (desc, ioWeight) => [
@@ -236,7 +279,7 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length }) 
     ].join("\n"),
     "/etc/systemd/system/compute-door.service": [
       "[Unit]", "Description=compute door: every build on this box runs in the idle build pool", "Wants=compute-builds.service", "After=compute-builds.service", "",
-      "[Service]", "ExecStart=/usr/local/bin/bun " + DOOR_DEST, "Restart=always", "RestartSec=1", "",
+      "[Service]", "ExecStart=" + doorExecStart, "Restart=always", "RestartSec=1", "",
       "[Install]", "WantedBy=multi-user.target", "",
     ].join("\n"),
   };
@@ -382,9 +425,10 @@ export async function vpsGuardCommand(args, { isVps, getLimits }) {
   const io = ioDelegated(uid);
   // The game host share (host-share.mjs): every login slice idle-weight but the game logins'.
   const games = gameUids(logins);
-  const units = { ...renderGuardUnits({ uid, io }), ...renderHostShareUnits(games) };
+  const doorBin = resolveDoorBinary({ home: t3.home });
+  const units = { ...renderGuardUnits({ uid, io, doorExecStart: doorBin.execStart }), ...renderHostShareUnits(games) };
   const pool = mode === "--apply" ? poolSystemdArgs(await getLimits(t3.home), io) : null;
-  // The door runs as root, so it runs from a root-owned copy, never from the t3-writable install.
+  // Always keep a root-owned copy of door.ts alongside the Blood binary for instant rollback or fallback.
   units[DOOR_DEST] = readFileSync(DOOR_SRC, "utf8");
   for (const [file, body] of Object.entries(units)) {
     if (mode === "--apply") {
@@ -392,6 +436,16 @@ export async function vpsGuardCommand(args, { isVps, getLimits }) {
       writeFileSync(file, body);
     }
     console.log(file === DOOR_DEST ? `${file} (${body.length} bytes from ${DOOR_SRC})` : file + "\n" + body);
+  }
+  if (doorBin.kind === "blood") {
+    if (mode === "--apply" && path.resolve(doorBin.src) !== path.resolve(doorBin.dest)) {
+      installDoorBinary(doorBin.src, doorBin.dest);
+    }
+    console.log(
+      path.resolve(doorBin.src) === path.resolve(doorBin.dest)
+        ? `${doorBin.dest} (existing Blood binary)`
+        : `${doorBin.dest} (Blood binary from ${doorBin.src})`,
+    );
   }
   if (pool) {
     const run = (cmd, runArgs) => execFileSync(cmd, runArgs, { stdio: "inherit" });
