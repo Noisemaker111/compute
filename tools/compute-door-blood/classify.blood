@@ -1,0 +1,466 @@
+/// Pure classification, cgroup filtering, POSIX path helpers, SHA-1, and mirror naming
+/// matching `tools/compute-pool/door.ts`.
+namespace compute_door
+
+pub const POOL_REL: str = "compute.slice/compute-pool.slice/compute-builds.service"
+pub const HOLDER_UNIT: str = "compute-builds.service"
+pub const STATE_FILE: str = "/run/compute-door/mirrors.json"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ClassifyResult {
+    Tree,
+    None,
+}
+
+pub fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+pub fn is_word_or_dash(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 95u8
+        || c == 45u8
+}
+
+pub fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_dash_digits_at(s: str, off: u64) -> bool {
+    if s.len() <= off + 1u64 { return false }
+    if s.byte(off) != 45u8 { return false }
+    for i in (off + 1u64)..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Exact match for `BUILD_COMM`:
+/// `/^(?:cargo-[\w-]+|rustc|rustdoc|clippy-driver|cc1(?:plus|obj)?|cc|c\+\+|gcc(?:-\d+)?|g\+\+(?:-\d+)?|clang(?:\+\+)?(?:-\d+)?|collect2|ld(?:\.(?:bfd|gold|lld|mold))?|lld|mold|javac|kotlinc|make|gmake|ninja)$/`
+pub fn is_build_comm(comm: str) -> bool {
+    if comm.starts_with("cargo-") {
+        if comm.len() <= 6u64 { return false }
+        for i in 6..comm.len() {
+            if !is_word_or_dash(comm.byte(i)) { return false }
+        }
+        return true
+    }
+    if comm == "rustc"
+        || comm == "rustdoc"
+        || comm == "clippy-driver"
+        || comm == "cc1"
+        || comm == "cc1plus"
+        || comm == "cc1obj"
+        || comm == "cc"
+        || comm == "c++"
+        || comm == "collect2"
+        || comm == "ld"
+        || comm == "ld.bfd"
+        || comm == "ld.gold"
+        || comm == "ld.lld"
+        || comm == "ld.mold"
+        || comm == "lld"
+        || comm == "mold"
+        || comm == "javac"
+        || comm == "kotlinc"
+        || comm == "make"
+        || comm == "gmake"
+        || comm == "ninja"
+    {
+        return true
+    }
+    if comm == "gcc" || (comm.starts_with("gcc-") && is_dash_digits_at(comm, 3u64)) {
+        return true
+    }
+    if comm == "g++" || (comm.starts_with("g++-") && is_dash_digits_at(comm, 3u64)) {
+        return true
+    }
+    if comm == "clang"
+        || comm == "clang++"
+        || (comm.starts_with("clang-") && is_dash_digits_at(comm, 5u64))
+        || (comm.starts_with("clang++-") && is_dash_digits_at(comm, 7u64))
+    {
+        return true
+    }
+    false
+}
+
+/// Programs whose argv determines whether they are build work (`cargo`, `java`, `go`).
+pub fn needs_argv(comm: str) -> bool {
+    comm == "cargo" || comm == "java" || comm == "go"
+}
+
+priv fn is_cargo_value_opt(a: str) -> bool {
+    a == "-C"
+        || a == "-Z"
+        || a == "--config"
+        || a == "--manifest-path"
+        || a == "--color"
+        || a == "--target-dir"
+        || a == "-p"
+        || a == "--package"
+}
+
+pub fn cargo_subcommand(argv: Vec<str>) -> Option<str> {
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let a: str = argv[i].clone()
+        if a == "--" { return .None }
+        if is_cargo_value_opt(a) {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") || a.starts_with("+") {
+            i += 1u64
+            continue
+        }
+        return .Some(a)
+    }
+    .None
+}
+
+priv fn is_java_build_arg(a: str) -> bool {
+    a.starts_with("org.gradle.") || a.starts_with("org.codehaus.plexus.classworlds.")
+}
+
+/// `"tree"`: move it and its descendants. `"none"`: leave it.
+pub fn classify(comm: str, argv: Vec<str>) -> ClassifyResult {
+    if is_build_comm(comm) { return .Tree }
+    if comm == "cargo" {
+        return match cargo_subcommand(argv) {
+            .Some(sub) if sub == "run" || sub == "bench" || sub == "r" => .None,
+            _ => .Tree,
+        }
+    }
+    if comm == "java" {
+        for a in argv {
+            if is_java_build_arg(a) { return .Tree }
+        }
+        return .None
+    }
+    if comm == "go" {
+        if argv.len() < 2u64 { return .None }
+        let sub: str = argv[1u64].clone()
+        if sub == "build" || sub == "test" || sub == "vet" || sub == "install" {
+            return .Tree
+        }
+        return .None
+    }
+    .None
+}
+
+/// Cgroups the door never takes from: the pools, the root, PID 1's scope, itself.
+pub fn skip_cgroup(cg: str) -> bool {
+    cg.is_empty()
+        || cg == "/"
+        || cg == "/init.scope"
+        || cg.starts_with("/compute.slice/")
+        || cg.ends_with("/compute.slice")
+        || cg.contains("/compute.slice/")
+        || cg.starts_with("/system.slice/compute-door.service")
+}
+
+/// Login owning an origin cgroup: `"system"` for services, passwd name of `user-<uid>.slice`, else `"other"`.
+pub fn login_of_origin(cg: str, users: Map<str, str>) -> str {
+    if cg.starts_with("/system.slice/") { return "system" }
+    let prefix: str = "/user.slice/user-"
+    if cg.starts_with(prefix) {
+        let start: u64 = prefix.len()
+        let end: u64 = start
+        while end < cg.len() && is_ascii_digit(cg.byte(end)) {
+            end += 1u64
+        }
+        if end > start && cg[end..cg.len()].starts_with(".slice") {
+            let uid: str = cg[start..end].clone()
+            return match users.lookup(uid) {
+                .Some(name) => name,
+                .None => "uid${uid}",
+            }
+        }
+    }
+    "other"
+}
+
+// ---------- Pure RFC 3174 SHA-1 (matches Node/Bun `createHash("sha1")`) ----------
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn sha1_hex_digit(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    for shift in 0..8u32 {
+        let s: u32 = 28u32 - shift * 4u32
+        let nib: u8 = ((v >> s) & 15u32).to_u8()
+        out.push_byte(sha1_hex_digit(nib))
+    }
+}
+
+/// Computes lowercase 40-char RFC 3174 SHA-1 hex digest of `data`.
+pub fn sha1_hex(data: [u8]) -> str {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    msg.push_bytes(data)
+    let bit_len: u64 = data.len() * 8u64
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_be(bit_len)
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let raw: [u8] = msg.view_of()
+    let w: Vec<u32> = Vec.with_capacity<u32>(80u64)
+    for _ in 0..80u64 { w.push(0u32) }
+
+    let off: u64 = 0u64
+    while off < raw.len() {
+        for i in 0..16u64 {
+            let b: u64 = off + i * 4u64
+            w[i] = (raw[b].to_u32() << 24u32)
+                | (raw[b + 1u64].to_u32() << 16u32)
+                | (raw[b + 2u64].to_u32() << 8u32)
+                | raw[b + 3u64].to_u32()
+        }
+        for i in 16..80u64 {
+            let x: u32 = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
+            w[i] = rotl32(x, 1u32)
+        }
+        let a: u32 = h0
+        let b: u32 = h1
+        let c: u32 = h2
+        let d: u32 = h3
+        let e: u32 = h4
+        for i in 0..80u64 {
+            let f: u32 = if i < 20u64 {
+                (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+            } else if i < 40u64 {
+                b ^ c ^ d
+            } else if i < 60u64 {
+                (b & c) | (b & d) | (c & d)
+            } else {
+                b ^ c ^ d
+            }
+            let k: u32 = if i < 20u64 {
+                0x5A827999u32
+            } else if i < 40u64 {
+                0x6ED9EBA1u32
+            } else if i < 60u64 {
+                0x8F1BBCDCu32
+            } else {
+                0xCA62C1D6u32
+            }
+            let temp: u32 = add32(add32(add32(add32(rotl32(a, 5u32), f), e), k), w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = temp
+        }
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        off += 64u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    push_u32_hex(mut out, h0)
+    push_u32_hex(mut out, h1)
+    push_u32_hex(mut out, h2)
+    push_u32_hex(mut out, h3)
+    push_u32_hex(mut out, h4)
+    out.into_str_lossy()
+}
+
+priv fn is_clean_mirror_char(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32)
+        || (c >= 97u32 && c <= 122u32)
+        || (c >= 48u32 && c <= 57u32)
+        || c == 46u32
+        || c == 95u32
+        || c == 64u32
+        || c == 45u32
+}
+
+/// Readable, unique cgroup name for builds of one origin:
+/// `<login>-<clean leaf up to 60 chars>-<4 hex chars of sha1(origin)>`.
+pub fn mirror_name(origin: str, users: Map<str, str>) -> str {
+    let parts: Vec<str> = origin.split("/")
+    let leaf: str = "root"
+    for p in parts {
+        if !p.is_empty() {
+            leaf = p.clone()
+        }
+    }
+    let unescaped: str = leaf.replace("\\x2d", "-")
+    let clean_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60u64)
+    let count: u64 = 0u64
+    for ch in unescaped.chars() {
+        if count >= 60u64 { break }
+        if is_clean_mirror_char(ch) {
+            clean_b.push_byte(ch.to_u8())
+        } else {
+            clean_b.push_byte(95u8)
+        }
+        count += 1u64
+    }
+    let clean: str = clean_b.into_str_lossy()
+    let raw_origin: Vec<u8> = std.bytes.of_str(origin)
+    let digest: str = sha1_hex(raw_origin.view_of())
+    let hash4: str = digest[0u64..4u64].clone()
+    let login: str = login_of_origin(origin, users)
+    "${login}-${clean}-${hash4}"
+}
+
+pub fn read_users(passwd: str) -> Map<str, str> {
+    let users: Map<str, str> = Map.new()
+    for line in passwd.split("\n") {
+        let fields: Vec<str> = line.split(":")
+        if fields.len() >= 3u64 {
+            let name: str = fields[0u64].clone()
+            let uid: str = fields[2u64].clone()
+            if !name.is_empty() && is_all_digits(uid) {
+                users.insert(move uid, move name)
+            }
+        }
+    }
+    users
+}
+
+// ---------- POSIX path & procfs/cgroupfs text parsing ----------
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 47u8 {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Joins two POSIX paths like Node's `path.posix.join(a, b)` (never drops `a` when `b` starts with `/`).
+pub fn posix_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    let tail: str = strip_leading_slashes(b)
+    if tail.is_empty() { return strip_trailing_slashes(a) }
+    let head: str = strip_trailing_slashes(a)
+    if head == "/" {
+        "/${tail}"
+    } else {
+        "${head}/${tail}"
+    }
+}
+
+pub fn posix_join3(a: str, b: str, c: str) -> str {
+    posix_join(posix_join(a, b), c)
+}
+
+pub fn posix_dirname(p: str) -> str {
+    let trimmed: str = strip_trailing_slashes(p)
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .None => ".",
+        .Some(0u64) => "/",
+        .Some(pos) => trimmed[0u64..pos].clone(),
+    }
+}
+
+/// Splits NUL-delimited raw bytes (e.g. `/proc/<pid>/cmdline` or `cdoor_list_dir`) into non-empty strings.
+pub fn parse_nul_strings(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            if i > start {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i - start)
+                b.push_bytes(raw[start..i])
+                out.push(b.into_str_lossy())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < raw.len() {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() - start)
+        b.push_bytes(raw[start..raw.len()])
+        out.push(b.into_str_lossy())
+    }
+    out
+}
+
+/// Extracts the cgroup v2 unified hierarchy path from `/proc/<pid>/cgroup` (`/^0::(.*)$/m`).
+pub fn parse_cgroup_v2_path(raw: str) -> str {
+    for line in raw.split("\n") {
+        let clean: str = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
+        if clean.starts_with("0::") {
+            return clean[3u64..clean.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 95u8
+}
+
+/// Matches JS `/\b<word>\b/` for ASCII identifier tokens (e.g. `"memory"` in `cgroup.subtree_control`).
+pub fn has_word(text: str, word: str) -> bool {
+    if word.is_empty() || text.len() < word.len() { return false }
+    let pos: u64 = 0u64
+    while pos + word.len() <= text.len() {
+        let found: Option<u64> = try { .Some(text.find_from(word, pos)?) } catch { NotFound {} => .None }
+        let .Some(idx) = found else { return false }
+        let left_ok: bool = idx == 0u64 || !is_word_byte(text.byte(idx - 1u64))
+        let right_idx: u64 = idx + word.len()
+        let right_ok: bool = right_idx == text.len() || !is_word_byte(text.byte(right_idx))
+        if left_ok && right_ok { return true }
+        pos = idx + 1u64
+    }
+    false
+}
+
+/// Parses `cgroup.events`: `.None` when missing/empty, `.Some(true)` if `populated 1`, else `.Some(false)`.
+pub fn is_populated_events(ev: str) -> Option<bool> {
+    if ev.is_empty() { return .None }
+    for line in ev.split("\n") {
+        let clean: str = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
+        if clean == "populated 1" { return .Some(true) }
+    }
+    .Some(false)
+}

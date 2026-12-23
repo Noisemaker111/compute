@@ -1,0 +1,11 @@
+Package {
+    name: "compute_door"
+    version: "0.1.0"
+    entry: "compute_door.main"
+    ffi: Ffi {
+        symbols: ["cdoor_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+    }
+}

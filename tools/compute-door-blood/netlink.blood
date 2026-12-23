@@ -1,0 +1,61 @@
+/// Linux `NETLINK_CONNECTOR` / `CN_IDX_PROC` wire framing (`linux/connector.h`, `linux/cn_proc.h`).
+namespace compute_door
+
+pub const PROC_EVENT_EXEC: u32 = 0x00000002u32
+pub const PROC_EVENT_EXIT: u32 = 0x80000000u32
+
+pub const NLMSG_DONE: u16 = 3u16
+pub const CN_IDX_PROC: u32 = 1u32
+pub const CN_VAL_PROC: u32 = 1u32
+pub const PROC_CN_MCAST_LISTEN: u32 = 1u32
+
+pub const NLMSG_HDR_LEN: u64 = 16u64
+pub const CN_MSG_LEN: u64 = 20u64
+pub const PROC_EV_OFFSET: u64 = 36u64
+pub const MIN_PROC_EV_LEN: u64 = 60u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ProcEvent {
+    pub what: u32,
+    pub pid: u32,
+    pub tgid: u32,
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Decodes one datagram from the Linux proc connector into `{ what, pid, tgid }`.
+/// Returns `.None` when the datagram is shorter than `nlmsghdr + cn_msg + proc_event header + pid/tgid` (60 bytes).
+pub fn parse_proc_event(buf: [u8], len: u64) -> Option<ProcEvent> {
+    if len < MIN_PROC_EV_LEN || buf.len() < MIN_PROC_EV_LEN { return .None }
+    .Some(ProcEvent {
+        what: read_u32_le(buf, PROC_EV_OFFSET),
+        pid: read_u32_le(buf, PROC_EV_OFFSET + 16u64),
+        tgid: read_u32_le(buf, PROC_EV_OFFSET + 20u64),
+    })
+}
+
+/// Builds the 40-byte `nlmsghdr + cn_msg + PROC_CN_MCAST_LISTEN` subscribe request.
+pub fn listen_message(port_id: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    // nlmsghdr (16 bytes)
+    b.push_u32_le(40u32)
+    b.push_u16_le(NLMSG_DONE)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(port_id)
+    // cn_msg (20 bytes)
+    b.push_u32_le(CN_IDX_PROC)
+    b.push_u32_le(CN_VAL_PROC)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u16_le(4u16)
+    b.push_u16_le(0u16)
+    // payload (4 bytes)
+    b.push_u32_le(PROC_CN_MCAST_LISTEN)
+    std.bytes.Bytes.into_vec(move b)
+}

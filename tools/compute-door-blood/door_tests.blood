@@ -1,0 +1,643 @@
+/// Unit, kernel-simulation, and shadow-socket parity tests matching `tools/compute-pool/door.test.ts`.
+namespace compute_door
+
+priv fn encode_proc_event(what: u32, pid: u32, tgid: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(76u64)
+    b.push_u32_le(76u32)
+    b.push_u16_le(NLMSG_DONE)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(CN_IDX_PROC)
+    b.push_u32_le(CN_VAL_PROC)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u16_le(40u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(what)
+    b.push_u32_le(0u32)
+    b.push_u64_le(0u64)
+    b.push_u32_le(pid)
+    b.push_u32_le(tgid)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------- In-memory FakeKernel implementing DoorIo (mirrors `kernel()` in door.test.ts) ----------
+
+priv struct WriteRec {
+    pub file: str,
+    pub text: str,
+}
+
+priv struct FakeKernelState {
+    pub files: Map<str, Vec<u8>>,
+    pub dirs: Set<str>,
+    pub writes: Vec<WriteRec>,
+    pub logs: Vec<str>,
+    pub now: u64,
+    pub holder_starts: u64,
+    pub cg: str,
+    pub proc_root: str,
+}
+
+priv struct FakeKernel {
+    pub state: std.sync.Shared<std.sync.Mutex<FakeKernelState>>,
+}
+
+priv fn fake_kernel_new() -> FakeKernel {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("/etc/passwd", std.bytes.of_str("t3:x:993:993::/srv/t3:/bin/bash\n"))
+    FakeKernel {
+        state: std.sync.Shared.new_mutex<FakeKernelState>(FakeKernelState {
+            files,
+            dirs: Set.new(),
+            writes: [],
+            logs: [],
+            now: 1_700_000_000_000u64,
+            holder_starts: 0u64,
+            cg: "/cg",
+            proc_root: "/p",
+        }),
+    }
+}
+
+priv fn FakeKernel.share(k: FakeKernel) -> FakeKernel {
+    FakeKernel { state: std.sync.Shared.share<std.sync.Mutex<FakeKernelState>>(k.state) }
+}
+
+priv fn FakeKernel.release(move k: FakeKernel) {
+    let FakeKernel { state } = move k
+    std.sync.Shared.release_mutex<FakeKernelState>(move state)
+}
+
+priv fn FakeKernel.add_proc(k: FakeKernel, pid: u64, comm: str, cg: str, argv: Vec<str>, children: Vec<u64>) {
+    std.sync.Shared.with_mutex<FakeKernelState, ()>(k.state, { mut st =>
+        let p: str = "${st.proc_root}/${pid}"
+        st.files.insert("${p}/comm", std.bytes.of_str("${comm}\n"))
+        let cmd_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for a in argv {
+            cmd_b.push_str(a)
+            cmd_b.push_byte(0u8)
+        }
+        st.files.insert("${p}/cmdline", std.bytes.Bytes.into_vec(move cmd_b))
+        st.files.insert("${p}/cgroup", std.bytes.of_str("0::${cg}\n"))
+        let ch_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..children.len() {
+            if i > 0u64 { ch_b.push_byte(32u8) }
+            ch_b.push_u64(children[i])
+        }
+        st.files.insert("${p}/task/${pid}/children", std.bytes.Bytes.into_vec(move ch_b))
+        let _ins: bool = st.dirs.insert(p)
+    })
+}
+
+priv fn FakeKernel.set_cgroup(k: FakeKernel, rel: str, procs: Vec<u64>, populated: bool) {
+    std.sync.Shared.with_mutex<FakeKernelState, ()>(k.state, { mut st =>
+        let dir: str = posix_join(st.cg, rel)
+        let _ins: bool = st.dirs.insert(dir.clone())
+        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..procs.len() {
+            if i > 0u64 { pb.push_byte(10u8) }
+            pb.push_u64(procs[i])
+        }
+        st.files.insert(posix_join(dir, "cgroup.procs"), std.bytes.Bytes.into_vec(move pb))
+        let pop_s: str = if populated { "populated 1\nfrozen 0\n" } else { "populated 0\nfrozen 0\n" }
+        st.files.insert(posix_join(dir, "cgroup.events"), std.bytes.of_str(pop_s))
+    })
+}
+
+priv fn FakeKernel.set_file(k: FakeKernel, path: str, text: str) {
+    std.sync.Shared.with_mutex<FakeKernelState, ()>(k.state, { mut st =>
+        st.files.insert(path.clone(), std.bytes.of_str(text))
+    })
+}
+
+priv fn FakeKernel.advance_ms(k: FakeKernel, delta: u64) {
+    std.sync.Shared.with_mutex<FakeKernelState, ()>(k.state, { mut st =>
+        st.now += delta
+    })
+}
+
+priv fn FakeKernel.get_file(k: FakeKernel, path: str) -> str {
+    std.sync.Shared.with_mutex<FakeKernelState, str>(k.state, { mut st =>
+        match st.files.lookup(path) {
+            .Some(raw) => {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+                b.push_bytes(raw.view_of())
+                b.into_str_lossy()
+            },
+            .None => "",
+        }
+    })
+}
+
+priv fn FakeKernel.has_dir(k: FakeKernel, path: str) -> bool {
+    std.sync.Shared.with_mutex<FakeKernelState, bool>(k.state, { mut st =>
+        st.dirs.contains(path)
+    })
+}
+
+priv fn FakeKernel.writes(k: FakeKernel) -> Vec<WriteRec> {
+    std.sync.Shared.with_mutex<FakeKernelState, Vec<WriteRec>>(k.state, { mut st =>
+        let out: Vec<WriteRec> = []
+        for w in st.writes {
+            out.push(WriteRec { file: w.file.clone(), text: w.text.clone() })
+        }
+        out
+    })
+}
+
+priv fn FakeKernel.logs(k: FakeKernel) -> Vec<str> {
+    std.sync.Shared.with_mutex<FakeKernelState, Vec<str>>(k.state, { mut st =>
+        st.logs.clone()
+    })
+}
+
+priv fn fake_rel_from_cg(cg: str, abs_dir: str) -> str {
+    let prefix: str = "${cg}/"
+    if abs_dir.starts_with(prefix) {
+        abs_dir[prefix.len()..abs_dir.len()].clone()
+    } else {
+        abs_dir.clone()
+    }
+}
+
+priv fn release_fake_kernel(move k: FakeKernel) { k.release() }
+
+priv layer FakeDoorIo(move k: FakeKernel): DoorIo {
+    defer release_fake_kernel(move k)
+    fn read_bytes(path: str) -> Vec<u8> {
+        std.sync.Shared.with_mutex<FakeKernelState, Vec<u8>>(k.state, { mut st =>
+            match st.files.lookup(path) {
+                .Some(raw) => raw,
+                .None => [],
+            }
+        })
+    }
+    fn write_text(path: str, text: str) -> bool {
+        std.sync.Shared.with_mutex<FakeKernelState, bool>(k.state, { mut st =>
+            st.writes.push(WriteRec { file: path.clone(), text: text.clone() })
+            if path.ends_with("cgroup.procs") {
+                let pdir: str = "${st.proc_root}/${text}"
+                if !st.dirs.contains(pdir) { return false }
+                let rel: str = fake_rel_from_cg(st.cg, posix_dirname(path))
+                st.files.insert("${pdir}/cgroup", std.bytes.of_str("0::/${rel}\n"))
+            } else {
+                st.files.insert(path.clone(), std.bytes.of_str(text))
+            }
+            true
+        })
+    }
+    fn exists(path: str) -> bool {
+        std.sync.Shared.with_mutex<FakeKernelState, bool>(k.state, { mut st =>
+            st.files.contains(path) || st.dirs.contains(path)
+        })
+    }
+    fn mkdir_all(path: str) -> bool {
+        std.sync.Shared.with_mutex<FakeKernelState, bool>(k.state, { mut st =>
+            let _ins: bool = st.dirs.insert(path.clone())
+            st.files.insert(posix_join(path, "cgroup.procs"), std.bytes.of_str(""))
+            st.files.insert(posix_join(path, "cgroup.events"), std.bytes.of_str("populated 1\n"))
+            true
+        })
+    }
+    fn rmdir(path: str) -> bool {
+        std.sync.Shared.with_mutex<FakeKernelState, bool>(k.state, { mut st =>
+            st.dirs.remove(path)
+        })
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeKernelState, Vec<str>>(k.state, { mut st =>
+            let seen: Set<str> = Set.new()
+            let out: Vec<str> = []
+            let prefix: str = "${path}/"
+            let fkeys: [str] = st.files.keys_view()
+            for i in 0..fkeys.len() {
+                let fk: str = fkeys[i].clone()
+                if fk.starts_with(prefix) {
+                    let rest: str = fk[prefix.len()..fk.len()].clone()
+                    let first: str = rest.split("/")[0u64].clone()
+                    if !first.is_empty() && seen.insert(first.clone()) {
+                        out.push(first)
+                    }
+                }
+            }
+            let dkeys: [str] = st.dirs.items_view()
+            for i in 0..dkeys.len() {
+                let dk: str = dkeys[i].clone()
+                if dk.starts_with(prefix) {
+                    let rest: str = dk[prefix.len()..dk.len()].clone()
+                    let first: str = rest.split("/")[0u64].clone()
+                    if !first.is_empty() && seen.insert(first.clone()) {
+                        out.push(first)
+                    }
+                }
+            }
+            out
+        })
+    }
+    fn log_line(line: str) {
+        std.sync.Shared.with_mutex<FakeKernelState, ()>(k.state, { mut st =>
+            st.logs.push(line.clone())
+        })
+    }
+    fn ensure_holder(_unit: str) {
+        std.sync.Shared.with_mutex<FakeKernelState, ()>(k.state, { mut st =>
+            let _ins: bool = st.dirs.insert(posix_join(st.cg, POOL_REL))
+            st.holder_starts += 1u64
+        })
+    }
+    fn now_ms() -> u64 {
+        std.sync.Shared.with_mutex<FakeKernelState, u64>(k.state, { mut st => st.now })
+    }
+}
+
+// ---------- Pure tests ----------
+
+test "classify matches door.ts for all build comms and argv-dependent programs" {
+    assert(classify("rustc", []) == .Tree)
+    assert(classify("rustdoc", []) == .Tree)
+    assert(classify("clippy-driver", []) == .Tree)
+    assert(classify("cc1", []) == .Tree)
+    assert(classify("cc1plus", []) == .Tree)
+    assert(classify("cc1obj", []) == .Tree)
+    assert(classify("cc", []) == .Tree)
+    assert(classify("c++", []) == .Tree)
+    assert(classify("gcc", []) == .Tree)
+    assert(classify("gcc-13", []) == .Tree)
+    assert(classify("g++", []) == .Tree)
+    assert(classify("g++-12", []) == .Tree)
+    assert(classify("clang", []) == .Tree)
+    assert(classify("clang++", []) == .Tree)
+    assert(classify("clang-18", []) == .Tree)
+    assert(classify("clang++-18", []) == .Tree)
+    assert(classify("collect2", []) == .Tree)
+    assert(classify("ld", []) == .Tree)
+    assert(classify("ld.bfd", []) == .Tree)
+    assert(classify("ld.gold", []) == .Tree)
+    assert(classify("ld.lld", []) == .Tree)
+    assert(classify("ld.mold", []) == .Tree)
+    assert(classify("lld", []) == .Tree)
+    assert(classify("mold", []) == .Tree)
+    assert(classify("javac", []) == .Tree)
+    assert(classify("kotlinc", []) == .Tree)
+    assert(classify("cargo-clippy", []) == .Tree)
+    assert(classify("cargo-nextest_1", []) == .Tree)
+    assert(classify("make", []) == .Tree)
+    assert(classify("gmake", []) == .Tree)
+    assert(classify("ninja", []) == .Tree)
+
+    assert(classify("cargo-", []) == .None)
+    assert(classify("gcc-abc", []) == .None)
+    assert(classify("ld.unknown", []) == .None)
+
+    assert(classify("cargo", ["cargo", "build", "--release"]) == .Tree)
+    assert(classify("cargo", ["cargo", "+nightly", "test"]) == .Tree)
+    assert(classify("cargo", ["cargo", "-C", "run", "build"]) == .Tree)
+    assert(classify("cargo", ["cargo", "-p", "foo", "r"]) == .None)
+    assert(classify("cargo", ["cargo", "run", "--release"]) == .None)
+    assert(classify("cargo", ["cargo", "--locked", "bench"]) == .None)
+    assert(classify("cargo", ["cargo", "--", "run"]) == .Tree)
+
+    assert(classify("java", ["java", "-cp", "gradle-wrapper.jar", "org.gradle.wrapper.GradleWrapperMain", "build"]) == .Tree)
+    assert(classify("java", ["java", "org.codehaus.plexus.classworlds.launcher.Launcher", "package"]) == .Tree)
+    assert(classify("java", ["java", "-Xmx8G", "-jar", "server.jar", "nogui"]) == .None)
+
+    assert(classify("go", ["go", "build", "./..."]) == .Tree)
+    assert(classify("go", ["go", "test", "./..."]) == .Tree)
+    assert(classify("go", ["go", "vet", "./..."]) == .Tree)
+    assert(classify("go", ["go", "install", "."]) == .Tree)
+    assert(classify("go", ["go", "run", "."]) == .None)
+
+    assert(classify("bash", []) == .None)
+    assert(classify("ShooterGameServ", []) == .None)
+    assert(classify("t3", []) == .None)
+    assert(classify("sshd", []) == .None)
+}
+
+test "skip_cgroup protects pools, root, init.scope, and compute-door itself" {
+    assert(skip_cgroup(""))
+    assert(skip_cgroup("/"))
+    assert(skip_cgroup("/init.scope"))
+    assert(skip_cgroup("/compute.slice"))
+    assert(skip_cgroup("/compute.slice/compute-pool.slice/compute-builds.service/t3-x-1a2b"))
+    assert(skip_cgroup("/user.slice/user-993.slice/user@993.service/compute.slice/compute-pool.slice/compute-sup-1.scope"))
+    assert(skip_cgroup("/user.slice/user-993.slice/user@993.service/compute.slice"))
+    assert(skip_cgroup("/system.slice/compute-door.service"))
+    assert(!skip_cgroup("/user.slice/user-993.slice/session-6.scope"))
+    assert(!skip_cgroup("/user.slice/user-993.slice/user@993.service/app.slice/app-t3code.slice/app-t3code-agents.slice/t3code-opencode-7d1513c2.scope"))
+    assert(!skip_cgroup("/system.slice/rune-watch.service"))
+    assert(!skip_cgroup("/user.slice/compute.slice2/foo"))
+}
+
+test "sha1 matches RFC 3174 vectors and mirror_name matches door.ts" {
+    assert(sha1_hex(std.bytes.of_str("").view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    assert(sha1_hex(std.bytes.of_str("abc").view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d")
+    assert(sha1_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+
+    let users: Map<str, str> = Map.new()
+    users.insert("993", "t3")
+    let a: str = mirror_name("/user.slice/user-993.slice/user@993.service/app.slice/vps-load-proof.service", users)
+    assert(a.starts_with("t3-vps-load-proof.service-"))
+    assert(a.len() == "t3-vps-load-proof.service-".len() + 4u64)
+
+    let empty_users: Map<str, str> = Map.new()
+    let sys_name: str = mirror_name("/system.slice/system-ark\\x2dmap.slice/x.service", empty_users)
+    assert(sys_name.starts_with("system-x.service-"))
+
+    let uid_name: str = mirror_name("/user.slice/user-5.slice/session-1.scope", empty_users)
+    assert(uid_name.starts_with("uid5-session-1.scope-"))
+
+    let m1: str = mirror_name("/user.slice/user-993.slice/a/s.scope", users)
+    let m2: str = mirror_name("/user.slice/user-993.slice/b/s.scope", users)
+    assert(m1 != m2)
+}
+
+test "proc connector framing matches Linux kernel byte offsets" {
+    let listen: Vec<u8> = listen_message(42u32)
+    assert(listen.len() == 40u64)
+    assert(listen[0u64] == 40u8 && listen[1u64] == 0u8)
+    assert(listen[4u64] == 3u8 && listen[5u64] == 0u8)
+    assert(listen[12u64] == 42u8 && listen[13u64] == 0u8)
+    assert(listen[16u64] == 1u8 && listen[20u64] == 1u8)
+    assert(listen[32u64] == 4u8 && listen[33u64] == 0u8)
+    assert(listen[36u64] == 1u8 && listen[37u64] == 0u8)
+
+    let ev_exec: Vec<u8> = encode_proc_event(PROC_EVENT_EXEC, 1234u32, 1230u32)
+    assert(ev_exec.len() == 76u64)
+    assert(parse_proc_event(ev_exec.view_of(), 76u64) == .Some(ProcEvent { what: PROC_EVENT_EXEC, pid: 1234u32, tgid: 1230u32 }))
+
+    let ev_exit: Vec<u8> = encode_proc_event(PROC_EVENT_EXIT, 1234u32, 1234u32)
+    assert(parse_proc_event(ev_exit.view_of(), 76u64) == .Some(ProcEvent { what: PROC_EVENT_EXIT, pid: 1234u32, tgid: 1234u32 }))
+    assert(parse_proc_event(ev_exit.view_of(), 40u64) == .None)
+}
+
+test "mirrors.json encode and decode round-trips cleanly" {
+    let empty: Map<str, Mirror> = Map.new()
+    assert(encode_mirrors_json(empty) == "{}")
+
+    let m: Map<str, Mirror> = Map.new()
+    m.insert("t3-session-6.scope-1a2b", Mirror { origin: "/user.slice/user-993.slice/session-6.scope", moved: 3u64, since: 1700000000000u64, killed: false })
+    m.insert("sys-x-beef", Mirror { origin: "/system.slice/a\"b\\c.service", moved: 1u64, since: 1700000001234u64, killed: true })
+    let encoded: str = encode_mirrors_json(m)
+    assert(!encoded.contains("\"killed\":false"))
+    assert(encoded.contains("\"killed\":true"))
+
+    let decoded: Map<str, Mirror> = decode_mirrors_json(encoded)
+    assert(decoded.len() == 2u64)
+    assert(decoded.lookup("t3-session-6.scope-1a2b") == .Some(Mirror { origin: "/user.slice/user-993.slice/session-6.scope", moved: 3u64, since: 1700000000000u64, killed: false }))
+    assert(decoded.lookup("sys-x-beef") == .Some(Mirror { origin: "/system.slice/a\"b\\c.service", moved: 1u64, since: 1700000001234u64, killed: true }))
+    assert(decode_mirrors_json("not json").is_empty())
+}
+
+// ---------- In-memory FakeKernel Door tests (exact parity with door.test.ts) ----------
+
+test "build in ssh session moves with already-forked children while shell stays" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let session: str = "/user.slice/user-993.slice/session-6.scope"
+    k.set_cgroup(session, [100u64, 101u64, 102u64], true)
+    k.add_proc(100u64, "bash", session, ["bash"], [101u64])
+    k.add_proc(101u64, "cargo", session, ["cargo", "build", "--release"], [102u64])
+    k.add_proc(102u64, "rustc", session, ["rustc", "-vV"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        let name: str = mirror_name(session, door.users)
+        assert(door.on_exec(101u64) == .Some("moved cargo 101 (+1) to ${name}"))
+        let writes: Vec<WriteRec> = k.writes()
+        assert(writes[0u64].file == posix_join3("/cg", POOL_REL, "cgroup.subtree_control"))
+        assert(writes[0u64].text == "+cpu +io +memory +pids")
+
+        let proc_writes: Vec<WriteRec> = []
+        for w in writes {
+            if w.file.ends_with("cgroup.procs") { proc_writes.push(WriteRec { file: w.file.clone(), text: w.text.clone() }) }
+        }
+        assert(proc_writes.len() == 2u64)
+        assert(proc_writes[0u64].file == posix_join3("/cg", POOL_REL, "${name}/cgroup.procs"))
+        assert(proc_writes[0u64].text == "101")
+        assert(proc_writes[1u64].text == "102")
+
+        assert(door.cgroup_of(100u64) == session)
+        assert(door.cgroup_of(102u64) == "/${POOL_REL}/${name}")
+        assert(door.on_exec(102u64) == .None)
+
+        let saved: Map<str, Mirror> = decode_mirrors_json(k.get_file("/run/door.json"))
+        let .Some(sm) = saved.lookup(name) else { assert(false); return }
+        assert(sm.origin == session)
+
+        let logs: Vec<str> = k.logs()
+        assert(logs.len() == 1u64)
+        assert(logs[0u64] == "pool ${name}: builds from ${session}")
+    }
+}
+
+test "cargo run keeps the binary in origin while its rustc children move" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let agent: str = "/user.slice/user-993.slice/user@993.service/app.slice/app-t3code.slice/app-t3code-agents.slice/t3code-opencode-1.scope"
+    k.set_cgroup(agent, [10u64, 11u64, 12u64], true)
+    k.add_proc(10u64, "opencode", agent, ["opencode"], [11u64])
+    k.add_proc(11u64, "cargo", agent, ["cargo", "run", "--release", "--bin", "bench"], [12u64])
+    k.add_proc(12u64, "rustc", agent, ["rustc", "--crate-name", "x"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        assert(door.on_exec(11u64) == .None)
+        let r: Option<str> = door.on_exec(12u64)
+        let .Some(line) = r else { assert(false); return }
+        assert(line.starts_with("moved rustc 12 to t3-t3code-opencode-1.scope-"))
+        assert(door.cgroup_of(11u64) == agent)
+    }
+}
+
+test "sole-process unit stays and pools are never re-pooled" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let unit: str = "/user.slice/user-993.slice/user@993.service/app.slice/run-u1.service"
+    k.set_cgroup(unit, [7u64], true)
+    k.add_proc(7u64, "cargo", unit, ["cargo", "build"], [])
+    let job: str = "/user.slice/user-993.slice/user@993.service/compute.slice/compute-pool.slice/compute-sup-1.scope"
+    k.set_cgroup(job, [8u64, 9u64], true)
+    k.add_proc(8u64, "bash", job, ["bash"], [9u64])
+    k.add_proc(9u64, "cargo", job, ["cargo", "build"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        assert(door.on_exec(7u64) == .Some("skip cargo 7: it is all of ${unit}"))
+        assert(door.on_exec(9u64) == .None)
+        assert(k.writes().is_empty())
+    }
+}
+
+test "origin lifetime kills builds once on origin exit and removes empty pool" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let origin: str = "/user.slice/user-993.slice/user@993.service/app.slice/vps-load-proof.service"
+    k.set_cgroup(origin, [1u64, 2u64], true)
+    k.add_proc(1u64, "bash", origin, ["bash", "-c", "..."], [2u64])
+    k.add_proc(2u64, "cargo", origin, ["cargo", "build"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        let _m: Option<str> = door.on_exec(2u64)
+        let name: str = mirror_name(origin, door.users)
+        let mirror: str = posix_join3("/cg", POOL_REL, name)
+
+        door.on_exit()
+        let kills_before: u64 = 0u64
+        for w in k.writes() {
+            if w.file.ends_with("cgroup.kill") { kills_before += 1u64 }
+        }
+        assert(kills_before == 0u64)
+
+        k.set_cgroup(origin, [], false)
+        door.on_exit()
+        door.on_exit()
+
+        let kills: Vec<WriteRec> = []
+        for w in k.writes() {
+            if w.file.ends_with("cgroup.kill") { kills.push(WriteRec { file: w.file.clone(), text: w.text.clone() }) }
+        }
+        assert(kills.len() == 1u64)
+        assert(kills[0u64].file == posix_join(mirror, "cgroup.kill"))
+        assert(kills[0u64].text == "1")
+
+        let kill_logs: u64 = 0u64
+        for l in k.logs() {
+            if l.contains("killed its builds") { kill_logs += 1u64 }
+        }
+        assert(kill_logs == 1u64)
+        let logs1: Vec<str> = k.logs()
+        assert(logs1[logs1.len() - 1u64] == "pool ${name}: ${origin} ended, killed its builds")
+
+        k.advance_ms(3_200u64)
+        k.set_file(posix_join(mirror, "cgroup.events"), "populated 0\n")
+        door.on_exit()
+        assert(!k.has_dir(mirror))
+        assert(door.mirrors.is_empty())
+        let logs2: Vec<str> = k.logs()
+        assert(logs2[logs2.len() - 1u64] == "pool ${name}: done, 1 processes moved in 3 s")
+    }
+}
+
+test "restarted door reloads state file and sweep catches existing builds" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let origin: str = "/user.slice/user-993.slice/session-9.scope"
+    k.set_cgroup(origin, [5u64, 6u64], true)
+    k.add_proc(5u64, "sshd", origin, ["sshd: t3@notty"], [6u64])
+    k.add_proc(6u64, "cc1plus", origin, ["cc1plus"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let first: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        let name: str = mirror_name(origin, first.users)
+        let swept: Vec<str> = first.sweep()
+        assert(swept.len() == 1u64)
+        assert(swept[0u64] == "moved cc1plus 6 to ${name}")
+
+        let again: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        assert(again.mirrors.len() == 1u64)
+        let .Some(m) = again.mirrors.lookup(name) else { assert(false); return }
+        assert(m.origin == origin)
+    }
+}
+
+test "sweep dry-run reports moves and performs zero writes" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let origin: str = "/user.slice/user-993.slice/session-9.scope"
+    k.set_cgroup(origin, [5u64, 6u64], true)
+    k.add_proc(5u64, "bash", origin, ["bash"], [6u64])
+    k.add_proc(6u64, "cargo", origin, ["cargo", "check"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: true })
+        let name: str = mirror_name(origin, door.users)
+        let swept: Vec<str> = door.sweep()
+        assert(swept.len() == 1u64)
+        assert(swept[0u64] == "would move cargo 6 (+0) from ${origin} to ${name}")
+        assert(k.writes().is_empty())
+    }
+}
+
+test "handle_event suppresses rustc and cc1 move noise but logs cargo and exits" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let session: str = "/user.slice/user-993.slice/session-11.scope"
+    k.set_cgroup(session, [200u64, 201u64, 202u64], true)
+    k.add_proc(200u64, "bash", session, ["bash"], [201u64, 202u64])
+    k.add_proc(201u64, "rustc", session, ["rustc"], [])
+    k.add_proc(202u64, "cargo", session, ["cargo", "build"], [])
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        door.handle_event(ProcEvent { what: PROC_EVENT_EXEC, pid: 201u32, tgid: 201u32 })
+        // Only pool creation logged; "moved rustc ..." suppressed.
+        assert(k.logs().len() == 1u64)
+        door.handle_event(ProcEvent { what: PROC_EVENT_EXEC, pid: 202u32, tgid: 202u32 })
+        assert(k.logs().len() == 2u64)
+        assert(k.logs()[1u64].starts_with("moved cargo 202 to "))
+        // Thread exit (pid != tgid) must not trigger on_exit even when origin is empty.
+        k.set_cgroup(session, [], false)
+        door.handle_event(ProcEvent { what: PROC_EVENT_EXIT, pid: 299u32, tgid: 200u32 })
+        assert(k.logs().len() == 2u64)
+        // Leader exit (pid == tgid) triggers on_exit and kills the pool.
+        door.handle_event(ProcEvent { what: PROC_EVENT_EXIT, pid: 200u32, tgid: 200u32 })
+        assert(k.logs().len() == 3u64)
+        assert(k.logs()[2u64].contains("ended, killed its builds"))
+    }
+}
+
+test "orphan pool on disk without mirrors.json entry adopts /compute.slice origin" {
+    let k: FakeKernel = fake_kernel_new()
+    defer { k.release() }
+    let orphan_dir: str = posix_join3("/cg", POOL_REL, "t3-orphan.scope-abcd")
+    k.set_cgroup(posix_join(POOL_REL, "t3-orphan.scope-abcd"), [55u64], true)
+    // Holder subdir must never be adopted as a mirror pool.
+    k.set_cgroup(posix_join(POOL_REL, "holder"), [1u64], true)
+
+    provide { FakeDoorIo(move k.share()) } {
+        let door: Door = Door.new(DoorConfig { cg_root: "/cg", proc_root: "/p", state_file: "/run/door.json", dry_run: false })
+        assert(door.mirrors.len() == 1u64)
+        let .Some(m) = door.mirrors.lookup("t3-orphan.scope-abcd") else { assert(false); return }
+        assert(m.origin == "/compute.slice")
+        assert(k.has_dir(orphan_dir))
+    }
+}
+
+test "real filesystem and shadow unix-dgram socket round-trip" {
+    provide { std.sys.Host, NetlinkShim } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cdoor-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let fpath: str = posix_join(root, "cmdline")
+        let raw_cmd: str = "cargo\u{0000}build\u{0000}--release\u{0000}"
+        assert(os_write_text(fpath, raw_cmd))
+        let read_back: Vec<u8> = os_read_bytes(fpath)
+        let parsed: Vec<str> = parse_nul_strings(read_back.view_of())
+        assert(parsed.len() == 3u64)
+        assert(parsed[0u64] == "cargo" && parsed[1u64] == "build" && parsed[2u64] == "--release")
+
+        let subdir: str = posix_join(root, "a/b")
+        assert(os_mkdir_all(subdir))
+        assert(os_exists(subdir))
+        assert(os_rmdir(subdir))
+        assert(!os_exists(subdir))
+
+        let sock: str = posix_join(root, "shadow.sock")
+        let fd: i32 = os_shadow_sock_open(sock)
+        if fd >= 0i32 {
+            let pkt: Vec<u8> = encode_proc_event(PROC_EVENT_EXEC, 777u32, 777u32)
+            assert(os_shadow_sock_sendto(sock, pkt.view_of()) == 76i64)
+            let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+            for _ in 0..256u64 { buf.push(0u8) }
+            let rx: RecvResult = os_sock_recv(fd, mut buf)
+            os_sock_close(fd)
+            assert(rx.bytes == 76i64)
+            assert(parse_proc_event(buf.view_of(), 76u64) == .Some(ProcEvent { what: PROC_EVENT_EXEC, pid: 777u32, tgid: 777u32 }))
+        }
+    }
+}

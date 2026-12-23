@@ -1,0 +1,179 @@
+/// Native Blood entry point for `compute-door` (Linux proc-connector build-pool daemon).
+///
+/// Usage:
+///   compute-door                                   run the door (compute-door.service, root)
+///   compute-door --sweep                           one dry-run pass over /proc, change nothing
+///   compute-door --version                         print version
+///   compute-door --shadow-sock <unix-dgram-path>   listen on AF_UNIX SOCK_DGRAM (non-root shadow parity)
+///                [--cgroup <dir>] [--proc <dir>] [--state <file>] [--passwd <file>]
+namespace compute_door
+
+pub const DOOR_VERSION: str = "0.1.0-blood"
+
+layer LinuxDoorIo: DoorIo needs { NetlinkShim } {
+    fn read_bytes(path: str) -> Vec<u8> { os_read_bytes(path) }
+    fn write_text(path: str, text: str) -> bool { os_write_text(path, text) }
+    fn exists(path: str) -> bool { os_exists(path) }
+    fn mkdir_all(path: str) -> bool { os_mkdir_all(path) }
+    fn rmdir(path: str) -> bool { os_rmdir(path) }
+    fn list_dir(path: str) -> Vec<str> { os_list_dir(path) }
+    fn log_line(line: str) { os_write_stdout_line(line) }
+    fn ensure_holder(unit: str) { os_ensure_holder(unit) }
+    fn now_ms() -> u64 { os_unix_ms() }
+}
+
+priv struct CliOpts {
+    pub dry_run: bool,
+    pub show_version: bool,
+    pub show_help: bool,
+    pub cg_root: str,
+    pub proc_root: str,
+    pub state_file: str,
+    pub passwd_file: str,
+    pub shadow_sock: Option<str>,
+    pub bad_arg: Option<str>,
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliOpts {
+    let opts: CliOpts = CliOpts {
+        dry_run: false,
+        show_version: false,
+        show_help: false,
+        cg_root: "/sys/fs/cgroup",
+        proc_root: "/proc",
+        state_file: STATE_FILE,
+        passwd_file: "/etc/passwd",
+        shadow_sock: .None,
+        bad_arg: .None,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--sweep" || a == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+        } else if a == "--version" || a == "-v" {
+            opts.show_version = true
+            i += 1u64
+        } else if a == "--help" || a == "-h" {
+            opts.show_help = true
+            i += 1u64
+        } else if a == "--cgroup" && i + 1u64 < args.len() {
+            opts.cg_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--proc" && i + 1u64 < args.len() {
+            opts.proc_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--state" && i + 1u64 < args.len() {
+            opts.state_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--passwd" && i + 1u64 < args.len() {
+            opts.passwd_file = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--shadow-sock" && i + 1u64 < args.len() {
+            opts.shadow_sock = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            opts.bad_arg = .Some(a)
+            break
+        }
+    }
+    opts
+}
+
+priv fn run_daemon(mut door: Door, shadow_sock: Option<str>) -> u8 needs { DoorIo, NetlinkShim } {
+    let _sig: bool = os_install_stop_handler()
+    let fd: i32 = match shadow_sock {
+        .Some(sock_path) => {
+            let sfd: i32 = os_shadow_sock_open(sock_path)
+            if sfd < 0i32 {
+                os_write_stderr_line("cannot open shadow socket ${sock_path}")
+                return 1u8
+            }
+            sfd
+        },
+        .None => {
+            let port_id: u32 = os_pid()
+            let nfd: i32 = os_netlink_bind(port_id)
+            if nfd == -1i32 {
+                os_write_stderr_line("cannot open the proc connector (needs root)")
+                return 1u8
+            }
+            if nfd < 0i32 {
+                os_write_stderr_line("cannot bind the proc connector")
+                return 1u8
+            }
+            let listen: Vec<u8> = listen_message(port_id)
+            let sent: i64 = os_sock_send(nfd, listen.view_of())
+            if sent != listen.len().to_i64() {
+                os_sock_close(nfd)
+                os_write_stderr_line("cannot subscribe to process events")
+                return 1u8
+            }
+            nfd
+        },
+    }
+
+    // Subscribed first, then swept: a build starting in between is seen twice, never missed.
+    for line in door.sweep() {
+        DoorIo.log_line(line)
+    }
+    DoorIo.log_line("door open: ${door.mirrors.len()} pools, listening for execs")
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { buf.push(0u8) }
+
+    loop {
+        if os_stop_requested() { break }
+        let res: RecvResult = os_sock_recv(fd, mut buf)
+        if res.bytes < 0i64 {
+            if os_stop_requested() { break }
+            if os_is_eintr(res.err) { continue }
+            // ENOBUFS: the kernel dropped events while we were behind. /proc still has the truth.
+            for line in door.sweep() {
+                DoorIo.log_line(line)
+            }
+            continue
+        }
+        if parse_proc_event(buf.view_of(), res.bytes.to_u64()) is .Some(ev) {
+            door.handle_event(ev)
+        }
+    }
+    os_sock_close(fd)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, NetlinkShim } {
+        let args: Vec<str> = std.os.args()
+        let opts: CliOpts = parse_cli(args)
+        if opts.bad_arg is .Some(bad) {
+            os_write_stderr_line("compute-door: unknown argument: ${bad}")
+            return 2u8
+        }
+        if opts.show_version {
+            os_write_stdout_line("compute-door ${DOOR_VERSION}")
+            return 0u8
+        }
+        if opts.show_help {
+            os_write_stdout_line("Usage: compute-door [--sweep] [--version] [--shadow-sock PATH --cgroup DIR --proc DIR --state FILE --passwd FILE]")
+            return 0u8
+        }
+        provide { LinuxDoorIo } {
+            let door: Door = Door.new(DoorConfig {
+                cg_root: opts.cg_root,
+                proc_root: opts.proc_root,
+                state_file: opts.state_file,
+                passwd_file: opts.passwd_file,
+                dry_run: opts.dry_run,
+            })
+            if opts.dry_run {
+                for line in door.sweep() {
+                    DoorIo.log_line(line)
+                }
+                return 0u8
+            }
+            run_daemon(mut door, opts.shadow_sock)
+        }
+    }
+}

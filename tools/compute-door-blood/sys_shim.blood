@@ -1,0 +1,179 @@
+/// Safe Blood bindings to `sys_shim.c` (Linux NETLINK_CONNECTOR, shadow AF_UNIX socket,
+/// raw procfs/cgroupfs I/O, signals, and systemd holder activation).
+namespace compute_door
+
+pub shareable extern service NetlinkShim {
+    fn cdoor_install_stop_handler() -> i32 = "cdoor_install_stop_handler";
+    fn cdoor_stop_requested() -> i32 = "cdoor_stop_requested";
+    fn cdoor_pid() -> u32 = "cdoor_pid";
+    fn cdoor_unix_ms() -> u64 = "cdoor_unix_ms";
+    fn cdoor_netlink_bind(port_id: u32) -> i32 = "cdoor_netlink_bind";
+    fn cdoor_shadow_sock_open(path: std.ffi.CStr) -> i32 = "cdoor_shadow_sock_open";
+    fn cdoor_shadow_sock_sendto(path: std.ffi.CStr, buf: [u8]) -> i64 = "cdoor_shadow_sock_sendto";
+    fn cdoor_sock_send(fd: i32, buf: [u8]) -> i64 = "cdoor_sock_send";
+    fn cdoor_sock_recv(fd: i32, mut buf: [u8], mut errno_out: i32) -> i64 = "cdoor_sock_recv";
+    fn cdoor_sock_close(fd: i32) = "cdoor_sock_close";
+    fn cdoor_is_eintr(err: i32) -> i32 = "cdoor_is_eintr";
+    fn cdoor_read_file(path: std.ffi.CStr, mut buf: [u8]) -> i64 = "cdoor_read_file";
+    fn cdoor_write_file(path: std.ffi.CStr, buf: [u8]) -> i32 = "cdoor_write_file";
+    fn cdoor_exists(path: std.ffi.CStr) -> i32 = "cdoor_exists";
+    fn cdoor_mkdir_p(path: std.ffi.CStr) -> i32 = "cdoor_mkdir_p";
+    fn cdoor_rmdir(path: std.ffi.CStr) -> i32 = "cdoor_rmdir";
+    fn cdoor_list_dir(path: std.ffi.CStr, mut buf: [u8]) -> i64 = "cdoor_list_dir";
+    fn cdoor_write_stdout(buf: [u8]) -> i32 = "cdoor_write_stdout";
+    fn cdoor_write_stderr(buf: [u8]) -> i32 = "cdoor_write_stderr";
+    fn cdoor_ensure_holder(unit: std.ffi.CStr) -> i32 = "cdoor_ensure_holder";
+}
+
+@derive(Copy)
+pub struct RecvResult {
+    pub bytes: i64,
+    pub err: i32,
+}
+
+pub fn os_install_stop_handler() -> bool needs { NetlinkShim } {
+    NetlinkShim.cdoor_install_stop_handler() != 0i32
+}
+
+pub fn os_stop_requested() -> bool needs { NetlinkShim } {
+    NetlinkShim.cdoor_stop_requested() != 0i32
+}
+
+pub fn os_pid() -> u32 needs { NetlinkShim } {
+    NetlinkShim.cdoor_pid()
+}
+
+pub fn os_unix_ms() -> u64 needs { NetlinkShim } {
+    NetlinkShim.cdoor_unix_ms()
+}
+
+pub fn os_netlink_bind(port_id: u32) -> i32 needs { NetlinkShim } {
+    NetlinkShim.cdoor_netlink_bind(port_id)
+}
+
+pub fn os_shadow_sock_open(path: str) -> i32 needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i32 }
+        NetlinkShim.cdoor_shadow_sock_open(c_p)
+    }
+}
+
+priv fn os_shadow_sock_sendto(path: str, data: [u8]) -> i64 needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i64 }
+        NetlinkShim.cdoor_shadow_sock_sendto(c_p, data)
+    }
+}
+
+pub fn os_sock_send(fd: i32, data: [u8]) -> i64 needs { NetlinkShim } {
+    NetlinkShim.cdoor_sock_send(fd, data)
+}
+
+pub fn os_sock_recv(fd: i32, mut buf: Vec<u8>) -> RecvResult needs { NetlinkShim } {
+    let cap: u64 = buf.len()
+    let err: i32 = 0i32
+    let n: i64 = NetlinkShim.cdoor_sock_recv(fd, mut buf.items.slice_mut(0u64, cap), mut err)
+    RecvResult { bytes: n, err }
+}
+
+pub fn os_sock_close(fd: i32) needs { NetlinkShim } {
+    NetlinkShim.cdoor_sock_close(fd)
+}
+
+pub fn os_is_eintr(err: i32) -> bool needs { NetlinkShim } {
+    NetlinkShim.cdoor_is_eintr(err) != 0i32
+}
+
+priv fn alloc_zero_vec(n: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { buf.push(0u8) }
+    buf
+}
+
+pub fn os_read_bytes(path: str) -> Vec<u8> needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return [] }
+        let small_cap: u64 = 1024u64
+        let small: Vec<u8> = alloc_zero_vec(small_cap)
+        let n: i64 = NetlinkShim.cdoor_read_file(c_p, mut small.items.slice_mut(0u64, small_cap))
+        if n <= 0i64 { return [] }
+        if n.to_u64() < small_cap {
+            let len: u64 = n.to_u64()
+            let out: Vec<u8> = Vec.with_capacity<u8>(len)
+            for i in 0..len { out.push(small[i]) }
+            return out
+        }
+        let big_cap: u64 = 65_536u64
+        let big: Vec<u8> = alloc_zero_vec(big_cap)
+        let n2: i64 = NetlinkShim.cdoor_read_file(c_p, mut big.items.slice_mut(0u64, big_cap))
+        if n2 <= 0i64 { return [] }
+        let len2: u64 = n2.to_u64()
+        let out2: Vec<u8> = Vec.with_capacity<u8>(len2)
+        for i in 0..len2 { out2.push(big[i]) }
+        out2
+    }
+}
+
+pub fn os_write_text(path: str, text: str) -> bool needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        let raw: Vec<u8> = std.bytes.of_str(text)
+        NetlinkShim.cdoor_write_file(c_p, raw.view_of()) != 0i32
+    }
+}
+
+pub fn os_exists(path: str) -> bool needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        NetlinkShim.cdoor_exists(c_p) != 0i32
+    }
+}
+
+pub fn os_mkdir_all(path: str) -> bool needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        NetlinkShim.cdoor_mkdir_p(c_p) != 0i32
+    }
+}
+
+pub fn os_rmdir(path: str) -> bool needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        NetlinkShim.cdoor_rmdir(c_p) != 0i32
+    }
+}
+
+pub fn os_list_dir(path: str) -> Vec<str> needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return [] }
+        let small_cap: u64 = 16_384u64
+        let small: Vec<u8> = alloc_zero_vec(small_cap)
+        let n: i64 = NetlinkShim.cdoor_list_dir(c_p, mut small.items.slice_mut(0u64, small_cap))
+        if n <= 0i64 { return [] }
+        if n.to_u64() + 512u64 < small_cap {
+            return parse_nul_strings(small.view_of()[0u64..n.to_u64()])
+        }
+        let big_cap: u64 = 262_144u64
+        let big: Vec<u8> = alloc_zero_vec(big_cap)
+        let n2: i64 = NetlinkShim.cdoor_list_dir(c_p, mut big.items.slice_mut(0u64, big_cap))
+        if n2 <= 0i64 { return [] }
+        parse_nul_strings(big.view_of()[0u64..n2.to_u64()])
+    }
+}
+
+pub fn os_write_stdout_line(line: str) needs { NetlinkShim } {
+    let raw: Vec<u8> = std.bytes.of_str("${line}\n")
+    let _ok: i32 = NetlinkShim.cdoor_write_stdout(raw.view_of())
+}
+
+pub fn os_write_stderr_line(line: str) needs { NetlinkShim } {
+    let raw: Vec<u8> = std.bytes.of_str("${line}\n")
+    let _ok: i32 = NetlinkShim.cdoor_write_stderr(raw.view_of())
+}
+
+pub fn os_ensure_holder(unit: str) needs { NetlinkShim } {
+    provide { std.mem.Arena } {
+        let c_u: std.ffi.CStr = try { std.ffi.CStr.from_str(unit)? } catch { std.Malformed { .. } => return }
+        let _ok: i32 = NetlinkShim.cdoor_ensure_holder(c_u)
+    }
+}

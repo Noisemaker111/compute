@@ -1,0 +1,372 @@
+/// Core `Door` state machine, `DoorIo` service seam, and `mirrors.json` JSON persistence
+/// matching `tools/compute-pool/door.ts`.
+namespace compute_door
+
+/// Kernel & filesystem seam so `Door` runs identically against live Linux cgroupfs/procfs
+/// and deterministic in-memory test kernels.
+pub shareable service DoorIo {
+    fn read_bytes(path: str) -> Vec<u8>;
+    fn write_text(path: str, text: str) -> bool;
+    fn exists(path: str) -> bool;
+    fn mkdir_all(path: str) -> bool;
+    fn rmdir(path: str) -> bool;
+    fn list_dir(path: str) -> Vec<str>;
+    fn log_line(line: str);
+    fn ensure_holder(unit: str);
+    fn now_ms() -> u64;
+}
+
+@derive(std.Eq, std.Show)
+pub struct Mirror {
+    pub origin: str,
+    pub moved: u64,
+    pub since: u64,
+    pub killed: bool,
+}
+
+pub struct DoorConfig {
+    pub cg_root: str = "/sys/fs/cgroup",
+    pub proc_root: str = "/proc",
+    pub state_file: str = STATE_FILE,
+    pub passwd_file: str = "/etc/passwd",
+    pub dry_run: bool = false,
+}
+
+pub struct Door {
+    pub mirrors: Map<str, Mirror>,
+    pub users: Map<str, str>,
+    pub cg_root: str,
+    pub proc_root: str,
+    pub state_file: str,
+    pub dry_run: bool,
+}
+
+priv fn read_text_lossy(path: str) -> str needs { DoorIo } {
+    let raw: Vec<u8> = DoorIo.read_bytes(path)
+    if raw.is_empty() { return "" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.into_str_lossy()
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t: str = s.trim()
+    if t.is_empty() || !is_all_digits(t) { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Rounds `(now - since) / 1000` to nearest integer, matching JS `((Date.now() - m.since) / 1000).toFixed(0)`.
+pub fn format_elapsed_secs(now_ms: u64, since_ms: u64) -> u64 {
+    if now_ms <= since_ms { return 0u64 }
+    let diff: u64 = now_ms - since_ms
+    (diff + 500u64) / 1_000u64
+}
+
+// ---------- mirrors.json JSON encoder / decoder ----------
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+/// Encodes `mirrors` in the exact schema `door.ts` writes and `vps-guard.mjs` reads:
+/// `{"<name>":{"origin":"...","moved":N,"since":N}}` (with `"killed":true` only when true).
+pub fn encode_mirrors_json(mirrors: Map<str, Mirror>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8) // '{'
+    let first: bool = true
+    let keys: [str] = mirrors.keys_view()
+    for i in 0..keys.len() {
+        let name: str = keys[i].clone()
+        let .Some(m) = mirrors.lookup(name) else { continue }
+        if !first { out.push_byte(44u8) } // ','
+        first = false
+        push_json_string(mut out, name)
+        out.push_str(":{\"origin\":")
+        push_json_string(mut out, m.origin)
+        out.push_str(",\"moved\":")
+        out.push_u64(m.moved)
+        out.push_str(",\"since\":")
+        out.push_u64(m.since)
+        if m.killed {
+            out.push_str(",\"killed\":true")
+        }
+        out.push_byte(125u8) // '}'
+    }
+    out.push_byte(125u8) // '}'
+    out.into_str_lossy()
+}
+
+priv fn decode_json_key_raw(key_raw: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(key_raw.len() + 2u64)
+    b.push_byte(34u8)
+    b.push_bytes(key_raw)
+    b.push_byte(34u8)
+    let cur: std.json.Cursor = std.json.Cursor.new(b.view_of())
+    try { cur.as_str()? } catch { std.json.Bad { .. } => b.into_str_lossy() }
+}
+
+/// Decodes `mirrors.json` into a `Map<str, Mirror>`. Returns empty map on missing or malformed input.
+pub fn decode_mirrors_json(text: str) -> Map<str, Mirror> {
+    let out: Map<str, Mirror> = Map.new()
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() { return out }
+    let raw: Vec<u8> = std.bytes.of_str(trimmed)
+    let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let _res: Result<(), std.json.Bad> = try {
+        if cur.kind()? != .Object { return out }
+        loop {
+            let .Some(f) = cur.next_field()? else { break }
+            let key: str = decode_json_key_raw(f.key_raw)
+            let v: std.json.Cursor = f.value
+            let origin: str = v.field("origin")?.as_str()?
+            let moved: u64 = v.field("moved")?.as_u64()?
+            let since: u64 = v.field("since")?.as_u64()?
+            let killed: bool = v.bool_or("killed", false)?
+            out.insert(move key, Mirror { origin, moved, since, killed })
+        }
+    }
+    out
+}
+
+// ---------- Door methods ----------
+
+pub fn Door.new(cfg: DoorConfig) -> Door needs { DoorIo } {
+    let users: Map<str, str> = read_users(read_text_lossy(cfg.passwd_file))
+    let d: Door = Door {
+        mirrors: Map.new(),
+        users,
+        cg_root: cfg.cg_root.clone(),
+        proc_root: cfg.proc_root.clone(),
+        state_file: cfg.state_file.clone(),
+        dry_run: cfg.dry_run,
+    }
+    d.load()
+    d
+}
+
+pub fn Door.pool_path(d: Door) -> str {
+    posix_join(d.cg_root, POOL_REL)
+}
+
+pub fn Door.cgroup_of(d: Door, pid: u64) -> str needs { DoorIo } {
+    parse_cgroup_v2_path(read_text_lossy("${d.proc_root}/${pid}/cgroup"))
+}
+
+pub fn Door.procs_of(d: Door, rel: str) -> Vec<u64> needs { DoorIo } {
+    let out: Vec<u64> = []
+    let raw: str = read_text_lossy(posix_join3(d.cg_root, rel, "cgroup.procs"))
+    for line in raw.split("\n") {
+        if parse_u64_opt(line) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// `pid` and every live descendant still in `origin` (forked before the move).
+pub fn Door.tree(d: Door, pid: u64, origin: str) -> Vec<u64> needs { DoorIo } {
+    let out: Vec<u64> = [pid]
+    let i: u64 = 0u64
+    while i < out.len() && out.len() < 4096u64 {
+        let cur: u64 = out[i]
+        let tids: Vec<str> = DoorIo.list_dir("${d.proc_root}/${cur}/task")
+        for tid in tids {
+            let children_txt: str = read_text_lossy("${d.proc_root}/${cur}/task/${tid}/children")
+            for tok in children_txt.split(" ") {
+                if parse_u64_opt(tok) is .Some(c) {
+                    if !out.contains(c) && d.cgroup_of(c) == origin {
+                        out.push(c)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Decides on one exec and moves the process tree when it is a build outside the pool.
+pub fn Door.on_exec(mut d: Door, tgid: u64) -> Option<str> needs { DoorIo } {
+    let comm: str = read_text_lossy("${d.proc_root}/${tgid}/comm").trim()
+    if comm.is_empty() || !(is_build_comm(comm) || needs_argv(comm)) { return .None }
+    let argv: Vec<str> = if needs_argv(comm) {
+        let raw: Vec<u8> = DoorIo.read_bytes("${d.proc_root}/${tgid}/cmdline")
+        parse_nul_strings(raw.view_of())
+    } else {
+        []
+    }
+    if classify(comm, argv) != .Tree { return .None }
+    let origin: str = d.cgroup_of(tgid)
+    if skip_cgroup(origin) { return .None }
+    d.move_proc(tgid, origin, comm)
+}
+
+pub fn Door.move_proc(mut d: Door, pid: u64, origin: str, comm: str) -> Option<str> needs { DoorIo } {
+    let pids: Vec<u64> = d.tree(pid, origin)
+    let name: str = mirror_name(origin, d.users)
+    let pool: str = d.pool_path()
+    let mirror_dir: str = posix_join(pool, name)
+    let extra: u64 = if pids.len() > 0u64 { pids.len() - 1u64 } else { 0u64 }
+
+    let have_live: bool = d.mirrors.contains(name) && DoorIo.exists(mirror_dir)
+    if !have_live {
+        let origin_procs: Vec<u64> = d.procs_of(origin)
+        let stays: u64 = 0u64
+        for p in origin_procs {
+            if !pids.contains(p) { stays += 1u64 }
+        }
+        if stays == 0u64 {
+            return .Some("skip ${comm} ${pid}: it is all of ${origin}")
+        }
+        if d.dry_run {
+            return .Some("would move ${comm} ${pid} (+${extra}) from ${origin} to ${name}")
+        }
+        if !DoorIo.exists(pool) {
+            DoorIo.ensure_holder(HOLDER_UNIT)
+        }
+        let ctl: str = posix_join(pool, "cgroup.subtree_control")
+        if !has_word(read_text_lossy(ctl), "memory") {
+            let _ok: bool = DoorIo.write_text(ctl, "+cpu +io +memory +pids")
+        }
+        let _mk: bool = DoorIo.mkdir_all(mirror_dir)
+        d.mirrors.insert(
+            name.clone(),
+            Mirror { origin: origin.clone(), moved: 0u64, since: DoorIo.now_ms(), killed: false },
+        )
+        d.save()
+        DoorIo.log_line("pool ${name}: builds from ${origin}")
+    }
+    if d.dry_run {
+        return .Some("would move ${comm} ${pid} (+${extra}) to ${name}")
+    }
+    let procs_file: str = posix_join(mirror_dir, "cgroup.procs")
+    let n: u64 = 0u64
+    for p in pids {
+        if DoorIo.write_text(procs_file, "${p}") {
+            n += 1u64
+        }
+    }
+    if d.mirrors.lookup(name) is .Some(prev) {
+        d.mirrors.insert(
+            name.clone(),
+            Mirror {
+                origin: prev.origin,
+                moved: prev.moved + n,
+                since: prev.since,
+                killed: prev.killed,
+            },
+        )
+    }
+    if n == 0u64 { return .None }
+    if pids.len() > 1u64 {
+        .Some("moved ${comm} ${pid} (+${extra}) to ${name}")
+    } else {
+        .Some("moved ${comm} ${pid} to ${name}")
+    }
+}
+
+pub fn Door.populated(d: Door, rel: str) -> Option<bool> needs { DoorIo } {
+    is_populated_events(read_text_lossy(posix_join3(d.cg_root, rel, "cgroup.events")))
+}
+
+/// On every process exit: kills pools whose origin ended, removes empty pools.
+pub fn Door.on_exit(mut d: Door) needs { DoorIo } {
+    let names: Vec<str> = []
+    let keys: [str] = d.mirrors.keys_view()
+    for i in 0..keys.len() {
+        names.push(keys[i].clone())
+    }
+    for name in names {
+        let .Some(m) = d.mirrors.lookup(name) else { continue }
+        let rel: str = posix_join(POOL_REL, name)
+        match d.populated(rel) {
+            .None => {
+                d.forget(name)
+            },
+            .Some(true) => {
+                if d.populated(m.origin) != .Some(true) {
+                    if !m.killed {
+                        let _ok: bool = DoorIo.write_text(posix_join3(d.cg_root, rel, "cgroup.kill"), "1")
+                        DoorIo.log_line("pool ${name}: ${m.origin} ended, killed its builds")
+                        d.mirrors.insert(
+                            name.clone(),
+                            Mirror { origin: m.origin, moved: m.moved, since: m.since, killed: true },
+                        )
+                    }
+                }
+            },
+            .Some(false) => {
+                if DoorIo.rmdir(posix_join(d.cg_root, rel)) {
+                    let secs: u64 = format_elapsed_secs(DoorIo.now_ms(), m.since)
+                    DoorIo.log_line("pool ${name}: done, ${m.moved} processes moved in ${secs} s")
+                    d.forget(name)
+                }
+            },
+        }
+    }
+}
+
+pub fn Door.forget(mut d: Door, name: str) needs { DoorIo } {
+    let _removed: Option<Mirror> = d.mirrors.remove(name)
+    d.save()
+}
+
+/// One pass over `/proc`: catches builds already running outside the pool, then runs `on_exit`.
+pub fn Door.sweep(mut d: Door) -> Vec<str> needs { DoorIo } {
+    let done: Vec<str> = []
+    let entries: Vec<str> = DoorIo.list_dir(d.proc_root)
+    for p in entries {
+        if !is_all_digits(p) { continue }
+        if parse_u64_opt(p) is .Some(pid) {
+            if d.on_exec(pid) is .Some(r) {
+                done.push(r)
+            }
+        }
+    }
+    d.on_exit()
+    done
+}
+
+pub fn Door.load(mut d: Door) needs { DoorIo } {
+    let pool: str = d.pool_path()
+    let saved: Map<str, Mirror> = decode_mirrors_json(read_text_lossy(d.state_file))
+    let saved_keys: [str] = saved.keys_view()
+    for i in 0..saved_keys.len() {
+        let name: str = saved_keys[i].clone()
+        if DoorIo.exists(posix_join(pool, name)) {
+            if saved.lookup(name) is .Some(m) {
+                d.mirrors.insert(name, m)
+            }
+        }
+    }
+    for name in DoorIo.list_dir(pool) {
+        if name != "holder"
+            && !d.mirrors.contains(name)
+            && DoorIo.exists(posix_join3(pool, name, "cgroup.procs"))
+        {
+            d.mirrors.insert(
+                name.clone(),
+                Mirror { origin: "/compute.slice", moved: 0u64, since: DoorIo.now_ms(), killed: false },
+            )
+        }
+    }
+}
+
+pub fn Door.save(d: Door) needs { DoorIo } {
+    if d.dry_run { return }
+    let _mk: bool = DoorIo.mkdir_all(posix_dirname(d.state_file))
+    let _wr: bool = DoorIo.write_text(d.state_file, encode_mirrors_json(d.mirrors))
+}
+
+/// Handles one decoded proc connector event, matching `door.ts`'s main loop filtering.
+pub fn Door.handle_event(mut d: Door, ev: ProcEvent) needs { DoorIo } {
+    if ev.what == PROC_EVENT_EXEC {
+        if d.on_exec(ev.tgid.to_u64()) is .Some(r) {
+            if !r.starts_with("moved rustc") && !r.starts_with("moved cc1") {
+                DoorIo.log_line(r)
+            }
+        }
+    } else if ev.what == PROC_EVENT_EXIT && ev.pid == ev.tgid && !d.mirrors.is_empty() {
+        d.on_exit()
+    }
+}
