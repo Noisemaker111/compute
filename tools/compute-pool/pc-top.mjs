@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { statePath } from "./state-dir.mjs";
 import { nativeExe } from "../native.mjs";
-import { buildDaemonCommand, METER_EXITS, METER_TASK, meterTaskScript } from "./pc-meter-supervisor.mjs";
+import { buildDaemonCommand, buildSupervisorCommand, METER_DAEMON, METER_EXITS, METER_TASK, meterTaskScript } from "./pc-meter-supervisor.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** pc-probe.exe, rebuilt first when any of its sources is newer (tools/native.mjs): never an exe without `cpu`. */
@@ -430,11 +430,20 @@ export async function pcMeterCommand(verb, { port = PC_DAEMON_PORT() } = {}) {
   }
   if (verb === "install") {
     const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
-    const r = ps(meterTaskScript({ name: METER_TASK, conhost, node: process.execPath, script: SUPERVISOR }));
+    const plan = buildSupervisorCommand({
+      nodeExecPath: process.execPath,
+      supervisorScript: SUPERVISOR,
+      daemonScript: METER_DAEMON,
+      probeExe: existsSync(PC_PROBE) ? PC_PROBE : null,
+    });
+    const description = plan.runtime === "blood"
+      ? "compute PC meter (fleet-load.json, pc-minutes.jsonl): compute-daemon.exe --supervise"
+      : "compute PC meter (fleet-load.json, pc-minutes.jsonl): tools/compute-pool/pc-meter-supervisor.mjs";
+    const r = ps(meterTaskScript({ name: METER_TASK, conhost, cmd: plan.cmd, args: plan.args, description }));
     if (r.status !== 0) return console.error(`compute top: registering the ${METER_TASK} task failed: ${(r.stderr || r.stdout).trim()}`), 1;
     // The old logon entry started an unsupervised meter; the task's logon trigger replaces it.
     spawnSync("reg.exe", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"], { windowsHide: true, stdio: "ignore" });
-    console.log(`PC meter is the ${METER_TASK} scheduled task: at logon, re-checked every 10 minutes (a no-op while it runs); its supervisor restarts the meter 1 s after any exit and logs it (${statePath(METER_EXITS)})`);
+    console.log(`PC meter (${plan.runtime}) is the ${METER_TASK} scheduled task: at logon, re-checked every 10 minutes (a no-op while it runs); its supervisor restarts the meter 1 s after any exit and logs it (${statePath(METER_EXITS)})`);
     // A meter already running outside the task (no supervisor) is replaced, so the task owns the only one. taskkill /F
     // returns once the process is terminated, which frees the port; a meter that still finds it taken exits and the
     // supervisor tries again a second later.

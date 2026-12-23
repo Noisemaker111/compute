@@ -27,6 +27,7 @@ import { FLEET_LOAD_STATE, markPcDown } from "./fleet-load.mjs";
 import { statePath } from "./state-dir.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const METER_SUPERVISOR = path.join(HERE, "pc-meter-supervisor.mjs");
 export const METER_DAEMON = path.join(HERE, "..", "compute-daemon.mjs");
 export const METER_PROBE_EXE = path.join(HERE, "..", "compute", "pc-probe.exe");
 export const METER_TASK = "compute-pc-meter";
@@ -57,6 +58,29 @@ export function buildDaemonCommand({
     return { runtime: "blood", cmd: nativeExe, args };
   }
   return { runtime: "node", cmd: nodeExecPath, args: [scriptPath] };
+}
+
+/**
+ * Builds the supervisor command registered in the `compute-pc-meter` Scheduled Task:
+ * prefers the installed Blood binary in `--supervise` mode (zero Node.js processes, ~15-20 MiB total),
+ * falling back to Node + `pc-meter-supervisor.mjs` when absent or `COMPUTE_DAEMON_RUNTIME=node`.
+ */
+export function buildSupervisorCommand({
+  env = process.env,
+  platform = process.platform,
+  nativeExe = resolveNativeDaemonExe(env, platform),
+  nodeExecPath = process.execPath,
+  supervisorScript = METER_SUPERVISOR,
+  daemonScript = METER_DAEMON,
+  probeExe = platform === "win32" && existsSync(METER_PROBE_EXE) ? METER_PROBE_EXE : null,
+} = {}) {
+  if (nativeExe) {
+    const args = ["--supervise"];
+    if (probeExe) args.push("--probe-exe", probeExe);
+    if (daemonScript) args.push("--node-script", daemonScript);
+    return { runtime: "blood", cmd: nativeExe, args };
+  }
+  return { runtime: "node", cmd: nodeExecPath, args: [supervisorScript] };
 }
 
 /**
@@ -136,9 +160,13 @@ export function superviseMeter({
 }
 
 /** The PowerShell that registers the scheduled task running the supervisor (no admin needed for one's own logon). */
-export function meterTaskScript({ name = METER_TASK, conhost, node, script }) {
+export function meterTaskScript({ name = METER_TASK, conhost, node, script, cmd, args: extraArgs, description } = {}) {
   const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
-  const args = ["--headless", node, script].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ");
+  const targetArgv = cmd ? [cmd, ...(extraArgs ?? [])] : [node, script];
+  const args = ["--headless", ...targetArgv].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ");
+  const desc = description ?? (cmd
+    ? "compute PC meter (fleet-load.json, pc-minutes.jsonl): compute-daemon.exe --supervise"
+    : "compute PC meter (fleet-load.json, pc-minutes.jsonl): tools/compute-pool/pc-meter-supervisor.mjs");
   return [
     "$ErrorActionPreference='Stop'",
     `$a = New-ScheduledTaskAction -Execute ${q(conhost)} -Argument ${q(args)} -WorkingDirectory $env:USERPROFILE`,
@@ -147,7 +175,7 @@ export function meterTaskScript({ name = METER_TASK, conhost, node, script }) {
     "$t2 = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10)",
     "$s = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4",
     "$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited",
-    `Register-ScheduledTask -TaskName ${q(name)} -Description 'compute PC meter (fleet-load.json, pc-minutes.jsonl): tools/compute-pool/pc-meter-supervisor.mjs' -Action $a -Trigger $t1,$t2 -Settings $s -Principal $p -Force | Out-Null`,
+    `Register-ScheduledTask -TaskName ${q(name)} -Description ${q(desc)} -Action $a -Trigger $t1,$t2 -Settings $s -Principal $p -Force | Out-Null`,
   ].join("; ");
 }
 

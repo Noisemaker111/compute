@@ -185,3 +185,149 @@ test "hub ws poll timeout error is classified as idle rather than disconnect" {
     assert(!is_ws_timeout_err(http.WsConnError.Transport(http.FetchError.Cancelled {})))
     assert(!is_ws_timeout_err(http.WsConnError.Transport(http.FetchError.Short {})))
 }
+
+test "supervisor backoff doubles to 10-minute ceiling and resets after healthy run" {
+    let expected: [u64; 12] = [1000u64, 2000u64, 4000u64, 8000u64, 16000u64, 32000u64, 64000u64, 128000u64, 256000u64, 512000u64, 600000u64, 600000u64]
+    let delay: u64 = 0u64
+    for i in 0..12u64 {
+        delay = next_restart_delay_ms(500u64, delay, 60_000u64, 1_000u64, 600_000u64)
+        assert(delay == expected[i])
+    }
+    let reset: u64 = next_restart_delay_ms(300_000u64, delay, 60_000u64, 1_000u64, 600_000u64)
+    assert(reset == 1000u64)
+}
+
+test "supervisor tail buffer trims on UTF-8 boundaries and lock key is deterministic" {
+    assert(trim_tail("abc", "def", 4u64) == "cdef")
+    assert(trim_tail("hello", " world", 20u64) == "hello world")
+    let k1: str = supervisor_lock_key("C:/Users/Test/.compute-fleet/", 3779u16)
+    let k2: str = supervisor_lock_key("c:\\users\\test\\.compute-fleet", 3779u16)
+    let k3: str = supervisor_lock_key("C:\\Users\\Test\\.compute-fleet", 3780u16)
+    assert(k1 == k2)
+    assert(k1 != k3)
+    assert(k1.starts_with("Local\\compute-pc-meter-sup-"))
+}
+
+test "supervisor child plan respects COMPUTE_DAEMON_RUNTIME=node rollback and strips supervisor flags" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\Test")
+        std.sys.Env.Test.set("HOME", "/home/test")
+        let p_blood: SupervisedChildPlan = build_supervised_child_plan(
+            ["--supervise", "--probe-exe", "C:\\bin\\pc-probe.exe", "--node-script", "C:\\repo\\compute-daemon.mjs", "--port", "3779"],
+            "C:\\bin\\compute-daemon.exe",
+        )
+        assert(p_blood.runtime == "blood")
+        assert(p_blood.program == "C:\\bin\\compute-daemon.exe")
+        assert(p_blood.args.len() == 4u64)
+        assert(p_blood.args[0u64] == "--probe-exe")
+        assert(p_blood.args[1u64] == "C:\\bin\\pc-probe.exe")
+        assert(p_blood.args[2u64] == "--port")
+        assert(p_blood.args[3u64] == "3779")
+
+        std.sys.Env.Test.set("COMPUTE_DAEMON_RUNTIME", "node")
+        let p_node: SupervisedChildPlan = build_supervised_child_plan(
+            ["--supervise", "--probe-exe", "C:\\bin\\pc-probe.exe", "--node-script", "C:\\repo\\compute-daemon.mjs", "--node-exe", "C:\\node\\node.exe", "--port", "3789"],
+            "C:\\bin\\compute-daemon.exe",
+        )
+        assert(p_node.runtime == "node")
+        assert(p_node.program == "C:\\node\\node.exe")
+        assert(p_node.args.len() == 1u64)
+        assert(p_node.args[0u64] == "C:\\repo\\compute-daemon.mjs")
+        assert(p_node.port_override == .Some(3789u16))
+    }
+}
+
+test "supervisor mark_pc_down_file nulls pc, sets meterDown, and preserves runners and boat" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cd-sup-down-")?
+        defer tmp.close_quiet()
+        let root_dir: str = tmp.path()
+        let file: str = std.path.join(root_dir, "fleet-load.json")
+        write_atomic_str(file, "{\"at\":1700000000000,\"pc\":{\"cpuPct\":12,\"cores\":24,\"at\":1700000000000},\"boat\":{\"total\":2},\"runners\":[{\"name\":\"runner-a\",\"state\":\"up\"}],\"runnersAt\":1700000000000}")
+        mark_pc_down_file(file, "2026-12-23T08:00:00.000Z", .Some(55124u64), .Some(1u64), .None, "exit 1 after 5 s; supervisor restarts it in 1 s")
+        let out: str = std.sys.Fs.read_text(file)?
+        assert(out.contains("\"pc\":null"))
+        assert(out.contains("\"meterDown\":{\"at\":\"2026-12-23T08:00:00.000Z\",\"pid\":55124,\"code\":1,\"signal\":null,\"why\":\"exit 1 after 5 s; supervisor restarts it in 1 s\"}"))
+        assert(out.contains("\"runners\":[{\"name\":\"runner-a\",\"state\":\"up\"}]"))
+        assert(out.contains("\"boat\":{\"total\":2}"))
+        // Missing file never fails
+        mark_pc_down_file(std.path.join(root_dir, "missing.json"), "2026-12-23T08:00:00.000Z", .None, .None, .None, "x")
+    }
+}
+
+test "supervisor single-instance lock blocks duplicate acquisition and releases on unlock" {
+    provide { std.sys.Host, SysShim } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cd-sup-lock-")?
+        defer tmp.close_quiet()
+        let root_dir: str = tmp.path()
+        let key: str = supervisor_lock_key(root_dir, 43779u16)
+        let lock_file: str = std.path.join(root_dir, "pc-meter-supervisor.lock")
+        let h1: i64 = os_try_lock_supervisor(key, lock_file)
+        assert(h1 > 0i64)
+        let h2: i64 = os_try_lock_supervisor(key, lock_file)
+        assert(h2 == 0i64)
+        os_unlock_supervisor(h1)
+        let h3: i64 = os_try_lock_supervisor(key, lock_file)
+        assert(h3 > 0i64)
+        os_unlock_supervisor(h3)
+    }
+}
+
+test "supervisor loop respawns crashed child, logs exits, marks fleet-load down, and removes pc-meter.json" {
+    provide { std.sys.Host, SysShim } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cd-sup-loop-")?
+        defer tmp.close_quiet()
+        let root_dir: str = tmp.path()
+        let fleet_file: str = std.path.join(root_dir, "fleet-load.json")
+        let runtime_file: str = std.path.join(root_dir, "pc-meter.json")
+        write_atomic_str(fleet_file, "{\"at\":1700000000000,\"pc\":{\"cpuPct\":9,\"cores\":24,\"at\":1700000000000},\"runners\":[],\"runnersAt\":null}")
+        write_atomic_str(runtime_file, "{\"pid\":999}")
+
+        let env_patch: std.sys.EnvPatch = std.sys.EnvPatch.new().set("COMPUTE_STATE_DIR", root_dir)?
+        provide { std.sys.Env.Overlay(move env_patch) } {
+            let is_win: bool = std.os.target() is std.os.Os.Windows
+            let plan: SupervisedChildPlan = if is_win {
+                SupervisedChildPlan {
+                    runtime: "blood",
+                    program: "cmd.exe",
+                    args: ["/d", "/s", "/c", "echo boom-from-child 1>&2 && exit /b 7"],
+                    port_override: .None,
+                }
+            } else {
+                SupervisedChildPlan {
+                    runtime: "blood",
+                    program: "/bin/sh",
+                    args: ["-c", "echo boom-from-child >&2; exit 7"],
+                    port_override: .None,
+                }
+            }
+            let cfg: SupervisorConfig = SupervisorConfig {
+                healthy_up_ms: 60_000u64,
+                first_delay_ms: 50u64,
+                max_delay_ms: 200u64,
+                log_max_bytes: 1_048_576u64,
+                tail_bytes: 2_048u64,
+                max_restarts: .Some(1u64),
+            }
+            let rc: u8 = run_supervisor_with_plan(plan, 43781u16, is_win, cfg)
+            assert(rc == 0u8)
+        }
+
+        let exits_txt: str = std.sys.Fs.read_text(std.path.join(root_dir, SUPERVISOR_EXITS_FILE))?
+        let exit_lines: Vec<str> = exits_txt.trim().lines()
+        assert(exit_lines.len() == 2u64)
+        assert(exit_lines[0u64].contains("\"code\":7"))
+        assert(exit_lines[0u64].contains("boom-from-child"))
+        assert(exit_lines[1u64].contains("\"nextInS\":null"))
+
+        let log_txt: str = std.sys.Fs.read_text(std.path.join(root_dir, SUPERVISOR_LOG_FILE))?
+        assert(log_txt.contains("up (runtime=blood)"))
+        assert(log_txt.contains("boom-from-child"))
+        assert(log_txt.contains("exited (code 7, signal null)"))
+
+        let fleet_txt: str = std.sys.Fs.read_text(fleet_file)?
+        assert(fleet_txt.contains("\"pc\":null"))
+        assert(fleet_txt.contains("\"meterDown\":{"))
+        assert(!fs_exists(runtime_file))
+    }
+}

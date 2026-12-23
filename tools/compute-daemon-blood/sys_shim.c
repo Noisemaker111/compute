@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <errno.h>
 #include <dlfcn.h>
 #endif
 
@@ -367,4 +371,99 @@ int64_t cd_sqlite_query(
     }
     if (!append_ch(out_buf, out_cap, &pos, ']')) return -5;
     return (int64_t)pos;
+}
+
+/* ---------- Supervisor single-instance lock & graceful stop handler ---------- */
+
+static volatile int g_cd_stop_requested = 0;
+
+#ifdef _WIN32
+static BOOL WINAPI cd_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_cd_stop_requested = 1;
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#else
+static void cd_sig_handler(int sig) {
+    (void)sig;
+    g_cd_stop_requested = 1;
+}
+#endif
+
+int32_t cd_install_stop_handler(void) {
+    g_cd_stop_requested = 0;
+#ifdef _WIN32
+    return SetConsoleCtrlHandler(cd_ctrl_handler, TRUE) ? 1 : 0;
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = cd_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    int r1 = sigaction(SIGINT, &sa, NULL);
+    int r2 = sigaction(SIGTERM, &sa, NULL);
+    return (r1 == 0 && r2 == 0) ? 1 : 0;
+#endif
+}
+
+int32_t cd_stop_requested(void) {
+    return g_cd_stop_requested ? 1 : 0;
+}
+
+/*
+ * Single-instance supervisor lock.
+ * Returns:
+ *   > 0 : opaque lock handle (pass to cd_unlock_supervisor on exit)
+ *     0 : another supervisor instance already holds the lock
+ *   < 0 : OS error creating/opening the lock
+ */
+int64_t cd_try_lock_supervisor(const char *win_mutex_name, const char *posix_lock_path) {
+#ifdef _WIN32
+    (void)posix_lock_path;
+    if (!win_mutex_name || !*win_mutex_name) return -1;
+    SetLastError(0);
+    HANDLE h = CreateMutexA(NULL, FALSE, win_mutex_name);
+    if (!h) return -2;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        return 0;
+    }
+    return (int64_t)(uintptr_t)h;
+#else
+    (void)win_mutex_name;
+    if (!posix_lock_path || !*posix_lock_path) return -1;
+    int fd = open(posix_lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -2;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int e = errno;
+        close(fd);
+        if (e == EWOULDBLOCK || e == EAGAIN) return 0;
+        return -3;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        char pid_buf[32];
+        int n = snprintf(pid_buf, sizeof(pid_buf), "%ld\n", (long)getpid());
+        if (n > 0) {
+            ssize_t ignored = write(fd, pid_buf, (size_t)n);
+            (void)ignored;
+        }
+    }
+    return (int64_t)fd + 1;
+#endif
+}
+
+void cd_unlock_supervisor(int64_t handle) {
+    if (handle <= 0) return;
+#ifdef _WIN32
+    CloseHandle((HANDLE)(uintptr_t)handle);
+#else
+    close((int)(handle - 1));
+#endif
 }

@@ -1,0 +1,612 @@
+/// Native crash-supervision mode (`compute-daemon --supervise`):
+/// Exact parity with `tools/compute-pool/pc-meter-supervisor.mjs` without Node.js (~5 MiB vs ~110 MiB):
+/// - Single-instance OS lock (Win32 named mutex / POSIX flock) so duplicate supervisors exit cleanly.
+/// - Spawns `compute-daemon` child (or `node compute-daemon.mjs` when `COMPUTE_DAEMON_RUNTIME=node`)
+///   with `COMPUTE_PC_METER_SUPERVISED=<supervisor_pid>`.
+/// - Captures merged stdout+stderr into size-capped `pc-meter.log` (1 MiB, `.old` rotation) and keeps a
+///   2048-byte tail for `pc-meter-exits.jsonl`.
+/// - On unexpected exit: logs JSON row to `pc-meter-exits.jsonl`, marks `fleet-load.json` down
+///   (`pc: null`, `meterDown`), removes stale `pc-meter.json`, and restarts with exponential backoff
+///   (1 s after a healthy >= 60 s run, doubling up to 10 min on rapid crashes).
+/// - On SIGINT/SIGTERM/console-close: terminates child cleanly, logs stop, and exits 0.
+namespace compute_daemon
+
+pub const SUPERVISOR_EXITS_FILE: str = "pc-meter-exits.jsonl"
+pub const SUPERVISOR_LOG_FILE: str = "pc-meter.log"
+pub const SUPERVISOR_LOCK_FILE: str = "pc-meter-supervisor.lock"
+pub const SUPERVISOR_LOG_MAX_BYTES: u64 = 1_048_576u64
+pub const SUPERVISOR_HEALTHY_UP_MS: u64 = 60_000u64
+pub const SUPERVISOR_FIRST_DELAY_MS: u64 = 1_000u64
+pub const SUPERVISOR_MAX_DELAY_MS: u64 = 600_000u64
+pub const SUPERVISOR_TAIL_BYTES: u64 = 2_048u64
+
+pub struct SupervisedChildPlan {
+    pub runtime: str,
+    pub program: str,
+    pub args: Vec<str>,
+    pub port_override: Option<u16>,
+}
+
+@derive(Copy)
+pub struct SupervisorConfig {
+    pub healthy_up_ms: u64,
+    pub first_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub log_max_bytes: u64,
+    pub tail_bytes: u64,
+    pub max_restarts: Option<u64>,
+}
+
+pub fn default_supervisor_config() -> SupervisorConfig {
+    SupervisorConfig {
+        healthy_up_ms: SUPERVISOR_HEALTHY_UP_MS,
+        first_delay_ms: SUPERVISOR_FIRST_DELAY_MS,
+        max_delay_ms: SUPERVISOR_MAX_DELAY_MS,
+        log_max_bytes: SUPERVISOR_LOG_MAX_BYTES,
+        tail_bytes: SUPERVISOR_TAIL_BYTES,
+        max_restarts: .None,
+    }
+}
+
+/// Computes the next restart delay in ms matching `superviseMeter`:
+/// 1 s after a healthy run (>= `healthy_up_ms`) or on the very first crash,
+/// else double `prev_delay_ms` up to `max_delay_ms`.
+pub fn next_restart_delay_ms(
+    up_ms: u64,
+    prev_delay_ms: u64,
+    healthy_up_ms: u64,
+    first_delay_ms: u64,
+    max_delay_ms: u64,
+) -> u64 {
+    if up_ms >= healthy_up_ms || prev_delay_ms == 0u64 {
+        first_delay_ms
+    } else {
+        let half_max: u64 = max_delay_ms / 2u64
+        if prev_delay_ms >= half_max {
+            max_delay_ms
+        } else {
+            let doubled: u64 = prev_delay_ms * 2u64
+            if doubled > max_delay_ms { max_delay_ms } else { doubled }
+        }
+    }
+}
+
+/// Appends `chunk` to `existing` and retains at most the trailing `max_bytes` on a UTF-8 char boundary.
+pub fn trim_tail(existing: str, chunk: str, max_bytes: u64) -> str {
+    let combined: str = existing.clone()
+    combined.push(chunk)
+    if combined.len() <= max_bytes { return combined }
+    let start: u64 = combined.len() - max_bytes
+    while start < combined.len() && !combined.is_char_boundary(start) {
+        start += 1u64
+    }
+    combined[start..combined.len()].clone()
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..data.len() {
+        h = h ^ data[i].to_u64()
+        h = h * 1099511628211u64
+    }
+    h
+}
+
+priv fn u64_to_hex16(v: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    loop {
+        let nib: u8 = ((v >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit(nib))
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+/// Deterministic Win32 named mutex key scoped to `(state_dir, port)` so production stays single-instance
+/// while hermetic tests with distinct `COMPUTE_STATE_DIR` or ports never collide.
+pub fn supervisor_lock_key(state_dir: str, port: u16) -> str {
+    let norm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(state_dir.len() + 8u64)
+    let end: u64 = state_dir.len()
+    while end > 0u64 {
+        let c: u8 = state_dir.byte(end - 1u64)
+        if c == 47u8 || c == 92u8 { end -= 1u64 } else { break }
+    }
+    for i in 0..end {
+        let c: u8 = state_dir.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            norm.push_byte(c + 32u8)
+        } else if c == 47u8 {
+            norm.push_byte(92u8)
+        } else {
+            norm.push_byte(c)
+        }
+    }
+    norm.push_byte(58u8)
+    norm.push_u64(port.to_u64())
+    let hash: u64 = fnv1a_64(norm.view_of())
+    "Local\\compute-pc-meter-sup-${u64_to_hex16(hash)}"
+}
+
+/// Maps POSIX signal numbers to standard signal names matching Node's `child.on("exit", (_, signal))`.
+pub fn signal_name(sig: u8) -> str {
+    match sig {
+        1u8 => "SIGHUP",
+        2u8 => "SIGINT",
+        3u8 => "SIGQUIT",
+        6u8 => "SIGABRT",
+        9u8 => "SIGKILL",
+        11u8 => "SIGSEGV",
+        13u8 => "SIGPIPE",
+        15u8 => "SIGTERM",
+        _ => "SIG${sig}",
+    }
+}
+
+priv fn bytes_to_str_lossy(data: [u8]) -> str {
+    if (try std.text.from_utf8_slice(data)) is .Ok(s) {
+        return s
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let c: u8 = data[i]
+        if c < 128u8 { out.push_byte(c) } else { out.push_byte(63u8) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Appends `text` to `file_path`, rotating to `${file_path}.old` once size exceeds `max_bytes`. Never fails.
+pub fn append_capped_log(file_path: str, text: str, max_bytes: u64) needs { std.sys.Fs, SysShim } {
+    if text.is_empty() { return }
+    if os_file_stat(file_path) is .Some(st) {
+        if st.size > max_bytes {
+            let old_path: str = "${file_path}.old"
+            let _ = try { std.sys.Fs.remove(old_path)? } catch { _ => () }
+            let _ = try { std.sys.Fs.rename(file_path, old_path)? } catch { _ => () }
+        }
+    }
+    append_line_file(file_path, text)
+}
+
+/// Encodes one exit row for `pc-meter-exits.jsonl` matching `pc-meter-supervisor.mjs`.
+pub fn encode_exit_row_json(
+    at_iso: str,
+    pid: Option<u64>,
+    code: Option<u64>,
+    signal: Option<str>,
+    up_s: u64,
+    next_in_s: Option<u64>,
+    tail: str,
+    supervisor_pid: u64,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + tail.len())
+    b.push_str("{\"at\":")
+    push_json_str(mut b, at_iso)
+    b.push_str(",\"pid\":")
+    push_opt_u64(mut b, pid)
+    b.push_str(",\"code\":")
+    push_opt_u64(mut b, code)
+    b.push_str(",\"signal\":")
+    push_opt_str(mut b, signal)
+    b.push_str(",\"upS\":")
+    b.push_u64(up_s)
+    b.push_str(",\"nextInS\":")
+    push_opt_u64(mut b, next_in_s)
+    b.push_str(",\"tail\":")
+    push_json_str(mut b, tail)
+    b.push_str(",\"supervisor\":")
+    b.push_u64(supervisor_pid)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Marks `pc: null` and sets `meterDown` in `fleet-load.json`, preserving every other top-level field
+/// (`at`, `boat`, `runners`, `runnersAt`, etc.). Never throws on missing/invalid files.
+pub fn mark_pc_down_file(
+    file_path: str,
+    at_iso: str,
+    pid: Option<u64>,
+    code: Option<u64>,
+    signal: Option<str>,
+    why: str,
+) needs { std.sys.Fs } {
+    let txt: str = try { std.sys.Fs.read_text(file_path)? } catch { _ => return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(txt.len() + 256u64)
+    out.push_byte(123u8)
+    let first: bool = true
+    let parsed_ok: bool = try {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        if !(root.kind()? is std.json.Kind.Object) {
+            false
+        } else {
+            loop {
+                let f_opt: Option<std.json.Field> = root.next_field()?
+                let .Some(f) = f_opt else { break }
+                let k: str = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+                if k == "pc" || k == "meterDown" { continue }
+                let .Some(raw_v) = cursor_raw_str(f.value) else { continue }
+                if !first { out.push_byte(44u8) }
+                first = false
+                push_json_str(mut out, k)
+                out.push_byte(58u8)
+                out.push_str(raw_v)
+            }
+            true
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parsed_ok { return }
+    if !first { out.push_byte(44u8) }
+    out.push_str("\"pc\":null,\"meterDown\":{\"at\":")
+    push_json_str(mut out, at_iso)
+    out.push_str(",\"pid\":")
+    push_opt_u64(mut out, pid)
+    out.push_str(",\"code\":")
+    push_opt_u64(mut out, code)
+    out.push_str(",\"signal\":")
+    push_opt_str(mut out, signal)
+    out.push_str(",\"why\":")
+    push_json_str(mut out, why)
+    out.push_str("}}")
+    if (try out.to_str()) is .Ok(updated) {
+        write_atomic_str(file_path, updated)
+    }
+}
+
+priv fn default_node_daemon_script() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_DAEMON_SCRIPT") is .Some(s) {
+        let t: str = s.trim()
+        if !t.is_empty() { return t }
+    }
+    std.path.join(
+        std.path.join(std.path.join(std.path.join(user_home(), "Projects"), "compute"), "tools"),
+        "compute-daemon.mjs",
+    )
+}
+
+priv fn default_node_exe() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_NODE_EXE") is .Some(s) {
+        let t: str = s.trim()
+        if !t.is_empty() { return t }
+    }
+    "node"
+}
+
+/// Builds the supervised child command plan:
+/// - Respects `COMPUTE_DAEMON_RUNTIME=node` rollback to run `node <compute-daemon.mjs>`.
+/// - Otherwise respawns `self_exe` with all daemon flags forwarded (stripping supervisor-only flags).
+pub fn build_supervised_child_plan(
+    args: Vec<str>,
+    self_exe: str,
+) -> SupervisedChildPlan needs { std.sys.Env } {
+    let runtime_env: str = match std.sys.Env.var("COMPUTE_DAEMON_RUNTIME") {
+        .Some(v) => to_lower_ascii(v.trim()),
+        .None => "",
+    }
+    let port_override: Option<u16> = match find_flag_value(args, "port") {
+        .Some(s) => try {
+            let n: u64 = std.num.parse_u64(s)?
+            if n <= 65535u64 { .Some(n.to_u16()) } else { .None }
+        } catch { _ => .None },
+        .None => .None,
+    }
+    if runtime_env == "node" {
+        let node_exe: str = find_flag_value(args, "node-exe") ?? default_node_exe()
+        let node_script: str = find_flag_value(args, "node-script") ?? default_node_daemon_script()
+        return SupervisedChildPlan {
+            runtime: "node",
+            program: node_exe,
+            args: [node_script],
+            port_override,
+        }
+    }
+    let child_args: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--supervise" {
+            i += 1u64
+            continue
+        }
+        if a == "--node-script" || a == "--node-exe" {
+            i += 2u64
+            continue
+        }
+        child_args.push(a.clone())
+        i += 1u64
+    }
+    SupervisedChildPlan {
+        runtime: "blood",
+        program: self_exe.clone(),
+        args: child_args,
+        port_override,
+    }
+}
+
+priv fn find_flag_value(args: Vec<str>, name: str) -> Option<str> {
+    let want: str = "--${name}"
+    for i in 0..args.len() {
+        if args[i] == want && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+/// Builds the child environment array inheriting current env + setting `COMPUTE_PC_METER_SUPERVISED`.
+priv fn build_supervised_child_env(
+    supervisor_pid: u64,
+    port_override: Option<u16>,
+    is_node_runtime: bool,
+    is_win: bool,
+) -> Vec<str> needs { std.sys.Env } {
+    let port_key: str = if is_win { "COMPUTE_PC_DAEMON_PORT" } else { "COMPUTE_DAEMON_PORT" }
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity<str>(vars.len() + 2u64)
+    for pair in vars {
+        let k: str = pair.0
+        let v: str = pair.1
+        if k.is_empty() || k.contains("=") { continue }
+        let skip_sup: bool = if is_win {
+            ascii_eq_ignore_case(k, "COMPUTE_PC_METER_SUPERVISED")
+        } else {
+            k == "COMPUTE_PC_METER_SUPERVISED"
+        }
+        if skip_sup { continue }
+        if is_node_runtime && port_override.is_some() {
+            let skip_port: bool = if is_win {
+                ascii_eq_ignore_case(k, port_key)
+            } else {
+                k == port_key
+            }
+            if skip_port { continue }
+        }
+        out.push("${k}=${v}")
+    }
+    out.push("COMPUTE_PC_METER_SUPERVISED=${supervisor_pid}")
+    if is_node_runtime {
+        if port_override is .Some(p) {
+            out.push("${port_key}=${p}")
+        }
+    }
+    out
+}
+
+priv fn format_opt_u64_text(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null",
+    }
+}
+
+priv fn format_opt_str_text(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "null",
+    }
+}
+
+priv fn sleep_until_stop(delay_ms: u64) -> bool needs { std.sys.Clock, SysShim } {
+    let rem: u64 = delay_ms
+    while rem > 0u64 {
+        if os_stop_requested() { return true }
+        let step: u64 = if rem > 100u64 { 100u64 } else { rem }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+    os_stop_requested()
+}
+
+/// Core supervisor loop reusable by both `--supervise` CLI and hermetic integration tests.
+pub fn run_supervisor_with_plan(
+    plan: SupervisedChildPlan,
+    port: u16,
+    is_win: bool,
+    cfg: SupervisorConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, SysShim } {
+    let state_dir: str = compute_state_dir()
+    let exits_path: str = state_path(SUPERVISOR_EXITS_FILE)
+    let log_path: str = state_path(SUPERVISOR_LOG_FILE)
+    let lock_path: str = state_path(SUPERVISOR_LOCK_FILE)
+    let fleet_path: str = state_path("fleet-load.json")
+    let runtime_path: str = state_path("pc-meter.json")
+    ensure_parent_dir(exits_path)
+
+    let lock_key: str = supervisor_lock_key(state_dir, port)
+    let sup_pid: u64 = std.sys.Process.pid().to_u64()
+    let lock_handle: i64 = os_try_lock_supervisor(lock_key, lock_path)
+    if lock_handle == 0i64 {
+        append_capped_log(
+            log_path,
+            "${os_iso_utc(os_unix_ms())} supervisor ${sup_pid} skipped: another supervisor already holds the lock\n",
+            cfg.log_max_bytes,
+        )
+        return 0u8
+    }
+    defer os_unlock_supervisor(lock_handle)
+
+    let _ = os_install_stop_handler()
+    append_capped_log(
+        log_path,
+        "${os_iso_utc(os_unix_ms())} supervisor ${sup_pid} up (runtime=${plan.runtime})\n",
+        cfg.log_max_bytes,
+    )
+
+    let delay_ms: u64 = 0u64
+    let restarts: u64 = 0u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+
+    loop {
+        if os_stop_requested() {
+            append_capped_log(log_path, "${os_iso_utc(os_unix_ms())} supervisor ${sup_pid} stopped\n", cfg.log_max_bytes)
+            return 0u8
+        }
+
+        let started_ns: u64 = os_mono_ns()
+        let tail: str = ""
+        let cmd: std.sys.Command = std.sys.command(plan.program.clone())
+        for a in plan.args {
+            std.sys.arg(mut cmd, a.clone())
+        }
+        cmd.cwd = user_home()
+        cmd.env = .Some(build_supervised_child_env(sup_pid, plan.port_override, plan.runtime == "node", is_win))
+        let spawn_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.MergeStdout,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        }
+
+        let child_pid: Option<u64> = .None
+        let exit_code: Option<u64> = .None
+        let exit_signal: Option<str> = .None
+
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(std.sys.spawn_io(cmd, spawn_opts)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move spawned {
+            .Err(err) => {
+                let msg: str = if !err.path.is_empty() {
+                    "spawn failed: ${err.path}\n"
+                } else {
+                    "spawn failed: ${plan.program}\n"
+                }
+                append_capped_log(log_path, msg, cfg.log_max_bytes)
+                tail = trim_tail(tail, msg, cfg.tail_bytes)
+            },
+            .Ok(child) => {
+                child_pid = .Some(child.pid().to_u64())
+                let early_exit: Option<std.sys.Exit> = .None
+                let stop_hit: bool = false
+                loop {
+                    if os_stop_requested() {
+                        stop_hit = true
+                        break
+                    }
+                    buf.clear()
+                    let r: Result<u64, std.sys.IoError> = try {
+                        .Ok(child.read_stdout_within(mut buf, 100_000_000u64)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match r {
+                        .Ok(n) => {
+                            if n == 0u64 { break }
+                            let chunk: str = bytes_to_str_lossy(buf.view_of())
+                            append_capped_log(log_path, chunk, cfg.log_max_bytes)
+                            tail = trim_tail(tail, chunk, cfg.tail_bytes)
+                        },
+                        .Err(std.sys.IoError { kind, .. }) => match kind {
+                            std.sys.IoKind.TimedOut => {
+                                let waited: Option<std.sys.Exit> = try { child.try_wait()? } catch { _ => .None }
+                                if waited is .Some(ex) {
+                                    early_exit = .Some(ex)
+                                    buf.clear()
+                                    if (try child.read_stdout_within(mut buf, 10_000_000u64)) is .Ok(dn) {
+                                        if dn > 0u64 {
+                                            let chunk: str = bytes_to_str_lossy(buf.view_of())
+                                            append_capped_log(log_path, chunk, cfg.log_max_bytes)
+                                            tail = trim_tail(tail, chunk, cfg.tail_bytes)
+                                        }
+                                    }
+                                    break
+                                }
+                            },
+                            std.sys.IoKind.WouldBlock => (),
+                            _ => break,
+                        },
+                    }
+                }
+                if stop_hit {
+                    child.abort()
+                    append_capped_log(log_path, "${os_iso_utc(os_unix_ms())} supervisor ${sup_pid} stopped\n", cfg.log_max_bytes)
+                    return 0u8
+                }
+                let final_exit: std.sys.Exit = match early_exit {
+                    .Some(ex) => {
+                        child.abort()
+                        ex
+                    },
+                    .None => try { child.close_exit()? } catch { _ => std.sys.Exit.Unknown },
+                }
+                match final_exit {
+                    std.sys.Exit.Code { code } => { exit_code = .Some(code.to_u64()) },
+                    std.sys.Exit.Signal { number } => { exit_signal = .Some(signal_name(number)) },
+                    std.sys.Exit.Unknown => (),
+                }
+            },
+        }
+
+        if os_stop_requested() {
+            append_capped_log(log_path, "${os_iso_utc(os_unix_ms())} supervisor ${sup_pid} stopped\n", cfg.log_max_bytes)
+            return 0u8
+        }
+
+        let ended_ns: u64 = os_mono_ns()
+        let up_ms: u64 = if ended_ns >= started_ns { (ended_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+        let up_s: u64 = round_u64(up_ms.to_f64() / 1000.0)
+        delay_ms = next_restart_delay_ms(up_ms, delay_ms, cfg.healthy_up_ms, cfg.first_delay_ms, cfg.max_delay_ms)
+        let next_in_s: u64 = delay_ms / 1_000u64
+        let at_iso: str = os_iso_utc(os_unix_ms())
+        let reached_limit: bool = match cfg.max_restarts {
+            .Some(lim) => restarts >= lim,
+            .None => false,
+        }
+        let next_opt: Option<u64> = if reached_limit { .None } else { .Some(next_in_s) }
+
+        let row_json: str = encode_exit_row_json(
+            at_iso,
+            child_pid,
+            exit_code,
+            exit_signal.clone(),
+            up_s,
+            next_opt,
+            tail.trim(),
+            sup_pid,
+        )
+        append_capped_log(exits_path, "${row_json}\n", cfg.log_max_bytes)
+
+        let pid_s: str = format_opt_u64_text(child_pid)
+        let code_s: str = format_opt_u64_text(exit_code)
+        let sig_s: str = format_opt_str_text(exit_signal.clone())
+        let next_s: str = format_opt_u64_text(next_opt)
+        append_capped_log(
+            log_path,
+            "${at_iso} meter ${pid_s} exited (code ${code_s}, signal ${sig_s}) after ${up_s} s; again in ${next_s} s\n",
+            cfg.log_max_bytes,
+        )
+
+        let why_head: str = match exit_signal.clone() {
+            .Some(s) => "killed (${s})",
+            .None => "exit ${code_s}",
+        }
+        let why_msg: str = "${why_head} after ${up_s} s; supervisor restarts it in ${next_s} s"
+        mark_pc_down_file(fleet_path, at_iso, child_pid, exit_code, exit_signal, why_msg)
+        let _ = try { std.sys.Fs.remove(runtime_path)? } catch { _ => () }
+
+        if reached_limit { return 0u8 }
+        restarts += 1u64
+        if sleep_until_stop(delay_ms) {
+            append_capped_log(log_path, "${os_iso_utc(os_unix_ms())} supervisor ${sup_pid} stopped\n", cfg.log_max_bytes)
+            return 0u8
+        }
+    }
+    0u8
+}
+
+/// Entry point for `compute-daemon --supervise`.
+pub fn run_supervisor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, SysShim } {
+    std.sys.Process.ignore_sigpipe()
+    let is_win: bool = std.os.target() is std.os.Os.Windows
+    let self_exe: str = try { std.sys.Process.self_path()? } catch { _ => "compute-daemon" }
+    let port: u16 = parse_port_for_platform(args, is_win)
+    let plan: SupervisedChildPlan = build_supervised_child_plan(args, self_exe)
+    run_supervisor_with_plan(plan, port, is_win, default_supervisor_config())
+}

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { markPcDown, readFleetPc } from "./fleet-load.mjs";
-import { buildDaemonCommand, meterTaskScript, resolveNativeDaemonExe, superviseMeter, unsupervisedFromAgent } from "./pc-meter-supervisor.mjs";
+import { buildDaemonCommand, buildSupervisorCommand, meterTaskScript, resolveNativeDaemonExe, superviseMeter, unsupervisedFromAgent } from "./pc-meter-supervisor.mjs";
 
 /** A fake meter process: stdout/stderr emitters, exit(code, signal), kill(). */
 function fakeChild(pid) {
@@ -147,6 +147,39 @@ test("launcher prefers installed Blood compute-daemon binary and falls back to N
       buildDaemonCommand({ env: { HOME: fakeHome }, platform: "linux", probeExe: null }),
       { runtime: "blood", cmd: linuxBin, args: [] },
     );
+
+    assert.deepEqual(
+      buildSupervisorCommand({
+        env: { USERPROFILE: fakeHome },
+        platform: "win32",
+        nodeExecPath: "C:\\node\\node.exe",
+        supervisorScript: "C:\\repo\\pc-meter-supervisor.mjs",
+        daemonScript: "C:\\repo\\compute-daemon.mjs",
+        probeExe: "C:\\repo\\pc-probe.exe",
+      }),
+      { runtime: "blood", cmd: winExe, args: ["--supervise", "--probe-exe", "C:\\repo\\pc-probe.exe", "--node-script", "C:\\repo\\compute-daemon.mjs"] },
+    );
+    assert.deepEqual(
+      buildSupervisorCommand({
+        env: { USERPROFILE: fakeHome, COMPUTE_DAEMON_RUNTIME: "node" },
+        platform: "win32",
+        nodeExecPath: "C:\\node\\node.exe",
+        supervisorScript: "C:\\repo\\pc-meter-supervisor.mjs",
+        daemonScript: "C:\\repo\\compute-daemon.mjs",
+        probeExe: "C:\\repo\\pc-probe.exe",
+      }),
+      { runtime: "node", cmd: "C:\\node\\node.exe", args: ["C:\\repo\\pc-meter-supervisor.mjs"] },
+    );
+
+    const nativeTask = meterTaskScript({
+      name: "compute-pc-meter",
+      conhost: "C:\\Windows\\System32\\conhost.exe",
+      cmd: winExe,
+      args: ["--supervise", "--probe-exe", "C:\\repo\\pc-probe.exe"],
+    });
+    assert.match(nativeTask, /--headless/);
+    assert.match(nativeTask, /compute-daemon\.exe --supervise --probe-exe/);
+    assert.doesNotMatch(nativeTask, /pc-meter-supervisor\.mjs/);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }

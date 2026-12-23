@@ -20,6 +20,10 @@ pub shareable extern service SysShim {
         p2: std.ffi.CStr,
         mut out_buf: [u8],
     ) -> i64 = "cd_sqlite_query";
+    fn cd_install_stop_handler() -> i32 = "cd_install_stop_handler";
+    fn cd_stop_requested() -> i32 = "cd_stop_requested";
+    fn cd_try_lock_supervisor(win_mutex_name: std.ffi.CStr, posix_lock_path: std.ffi.CStr) -> i64 = "cd_try_lock_supervisor";
+    fn cd_unlock_supervisor(handle: i64) = "cd_unlock_supervisor";
 }
 
 @derive(Copy)
@@ -114,4 +118,26 @@ pub fn os_sqlite_query_json(db_path: str, sql: str, params: Vec<str>) -> Result<
         let txt: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => return .Err(-14i64) }
         .Ok(txt)
     }
+}
+
+pub fn os_install_stop_handler() -> bool needs { SysShim } {
+    SysShim.cd_install_stop_handler() != 0i32
+}
+
+pub fn os_stop_requested() -> bool needs { SysShim } {
+    SysShim.cd_stop_requested() != 0i32
+}
+
+/// Acquires the single-instance supervisor lock.
+/// Returns `> 0` handle when acquired, `0` if another instance already holds it, `< 0` on OS error.
+pub fn os_try_lock_supervisor(win_mutex_name: str, posix_lock_path: str) -> i64 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_win: std.ffi.CStr = try { std.ffi.CStr.from_str(win_mutex_name)? } catch { std.Malformed { .. } => return -10i64 }
+        let c_posix: std.ffi.CStr = try { std.ffi.CStr.from_str(posix_lock_path)? } catch { std.Malformed { .. } => return -11i64 }
+        SysShim.cd_try_lock_supervisor(c_win, c_posix)
+    }
+}
+
+pub fn os_unlock_supervisor(handle: i64) needs { SysShim } {
+    SysShim.cd_unlock_supervisor(handle)
 }
