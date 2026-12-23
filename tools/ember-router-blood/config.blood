@@ -1,0 +1,337 @@
+/// Configuration loading, defaults, and API key resolution for `ember-router-blood`.
+namespace ember_router
+
+pub struct ExtraHeader {
+    pub key: str,
+    pub val: str,
+}
+
+pub struct BackendConfig {
+    pub id: str,
+    pub name: str,
+    pub priority: i64,
+    pub backend_type: str,
+    pub responses_url: Option<str>,
+    pub chat_url: Option<str>,
+    pub model: str,
+    pub models: Vec<str>,
+    pub enabled: bool,
+    pub max_concurrent: Option<i64>,
+    pub max_rpm: Option<i64>,
+    pub api_key: Option<str>,
+    pub api_key_env: Option<str>,
+    pub api_key_file: Option<str>,
+    pub extra_headers: Vec<ExtraHeader>,
+}
+
+pub fn BackendConfig.clone_cfg(b: BackendConfig) -> BackendConfig {
+    let models_c: Vec<str> = []
+    for i in 0..b.models.len() { models_c.push(b.models[i].clone()) }
+    let hdrs_c: Vec<ExtraHeader> = []
+    for i in 0..b.extra_headers.len() {
+        hdrs_c.push(ExtraHeader { key: b.extra_headers[i].key.clone(), val: b.extra_headers[i].val.clone() })
+    }
+    BackendConfig {
+        id: b.id.clone(),
+        name: b.name.clone(),
+        priority: b.priority,
+        backend_type: b.backend_type.clone(),
+        responses_url: match b.responses_url { .Some(s) => .Some(s.clone()), .None => .None },
+        chat_url: match b.chat_url { .Some(s) => .Some(s.clone()), .None => .None },
+        model: b.model.clone(),
+        models: move models_c,
+        enabled: b.enabled,
+        max_concurrent: b.max_concurrent,
+        max_rpm: b.max_rpm,
+        api_key: match b.api_key { .Some(s) => .Some(s.clone()), .None => .None },
+        api_key_env: match b.api_key_env { .Some(s) => .Some(s.clone()), .None => .None },
+        api_key_file: match b.api_key_file { .Some(s) => .Some(s.clone()), .None => .None },
+        extra_headers: move hdrs_c,
+    }
+}
+
+pub struct PricingReference {
+    pub label: str,
+    pub input_per_1m: f64,
+    pub cached_input_per_1m: f64,
+    pub output_per_1m: f64,
+}
+
+pub struct RouterConfig {
+    pub host: str,
+    pub port: u16,
+    pub home_dir: str,
+    pub probe_on_start: bool,
+    pub token_refresh_interval_ms: u64,
+    pub session_ttl_ms: u64,
+    pub usage_log_path: str,
+    pub health_snapshot_path: Option<str>,
+    pub slot_queue_timeout_ms: u64,
+    pub gcp_credit_config_path: str,
+    pub gcp_credit_state_path: str,
+    pub gcp_credit_max_age_ms: u64,
+    pub gcp_credit_safety_buffer_usd: f64,
+    pub single_backend_429_retries: u32,
+    pub single_backend_retry_base_ms: u64,
+    pub pricing_reference: PricingReference,
+    pub backends: Vec<BackendConfig>,
+    pub log_path: Option<str>,
+}
+
+pub fn expand_home(home: str, p: str) -> str {
+    if p.starts_with("~/") || p.starts_with("~\\") {
+        let rest: str = p[2u64..p.len()].clone()
+        return join_path(home, rest)
+    }
+    p.clone()
+}
+
+pub fn backend_pool_id(backend_id: str) -> str {
+    if backend_id == "opencode-go-free" { return "ember-go-free" }
+    if backend_id == "opencode-free" { return "ember-zen-free" }
+    if backend_id == "gcp-vertex" { return "ember-vertex" }
+    if backend_id == "google-hydrogen" { return "hydrogen-command" }
+    backend_id.clone()
+}
+
+/// Returns `Some(cap)` for a positive cap, or `None` for unlimited.
+pub fn resolve_max_concurrent(cfg: BackendConfig) -> Option<u64> {
+    match cfg.max_concurrent {
+        .Some(v) => if v > 0i64 { .Some(v.to_u64()) } else { .None },
+        .None => if cfg.backend_type == "gcp-vertex" { .Some(2u64) } else { .None },
+    }
+}
+
+/// Returns `Some(rpm)` for a positive cap, or `None` for unlimited.
+pub fn resolve_max_rpm(cfg: BackendConfig) -> Option<u64> {
+    match cfg.max_rpm {
+        .Some(v) => if v > 0i64 { .Some(v.to_u64()) } else { .None },
+        .None => if cfg.backend_type == "gcp-vertex" { .Some(18u64) } else { .None },
+    }
+}
+
+pub fn default_router_config(home: str) -> RouterConfig {
+    let data_dir: str = join_path(join_path(join_path(home, ".local"), "share"), "ember-router")
+    let usage_log: str = join_path(data_dir, "usage.jsonl")
+    let health_snap: str = join_path(join_path(join_path(home, ".cache"), "4thwall-usage"), "ember-health.json")
+    let gcp_cfg: str = join_path(join_path(join_path(join_path(home, "Projects"), "customize"), "config"), "gcp-credits.json")
+    let gcp_state: str = join_path(join_path(join_path(home, ".t3"), "customize-hub"), "gcp-credits-state.json")
+
+    let backends: Vec<BackendConfig> = []
+    backends.push(BackendConfig {
+        id: "opencode-go-free",
+        name: "OpenCode Go (muse-ember-1.1-free)",
+        priority: 1i64,
+        backend_type: "opencode-go",
+        responses_url: .Some("https://opencode.ai/inference/go/openai/v1/responses"),
+        chat_url: .Some("https://opencode.ai/inference/go/openai/v1/chat/completions"),
+        model: "muse-ember-1.1-free",
+        models: [],
+        enabled: true,
+        max_concurrent: .Some(0i64),
+        max_rpm: .None,
+        api_key: .None,
+        api_key_env: .None,
+        api_key_file: .Some("~/.local/share/opencode/go-key.txt"),
+        extra_headers: [],
+    })
+    backends.push(BackendConfig {
+        id: "opencode-free",
+        name: "OpenCode Zen Free (muse-ember-1.1-free)",
+        priority: 2i64,
+        backend_type: "opencode-free",
+        responses_url: .Some("https://opencode.ai/inference/openai/v1/responses"),
+        chat_url: .Some("https://opencode.ai/inference/openai/v1/chat/completions"),
+        model: "muse-ember-1.1-free",
+        models: [],
+        enabled: true,
+        max_concurrent: .None,
+        max_rpm: .None,
+        api_key: .None,
+        api_key_env: .Some("OPENCODE_API_KEY"),
+        api_key_file: .None,
+        extra_headers: [],
+    })
+    backends.push(BackendConfig {
+        id: "openrouter-free",
+        name: "OpenRouter Free (meta/muse-ember-1.1:free)",
+        priority: 3i64,
+        backend_type: "openrouter",
+        responses_url: .Some("https://openrouter.ai/api/v1/responses"),
+        chat_url: .Some("https://openrouter.ai/api/v1/chat/completions"),
+        model: "meta/muse-ember-1.1:free",
+        models: [],
+        enabled: false,
+        max_concurrent: .None,
+        max_rpm: .None,
+        api_key: .None,
+        api_key_env: .Some("OPENROUTER_API_KEY"),
+        api_key_file: .None,
+        extra_headers: [],
+    })
+
+    RouterConfig {
+        host: "127.0.0.1",
+        port: 8319u16,
+        home_dir: home.clone(),
+        probe_on_start: true,
+        token_refresh_interval_ms: 45u64 * 60_000u64,
+        session_ttl_ms: 6u64 * 3_600_000u64,
+        usage_log_path: usage_log,
+        health_snapshot_path: .Some(health_snap),
+        slot_queue_timeout_ms: 45_000u64,
+        gcp_credit_config_path: gcp_cfg,
+        gcp_credit_state_path: gcp_state,
+        gcp_credit_max_age_ms: 48u64 * 3_600_000u64,
+        gcp_credit_safety_buffer_usd: 5.0,
+        single_backend_429_retries: 3u32,
+        single_backend_retry_base_ms: 1_500u64,
+        pricing_reference: PricingReference {
+            label: "Neon/Opus reference",
+            input_per_1m: 5.0,
+            cached_input_per_1m: 0.5,
+            output_per_1m: 25.0,
+        },
+        backends: move backends,
+        log_path: .None,
+    }
+}
+
+priv fn parse_backend(v: JVal) -> Option<BackendConfig> {
+    let .Obj(fs) = v else { return .None }
+    let .Some(id) = obj_get_str(fs, "id") else { return .None }
+    let name: str = obj_get_str(fs, "name") ?? id.clone()
+    let priority: i64 = obj_get_i64(fs, "priority") ?? 10i64
+    let btype: str = obj_get_str(fs, "type") ?? "openai-compatible"
+    let model: str = obj_get_str(fs, "model") ?? "muse-ember-1.1"
+    let enabled: bool = obj_get_bool(fs, "enabled") ?? true
+
+    let models: Vec<str> = []
+    if obj_get(fs, "models") is .Some(.Arr(ms)) {
+        for i in 0..ms.len() {
+            if ms[i].as_str() is .Some(m) { models.push(m) }
+        }
+    }
+    let extra_headers: Vec<ExtraHeader> = []
+    if obj_get(fs, "extraHeaders") is .Some(.Obj(hfs)) {
+        for i in 0..hfs.len() {
+            if hfs[i].val.as_str() is .Some(hv) {
+                extra_headers.push(ExtraHeader { key: hfs[i].key.clone(), val: hv })
+            }
+        }
+    }
+    .Some(BackendConfig {
+        id,
+        name,
+        priority,
+        backend_type: btype,
+        responses_url: obj_get_str(fs, "responsesUrl"),
+        chat_url: obj_get_str(fs, "chatUrl"),
+        model,
+        models: move models,
+        enabled,
+        max_concurrent: obj_get_i64(fs, "maxConcurrent"),
+        max_rpm: obj_get_i64(fs, "maxRpm"),
+        api_key: obj_get_str(fs, "apiKey"),
+        api_key_env: obj_get_str(fs, "apiKeyEnv"),
+        api_key_file: obj_get_str(fs, "apiKeyFile"),
+        extra_headers: move extra_headers,
+    })
+}
+
+pub fn load_config(home: str, config_path: str) -> RouterConfig needs { std.sys.Fs } {
+    let cfg: RouterConfig = default_router_config(home)
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(config_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let .Some(raw) = raw_opt else { return cfg }
+    let Ok(val) = json_parse(raw) else { return cfg }
+    let .Obj(fs) = val else { return cfg }
+
+    if obj_get_str(fs, "host") is .Some(h) { cfg.host = h }
+    if obj_get_u64(fs, "port") is .Some(p) {
+        if p <= 65535u64 { cfg.port = p.to_u16() }
+    }
+    if obj_get_bool(fs, "probeOnStart") is .Some(b) { cfg.probe_on_start = b }
+    if obj_get_u64(fs, "tokenRefreshIntervalMs") is .Some(v) { cfg.token_refresh_interval_ms = v }
+    if obj_get_u64(fs, "sessionTtlMs") is .Some(v) { cfg.session_ttl_ms = v }
+    if obj_get_str(fs, "usageLogPath") is .Some(p) { cfg.usage_log_path = expand_home(home, p) }
+    if obj_get_str(fs, "healthSnapshotPath") is .Some(p) { cfg.health_snapshot_path = .Some(expand_home(home, p)) }
+    if obj_get_u64(fs, "slotQueueTimeoutMs") is .Some(v) { cfg.slot_queue_timeout_ms = v }
+    if obj_get_str(fs, "gcpCreditConfigPath") is .Some(p) { cfg.gcp_credit_config_path = expand_home(home, p) }
+    if obj_get_str(fs, "gcpCreditStatePath") is .Some(p) { cfg.gcp_credit_state_path = expand_home(home, p) }
+    if obj_get_u64(fs, "gcpCreditMaxAgeMs") is .Some(v) { cfg.gcp_credit_max_age_ms = v }
+    if obj_get_f64(fs, "gcpCreditSafetyBufferUsd") is .Some(v) { cfg.gcp_credit_safety_buffer_usd = v }
+    if obj_get_u64(fs, "singleBackend429Retries") is .Some(v) { cfg.single_backend_429_retries = v.to_u32() }
+    if obj_get_u64(fs, "singleBackendRetryBaseMs") is .Some(v) { cfg.single_backend_retry_base_ms = v }
+
+    if obj_get(fs, "pricingReference") is .Some(.Obj(pfs)) {
+        if obj_get_str(pfs, "label") is .Some(l) { cfg.pricing_reference.label = l }
+        if obj_get_f64(pfs, "inputPer1M") is .Some(v) { cfg.pricing_reference.input_per_1m = v }
+        if obj_get_f64(pfs, "cachedInputPer1M") is .Some(v) { cfg.pricing_reference.cached_input_per_1m = v }
+        if obj_get_f64(pfs, "outputPer1M") is .Some(v) { cfg.pricing_reference.output_per_1m = v }
+    }
+
+    if obj_get(fs, "backends") is .Some(.Arr(blist)) {
+        let parsed: Vec<BackendConfig> = []
+        for i in 0..blist.len() {
+            if parse_backend(blist[i]) is .Some(bc) {
+                parsed.push(move bc)
+            }
+        }
+        if !parsed.is_empty() {
+            cfg.backends = move parsed
+        }
+    }
+    cfg
+}
+
+pub fn resolve_static_api_key(home: str, cfg: BackendConfig) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if cfg.api_key is .Some(k) {
+        let t: str = k.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if cfg.api_key_env is .Some(env_name) {
+        if std.sys.Env.var(env_name) is .Some(val) {
+            let t: str = val.trim()
+            if !t.is_empty() { return .Some(t) }
+        }
+    }
+    if cfg.api_key_file is .Some(kf) {
+        let p: str = expand_home(home, kf)
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        if txt_opt is .Some(txt) {
+            let t: str = txt.trim()
+            if !t.is_empty() { return .Some(t) }
+        }
+    }
+    if cfg.backend_type == "opencode-go" {
+        let default_go: str = join_path(join_path(join_path(join_path(home, ".local"), "share"), "opencode"), "go-key.txt")
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(default_go)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        if txt_opt is .Some(txt) {
+            let t: str = txt.trim()
+            if !t.is_empty() { return .Some(t) }
+        }
+    }
+    .None
+}
+
+pub fn resolve_gcloud_cmd() -> str needs { std.sys.Env, std.sys.Fs, SysShim } {
+    if os_is_windows() {
+        let local_app: str = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        let c1: str = join_path(join_path(join_path(join_path(join_path(local_app, "Google"), "Cloud SDK"), "google-cloud-sdk"), "bin"), "gcloud.cmd")
+        if !local_app.is_empty() && (try { std.sys.Fs.exists(c1)? } catch { std.sys.IoError { .. } => false }) {
+            return "cmd.exe /c \"${c1}\" auth print-access-token"
+        }
+        return "cmd.exe /c gcloud auth print-access-token"
+    }
+    "gcloud auth print-access-token"
+}
+
+pub fn fetch_gcp_access_token_cmd(cmd: str) -> Option<str> needs { SysShim } {
+    match os_run_capture(cmd) {
+        .Some(raw) => {
+            let t: str = raw.trim()
+            if t.len() > 20u64 { .Some(t) } else { .None }
+        },
+        .None => .None,
+    }
+}

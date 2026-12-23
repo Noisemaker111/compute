@@ -1,0 +1,299 @@
+/// Unit & live-loopback integration tests for `ember-router-blood`.
+namespace ember_router
+
+test "json roundtrip and escapes" {
+    let raw: str = "{\"a\":1,\"b\":\"hi\\n\\\"world\\\"\",\"c\":[true,false,null,-3.5],\"d\":{\"k\":\"v\"}}"
+    let .Ok(val) = json_parse(raw) else { assert(false); return }
+    let s: str = json_stringify(val)
+    let .Ok(.Obj(fs)) = json_parse(s) else { assert(false); return }
+    assert(obj_get_u64(fs, "a") == .Some(1u64))
+    assert(obj_get_str(fs, "b") == .Some("hi\n\"world\""))
+}
+
+test "strip encrypted reasoning recursive" {
+    let raw: str = "{\"input\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"abc\"},{\"role\":\"user\",\"id\":\"rs_2\",\"reasoning_id\":\"r9\",\"encrypted_content\":\"xyz\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"},{\"type\":\"reasoning\",\"summary\":\"drop\"}]}]}"
+    let .Ok(.Obj(fs)) = json_parse(raw) else { assert(false); return }
+    let .Some(inp) = obj_get(fs, "input") else { assert(false); return }
+    let stripped: str = json_stringify(strip_encrypted_reasoning_input(inp))
+    assert(!stripped.contains("encrypted_content"))
+    assert(!stripped.contains("reasoning_id"))
+    assert(!stripped.contains("rs_1"))
+    assert(!stripped.contains("rs_2"))
+    assert(stripped.contains("hello"))
+}
+
+test "sanitize vertex and generic responses" {
+    let raw: str = "{\"model\":\"muse-ember-1.1\",\"store\":true,\"previous_response_id\":\"resp_1\",\"tool_choice\":\"required\",\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"x\"},{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let .Ok(.Obj(fs)) = json_parse(raw) else { assert(false); return }
+    let v_str: str = json_stringify(sanitize_vertex_responses_body(fs, "target-m", true))
+    assert(!v_str.contains("\"store\""))
+    assert(!v_str.contains("previous_response_id"))
+    assert(v_str.contains("\"tool_choice\":\"auto\""))
+    assert(v_str.contains("\"effort\":\"high\""))
+    assert(!v_str.contains("encrypted_content"))
+
+    let g_str: str = json_stringify(sanitize_generic_responses_body(fs, "go-m", false))
+    assert(g_str.contains("\"model\":\"go-m\""))
+    assert(g_str.contains("previous_response_id"))
+    assert(g_str.contains("\"effort\":\"high\""))
+}
+
+test "chat completions to responses and back" {
+    provide { SysShim } {
+        let chat_raw: str = "{\"model\":\"muse-ember-1.1\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":64,\"reasoning_effort\":\"medium\"}"
+        let .Ok(.Obj(cfs)) = json_parse(chat_raw) else { assert(false); return }
+        let conv: Vec<JField> = chat_completions_to_responses_body(cfs, "muse-ember-1.1-free")
+        assert(obj_get_str(conv, "instructions") == .Some("Be brief"))
+        assert(obj_get_u64(conv, "max_output_tokens") == .Some(64u64))
+
+        let resp_raw: str = "{\"id\":\"resp_abc\",\"status\":\"completed\",\"created_at\":1700000000,\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello!\"}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":60},\"output_tokens_details\":{\"reasoning_tokens\":5}}}"
+        let .Ok(rval) = json_parse(resp_raw) else { assert(false); return }
+        let chat_out: str = json_stringify(responses_json_to_chat_completions(rval, "muse-ember-1.1", 1_700_000_000_000u64))
+        assert(chat_out.contains("\"id\":\"chatcmpl-resp_abc\""))
+        assert(chat_out.contains("\"content\":\"Hello!\""))
+        assert(chat_out.contains("\"cached_tokens\":60"))
+        assert(chat_out.contains("\"reasoning_tokens\":5"))
+    }
+}
+
+test "classify upstream failures and cooldowns" {
+    let c429: Option<FailureClassification> = classify_upstream_failure(429u16, "rate limit")
+    assert(c429 is .Some(f) && f.state == "throttled" && !f.permanent && f.failover)
+
+    let cq: Option<FailureClassification> = classify_upstream_failure(429u16, "FreeUsageLimitError: usage limit reached")
+    assert(cq is .Some(f) && f.state == "quota_exhausted" && f.cooldown_ms_hint == .Some(1_800_000u64))
+
+    let c401: Option<FailureClassification> = classify_upstream_failure(401u16, "unauthorized")
+    assert(c401 is .Some(f) && f.permanent && f.state == "deprecated_or_auth")
+
+    let c503: Option<FailureClassification> = classify_upstream_failure(503u16, "down")
+    assert(c503 is .Some(f) && !f.permanent && f.state == "outage")
+
+    assert(compute_cooldown_ms(0u32, "") == 15_000u64)
+    assert(compute_cooldown_ms(1u32, "") == 30_000u64)
+    assert(compute_cooldown_ms(2u32, "") == 60_000u64)
+    assert(compute_cooldown_ms(5u32, "") == 120_000u64)
+    assert(compute_cooldown_ms(0u32, "45") == 45_000u64)
+}
+
+test "gcp credit gate fails closed" {
+    provide { std.sys.Host, SysShim } {
+        let tmp: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("er-gate-")? } catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        defer { let _ = try { tmp.close()? } }
+        let root: str = tmp.path()
+        let cfg_p: str = join_path(root, "gcp-credits.json")
+        let st_p: str = join_path(root, "gcp-state.json")
+        let usage_p: str = join_path(root, "usage.jsonl")
+
+        let g0: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, 1_798_000_000_000u64)
+        assert(!g0.allowed)
+
+        let cfg_json: str = "{\"grossBudgetId\":\"g1\",\"afterPromotionBudgetId\":\"n1\",\"grants\":[{\"originalUsd\":160,\"end\":\"2027-12-07\"}]}"
+        let _ = try { std.sys.write_text(cfg_p, cfg_json)? }
+
+        let st_charged: str = "{\"readings\":{\"g1\":{\"costUsd\":170.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"},\"n1\":{\"costUsd\":10.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"}}}"
+        let _ = try { std.sys.write_text(st_p, st_charged)? }
+        let now_ms: u64 = os_parse_iso_ms("2026-12-22T04:00:00.000Z") ?? 0u64
+        let g1: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, now_ms)
+        assert(!g1.allowed && g1.reason.contains("real money"))
+
+        let st_ok: str = "{\"readings\":{\"g1\":{\"costUsd\":100.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"},\"n1\":{\"costUsd\":0.0,\"publishedAt\":\"2026-12-22T03:00:00.000Z\"}}}"
+        let _ = try { std.sys.write_text(st_p, st_ok)? }
+        let g2: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, 48u64 * 3_600_000u64, 5.0, now_ms)
+        assert(g2.allowed && g2.remaining_usd == .Some(60.0))
+    }
+}
+
+priv fn run_mock_upstream(move listener: std.os.Fd, reply_status: u16, reply_ct: str, reply_body: str) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move listener)
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+    let .Ok(conn) = move accepted else { return }
+    defer std.sys.Net.close_quiet(move conn)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Read full request headers + body so WinHTTP never sees RST mid-write
+    loop {
+        let n: u64 = try { std.sys.Net.recv(conn, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+        let s_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(rx.view_of())? }
+        let txt: str = s_res.ok() ?? ""
+        if txt.contains("\r\n\r\n") && txt.contains("}") { break }
+    }
+    let b: Vec<u8> = std.bytes.of_str(reply_body)
+    let resp: str = "HTTP/1.1 ${reply_status} OK\r\nContent-Type: ${reply_ct}\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${reply_body}"
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())? }
+}
+
+test "live http proxy failover and sse streaming" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SysShim } {
+        let tmp: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("er-live-")? } catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        defer { let _ = try { tmp.close()? } }
+        let root: str = tmp.path()
+
+        let up1_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_router_listener("127.0.0.1", 0u16)? }
+        let .Ok((up1_fd, up1_port)) = move up1_res else { assert(false); return }
+        let up2_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_router_listener("127.0.0.1", 0u16)? }
+        let .Ok((up2_fd, up2_port)) = move up2_res else {
+            std.sys.Net.close_quiet(move up1_fd)
+            assert(false)
+            return
+        }
+        let r_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_router_listener("127.0.0.1", 0u16)? }
+        let .Ok((r_fd, rport)) = move r_res else {
+            std.sys.Net.close_quiet(move up1_fd)
+            std.sys.Net.close_quiet(move up2_fd)
+            assert(false)
+            return
+        }
+
+        let cfg: RouterConfig = default_router_config(root)
+        cfg.host = "127.0.0.1"
+        cfg.port = rport
+        cfg.probe_on_start = false
+        cfg.usage_log_path = join_path(root, "usage.jsonl")
+        cfg.health_snapshot_path = .Some(join_path(root, "health.json"))
+        let bs: Vec<BackendConfig> = []
+        bs.push(BackendConfig {
+            id: "primary-429",
+            name: "Primary",
+            priority: 1i64,
+            backend_type: "openai-compatible",
+            responses_url: .Some("http://127.0.0.1:${up1_port}/v1/responses"),
+            chat_url: .None,
+            model: "m1",
+            models: [],
+            enabled: true,
+            max_concurrent: .Some(0i64),
+            max_rpm: .None,
+            api_key: .Some("k1"),
+            api_key_env: .None,
+            api_key_file: .None,
+            extra_headers: [],
+        })
+        bs.push(BackendConfig {
+            id: "backup-ok",
+            name: "Backup",
+            priority: 2i64,
+            backend_type: "openai-compatible",
+            responses_url: .Some("http://127.0.0.1:${up2_port}/v1/responses"),
+            chat_url: .None,
+            model: "m2",
+            models: [],
+            enabled: true,
+            max_concurrent: .Some(0i64),
+            max_rpm: .None,
+            api_key: .Some("k2"),
+            api_key_env: .None,
+            api_key_file: .None,
+            extra_headers: [],
+        })
+        cfg.backends = move bs
+
+        let router: RouterHandle = create_router(move cfg, os_unix_ms())
+        defer router.release()
+        probe_all_backends(router)
+
+        let sse_body: str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live_1\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":40}}}}\n\ndata: [DONE]\n\n"
+
+        let ch_up1: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move ch_up1, { move fd => std.sys.Net.close_quiet(move fd) })
+        match ch_up1.send(move up1_fd) {
+            .Ok(()) => (),
+            .Err(err) => match move err {
+                std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+            },
+        }
+        let ch_up2: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move ch_up2, { move fd => std.sys.Net.close_quiet(move fd) })
+        match ch_up2.send(move up2_fd) {
+            .Ok(()) => (),
+            .Err(err) => match move err {
+                std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+            },
+        }
+        let ch_srv: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move ch_srv, { move fd => std.sys.Net.close_quiet(move fd) })
+        match ch_srv.send(move r_fd) {
+            .Ok(()) => (),
+            .Err(err) => match move err {
+                std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+            },
+        }
+
+        scope {
+            let t_up1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let fd_opt: Option<std.os.Fd> = try { .Some(ch_up1.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                if move fd_opt is .Some(fd) {
+                    run_mock_upstream(move fd, 429u16, "application/json", "{\"error\":\"burst\"}")
+                }
+            }
+            let t_up2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let fd_opt: Option<std.os.Fd> = try { .Some(ch_up2.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                if move fd_opt is .Some(fd) {
+                    run_mock_upstream(move fd, 200u16, "text/event-stream", sse_body)
+                }
+            }
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sr: RouterHandle = router.share()
+                defer sr.release()
+                let fd_opt: Option<std.os.Fd> = try { .Some(ch_srv.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                if move fd_opt is .Some(fd) {
+                    serve_router(sr, move fd, 4u64)
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(100i64))
+
+            let h1: i64 = os_http_open(HttpOpenSpec {
+                method: "GET",
+                url: "http://127.0.0.1:${rport}/health",
+                headers_nl: "",
+                body: [],
+                connect_ms: 5000u32,
+                receive_ms: 5000u32,
+            })
+            assert(os_http_status(h1) == 200i32)
+            let h1_body: str = read_all_http_body(h1, 8192u64)
+            os_http_close(h1)
+            assert(h1_body.contains("\"ok\":true"))
+
+            let req_body: str = "{\"model\":\"muse-ember-1.1\",\"stream\":true,\"input\":\"hello\"}"
+            let h2: i64 = os_http_open(HttpOpenSpec {
+                method: "POST",
+                url: "http://127.0.0.1:${rport}/v1/responses",
+                headers_nl: "Content-Type: application/json\n",
+                body: std.bytes.of_str(req_body),
+                connect_ms: 5000u32,
+                receive_ms: 5000u32,
+            })
+            assert(os_http_status(h2) == 200i32)
+            let sse_out: str = read_all_http_body(h2, 16384u64)
+            os_http_close(h2)
+            assert(sse_out.contains("resp_live_1"))
+
+            let h3: i64 = os_http_open(HttpOpenSpec {
+                method: "GET",
+                url: "http://127.0.0.1:${rport}/status.json",
+                headers_nl: "",
+                body: [],
+                connect_ms: 5000u32,
+                receive_ms: 5000u32,
+            })
+            assert(os_http_status(h3) == 200i32)
+            let st_body: str = read_all_http_body(h3, 32768u64)
+            os_http_close(h3)
+            assert(st_body.contains("\"inputTokens\":50"))
+            assert(st_body.contains("\"rateLimits429\":1"))
+
+            router.request_stop()
+            std.tasks.Task.join_ok(move t_up1)
+            std.tasks.Task.join_ok(move t_up2)
+            std.tasks.Task.join_ok(move srv_task)
+        }
+    }
+}

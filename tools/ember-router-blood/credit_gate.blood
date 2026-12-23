@@ -1,0 +1,337 @@
+/// Fail-closed GCP free-credit gate for `ember-router-blood`.
+/// Exact parity with `evaluateGcpCreditGate` in `ember-router/server.ts`,
+/// using streaming file I/O so multi-MB `usage.jsonl` logs never enter RAM.
+namespace ember_router
+
+pub struct GcpCreditGateStatus {
+    pub allowed: bool,
+    pub remaining_usd: Option<f64>,
+    pub effective_remaining_usd: Option<f64>,
+    pub local_unbilled_usd: f64,
+    pub safety_buffer_usd: f64,
+    pub used_usd: Option<f64>,
+    pub total_usd: Option<f64>,
+    pub as_of: Option<str>,
+    pub stale: bool,
+    pub reason: str,
+}
+
+pub fn GcpCreditGateStatus.clone_status(s: GcpCreditGateStatus) -> GcpCreditGateStatus {
+    GcpCreditGateStatus {
+        allowed: s.allowed,
+        remaining_usd: s.remaining_usd,
+        effective_remaining_usd: s.effective_remaining_usd,
+        local_unbilled_usd: s.local_unbilled_usd,
+        safety_buffer_usd: s.safety_buffer_usd,
+        used_usd: s.used_usd,
+        total_usd: s.total_usd,
+        as_of: match s.as_of { .Some(v) => .Some(v.clone()), .None => .None },
+        stale: s.stale,
+        reason: s.reason.clone(),
+    }
+}
+
+priv fn round2(v: f64) -> f64 {
+    let scaled: f64 = v * 100.0
+    let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 100.0
+}
+
+pub fn fmt_fixed2(v: f64) -> str {
+    let neg: bool = v < 0.0
+    let abs_v: f64 = if neg { -v } else { v }
+    let cents: u64 = (abs_v * 100.0 + 0.5).to_u64()
+    let whole: u64 = cents / 100u64
+    let frac: u64 = cents % 100u64
+    let sign: str = if neg { "-" } else { "" }
+    let f2: str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${sign}${whole}.${f2}"
+}
+
+pub fn fmt_fixed1(v: f64) -> str {
+    let neg: bool = v < 0.0
+    let abs_v: f64 = if neg { -v } else { v }
+    let tenths: u64 = (abs_v * 10.0 + 0.5).to_u64()
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    let sign: str = if neg { "-" } else { "" }
+    "${sign}${whole}.${frac}"
+}
+
+pub fn fmt_fixed4(v: f64) -> str {
+    let neg: bool = v < 0.0
+    let abs_v: f64 = if neg { -v } else { v }
+    let ten_k: u64 = (abs_v * 10000.0 + 0.5).to_u64()
+    let whole: u64 = ten_k / 10000u64
+    let frac: u64 = ten_k % 10000u64
+    let sign: str = if neg { "-" } else { "" }
+    let pad: str = if frac < 10u64 {
+        "000${frac}"
+    } else if frac < 100u64 {
+        "00${frac}"
+    } else if frac < 1000u64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${sign}${whole}.${pad}"
+}
+
+priv fn deny_gate(safety: f64, reason: str) -> GcpCreditGateStatus {
+    GcpCreditGateStatus {
+        allowed: false,
+        remaining_usd: .None,
+        effective_remaining_usd: .None,
+        local_unbilled_usd: 0.0,
+        safety_buffer_usd: safety,
+        used_usd: .None,
+        total_usd: .None,
+        as_of: .None,
+        stale: false,
+        reason: reason.clone(),
+    }
+}
+
+/// Streams `usage.jsonl` line-by-line (64 KiB fixed buffer) to sum unbilled GCP spend after `after_iso`.
+pub fn estimate_local_unbilled_gcp_usd(usage_log_path: str, after_iso: Option<str>) -> f64 needs { SysShim } {
+    let .Some(iso) = after_iso else { return 0.0 }
+    if usage_log_path.is_empty() { return 0.0 }
+    let .Some(after_ms) = os_parse_iso_ms(iso) else { return 0.0 }
+    let h: i64 = os_file_open_read(usage_log_path)
+    if h <= 0i64 { return 0.0 }
+    defer { os_file_close(h) }
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+    for _ in 0..16384u64 { buf.push(0u8) }
+    let usd: f64 = 0.0
+    loop {
+        let n: i64 = os_file_read_line(h, mut buf)
+        if n < 0i64 { break }
+        if n == 0i64 { continue }
+        let line: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => continue }
+        if !line.contains("\"gcp-vertex\"") && !line.contains("\"google-hydrogen\"") { continue }
+        let Ok(.Obj(fs)) = json_parse(line) else { continue }
+        let b: str = obj_get_str(fs, "backend") ?? ""
+        if b != "gcp-vertex" && b != "google-hydrogen" { continue }
+        let .Some(ts_s) = obj_get_str(fs, "ts") else { continue }
+        let .Some(ts_ms) = os_parse_iso_ms(ts_s) else { continue }
+        if ts_ms <= after_ms { continue }
+        let in_tok: u64 = obj_get_u64(fs, "inputTokens") ?? 0u64
+        let cache_tok: u64 = obj_get_u64(fs, "cachedReadTokens") ?? 0u64
+        let out_tok: u64 = obj_get_u64(fs, "outputTokens") ?? 0u64
+        let uncached: u64 = if in_tok > cache_tok { in_tok - cache_tok } else { 0u64 }
+        usd = usd
+            + (uncached.to_f64() / 1_000_000.0) * 0.5
+            + (cache_tok.to_f64() / 1_000_000.0) * 0.05
+            + (out_tok.to_f64() / 1_000_000.0) * 6.0
+    }
+    round2(usd)
+}
+
+priv struct GrantEntry {
+    original_usd: f64,
+    end_date: str,
+}
+
+pub fn evaluate_gcp_credit_gate(
+    config_path: str,
+    state_path: str,
+    usage_log_path: str,
+    max_age_ms: u64,
+    safety_buffer_usd: f64,
+    now_ms: u64,
+) -> GcpCreditGateStatus needs { std.sys.Fs, SysShim } {
+    let cfg_txt: str = try { std.sys.Fs.read_text(config_path)? } catch {
+        std.sys.IoError { .. } => return deny_gate(safety_buffer_usd, "credit config missing (${config_path})"),
+        std.Malformed { .. } => return deny_gate(safety_buffer_usd, "credit config invalid utf-8 (${config_path})"),
+    }
+    let st_txt: str = try { std.sys.Fs.read_text(state_path)? } catch {
+        std.sys.IoError { .. } => return deny_gate(safety_buffer_usd, "credit state missing (${state_path})"),
+        std.Malformed { .. } => return deny_gate(safety_buffer_usd, "credit state invalid utf-8 (${state_path})"),
+    }
+    let Ok(.Obj(cfg_fs)) = json_parse(cfg_txt) else {
+        return deny_gate(safety_buffer_usd, "credit config invalid JSON")
+    }
+    let Ok(.Obj(st_fs)) = json_parse(st_txt) else {
+        return deny_gate(safety_buffer_usd, "credit state invalid JSON")
+    }
+    let .Some(gross_id) = obj_get_str(cfg_fs, "grossBudgetId") else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+    let .Some(net_id) = obj_get_str(cfg_fs, "afterPromotionBudgetId") else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+    let .Some(.Obj(readings)) = obj_get(st_fs, "readings") else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+    let .Some(.Obj(gross_fs)) = obj_get(readings, gross_id) else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+    let .Some(.Obj(net_fs)) = obj_get(readings, net_id) else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+    let .Some(gross_cost) = obj_get_f64(gross_fs, "costUsd") else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+    let .Some(net_cost) = obj_get_f64(net_fs, "costUsd") else {
+        return deny_gate(safety_buffer_usd, "missing gross or after-grant budget reading")
+    }
+
+    let grants: Vec<GrantEntry> = []
+    if obj_get(cfg_fs, "grants") is .Some(.Arr(glist)) {
+        for i in 0..glist.len() {
+            if glist[i] is .Obj(gfs) {
+                let orig: f64 = obj_get_f64(gfs, "originalUsd") ?? 0.0
+                let end_s: str = obj_get_str(gfs, "end") ?? ""
+                grants.push(GrantEntry { original_usd: orig, end_date: end_s })
+            }
+        }
+    }
+    if grants.is_empty() {
+        return deny_gate(safety_buffer_usd, "no credit grants configured")
+    }
+
+    let adj: f64 = obj_get_f64(cfg_fs, "usedAdjustmentUsd") ?? 0.0
+    let used_raw: f64 = gross_cost - net_cost + adj
+    let used_usd: f64 = if used_raw > 0.0 { used_raw } else { 0.0 }
+    let total_usd: f64 = 0.0
+    for i in 0..grants.len() {
+        total_usd = total_usd + grants[i].original_usd
+    }
+
+    // Insertion-sort grants by end_date ascending (matching localeCompare)
+    for i in 1..grants.len() {
+        let j: u64 = i
+        while j > 0u64 && grants[j - 1u64].end_date > grants[j].end_date {
+            let tmp_o: f64 = grants[j - 1u64].original_usd
+            let tmp_e: str = grants[j - 1u64].end_date.clone()
+            grants[j - 1u64] = GrantEntry { original_usd: grants[j].original_usd, end_date: grants[j].end_date.clone() }
+            grants[j] = GrantEntry { original_usd: tmp_o, end_date: tmp_e }
+            j -= 1u64
+        }
+    }
+
+    let to_allocate: f64 = used_usd
+    let remaining_raw: f64 = 0.0
+    for i in 0..grants.len() {
+        let orig: f64 = grants[i].original_usd
+        let drawn: f64 = if orig < to_allocate { orig } else { to_allocate }
+        to_allocate = to_allocate - drawn
+        let active: bool = if grants[i].end_date.is_empty() {
+            true
+        } else {
+            match os_parse_iso_ms("${grants[i].end_date}T00:00:00Z") {
+                .Some(end_ms) => now_ms < end_ms + 86_400_000u64,
+                .None => true,
+            }
+        }
+        if active && orig > drawn {
+            remaining_raw = remaining_raw + (orig - drawn)
+        }
+    }
+
+    let remaining_usd: f64 = round2(remaining_raw)
+    let gross_pub: Option<str> = obj_get_str(gross_fs, "publishedAt")
+    let net_pub: Option<str> = obj_get_str(net_fs, "publishedAt")
+    let as_of: Option<str> = match gross_pub {
+        .Some(gp) => match net_pub {
+            .Some(np) => {
+                let gm: u64 = os_parse_iso_ms(gp) ?? 0u64
+                let nm: u64 = os_parse_iso_ms(np) ?? 0u64
+                if gm <= nm { .Some(gp.clone()) } else { .Some(np.clone()) }
+            },
+            .None => .Some(gp.clone()),
+        },
+        .None => match net_pub {
+            .Some(np) => .Some(np.clone()),
+            .None => .None,
+        },
+    }
+
+    let stale: bool = match as_of {
+        .Some(ao) => match os_parse_iso_ms(ao) {
+            .Some(ao_ms) => now_ms > ao_ms && (now_ms - ao_ms) > max_age_ms,
+            .None => true,
+        },
+        .None => true,
+    }
+    let after_for_scan: Option<str> = match gross_pub {
+        .Some(gp) => .Some(gp.clone()),
+        .None => match as_of { .Some(ao) => .Some(ao.clone()), .None => .None },
+    }
+    let local_unbilled: f64 = estimate_local_unbilled_gcp_usd(usage_log_path, after_for_scan)
+    let effective_rem: f64 = round2(remaining_usd - local_unbilled)
+    let used_r: f64 = round2(used_usd)
+    let total_r: f64 = round2(total_usd)
+
+    let usd_sign: str = "$"
+    if net_cost > 0.0 {
+        return GcpCreditGateStatus {
+            allowed: false,
+            remaining_usd: .Some(remaining_usd),
+            effective_remaining_usd: .Some(effective_rem),
+            local_unbilled_usd: local_unbilled,
+            safety_buffer_usd,
+            used_usd: .Some(used_r),
+            total_usd: .Some(total_r),
+            as_of,
+            stale,
+            reason: "real money already charged (${usd_sign}${fmt_fixed2(net_cost)} after grants; ${usd_sign}${fmt_fixed2(remaining_usd)} left of ${usd_sign}${fmt_fixed2(total_usd)})",
+        }
+    }
+    if stale {
+        let ao_txt: str = match as_of { .Some(s) => s.clone(), .None => "unknown" }
+        return GcpCreditGateStatus {
+            allowed: false,
+            remaining_usd: .Some(remaining_usd),
+            effective_remaining_usd: .Some(effective_rem),
+            local_unbilled_usd: local_unbilled,
+            safety_buffer_usd,
+            used_usd: .Some(used_r),
+            total_usd: .Some(total_r),
+            as_of,
+            stale: true,
+            reason: "GCP credit reading is stale (asOf ${ao_txt} > ${max_age_ms / 3_600_000u64}h)",
+        }
+    }
+    if !(remaining_usd > 0.0) {
+        return GcpCreditGateStatus {
+            allowed: false,
+            remaining_usd: .Some(0.0),
+            effective_remaining_usd: .Some(0.0),
+            local_unbilled_usd: local_unbilled,
+            safety_buffer_usd,
+            used_usd: .Some(used_r),
+            total_usd: .Some(total_r),
+            as_of,
+            stale: false,
+            reason: "GCP credit exhausted (${usd_sign}${fmt_fixed2(remaining_usd)} left of ${usd_sign}${fmt_fixed2(total_usd)}; ${usd_sign}${fmt_fixed2(used_usd)} used)",
+        }
+    }
+    if effective_rem <= safety_buffer_usd {
+        return GcpCreditGateStatus {
+            allowed: false,
+            remaining_usd: .Some(remaining_usd),
+            effective_remaining_usd: .Some(effective_rem),
+            local_unbilled_usd: local_unbilled,
+            safety_buffer_usd,
+            used_usd: .Some(used_r),
+            total_usd: .Some(total_r),
+            as_of,
+            stale: false,
+            reason: "GCP credit within ${usd_sign}${fmt_fixed2(safety_buffer_usd)} billing-lag buffer (${usd_sign}${fmt_fixed2(remaining_usd)} reported - ${usd_sign}${fmt_fixed2(local_unbilled)} local unbilled = ${usd_sign}${fmt_fixed2(effective_rem)})",
+        }
+    }
+    GcpCreditGateStatus {
+        allowed: true,
+        remaining_usd: .Some(remaining_usd),
+        effective_remaining_usd: .Some(effective_rem),
+        local_unbilled_usd: local_unbilled,
+        safety_buffer_usd,
+        used_usd: .Some(used_r),
+        total_usd: .Some(total_r),
+        as_of,
+        stale: false,
+        reason: "ok (${usd_sign}${fmt_fixed2(effective_rem)} effective of ${usd_sign}${fmt_fixed2(total_usd)} left)",
+    }
+}

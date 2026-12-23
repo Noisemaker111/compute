@@ -1,0 +1,1058 @@
+/// Spec-compliant JSON AST, serializer, and OpenAI Responses/Chat payload transforms
+/// for `ember-router-blood` (exact parity with `ember-router/server.ts`).
+namespace ember_router
+
+pub struct JField {
+    pub key: str,
+    pub val: JVal,
+}
+
+pub enum JVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JVal>),
+    Obj(Vec<JField>),
+}
+
+pub fn JVal.clone_val(v: JVal) -> JVal {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(s) => .Num(s.clone()),
+        .Str(s) => .Str(s.clone()),
+        .Arr(items) => {
+            let out: Vec<JVal> = Vec.with_capacity<JVal>(items.len())
+            for i in 0..items.len() {
+                out.push(items[i].clone_val())
+            }
+            .Arr(move out)
+        },
+        .Obj(fields) => {
+            let out: Vec<JField> = Vec.with_capacity<JField>(fields.len())
+            for i in 0..fields.len() {
+                out.push(JField { key: fields[i].key.clone(), val: fields[i].val.clone_val() })
+            }
+            .Obj(move out)
+        },
+    }
+}
+
+pub fn JVal.as_str(v: JVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_bool(v: JVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_u64(v: JVal) -> Option<u64> {
+    match v {
+        .Num(s) => {
+            let t: str = s.trim()
+            if t.is_empty() || t.starts_with("-") { return .None }
+            let dot: Option<u64> = try { .Some(t.find(".")?) } catch { NotFound {} => .None }
+            let int_part: str = match dot {
+                .Some(idx) => t[0u64..idx].clone(),
+                .None => t,
+            }
+            try { .Some(std.num.parse_u64(int_part)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_i64(v: JVal) -> Option<i64> {
+    match v {
+        .Num(s) => {
+            let t: str = s.trim()
+            let dot: Option<u64> = try { .Some(t.find(".")?) } catch { NotFound {} => .None }
+            let int_part: str = match dot {
+                .Some(idx) => t[0u64..idx].clone(),
+                .None => t,
+            }
+            try { .Some(std.num.parse_i64(int_part)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JVal.as_f64(v: JVal) -> Option<f64> {
+    match v {
+        .Num(s) => try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+pub fn obj_get(fields: Vec<JField>, key: str) -> Option<JVal> {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            return .Some(fields[i].val.clone_val())
+        }
+    }
+    .None
+}
+
+pub fn obj_get_str(fields: Vec<JField>, key: str) -> Option<str> {
+    match obj_get(fields, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_bool(fields: Vec<JField>, key: str) -> Option<bool> {
+    match obj_get(fields, key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_u64(fields: Vec<JField>, key: str) -> Option<u64> {
+    match obj_get(fields, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_i64(fields: Vec<JField>, key: str) -> Option<i64> {
+    match obj_get(fields, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn obj_get_f64(fields: Vec<JField>, key: str) -> Option<f64> {
+    match obj_get(fields, key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn obj_set(mut fields: Vec<JField>, key: str, move val: JVal) {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            fields[i] = JField { key: key.clone(), val: move val }
+            return
+        }
+    }
+    fields.push(JField { key: key.clone(), val: move val })
+}
+
+pub fn obj_remove(mut fields: Vec<JField>, key: str) {
+    let out: Vec<JField> = Vec.with_capacity<JField>(fields.len())
+    for i in 0..fields.len() {
+        if fields[i].key != key {
+            out.push(JField { key: fields[i].key.clone(), val: fields[i].val.clone_val() })
+        }
+    }
+    fields = move out
+}
+
+// ---------- Parser ----------
+
+priv struct Parser {
+    bytes: Vec<u8>,
+    pos: u64,
+    depth: u32,
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.bytes.len() {
+        let c: u8 = p.bytes[p.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos += 1u64
+        } else {
+            return
+        }
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    .None
+}
+
+priv fn parse_hex4(mut p: Parser) -> Result<u32, str> {
+    if p.pos + 4u64 > p.bytes.len() { return .Err("truncated \\u escape") }
+    let acc: u32 = 0u32
+    for _ in 0..4u64 {
+        let .Some(d) = hex_digit(p.bytes[p.pos]) else { return .Err("bad hex digit") }
+        acc = (acc * 16u32) + d
+        p.pos += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_string(mut p: Parser) -> Result<str, str> {
+    if p.pos >= p.bytes.len() || p.bytes[p.pos] != 34u8 {
+        return .Err("expected '\"'")
+    }
+    p.pos += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p.pos < p.bytes.len() {
+        let c: u8 = p.bytes[p.pos]
+        if c == 34u8 {
+            p.pos += 1u64
+            let s: str = try { out.to_str()? } catch { std.Malformed { .. } => return .Err("invalid utf-8 string") }
+            return .Ok(s)
+        }
+        if c == 92u8 {
+            p.pos += 1u64
+            if p.pos >= p.bytes.len() { return .Err("unterminated escape") }
+            let esc: u8 = p.bytes[p.pos]
+            p.pos += 1u64
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let u1: u32 = parse_hex4(mut p)?
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if p.pos + 2u64 <= p.bytes.len() && p.bytes[p.pos] == 92u8 && p.bytes[p.pos + 1u64] == 117u8 {
+                        p.pos += 2u64
+                        let u2: u32 = parse_hex4(mut p)?
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            let cp: u32 = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                            push_utf8_cp(mut out, cp)
+                        } else {
+                            push_utf8_cp(mut out, 0xFFFDu32)
+                        }
+                    } else {
+                        push_utf8_cp(mut out, 0xFFFDu32)
+                    }
+                } else {
+                    push_utf8_cp(mut out, u1)
+                }
+            } else {
+                return .Err("invalid escape")
+            }
+        } else {
+            out.push_byte(c)
+            p.pos += 1u64
+        }
+    }
+    .Err("unterminated string")
+}
+
+priv fn parse_number(mut p: Parser) -> Result<JVal, str> {
+    let start: u64 = p.pos
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == 45u8 { p.pos += 1u64 }
+    let digits: u64 = 0u64
+    while p.pos < p.bytes.len() && p.bytes[p.pos] >= 48u8 && p.bytes[p.pos] <= 57u8 {
+        p.pos += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 { return .Err("expected number digits") }
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == 46u8 {
+        p.pos += 1u64
+        while p.pos < p.bytes.len() && p.bytes[p.pos] >= 48u8 && p.bytes[p.pos] <= 57u8 { p.pos += 1u64 }
+    }
+    if p.pos < p.bytes.len() && (p.bytes[p.pos] == 101u8 || p.bytes[p.pos] == 69u8) {
+        p.pos += 1u64
+        if p.pos < p.bytes.len() && (p.bytes[p.pos] == 43u8 || p.bytes[p.pos] == 45u8) { p.pos += 1u64 }
+        while p.pos < p.bytes.len() && p.bytes[p.pos] >= 48u8 && p.bytes[p.pos] <= 57u8 { p.pos += 1u64 }
+    }
+    let raw: str = try { std.text.from_utf8_slice(p.bytes.view_of()[start..p.pos])? } catch { std.Malformed { .. } => return .Err("bad number") }
+    .Ok(.Num(raw))
+}
+
+priv fn match_lit(mut p: Parser, lit: str) -> bool {
+    let lb: Vec<u8> = std.bytes.of_str(lit)
+    if p.pos + lb.len() > p.bytes.len() { return false }
+    for i in 0..lb.len() {
+        if p.bytes[p.pos + i] != lb[i] { return false }
+    }
+    p.pos += lb.len()
+    true
+}
+
+priv fn parse_value(mut p: Parser) -> Result<JVal, str> {
+    if p.depth > 128u32 { return .Err("json nesting too deep") }
+    skip_ws(mut p)
+    if p.pos >= p.bytes.len() { return .Err("unexpected eof") }
+    let c: u8 = p.bytes[p.pos]
+    if c == 34u8 {
+        let s: str = parse_string(mut p)?
+        return .Ok(.Str(s))
+    }
+    if c == 123u8 {
+        p.pos += 1u64
+        p.depth += 1u32
+        let fields: Vec<JField> = []
+        skip_ws(mut p)
+        if p.pos < p.bytes.len() && p.bytes[p.pos] == 125u8 {
+            p.pos += 1u64
+            p.depth -= 1u32
+            return .Ok(.Obj(move fields))
+        }
+        loop {
+            skip_ws(mut p)
+            let key: str = parse_string(mut p)?
+            skip_ws(mut p)
+            if p.pos >= p.bytes.len() || p.bytes[p.pos] != 58u8 {
+                p.depth -= 1u32
+                return .Err("expected ':'")
+            }
+            p.pos += 1u64
+            let val: JVal = parse_value(mut p)?
+            fields.push(JField { key, val: move val })
+            skip_ws(mut p)
+            if p.pos >= p.bytes.len() {
+                p.depth -= 1u32
+                return .Err("unterminated object")
+            }
+            let sep: u8 = p.bytes[p.pos]
+            if sep == 44u8 {
+                p.pos += 1u64
+            } else if sep == 125u8 {
+                p.pos += 1u64
+                p.depth -= 1u32
+                return .Ok(.Obj(move fields))
+            } else {
+                p.depth -= 1u32
+                return .Err("expected ',' or '}'")
+            }
+        }
+    }
+    if c == 91u8 {
+        p.pos += 1u64
+        p.depth += 1u32
+        let items: Vec<JVal> = []
+        skip_ws(mut p)
+        if p.pos < p.bytes.len() && p.bytes[p.pos] == 93u8 {
+            p.pos += 1u64
+            p.depth -= 1u32
+            return .Ok(.Arr(move items))
+        }
+        loop {
+            let v: JVal = parse_value(mut p)?
+            items.push(move v)
+            skip_ws(mut p)
+            if p.pos >= p.bytes.len() {
+                p.depth -= 1u32
+                return .Err("unterminated array")
+            }
+            let sep: u8 = p.bytes[p.pos]
+            if sep == 44u8 {
+                p.pos += 1u64
+            } else if sep == 93u8 {
+                p.pos += 1u64
+                p.depth -= 1u32
+                return .Ok(.Arr(move items))
+            } else {
+                p.depth -= 1u32
+                return .Err("expected ',' or ']'")
+            }
+        }
+    }
+    if c == 116u8 && match_lit(mut p, "true") { return .Ok(.Bool(true)) }
+    if c == 102u8 && match_lit(mut p, "false") { return .Ok(.Bool(false)) }
+    if c == 110u8 && match_lit(mut p, "null") { return .Ok(.Null) }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        return parse_number(mut p)
+    }
+    .Err("unexpected json token")
+}
+
+pub fn json_parse(text: str) -> Result<JVal, str> {
+    let p: Parser = Parser { bytes: std.bytes.of_str(text), pos: 0u64, depth: 0u32 }
+    let v: JVal = parse_value(mut p)?
+    skip_ws(mut p)
+    if p.pos != p.bytes.len() { return .Err("trailing characters after json") }
+    .Ok(move v)
+}
+
+// ---------- Serializer ----------
+
+pub fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            let hi: u8 = (b >> 4u8) & 0x0Fu8
+            let lo: u8 = b & 0x0Fu8
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_write_into(mut out: std.bytes.Bytes, v: JVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Num(s) => out.push_str(s),
+        .Str(s) => json_escape_into(mut out, s),
+        .Arr(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_write_into(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        },
+        .Obj(fields) => {
+            out.push_byte(123u8)
+            for i in 0..fields.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                json_escape_into(mut out, fields[i].key)
+                out.push_byte(58u8)
+                json_write_into(mut out, fields[i].val)
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+pub fn json_stringify(v: JVal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_write_into(mut out, v)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn json_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_escape_into(mut out, s)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+// ---------- OpenAI Responses / Chat Payload Helpers ----------
+
+@derive(Copy)
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+pub fn empty_usage() -> TokenUsage {
+    TokenUsage { input_tokens: 0u64, cached_read_tokens: 0u64, output_tokens: 0u64, reasoning_tokens: 0u64 }
+}
+
+pub fn is_valid_reasoning_effort(s: str) -> bool {
+    s == "minimal" || s == "low" || s == "medium" || s == "high" || s == "xhigh" || s == "max"
+}
+
+priv fn is_vertex_strip_field(k: str) -> bool {
+    k == "store"
+        || k == "prompt_cache_retention"
+        || k == "safety_identifier"
+        || k == "service_tier"
+        || k == "metadata"
+        || k == "user"
+        || k == "background"
+        || k == "previous_response_id"
+}
+
+/// Pure recursive strip of foreign-backend reasoning state (exact parity with `server.ts`).
+pub fn strip_encrypted_reasoning_input(v: JVal) -> JVal {
+    match v {
+        .Arr(items) => {
+            let out: Vec<JVal> = Vec.with_capacity<JVal>(items.len())
+            for i in 0..items.len() {
+                let skip: bool = match items[i] {
+                    .Obj(fs) => match obj_get_str(fs, "type") {
+                        .Some(t) => t == "reasoning",
+                        .None => false,
+                    },
+                    _ => false,
+                }
+                if !skip {
+                    out.push(strip_encrypted_reasoning_input(items[i]))
+                }
+            }
+            .Arr(move out)
+        },
+        .Obj(fields) => {
+            if obj_get_str(fields, "type") is .Some(t) {
+                if t == "reasoning" {
+                    return .Obj([])
+                }
+            }
+            let out: Vec<JField> = Vec.with_capacity<JField>(fields.len())
+            for i in 0..fields.len() {
+                let k: str = fields[i].key
+                if k == "encrypted_content" || k == "reasoning_id" { continue }
+                if k == "id" {
+                    if fields[i].val.as_str() is .Some(id_s) {
+                        if id_s.starts_with("rs_") { continue }
+                    }
+                }
+                out.push(JField {
+                    key: k.clone(),
+                    val: strip_encrypted_reasoning_input(fields[i].val),
+                })
+            }
+            .Obj(move out)
+        },
+        _ => v.clone_val(),
+    }
+}
+
+pub fn sanitize_vertex_responses_body(body_fields: Vec<JField>, target_model: str, switched: bool) -> JVal {
+    let out: Vec<JField> = Vec.with_capacity<JField>(body_fields.len() + 2u64)
+    let effort: Option<str> = .None
+    let existing_reasoning: Option<Vec<JField>> = .None
+
+    for i in 0..body_fields.len() {
+        let k: str = body_fields[i].key
+        if is_vertex_strip_field(k) { continue }
+        if k == "reasoning_effort" {
+            if body_fields[i].val.as_str() is .Some(e) { effort = .Some(e) }
+            continue
+        }
+        if k == "reasoning" {
+            match body_fields[i].val {
+                .Obj(rfs) => {
+                    let copy: Vec<JField> = Vec.with_capacity<JField>(rfs.len())
+                    for j in 0..rfs.len() {
+                        copy.push(JField { key: rfs[j].key.clone(), val: rfs[j].val.clone_val() })
+                    }
+                    existing_reasoning = .Some(move copy)
+                },
+                _ => {},
+            }
+            continue
+        }
+        if k == "tool_choice" {
+            out.push(JField { key: "tool_choice", val: .Str("auto") })
+            continue
+        }
+        if k == "input" && switched {
+            out.push(JField { key: "input", val: strip_encrypted_reasoning_input(body_fields[i].val) })
+            continue
+        }
+        out.push(JField { key: k.clone(), val: body_fields[i].val.clone_val() })
+    }
+
+    obj_set(mut out, "model", .Str(target_model.clone()))
+
+    let final_effort: str = "high"
+    let r_fields: Vec<JField> = match existing_reasoning {
+        .Some(rfs) => {
+            if obj_get_str(rfs, "effort") is .Some(re) {
+                effort = .Some(re)
+            }
+            move rfs
+        },
+        .None => [],
+    }
+    if effort is .Some(e) {
+        if is_valid_reasoning_effort(e) { final_effort = e }
+    }
+    obj_set(mut r_fields, "effort", .Str(final_effort))
+    obj_set(mut out, "reasoning", .Obj(move r_fields))
+    .Obj(move out)
+}
+
+pub fn sanitize_generic_responses_body(body_fields: Vec<JField>, target_model: str, switched: bool) -> JVal {
+    let out: Vec<JField> = Vec.with_capacity<JField>(body_fields.len() + 2u64)
+    let effort: Option<str> = .None
+    let existing_reasoning: Option<Vec<JField>> = .None
+
+    for i in 0..body_fields.len() {
+        let k: str = body_fields[i].key
+        if switched && k == "previous_response_id" { continue }
+        if k == "reasoning_effort" {
+            if body_fields[i].val.as_str() is .Some(e) { effort = .Some(e) }
+            continue
+        }
+        if k == "reasoning" {
+            match body_fields[i].val {
+                .Obj(rfs) => {
+                    let copy: Vec<JField> = Vec.with_capacity<JField>(rfs.len())
+                    for j in 0..rfs.len() {
+                        copy.push(JField { key: rfs[j].key.clone(), val: rfs[j].val.clone_val() })
+                    }
+                    existing_reasoning = .Some(move copy)
+                },
+                _ => {},
+            }
+            continue
+        }
+        if k == "input" && switched {
+            out.push(JField { key: "input", val: strip_encrypted_reasoning_input(body_fields[i].val) })
+            continue
+        }
+        out.push(JField { key: k.clone(), val: body_fields[i].val.clone_val() })
+    }
+
+    obj_set(mut out, "model", .Str(target_model.clone()))
+
+    let r_fields: Vec<JField> = match existing_reasoning {
+        .Some(rfs) => {
+            if effort.is_none() {
+                if obj_get_str(rfs, "effort") is .Some(re) {
+                    effort = .Some(re)
+                }
+            }
+            move rfs
+        },
+        .None => [],
+    }
+    let final_effort: str = match effort {
+        .Some(e) if is_valid_reasoning_effort(e) => e,
+        _ => "high",
+    }
+    obj_set(mut r_fields, "effort", .Str(final_effort))
+    obj_set(mut out, "reasoning", .Obj(move r_fields))
+    .Obj(move out)
+}
+
+pub fn extract_text_from_content(v: JVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Arr(parts) => {
+            let acc: str = ""
+            for i in 0..parts.len() {
+                let piece: str = match parts[i] {
+                    .Str(s) => s.clone(),
+                    .Obj(fs) => match obj_get_str(fs, "text") {
+                        .Some(t) => t,
+                        .None => match obj_get_str(fs, "input_text") {
+                            .Some(it) => it,
+                            .None => "",
+                        },
+                    },
+                    _ => "",
+                }
+                if !piece.is_empty() {
+                    if !acc.is_empty() { acc.push("\n") }
+                    acc.push(piece)
+                }
+                if acc.len() >= 1024u64 { break }
+            }
+            acc
+        },
+        _ => "",
+    }
+}
+
+priv fn slice_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+pub fn chat_completions_to_responses_body(chat_fields: Vec<JField>, target_model: str) -> Vec<JField> {
+    let input_items: Vec<JVal> = []
+    let sys_parts: Vec<str> = []
+
+    if obj_get(chat_fields, "messages") is .Some(mval) {
+        match mval {
+            .Arr(msgs) => {
+                for i in 0..msgs.len() {
+                    match msgs[i] {
+                        .Obj(mfs) => {
+                            let role: str = obj_get_str(mfs, "role") ?? "user"
+                            let content_opt: Option<JVal> = obj_get(mfs, "content")
+                            if role == "system" || role == "developer" {
+                                if content_opt is .Some(cv) {
+                                    sys_parts.push(extract_text_from_content(cv))
+                                }
+                            } else if role == "tool" {
+                                let cid: str = obj_get_str(mfs, "tool_call_id") ?? ""
+                                let out_s: str = match content_opt {
+                                    .Some(.Str(s)) => s.clone(),
+                                    .Some(other) => json_stringify(other),
+                                    .None => "",
+                                }
+                                let item: Vec<JField> = []
+                                item.push(JField { key: "type", val: .Str("function_call_output") })
+                                item.push(JField { key: "call_id", val: .Str(cid) })
+                                item.push(JField { key: "output", val: .Str(out_s) })
+                                input_items.push(.Obj(move item))
+                            } else {
+                                let item: Vec<JField> = []
+                                item.push(JField { key: "role", val: .Str(role) })
+                                let cval: JVal = match content_opt {
+                                    .Some(cv) => cv.clone_val(),
+                                    .None => .Str(""),
+                                }
+                                item.push(JField { key: "content", val: move cval })
+                                input_items.push(.Obj(move item))
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let out: Vec<JField> = []
+    out.push(JField { key: "model", val: .Str(target_model.clone()) })
+    out.push(JField { key: "input", val: .Arr(move input_items) })
+    let stream_b: bool = obj_get_bool(chat_fields, "stream") ?? false
+    out.push(JField { key: "stream", val: .Bool(stream_b) })
+
+    if !sys_parts.is_empty() {
+        out.push(JField { key: "instructions", val: .Str(std.text.join(sys_parts, "\n\n")) })
+    }
+    let max_out: Option<JVal> = match obj_get(chat_fields, "max_completion_tokens") {
+        .Some(v) => .Some(move v),
+        .None => obj_get(chat_fields, "max_tokens"),
+    }
+    if max_out is .Some(mv) {
+        if mv is .Num(_) {
+            out.push(JField { key: "max_output_tokens", val: move mv })
+        }
+    }
+    if obj_get(chat_fields, "temperature") is .Some(tv) {
+        if tv is .Num(_) { out.push(JField { key: "temperature", val: move tv }) }
+    }
+    if obj_get(chat_fields, "top_p") is .Some(pv) {
+        if pv is .Num(_) { out.push(JField { key: "top_p", val: move pv }) }
+    }
+    if obj_get(chat_fields, "tools") is .Some(tools_v) {
+        match tools_v {
+            .Arr(tlist) => {
+                let mapped: Vec<JVal> = []
+                for i in 0..tlist.len() {
+                    match tlist[i] {
+                        .Obj(tfs) => {
+                            let is_fn: bool = (obj_get_str(tfs, "type") ?? "") == "function"
+                            if is_fn {
+                                if obj_get(tfs, "function") is .Some(.Obj(ffs)) {
+                                    let nf: Vec<JField> = []
+                                    nf.push(JField { key: "type", val: .Str("function") })
+                                    if obj_get(ffs, "name") is .Some(v) { nf.push(JField { key: "name", val: move v }) }
+                                    if obj_get(ffs, "description") is .Some(v) { nf.push(JField { key: "description", val: move v }) }
+                                    if obj_get(ffs, "parameters") is .Some(v) { nf.push(JField { key: "parameters", val: move v }) }
+                                    mapped.push(.Obj(move nf))
+                                    continue
+                                }
+                            }
+                            mapped.push(tlist[i].clone_val())
+                        },
+                        _ => mapped.push(tlist[i].clone_val()),
+                    }
+                }
+                out.push(JField { key: "tools", val: .Arr(move mapped) })
+            },
+            _ => {},
+        }
+    }
+    if obj_get(chat_fields, "tool_choice") is .Some(tcv) {
+        out.push(JField { key: "tool_choice", val: move tcv })
+    }
+    let effort: str = match obj_get_str(chat_fields, "reasoning_effort") {
+        .Some(e) if is_valid_reasoning_effort(e) => e,
+        _ => "high",
+    }
+    let rfs: Vec<JField> = []
+    rfs.push(JField { key: "effort", val: .Str(effort) })
+    out.push(JField { key: "reasoning", val: .Obj(move rfs) })
+    out
+}
+
+pub fn extract_usage_from_val(v: JVal) -> TokenUsage {
+    match v {
+        .Obj(fs) => {
+            let u_opt: Option<JVal> = match obj_get(fs, "usage") {
+                .Some(u) => .Some(move u),
+                .None => match obj_get(fs, "response") {
+                    .Some(.Obj(rfs)) => obj_get(rfs, "usage"),
+                    _ => .None,
+                },
+            }
+            match u_opt {
+                .Some(.Obj(ufs)) => {
+                    let in_tok: u64 = obj_get_u64(ufs, "input_tokens") ?? (obj_get_u64(ufs, "prompt_tokens") ?? 0u64)
+                    let out_tok: u64 = obj_get_u64(ufs, "output_tokens") ?? (obj_get_u64(ufs, "completion_tokens") ?? 0u64)
+                    let in_det: Option<JVal> = match obj_get(ufs, "input_tokens_details") {
+                        .Some(d) => .Some(move d),
+                        .None => obj_get(ufs, "prompt_tokens_details"),
+                    }
+                    let out_det: Option<JVal> = match obj_get(ufs, "output_tokens_details") {
+                        .Some(d) => .Some(move d),
+                        .None => obj_get(ufs, "completion_tokens_details"),
+                    }
+                    let cached: u64 = match in_det {
+                        .Some(.Obj(dfs)) => obj_get_u64(dfs, "cached_tokens") ?? 0u64,
+                        _ => 0u64,
+                    }
+                    let reasoning: u64 = match out_det {
+                        .Some(.Obj(dfs)) => obj_get_u64(dfs, "reasoning_tokens") ?? 0u64,
+                        _ => 0u64,
+                    }
+                    TokenUsage {
+                        input_tokens: in_tok,
+                        cached_read_tokens: cached,
+                        output_tokens: out_tok,
+                        reasoning_tokens: reasoning,
+                    }
+                },
+                _ => empty_usage(),
+            }
+        },
+        _ => empty_usage(),
+    }
+}
+
+pub fn responses_json_to_chat_completions(resp_val: JVal, requested_model: str, now_ms: u64) -> JVal needs { SysShim } {
+    let text: str = ""
+    let tool_calls: Vec<JVal> = []
+    let resp_id: str = random_hex(16u64)
+    let created_s: str = "${now_ms / 1000u64}"
+    let status_s: str = ""
+
+    if resp_val is .Obj(rfs) {
+        if obj_get_str(rfs, "id") is .Some(idv) { resp_id = idv }
+        if obj_get_u64(rfs, "created_at") is .Some(ca) { created_s = "${ca}" }
+        if obj_get_str(rfs, "status") is .Some(st) { status_s = st }
+        if obj_get(rfs, "output") is .Some(.Arr(outputs)) {
+            for i in 0..outputs.len() {
+                if outputs[i] is .Obj(ifs) {
+                    let typ: str = obj_get_str(ifs, "type") ?? ""
+                    if typ == "message" {
+                        if obj_get(ifs, "content") is .Some(.Arr(cparts)) {
+                            for j in 0..cparts.len() {
+                                if cparts[j] is .Obj(pfs) {
+                                    if obj_get_str(pfs, "text") is .Some(t) { text.push(t) }
+                                }
+                            }
+                        }
+                    } else if typ == "function_call" {
+                        let cid: str = obj_get_str(ifs, "call_id") ?? (obj_get_str(ifs, "id") ?? "call_${random_hex(12u64)}")
+                        let name: str = obj_get_str(ifs, "name") ?? ""
+                        let args_s: str = match obj_get(ifs, "arguments") {
+                            .Some(.Str(s)) => s.clone(),
+                            .Some(other) => json_stringify(other),
+                            .None => "{}",
+                        }
+                        let fn_obj: Vec<JField> = []
+                        fn_obj.push(JField { key: "name", val: .Str(name) })
+                        fn_obj.push(JField { key: "arguments", val: .Str(args_s) })
+                        let tc: Vec<JField> = []
+                        tc.push(JField { key: "id", val: .Str(cid) })
+                        tc.push(JField { key: "type", val: .Str("function") })
+                        tc.push(JField { key: "function", val: .Obj(move fn_obj) })
+                        tool_calls.push(.Obj(move tc))
+                    }
+                }
+            }
+        }
+    }
+
+    let u: TokenUsage = extract_usage_from_val(resp_val)
+    let has_tools: bool = !tool_calls.is_empty()
+    let finish_reason: str = if has_tools {
+        "tool_calls"
+    } else if status_s == "incomplete" {
+        "length"
+    } else {
+        "stop"
+    }
+
+    let msg: Vec<JField> = []
+    msg.push(JField { key: "role", val: .Str("assistant") })
+    if !text.is_empty() {
+        msg.push(JField { key: "content", val: .Str(text) })
+    } else if has_tools {
+        msg.push(JField { key: "content", val: .Null })
+    } else {
+        msg.push(JField { key: "content", val: .Str("") })
+    }
+    if has_tools {
+        msg.push(JField { key: "tool_calls", val: .Arr(move tool_calls) })
+    }
+
+    let choice: Vec<JField> = []
+    choice.push(JField { key: "index", val: .Num("0") })
+    choice.push(JField { key: "message", val: .Obj(move msg) })
+    choice.push(JField { key: "finish_reason", val: .Str(finish_reason) })
+    let choices: Vec<JVal> = []
+    choices.push(.Obj(move choice))
+
+    let pdet: Vec<JField> = []
+    pdet.push(JField { key: "cached_tokens", val: .Num("${u.cached_read_tokens}") })
+    let cdet: Vec<JField> = []
+    cdet.push(JField { key: "reasoning_tokens", val: .Num("${u.reasoning_tokens}") })
+    let usage_obj: Vec<JField> = []
+    usage_obj.push(JField { key: "prompt_tokens", val: .Num("${u.input_tokens}") })
+    usage_obj.push(JField { key: "completion_tokens", val: .Num("${u.output_tokens}") })
+    usage_obj.push(JField { key: "total_tokens", val: .Num("${u.input_tokens + u.output_tokens}") })
+    usage_obj.push(JField { key: "prompt_tokens_details", val: .Obj(move pdet) })
+    usage_obj.push(JField { key: "completion_tokens_details", val: .Obj(move cdet) })
+
+    let root: Vec<JField> = []
+    root.push(JField { key: "id", val: .Str("chatcmpl-${resp_id}") })
+    root.push(JField { key: "object", val: .Str("chat.completion") })
+    root.push(JField { key: "created", val: .Num(created_s) })
+    root.push(JField { key: "model", val: .Str(requested_model.clone()) })
+    root.push(JField { key: "choices", val: .Arr(move choices) })
+    root.push(JField { key: "usage", val: .Obj(move usage_obj) })
+    .Obj(move root)
+}
+
+pub struct HeaderHint {
+    pub x_opencode_session: Option<str>,
+    pub x_session_id: Option<str>,
+    pub x_conversation_id: Option<str>,
+    pub conversation: Option<str>,
+    pub openai_conversation_id: Option<str>,
+    pub x_opencode_request: Option<str>,
+    pub x_opencode_client: Option<str>,
+}
+
+pub fn empty_header_hint() -> HeaderHint {
+    HeaderHint {
+        x_opencode_session: .None,
+        x_session_id: .None,
+        x_conversation_id: .None,
+        conversation: .None,
+        openai_conversation_id: .None,
+        x_opencode_request: .None,
+        x_opencode_client: .None,
+    }
+}
+
+pub fn derive_session_key(
+    hdr: HeaderHint,
+    body_fields: Vec<JField>,
+    raw_body: str,
+    response_to_session: Map<str, str>,
+) -> str needs { SysShim } {
+    if hdr.x_opencode_session is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() { return "hdr:${t}" }
+    }
+    if hdr.x_session_id is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() { return "hdr:${t}" }
+    }
+    if hdr.x_conversation_id is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() { return "hdr:${t}" }
+    }
+    if hdr.conversation is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() { return "hdr:${t}" }
+    }
+    if hdr.openai_conversation_id is .Some(v) {
+        let t: str = v.trim()
+        if !t.is_empty() { return "hdr:${t}" }
+    }
+
+    if obj_get(body_fields, "conversation") is .Some(cv) {
+        match cv {
+            .Str(s) => {
+                let t: str = s.trim()
+                if !t.is_empty() { return "conv:${t}" }
+            },
+            .Obj(cfs) => {
+                if obj_get_str(cfs, "id") is .Some(cid) {
+                    let t: str = cid.trim()
+                    if !t.is_empty() { return "conv:${t}" }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if obj_get_str(body_fields, "previous_response_id") is .Some(prev) {
+        let t: str = prev.trim()
+        if !t.is_empty() {
+            if response_to_session.lookup(t) is .Some(mapped) {
+                return mapped
+            }
+            return "prev:${t}"
+        }
+    }
+
+    if obj_get_str(body_fields, "prompt_cache_key") is .Some(pck) {
+        let t: str = pck.trim()
+        if !t.is_empty() { return "pck:${t}" }
+    }
+
+    let system_text: str = ""
+    let user_text: str = ""
+    if obj_get_str(body_fields, "instructions") is .Some(inst) {
+        system_text = slice_prefix(inst, 1024u64)
+    }
+
+    let items_opt: Option<JVal> = match obj_get(body_fields, "input") {
+        .Some(v) => .Some(move v),
+        .None => obj_get(body_fields, "messages"),
+    }
+    match items_opt {
+        .Some(.Arr(items)) => {
+            for i in 0..items.len() {
+                if items[i] is .Obj(ifs) {
+                    let role: str = obj_get_str(ifs, "role") ?? ""
+                    if system_text.is_empty() && (role == "system" || role == "developer") {
+                        if obj_get(ifs, "content") is .Some(cv) {
+                            system_text = slice_prefix(extract_text_from_content(cv), 1024u64)
+                        }
+                    } else if user_text.is_empty() && role == "user" {
+                        if obj_get(ifs, "content") is .Some(cv) {
+                            user_text = slice_prefix(extract_text_from_content(cv), 1024u64)
+                        }
+                    }
+                    if !system_text.is_empty() && !user_text.is_empty() { break }
+                }
+            }
+        },
+        .Some(.Str(s)) => {
+            user_text = slice_prefix(s, 1024u64)
+        },
+        _ => {},
+    }
+
+    if !system_text.is_empty() || !user_text.is_empty() {
+        let seed: std.bytes.Bytes = std.bytes.Bytes.new()
+        seed.push_str(system_text)
+        seed.push_byte(0u8)
+        seed.push_str(user_text)
+        let seed_res: Result<str, std.Malformed> = try { seed.to_str()? }
+        let seed_s: str = seed_res.ok() ?? ""
+        return "pfx:${sha256_short(seed_s, 24u64)}"
+    }
+    "anon:${sha256_short(slice_prefix(raw_body, 512u64), 24u64)}"
+}

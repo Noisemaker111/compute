@@ -1,0 +1,207 @@
+/// Entry point for `ember-router`: native Blood v0.0.19 drop-in replacement for
+/// `ember-router/server.ts` + `run-ember-router.ps1` (~4 MiB RAM vs ~218 MiB Bun + PowerShell).
+namespace ember_router
+
+pub struct CliOpts {
+    pub show_help: bool,
+    pub show_version: bool,
+    pub host_override: Option<str>,
+    pub port_override: Option<u16>,
+    pub home_override: Option<str>,
+    pub config_override: Option<str>,
+    pub usage_log_override: Option<str>,
+    pub health_snapshot_override: Option<str>,
+    pub log_path: Option<str>,
+    pub no_probe: bool,
+    pub no_singleton: bool,
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliOpts, str> {
+    let opts: CliOpts = CliOpts {
+        show_help: false,
+        show_version: false,
+        host_override: .None,
+        port_override: .None,
+        home_override: .None,
+        config_override: .None,
+        usage_log_override: .None,
+        health_snapshot_override: .None,
+        log_path: .None,
+        no_probe: false,
+        no_singleton: false,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+        } else if a == "--no-probe" {
+            opts.no_probe = true
+        } else if a == "--no-singleton" {
+            opts.no_singleton = true
+        } else if a == "--host" {
+            i += 1u64
+            if i >= args.len() { return .Err("--host requires a value") }
+            opts.host_override = .Some(args[i].clone())
+        } else if a == "--port" {
+            i += 1u64
+            if i >= args.len() { return .Err("--port requires a value") }
+            let p: u64 = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --port") }
+            if p > 65535u64 { return .Err("--port out of range") }
+            opts.port_override = .Some(p.to_u16())
+        } else if a == "--home" {
+            i += 1u64
+            if i >= args.len() { return .Err("--home requires a value") }
+            opts.home_override = .Some(args[i].clone())
+        } else if a == "--config" {
+            i += 1u64
+            if i >= args.len() { return .Err("--config requires a value") }
+            opts.config_override = .Some(args[i].clone())
+        } else if a == "--usage-log" {
+            i += 1u64
+            if i >= args.len() { return .Err("--usage-log requires a value") }
+            opts.usage_log_override = .Some(args[i].clone())
+        } else if a == "--health-snapshot" {
+            i += 1u64
+            if i >= args.len() { return .Err("--health-snapshot requires a value") }
+            opts.health_snapshot_override = .Some(args[i].clone())
+        } else if a == "--log" {
+            i += 1u64
+            if i >= args.len() { return .Err("--log requires a value") }
+            opts.log_path = .Some(args[i].clone())
+        } else {
+            return .Err("unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+    .Ok(opts)
+}
+
+priv fn resolve_home(override_opt: Option<str>) -> str needs { std.sys.Env, SysShim } {
+    if override_opt is .Some(h) { return h.clone() }
+    if os_is_windows() {
+        if std.sys.Env.var("USERPROFILE") is .Some(u) {
+            if !u.is_empty() { return u }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    "."
+}
+
+priv fn log_line(log_path: Option<str>, msg: str) needs { std.sys.Stdio, SysShim } {
+    let ts: str = os_iso_utc(os_unix_ms())
+    let line: str = "[${ts}] ${msg}\n"
+    if log_path is .Some(p) {
+        let _ = os_append_text(p, line)
+    }
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n").view_of())? }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let txt: str = "ember-router 0.1.0 (Blood native multi-backend OpenAI/Responses proxy)\n\n"
+    txt.push("Usage: ember-router [options]\n")
+    txt.push("  --host <ip>              Bind address (default from config or 127.0.0.1)\n")
+    txt.push("  --port <port>            Listen port (default from config or 8319)\n")
+    txt.push("  --config <path>          Config JSON path (default ~/.config/ember-router/config.json)\n")
+    txt.push("  --usage-log <path>       Usage JSONL path (default ~/.local/share/ember-router/usage.jsonl)\n")
+    txt.push("  --health-snapshot <path> Health JSON path (default ~/.cache/4thwall-usage/ember-health.json)\n")
+    txt.push("  --log <path>             Append startup/status logs to file\n")
+    txt.push("  --no-probe               Skip startup network probes\n")
+    txt.push("  --no-singleton           Skip single-instance OS mutex\n")
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(txt).view_of())? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, SysShim } {
+        let args: Vec<str> = std.os.args()
+        let opts: CliOpts = match parse_cli_args(args) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("ember-router: ${msg}")
+                return 2u8
+            },
+        }
+        if opts.show_help {
+            print_usage()
+            return 0u8
+        }
+        if opts.show_version {
+            let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("ember-router 0.1.0\n").view_of())? }
+            return 0u8
+        }
+
+        let _ = os_install_stop_handler()
+        let home: str = resolve_home(opts.home_override)
+        let cfg_path: str = match opts.config_override {
+            .Some(p) => p,
+            .None => join_path(join_path(join_path(home, ".config"), "ember-router"), "config.json"),
+        }
+        let cfg: RouterConfig = load_config(home, cfg_path)
+        if opts.host_override is .Some(h) { cfg.host = h }
+        if opts.port_override is .Some(p) { cfg.port = p }
+        if opts.usage_log_override is .Some(u) { cfg.usage_log_path = u }
+        if opts.health_snapshot_override is .Some(hs) { cfg.health_snapshot_path = .Some(hs) }
+        if opts.no_probe { cfg.probe_on_start = false }
+        cfg.log_path = match opts.log_path { .Some(p) => .Some(p.clone()), .None => .None }
+
+        if cfg.log_path is .Some(lp) {
+            let parent_opt: Option<str> = try { .Some(std.path.parent(lp)?) } catch { NotFound {} => .None }
+            if parent_opt is .Some(pd) {
+                let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+            }
+        }
+
+        let bind_host: str = cfg.host.clone()
+        let bind_port: u16 = cfg.port
+
+        let lock_handle: i64 = 0i64
+        if !opts.no_singleton {
+            let win_name: str = "Local\\EmberRouter_${bind_port}"
+            let posix_lock: str = join_path(home, ".ember-router-${bind_port}.lock")
+            lock_handle = os_try_lock_singleton(win_name, posix_lock)
+            if lock_handle == 0i64 {
+                log_line(cfg.log_path, "[ember-router] another instance already holds port ${bind_port}; exiting")
+                return 0u8
+            }
+        }
+        defer {
+            if lock_handle > 0i64 { os_unlock_singleton(lock_handle) }
+        }
+
+        let listener_res: Result<(std.os.Fd, u16), std.sys.IoError> = try {
+            bind_router_listener(bind_host, bind_port)?
+        }
+        let .Ok((listener, actual_port)) = move listener_res else {
+            log_line(cfg.log_path, "[ember-router] fatal error: failed to bind ${bind_host}:${bind_port}")
+            return 1u8
+        }
+        cfg.port = actual_port
+
+        let log_p: Option<str> = match cfg.log_path { .Some(p) => .Some(p.clone()), .None => .None }
+        let router: RouterHandle = create_router(move cfg, os_unix_ms())
+        defer router.release()
+
+        probe_all_backends(router)
+        os_trim_working_set()
+
+        let active_ids: Vec<str> = std.sync.Shared.with_mutex<RouterCore, Vec<str>>(router.core, { core =>
+            let out: Vec<str> = []
+            for i in 0..core.backends.len() {
+                if core.backends[i].enabled { out.push(core.backends[i].cfg.id.clone()) }
+            }
+            out
+        })
+        let total_b: u64 = std.sync.Shared.with_mutex<RouterCore, u64>(router.core, { core => core.backends.len() })
+        let joined: str = if active_ids.is_empty() { "none" } else { std.text.join(active_ids, ", ") }
+        log_line(log_p, "[ember-router] listening on http://${bind_host}:${actual_port} | active backends (${active_ids.len()}/${total_b}): ${joined}")
+
+        serve_router(router, move listener, 16u64)
+        router.request_stop()
+        log_line(log_p, "[ember-router] stopped")
+        0u8
+    }
+}

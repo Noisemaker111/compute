@@ -1,0 +1,227 @@
+/// Cross-platform OS & streaming HTTP/HTTPS primitives backed by `sys_shim.c`.
+namespace ember_router
+
+pub shareable extern service SysShim {
+    fn er_is_windows() -> i32 = "er_is_windows";
+    fn er_pid() -> u32 = "er_pid";
+    fn er_unix_ms() -> u64 = "er_unix_ms";
+    fn er_iso_utc(ms: u64, mut buf: [u8]) -> i64 = "er_iso_utc";
+    fn er_parse_iso_ms(s: std.ffi.CStr, mut out_ms: u64) -> i32 = "er_parse_iso_ms";
+    fn er_sha256_hex(data: [u8], mut out: [u8]) -> i64 = "er_sha256_hex";
+    fn er_random_hex(mut out: [u8]) -> i64 = "er_random_hex";
+    fn er_install_stop_handler() -> i32 = "er_install_stop_handler";
+    fn er_stop_requested() -> i32 = "er_stop_requested";
+    fn er_request_stop() = "er_request_stop";
+    fn er_try_lock_singleton(win_mutex_name: std.ffi.CStr, posix_lock_path: std.ffi.CStr) -> i64 = "er_try_lock_singleton";
+    fn er_unlock_singleton(handle: i64) = "er_unlock_singleton";
+    fn er_append_file(path: std.ffi.CStr, data: [u8]) -> i32 = "er_append_file";
+    fn er_atomic_write_file(path: std.ffi.CStr, data: [u8]) -> i32 = "er_atomic_write_file";
+    fn er_trim_working_set() = "er_trim_working_set";
+    fn er_file_open_read(path: std.ffi.CStr) -> i64 = "er_file_open_read";
+    fn er_file_read_line(handle: i64, mut buf: [u8]) -> i64 = "er_file_read_line";
+    fn er_file_close(handle: i64) = "er_file_close";
+    fn er_run_capture(cmdline: std.ffi.CStr, mut out: [u8]) -> i64 = "er_run_capture";
+    fn er_http_open(
+        method: std.ffi.CStr,
+        url: std.ffi.CStr,
+        headers_nl: std.ffi.CStr,
+        body: [u8],
+        connect_ms: u32,
+        receive_ms: u32,
+    ) -> i64 = "er_http_open";
+    fn er_http_status(handle: i64) -> i32 = "er_http_status";
+    fn er_http_content_type(handle: i64, mut buf: [u8]) -> i64 = "er_http_content_type";
+    fn er_http_retry_after(handle: i64, mut buf: [u8]) -> i64 = "er_http_retry_after";
+    fn er_http_error(handle: i64, mut buf: [u8]) -> i64 = "er_http_error";
+    fn er_http_read(handle: i64, mut buf: [u8]) -> i64 = "er_http_read";
+    fn er_http_close(handle: i64) = "er_http_close";
+}
+
+pub fn os_is_windows() -> bool needs { SysShim } {
+    SysShim.er_is_windows() != 0i32
+}
+
+pub fn os_pid() -> u64 needs { SysShim } {
+    SysShim.er_pid().to_u64()
+}
+
+pub fn os_unix_ms() -> u64 needs { SysShim } {
+    SysShim.er_unix_ms()
+}
+
+pub fn os_iso_utc(ms: u64) -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = SysShim.er_iso_utc(ms, mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "1970-01-01T00:00:00.000Z" }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "1970-01-01T00:00:00.000Z" }
+}
+
+pub fn os_parse_iso_ms(s: str) -> Option<u64> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => return .None }
+        let out: u64 = 0u64
+        if SysShim.er_parse_iso_ms(cs, mut out) == 1i32 { .Some(out) } else { .None }
+    }
+}
+
+pub fn sha256_short(input: str, take_len: u64) -> str needs { SysShim } {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0..64u64 { out.push(0u8) }
+    let n: i64 = SysShim.er_sha256_hex(bytes.view_of(), mut out.items.slice_mut(0u64, 64u64))
+    if n <= 0i64 { return "000000000000" }
+    let lim: u64 = if take_len < n.to_u64() { take_len } else { n.to_u64() }
+    try { std.text.from_utf8_slice(out.view_of()[0u64..lim])? } catch { std.Malformed { .. } => "000000000000" }
+}
+
+pub fn random_hex(take_len: u64) -> str needs { SysShim } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { out.push(0u8) }
+    let n: i64 = SysShim.er_random_hex(mut out.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "000000000000" }
+    let lim: u64 = if take_len < n.to_u64() { take_len } else { n.to_u64() }
+    try { std.text.from_utf8_slice(out.view_of()[0u64..lim])? } catch { std.Malformed { .. } => "000000000000" }
+}
+
+pub fn os_install_stop_handler() -> bool needs { SysShim } {
+    SysShim.er_install_stop_handler() != 0i32
+}
+
+pub fn os_stop_requested() -> bool needs { SysShim } {
+    SysShim.er_stop_requested() != 0i32
+}
+
+pub fn os_request_stop() needs { SysShim } {
+    SysShim.er_request_stop()
+}
+
+pub fn os_try_lock_singleton(win_mutex: str, posix_path: str) -> i64 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cw: std.ffi.CStr = try { std.ffi.CStr.from_str(win_mutex)? } catch { std.Malformed { .. } => return -10i64 }
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(posix_path)? } catch { std.Malformed { .. } => return -11i64 }
+        SysShim.er_try_lock_singleton(cw, cp)
+    }
+}
+
+pub fn os_unlock_singleton(handle: i64) needs { SysShim } {
+    SysShim.er_unlock_singleton(handle)
+}
+
+pub fn os_append_text(path: str, text: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        SysShim.er_append_file(cp, bytes.view_of()) == 1i32
+    }
+}
+
+pub fn os_atomic_write_text(path: str, text: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        SysShim.er_atomic_write_file(cp, bytes.view_of()) == 1i32
+    }
+}
+
+pub fn os_trim_working_set() needs { SysShim } {
+    SysShim.er_trim_working_set()
+}
+
+pub fn os_file_open_read(path: str) -> i64 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cp: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0i64 }
+        SysShim.er_file_open_read(cp)
+    }
+}
+
+pub fn os_file_read_line(handle: i64, mut buf: Vec<u8>) -> i64 needs { SysShim } {
+    let cap: u64 = buf.len()
+    SysShim.er_file_read_line(handle, mut buf.items.slice_mut(0u64, cap))
+}
+
+pub fn os_file_close(handle: i64) needs { SysShim } {
+    SysShim.er_file_close(handle)
+}
+
+pub fn os_run_capture(cmdline: str) -> Option<str> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cc: std.ffi.CStr = try { std.ffi.CStr.from_str(cmdline)? } catch { std.Malformed { .. } => return .None }
+        let out: Vec<u8> = Vec.with_capacity<u8>(8192u64)
+        for _ in 0..8192u64 { out.push(0u8) }
+        let n: i64 = SysShim.er_run_capture(cc, mut out.items.slice_mut(0u64, 8192u64))
+        if n <= 0i64 { return .None }
+        try { .Some(std.text.from_utf8_slice(out.view_of()[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+    }
+}
+
+pub struct HttpOpenSpec {
+    pub method: str,
+    pub url: str,
+    pub headers_nl: str,
+    pub body: Vec<u8>,
+    pub connect_ms: u32,
+    pub receive_ms: u32,
+}
+
+pub fn os_http_open(spec: HttpOpenSpec) -> i64 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let cm: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.method)? } catch { std.Malformed { .. } => return 0i64 }
+        let cu: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.url)? } catch { std.Malformed { .. } => return 0i64 }
+        let ch: std.ffi.CStr = try { std.ffi.CStr.from_str(spec.headers_nl)? } catch { std.Malformed { .. } => return 0i64 }
+        SysShim.er_http_open(cm, cu, ch, spec.body.view_of(), spec.connect_ms, spec.receive_ms)
+    }
+}
+
+pub fn os_http_status(handle: i64) -> i32 needs { SysShim } {
+    SysShim.er_http_status(handle)
+}
+
+pub fn os_http_content_type(handle: i64) -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n: i64 = SysShim.er_http_content_type(handle, mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i64 { return "" }
+    let res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    res.ok() ?? ""
+}
+
+pub fn os_http_retry_after(handle: i64) -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    for _ in 0..128u64 { buf.push(0u8) }
+    let n: i64 = SysShim.er_http_retry_after(handle, mut buf.items.slice_mut(0u64, 128u64))
+    if n <= 0i64 { return "" }
+    let res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    res.ok() ?? ""
+}
+
+pub fn os_http_error(handle: i64) -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n: i64 = SysShim.er_http_error(handle, mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i64 { return "" }
+    let res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    res.ok() ?? ""
+}
+
+pub fn os_http_read(handle: i64, mut buf: Vec<u8>) -> i64 needs { SysShim } {
+    let cap: u64 = buf.len()
+    SysShim.er_http_read(handle, mut buf.items.slice_mut(0u64, cap))
+}
+
+pub fn os_http_close(handle: i64) needs { SysShim } {
+    SysShim.er_http_close(handle)
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    let last: u8 = a.byte(a.len() - 1u64)
+    if last == 47u8 || last == 92u8 {
+        return "${a}${b}"
+    }
+    if a.contains("\\") {
+        "${a}\\${b}"
+    } else {
+        "${a}/${b}"
+    }
+}

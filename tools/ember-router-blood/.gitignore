@@ -1,0 +1,6 @@
+.blood/
+ember-router
+ember-router.exe
+*.pdb
+*.ilk
+*.obj

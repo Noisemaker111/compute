@@ -1,0 +1,14 @@
+Package {
+    name: "ember_router"
+    version: "0.1.0"
+    entry: "ember_router.main"
+    ffi: Ffi {
+        symbols: ["er_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+        windows: Link {
+            libs: ["winhttp", "bcrypt", "psapi"]
+        }
+    }
+}

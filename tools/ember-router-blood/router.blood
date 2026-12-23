@@ -1,0 +1,1506 @@
+/// Core routing state, failure classification, sticky sessions, streaming usage hydration,
+/// backend probing, health snapshots, and status JSON/HTML rendering.
+namespace ember_router
+
+pub const RECENT_10M_MS: u64 = 10u64 * 60_000u64
+pub const RECENT_60M_MS: u64 = 60u64 * 60_000u64
+
+@derive(Copy)
+pub struct Outcome {
+    pub ts: u64,
+    pub status: u16,
+}
+
+@derive(Copy)
+pub struct RecentSummary {
+    pub requests: u64,
+    pub rate_limits_429: u64,
+    pub errors: u64,
+    pub rate_429_pct: f64,
+}
+
+pub struct FailureClassification {
+    pub state: str,
+    pub permanent: bool,
+    pub failover: bool,
+    pub cooldown_ms_hint: Option<u64>,
+    pub reason: str,
+}
+
+pub struct BackendRuntime {
+    pub cfg: BackendConfig,
+    pub enabled: bool,
+    pub probe_status: str,
+    pub health_state: str,
+    pub disabled_reason: Option<str>,
+    pub requests: u64,
+    pub active_in_flight: u64,
+    pub spillovers: u64,
+    pub errors: u64,
+    pub rate_limits_429: u64,
+    pub cooldown_until: u64,
+    pub cooldown_streak: u32,
+    pub recent_dispatch_ms: Vec<u64>,
+    pub recent_outcomes: Vec<Outcome>,
+    pub input_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub latencies_ms: Vec<u64>,
+    pub last_used_at: Option<str>,
+    pub last_error: Option<str>,
+    pub cached_token: Option<str>,
+    pub token_fetched_at: u64,
+    pub static_key: Option<str>,
+}
+
+pub struct StickySession {
+    pub key: str,
+    pub backend_id: str,
+    pub turns: u64,
+    pub created_at: u64,
+    pub last_seen_at: u64,
+}
+
+pub struct RouterCore {
+    pub cfg: RouterConfig,
+    pub started_at: u64,
+    pub gcloud_cmd: str,
+    pub backends: Vec<BackendRuntime>,
+    pub sessions: Vec<StickySession>,
+    pub response_to_session: Map<str, str>,
+    pub credit_gate_at: u64,
+    pub credit_gate_cache: Option<GcpCreditGateStatus>,
+}
+
+pub struct RouterHandle {
+    pub core: std.sync.Shared<std.sync.Mutex<RouterCore>>,
+    pub stopped: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+pub fn RouterHandle.share(h: RouterHandle) -> RouterHandle {
+    RouterHandle {
+        core: std.sync.Shared.share<std.sync.Mutex<RouterCore>>(h.core),
+        stopped: std.sync.Shared.share<std.sync.Mutex<bool>>(h.stopped),
+    }
+}
+
+pub fn RouterHandle.release(move h: RouterHandle) {
+    let RouterHandle { core, stopped } = move h
+    std.sync.Shared.release_mutex<RouterCore>(move core)
+    std.sync.Shared.release_mutex<bool>(move stopped)
+}
+
+pub fn RouterHandle.is_stopped(h: RouterHandle) -> bool needs { SysShim } {
+    let s: bool = std.sync.Shared.with_mutex<bool, bool>(h.stopped, { v => v })
+    s || os_stop_requested()
+}
+
+pub fn RouterHandle.request_stop(h: RouterHandle) {
+    std.sync.Shared.with_mutex<bool, ()>(h.stopped, { mut v => v = true })
+}
+
+// ---------- Pure Classification & Math Helpers ----------
+
+priv fn ascii_lower(s: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn classify_upstream_failure(status: u16, err_text: str) -> Option<FailureClassification> {
+    let low: str = ascii_lower(err_text)
+    if status == 410u16 || low.contains("modeldeprecated") || low.contains("has been deprecated") || low.contains("deprecated model") {
+        let st_num: u16 = if status == 0u16 { 410u16 } else { status }
+        return .Some(FailureClassification {
+            state: "deprecated_or_auth",
+            permanent: true,
+            failover: true,
+            cooldown_ms_hint: .None,
+            reason: "HTTP ${st_num} model deprecated",
+        })
+    }
+    if status == 404u16 && (low.contains("model") || low.contains("not_found") || low.contains("not found") || low.contains("endpoint") || low.contains("publisher")) {
+        return .Some(FailureClassification {
+            state: "deprecated_or_auth",
+            permanent: true,
+            failover: true,
+            cooldown_ms_hint: .None,
+            reason: "HTTP 404 model or endpoint not found",
+        })
+    }
+    if status == 401u16 || status == 403u16 {
+        return .Some(FailureClassification {
+            state: "deprecated_or_auth",
+            permanent: true,
+            failover: true,
+            cooldown_ms_hint: .None,
+            reason: "HTTP ${status} auth/permission rejected",
+        })
+    }
+    if status == 402u16
+        || (low.contains("insufficient") && (low.contains("balance") || low.contains("credit") || low.contains("quota")))
+        || low.contains("out of credits")
+        || (low.contains("billing") && low.contains("disabled"))
+    {
+        let st_num: u16 = if status == 0u16 { 402u16 } else { status }
+        return .Some(FailureClassification {
+            state: "deprecated_or_auth",
+            permanent: true,
+            failover: true,
+            cooldown_ms_hint: .None,
+            reason: "HTTP ${st_num} billing or credits exhausted",
+        })
+    }
+    if status == 429u16 {
+        if low.contains("freeusagelimiterror")
+            || low.contains("usage limit reached")
+            || low.contains("daily limit")
+            || low.contains("weekly limit")
+            || (low.contains("monthly") && low.contains("limit"))
+            || low.contains("quota exceeded")
+            || (low.contains("resource_exhausted") && low.contains("quota"))
+        {
+            return .Some(FailureClassification {
+                state: "quota_exhausted",
+                permanent: false,
+                failover: true,
+                cooldown_ms_hint: .Some(30u64 * 60_000u64),
+                reason: "HTTP 429 quota exhausted",
+            })
+        }
+        return .Some(FailureClassification {
+            state: "throttled",
+            permanent: false,
+            failover: true,
+            cooldown_ms_hint: .None,
+            reason: "HTTP 429 burst rate limit",
+        })
+    }
+    if status == 0u16 || status == 408u16 || status == 500u16 || status == 502u16
+        || status == 503u16 || status == 504u16 || status == 520u16 || status == 522u16
+        || status == 524u16 || status == 529u16
+    {
+        let r: str = if status == 0u16 { "upstream connection error" } else { "HTTP ${status} upstream outage" }
+        return .Some(FailureClassification {
+            state: "outage",
+            permanent: false,
+            failover: true,
+            cooldown_ms_hint: .None,
+            reason: r,
+        })
+    }
+    .None
+}
+
+pub fn parse_retry_after_ms(header_val: str) -> Option<u64> {
+    let t: str = header_val.trim()
+    if t.is_empty() { return .None }
+    let secs_opt: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+    if secs_opt is .Some(secs) {
+        if secs > 0.0 {
+            let ms: u64 = (secs * 1000.0 + 0.5).to_u64()
+            if ms < 5_000u64 { return .Some(5_000u64) }
+            if ms > 600_000u64 { return .Some(600_000u64) }
+            return .Some(ms)
+        }
+    }
+    .None
+}
+
+pub fn compute_cooldown_ms(streak: u32, retry_after: str) -> u64 {
+    if parse_retry_after_ms(retry_after) is .Some(ms) { return ms }
+    if streak == 0u32 { return 15_000u64 }
+    if streak == 1u32 { return 30_000u64 }
+    if streak == 2u32 { return 60_000u64 }
+    120_000u64
+}
+
+pub fn compute_p50(values: Vec<u64>) -> u64 {
+    if values.is_empty() { return 0u64 }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(values.len())
+    for i in 0..values.len() { sorted.push(values[i]) }
+    sorted.sort()
+    let mid: u64 = sorted.len() / 2u64
+    if sorted.len() % 2u64 == 1u64 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1u64] + sorted[mid] + 1u64) / 2u64
+    }
+}
+
+pub fn compute_estimated_saved_usd(
+    input_tokens: u64,
+    cached_read_tokens: u64,
+    output_tokens: u64,
+    pricing: PricingReference,
+) -> f64 {
+    let uncached: u64 = if input_tokens > cached_read_tokens { input_tokens - cached_read_tokens } else { 0u64 }
+    let usd: f64 =
+        (uncached.to_f64() / 1_000_000.0) * pricing.input_per_1m
+            + (cached_read_tokens.to_f64() / 1_000_000.0) * pricing.cached_input_per_1m
+            + (output_tokens.to_f64() / 1_000_000.0) * pricing.output_per_1m
+    let scaled: u64 = (usd * 10000.0 + 0.5).to_u64()
+    scaled.to_f64() / 10000.0
+}
+
+pub fn effective_health_state(b: BackendRuntime, now_ms: u64) -> str {
+    if !b.enabled {
+        return if b.health_state == "healthy" { "deprecated_or_auth" } else { b.health_state.clone() }
+    }
+    if b.cooldown_until > now_ms {
+        return if b.health_state == "healthy" { "throttled" } else { b.health_state.clone() }
+    }
+    "healthy"
+}
+
+pub fn backend_has_headroom(b: BackendRuntime) -> bool {
+    match resolve_max_concurrent(b.cfg) {
+        .Some(cap) => b.active_in_flight < cap,
+        .None => true,
+    }
+}
+
+priv fn prune_outcomes(mut outcomes: Vec<Outcome>, now_ms: u64) {
+    let cutoff: u64 = if now_ms > RECENT_60M_MS { now_ms - RECENT_60M_MS } else { 0u64 }
+    let keep_idx: u64 = 0u64
+    while keep_idx < outcomes.len() && outcomes[keep_idx].ts < cutoff {
+        keep_idx += 1u64
+    }
+    if keep_idx == 0u64 { return }
+    let next: Vec<Outcome> = Vec.with_capacity<Outcome>(outcomes.len() - keep_idx)
+    for i in keep_idx..outcomes.len() {
+        next.push(Outcome { ts: outcomes[i].ts, status: outcomes[i].status })
+    }
+    outcomes = move next
+}
+
+priv fn summarize_outcomes(outcomes: Vec<Outcome>, now_ms: u64, window_ms: u64) -> RecentSummary {
+    let cutoff: u64 = if now_ms > window_ms { now_ms - window_ms } else { 0u64 }
+    let reqs: u64 = 0u64
+    let r429: u64 = 0u64
+    let errs: u64 = 0u64
+    for i in 0..outcomes.len() {
+        if outcomes[i].ts < cutoff { continue }
+        reqs += 1u64
+        if outcomes[i].status == 429u16 { r429 += 1u64 }
+        if outcomes[i].status >= 400u16 || outcomes[i].status == 0u16 { errs += 1u64 }
+    }
+    let pct: f64 = if reqs > 0u64 {
+        let scaled: u64 = ((r429.to_f64() / reqs.to_f64()) * 1000.0 + 0.5).to_u64()
+        scaled.to_f64() / 10.0
+    } else {
+        0.0
+    }
+    RecentSummary { requests: reqs, rate_limits_429: r429, errors: errs, rate_429_pct: pct }
+}
+
+priv fn push_latency(mut latencies: Vec<u64>, ms: u64) {
+    if ms == 0u64 { return }
+    if latencies.len() >= 500u64 {
+        let next: Vec<u64> = Vec.with_capacity<u64>(500u64)
+        for i in 1..latencies.len() { next.push(latencies[i]) }
+        next.push(ms)
+        latencies = move next
+    } else {
+        latencies.push(ms)
+    }
+}
+
+priv fn find_backend_idx(backends: Vec<BackendRuntime>, id: str) -> Option<u64> {
+    for i in 0..backends.len() {
+        if backends[i].cfg.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn serves_model(cfg: BackendConfig, requested_model: str) -> bool {
+    if requested_model.is_empty() || cfg.models.is_empty() { return true }
+    for i in 0..cfg.models.len() {
+        if cfg.models[i] == requested_model { return true }
+    }
+    false
+}
+
+priv fn clean_snippet(s: str, max_len: u64) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_ws: bool = false
+    for i in 0..raw.len() {
+        if out.len() >= max_len { break }
+        let b: u8 = raw[i]
+        if b == 10u8 || b == 13u8 || b == 9u8 || b == 32u8 {
+            if !prev_ws && out.len() > 0u64 {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    let res: Result<str, std.Malformed> = try { out.to_str()? }
+    res.ok() ?? ""
+}
+
+// ---------- Initialization & Streaming Usage Hydration ----------
+
+pub fn create_router(move cfg: RouterConfig, now_ms: u64) -> RouterHandle needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let gcloud_cmd: str = resolve_gcloud_cmd()
+    let home_dir: str = cfg.home_dir.clone()
+    // Sort backend configs by priority ascending
+    let bcfgs: Vec<BackendConfig> = []
+    for i in 0..cfg.backends.len() {
+        bcfgs.push(cfg.backends[i].clone_cfg())
+    }
+    for i in 1..bcfgs.len() {
+        let j: u64 = i
+        while j > 0u64 && bcfgs[j - 1u64].priority > bcfgs[j].priority {
+            let tmp: BackendConfig = bcfgs[j - 1u64].clone_cfg()
+            bcfgs[j - 1u64] = bcfgs[j].clone_cfg()
+            bcfgs[j] = move tmp
+            j -= 1u64
+        }
+    }
+
+    let backends: Vec<BackendRuntime> = []
+    for i in 0..bcfgs.len() {
+        let en: bool = bcfgs[i].enabled
+        let skey: Option<str> = resolve_static_api_key(home_dir, bcfgs[i])
+        backends.push(BackendRuntime {
+            cfg: bcfgs[i].clone_cfg(),
+            enabled: en,
+            probe_status: if en { "pending" } else { "disabled" },
+            health_state: if en { "healthy" } else { "deprecated_or_auth" },
+            disabled_reason: if en { .None } else { .Some("disabled in config") },
+            requests: 0u64,
+            active_in_flight: 0u64,
+            spillovers: 0u64,
+            errors: 0u64,
+            rate_limits_429: 0u64,
+            cooldown_until: 0u64,
+            cooldown_streak: 0u32,
+            recent_dispatch_ms: [],
+            recent_outcomes: [],
+            input_tokens: 0u64,
+            cached_read_tokens: 0u64,
+            output_tokens: 0u64,
+            reasoning_tokens: 0u64,
+            latencies_ms: [],
+            last_used_at: .None,
+            last_error: .None,
+            cached_token: .None,
+            token_fetched_at: 0u64,
+            static_key: skey,
+        })
+    }
+
+    let core: RouterCore = RouterCore {
+        cfg: move cfg,
+        started_at: now_ms,
+        gcloud_cmd,
+        backends: move backends,
+        sessions: [],
+        response_to_session: Map.new<str, str>(),
+        credit_gate_at: 0u64,
+        credit_gate_cache: .None,
+    }
+    hydrate_usage_history(mut core, now_ms)
+
+    RouterHandle {
+        core: std.sync.Shared.new_mutex<RouterCore>(move core),
+        stopped: std.sync.Shared.new_mutex<bool>(false),
+    }
+}
+
+/// Streams `usage.jsonl` line-by-line (16 KiB fixed buffer) so a 17 MB history hydrates into <200 KiB RAM.
+priv fn hydrate_usage_history(mut core: RouterCore, now_ms: u64) needs { SysShim } {
+    let p: str = core.cfg.usage_log_path
+    if p.is_empty() { return }
+    let h: i64 = os_file_open_read(p)
+    if h <= 0i64 { return }
+    defer { os_file_close(h) }
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+    for _ in 0..16384u64 { buf.push(0u8) }
+    let recent_cutoff: u64 = if now_ms > RECENT_60M_MS { now_ms - RECENT_60M_MS } else { 0u64 }
+
+    loop {
+        let n: i64 = os_file_read_line(h, mut buf)
+        if n < 0i64 { break }
+        if n == 0i64 { continue }
+        let line: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => continue }
+        let Ok(.Obj(fs)) = json_parse(line) else { continue }
+        let .Some(bid) = obj_get_str(fs, "backend") else { continue }
+        let .Some(idx) = find_backend_idx(core.backends, bid) else { continue }
+        let status: u16 = (obj_get_u64(fs, "status") ?? 0u64).to_u16()
+        let lat: u64 = obj_get_u64(fs, "latencyMs") ?? 0u64
+        let in_t: u64 = obj_get_u64(fs, "inputTokens") ?? 0u64
+        let ca_t: u64 = obj_get_u64(fs, "cachedReadTokens") ?? 0u64
+        let out_t: u64 = obj_get_u64(fs, "outputTokens") ?? 0u64
+        let reas_t: u64 = obj_get_u64(fs, "reasoningTokens") ?? 0u64
+
+        core.backends[idx].requests += 1u64
+        if status == 429u16 { core.backends[idx].rate_limits_429 += 1u64 }
+        if status >= 400u16 || status == 0u16 { core.backends[idx].errors += 1u64 }
+        core.backends[idx].input_tokens += in_t
+        core.backends[idx].cached_read_tokens += ca_t
+        core.backends[idx].output_tokens += out_t
+        core.backends[idx].reasoning_tokens += reas_t
+        push_latency(mut core.backends[idx].latencies_ms, lat)
+        if obj_get_str(fs, "ts") is .Some(ts_s) {
+            core.backends[idx].last_used_at = .Some(ts_s.clone())
+            if os_parse_iso_ms(ts_s) is .Some(ts_ms) {
+                if ts_ms >= recent_cutoff {
+                    core.backends[idx].recent_outcomes.push(Outcome { ts: ts_ms, status })
+                }
+            }
+        }
+    }
+    for b in mut core.backends {
+        prune_outcomes(mut b.recent_outcomes, now_ms)
+    }
+}
+
+pub fn check_gcp_credit_gate(router: RouterHandle, force: bool, now_ms: u64) -> GcpCreditGateStatus needs { std.sys.Fs, SysShim } {
+    let cached: Option<GcpCreditGateStatus> = std.sync.Shared.with_mutex<RouterCore, Option<GcpCreditGateStatus>>(router.core, { core =>
+        if !force {
+            if core.credit_gate_cache is .Some(st) {
+                if now_ms >= core.credit_gate_at && (now_ms - core.credit_gate_at) < 15_000u64 {
+                    return .Some(st.clone_status())
+                }
+            }
+        }
+        .None
+    })
+    if cached is .Some(st) { return st }
+
+    let (cfg_p, st_p, usage_p, max_age, buf_usd): (str, str, str, u64, f64) =
+        std.sync.Shared.with_mutex<RouterCore, (str, str, str, u64, f64)>(router.core, { core =>
+            (
+                core.cfg.gcp_credit_config_path.clone(),
+                core.cfg.gcp_credit_state_path.clone(),
+                core.cfg.usage_log_path.clone(),
+                core.cfg.gcp_credit_max_age_ms,
+                core.cfg.gcp_credit_safety_buffer_usd,
+            )
+        })
+    let fresh: GcpCreditGateStatus = evaluate_gcp_credit_gate(cfg_p, st_p, usage_p, max_age, buf_usd, now_ms)
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        core.credit_gate_at = now_ms
+        core.credit_gate_cache = .Some(fresh.clone_status())
+    })
+    fresh
+}
+
+pub fn get_backend_auth_token(router: RouterHandle, backend_id: str, force_refresh: bool, now_ms: u64) -> Option<str> needs { SysShim } {
+    let (gcloud_cmd, btype, static_opt, cached_opt, fetched_at, refresh_ms): (str, str, Option<str>, Option<str>, u64, u64) =
+        std.sync.Shared.with_mutex<RouterCore, (str, str, Option<str>, Option<str>, u64, u64)>(router.core, { core =>
+            match find_backend_idx(core.backends, backend_id) {
+                .Some(idx) => (
+                    core.gcloud_cmd.clone(),
+                    core.backends[idx].cfg.backend_type.clone(),
+                    match core.backends[idx].static_key { .Some(t) => .Some(t.clone()), .None => .None },
+                    match core.backends[idx].cached_token { .Some(t) => .Some(t.clone()), .None => .None },
+                    core.backends[idx].token_fetched_at,
+                    core.cfg.token_refresh_interval_ms,
+                ),
+                .None => (core.gcloud_cmd.clone(), "", .None, .None, 0u64, 0u64),
+            }
+        })
+    if btype.is_empty() { return .None }
+    if btype == "gcp-vertex" {
+        if !force_refresh {
+            if cached_opt is .Some(tok) {
+                if now_ms >= fetched_at && (now_ms - fetched_at) < refresh_ms {
+                    return .Some(tok)
+                }
+            }
+        }
+        let fresh: Option<str> = fetch_gcp_access_token_cmd(gcloud_cmd)
+        if fresh is .Some(tok) {
+            std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+                if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+                    core.backends[idx].cached_token = .Some(tok.clone())
+                    core.backends[idx].token_fetched_at = now_ms
+                }
+            })
+            return .Some(tok)
+        }
+        return .None
+    }
+    static_opt
+}
+
+// ---------- Selection, Cooldowns, Usage Recording ----------
+
+pub struct SelectionResult {
+    pub backend_id: str,
+    pub cfg: BackendConfig,
+    pub switched: bool,
+}
+
+priv fn prune_sessions_locked(mut core: RouterCore, now_ms: u64) {
+    let ttl: u64 = core.cfg.session_ttl_ms
+    if ttl > 0u64 {
+        let kept: Vec<StickySession> = Vec.with_capacity<StickySession>(core.sessions.len())
+        for i in 0..core.sessions.len() {
+            if now_ms <= core.sessions[i].last_seen_at || (now_ms - core.sessions[i].last_seen_at) <= ttl {
+                kept.push(StickySession {
+                    key: core.sessions[i].key.clone(),
+                    backend_id: core.sessions[i].backend_id.clone(),
+                    turns: core.sessions[i].turns,
+                    created_at: core.sessions[i].created_at,
+                    last_seen_at: core.sessions[i].last_seen_at,
+                })
+            }
+        }
+        core.sessions = move kept
+    }
+    if core.response_to_session.len() > 5000u64 {
+        let to_drop: u64 = core.response_to_session.len() - 2500u64
+        let keys: Vec<str> = []
+        let kv: [str] = core.response_to_session.keys_view()
+        for i in 0..to_drop {
+            if i < kv.len() { keys.push(kv[i].clone()) }
+        }
+        for i in 0..keys.len() {
+            let _ = core.response_to_session.remove(keys[i])
+        }
+    }
+}
+
+pub fn select_backend(
+    router: RouterHandle,
+    session_key: str,
+    excluded: Vec<str>,
+    requested_model: str,
+    now_ms: u64,
+) -> Option<SelectionResult> needs { std.sys.Fs, SysShim } {
+    let gate: GcpCreditGateStatus = check_gcp_credit_gate(router, false, now_ms)
+    let gcp_ok: bool = gate.allowed
+
+    std.sync.Shared.with_mutex<RouterCore, Option<SelectionResult>>(router.core, { mut core =>
+        prune_sessions_locked(mut core, now_ms)
+
+        let enabled_idxs: Vec<u64> = []
+        for i in 0..core.backends.len() {
+            let b: BackendRuntime = core.backends[i]
+            if !b.enabled { continue }
+            if b.cfg.backend_type == "gcp-vertex" && !gcp_ok { continue }
+            if excluded.contains(b.cfg.id) { continue }
+            if !serves_model(b.cfg, requested_model) { continue }
+            enabled_idxs.push(i)
+        }
+        if enabled_idxs.is_empty() { return .None }
+
+        // Check pinned session
+        let existing_idx: Option<u64> = .None
+        for i in 0..core.sessions.len() {
+            if core.sessions[i].key == session_key {
+                existing_idx = .Some(i)
+                break
+            }
+        }
+        if existing_idx is .Some(sidx) {
+            let pinned_id: str = core.sessions[sidx].backend_id.clone()
+            if !excluded.contains(pinned_id) {
+                if find_backend_idx(core.backends, pinned_id) is .Some(bidx) {
+                    let b: BackendRuntime = core.backends[bidx]
+                    let credit_ok: bool = b.cfg.backend_type != "gcp-vertex" || gcp_ok
+                    if b.enabled && credit_ok && b.cooldown_until <= now_ms && serves_model(b.cfg, requested_model) {
+                        core.sessions[sidx].last_seen_at = now_ms
+                        core.sessions[sidx].turns += 1u64
+                        return .Some(SelectionResult {
+                            backend_id: b.cfg.id.clone(),
+                            cfg: b.cfg.clone_cfg(),
+                            switched: false,
+                        })
+                    }
+                }
+            }
+        }
+
+        // Healthy candidates (not in cooldown)
+        let healthy_idxs: Vec<u64> = []
+        for i in 0..enabled_idxs.len() {
+            let bidx: u64 = enabled_idxs[i]
+            if core.backends[bidx].cooldown_until <= now_ms {
+                healthy_idxs.push(bidx)
+            }
+        }
+
+        let chosen_idx: u64 = 0u64
+        if !healthy_idxs.is_empty() {
+            let headroom_idxs: Vec<u64> = []
+            for i in 0..healthy_idxs.len() {
+                if backend_has_headroom(core.backends[healthy_idxs[i]]) {
+                    headroom_idxs.push(healthy_idxs[i])
+                }
+            }
+            let cands: Vec<u64> = if !headroom_idxs.is_empty() { move headroom_idxs } else { healthy_idxs.slice(0u64, healthy_idxs.len()) }
+            chosen_idx = cands[0u64]
+            for i in 1..cands.len() {
+                let ci: u64 = cands[i]
+                let a: BackendRuntime = core.backends[ci]
+                let cur: BackendRuntime = core.backends[chosen_idx]
+                if a.active_in_flight < cur.active_in_flight
+                    || (a.active_in_flight == cur.active_in_flight && a.cfg.priority < cur.cfg.priority)
+                {
+                    chosen_idx = ci
+                }
+            }
+            // Primary healthy backend (lowest priority number) spillover accounting
+            let primary_idx: u64 = healthy_idxs[0u64]
+            for i in 1..healthy_idxs.len() {
+                let hi: u64 = healthy_idxs[i]
+                if core.backends[hi].cfg.priority < core.backends[primary_idx].cfg.priority {
+                    primary_idx = hi
+                }
+            }
+            if primary_idx != chosen_idx
+                && !backend_has_headroom(core.backends[primary_idx])
+                && backend_has_headroom(core.backends[chosen_idx])
+            {
+                core.backends[primary_idx].spillovers += 1u64
+            }
+        } else {
+            chosen_idx = enabled_idxs[0u64]
+            for i in 1..enabled_idxs.len() {
+                let ei: u64 = enabled_idxs[i]
+                let a: BackendRuntime = core.backends[ei]
+                let cur: BackendRuntime = core.backends[chosen_idx]
+                if a.cooldown_until < cur.cooldown_until
+                    || (a.cooldown_until == cur.cooldown_until && a.cfg.priority < cur.cfg.priority)
+                {
+                    chosen_idx = ei
+                }
+            }
+        }
+
+        let chosen_id: str = core.backends[chosen_idx].cfg.id.clone()
+        let chosen_cfg: BackendConfig = core.backends[chosen_idx].cfg.clone_cfg()
+        let switched: bool = false
+        match existing_idx {
+            .Some(sidx) => {
+                switched = core.sessions[sidx].backend_id != chosen_id
+                core.sessions[sidx].backend_id = chosen_id.clone()
+                core.sessions[sidx].turns += 1u64
+                core.sessions[sidx].last_seen_at = now_ms
+            },
+            .None => {
+                core.sessions.push(StickySession {
+                    key: session_key.clone(),
+                    backend_id: chosen_id.clone(),
+                    turns: 1u64,
+                    created_at: now_ms,
+                    last_seen_at: now_ms,
+                })
+            },
+        }
+        .Some(SelectionResult { backend_id: chosen_id, cfg: move chosen_cfg, switched })
+    })
+}
+
+pub fn has_alternate_backend(router: RouterHandle, current_id: str, excluded: Vec<str>, requested_model: str) -> bool {
+    std.sync.Shared.with_mutex<RouterCore, bool>(router.core, { core =>
+        for i in 0..core.backends.len() {
+            let b: BackendRuntime = core.backends[i]
+            if b.cfg.id == current_id || !b.enabled || excluded.contains(b.cfg.id) { continue }
+            if serves_model(b.cfg, requested_model) { return true }
+        }
+        false
+    })
+}
+
+pub fn acquire_backend_slot(router: RouterHandle, backend_id: str) needs { std.sys.Clock, SysShim } {
+    let timeout_ms: u64 = std.sync.Shared.with_mutex<RouterCore, u64>(router.core, { core => core.cfg.slot_queue_timeout_ms })
+    let deadline: u64 = os_unix_ms() + timeout_ms
+
+    // Wait for soft concurrency headroom
+    loop {
+        let now: u64 = os_unix_ms()
+        let acquired: bool = std.sync.Shared.with_mutex<RouterCore, bool>(router.core, { mut core =>
+            let .Some(idx) = find_backend_idx(core.backends, backend_id) else { return true }
+            match resolve_max_concurrent(core.backends[idx].cfg) {
+                .Some(cap) => {
+                    if core.backends[idx].active_in_flight < cap || now >= deadline {
+                        core.backends[idx].active_in_flight += 1u64
+                        true
+                    } else {
+                        false
+                    }
+                },
+                .None => {
+                    core.backends[idx].active_in_flight += 1u64
+                    true
+                },
+            }
+        })
+        if acquired { break }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+
+    // Optional sliding-window RPM pacer
+    loop {
+        let now: u64 = os_unix_ms()
+        let wait_ms: u64 = std.sync.Shared.with_mutex<RouterCore, u64>(router.core, { mut core =>
+            let .Some(idx) = find_backend_idx(core.backends, backend_id) else { return 0u64 }
+            let .Some(max_rpm) = resolve_max_rpm(core.backends[idx].cfg) else { return 0u64 }
+            let cutoff: u64 = if now > 60_000u64 { now - 60_000u64 } else { 0u64 }
+            let kept: Vec<u64> = []
+            for i in 0..core.backends[idx].recent_dispatch_ms.len() {
+                if core.backends[idx].recent_dispatch_ms[i] > cutoff {
+                    kept.push(core.backends[idx].recent_dispatch_ms[i])
+                }
+            }
+            core.backends[idx].recent_dispatch_ms = move kept
+            if core.backends[idx].recent_dispatch_ms.len() < max_rpm || now >= deadline {
+                core.backends[idx].recent_dispatch_ms.push(now)
+                return 0u64
+            }
+            let oldest: u64 = core.backends[idx].recent_dispatch_ms[0u64]
+            let rem_rpm: u64 = if oldest + 60_000u64 > now { oldest + 60_000u64 - now } else { 25u64 }
+            let rem_dl: u64 = if deadline > now { deadline - now } else { 0u64 }
+            let w: u64 = if rem_rpm < rem_dl { rem_rpm } else { rem_dl }
+            if w < 25u64 { 25u64 } else if w > 250u64 { 250u64 } else { w }
+        })
+        if wait_ms == 0u64 { break }
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+}
+
+pub fn release_backend_slot(router: RouterHandle, backend_id: str) {
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            if core.backends[idx].active_in_flight > 0u64 {
+                core.backends[idx].active_in_flight -= 1u64
+            }
+        }
+    })
+}
+
+pub fn map_response_session(router: RouterHandle, resp_id: str, session_key: str) {
+    if resp_id.is_empty() { return }
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        core.response_to_session.insert(resp_id.clone(), session_key.clone())
+    })
+}
+
+pub fn mark_cooldown(
+    router: RouterHandle,
+    backend_id: str,
+    status: u16,
+    retry_after: str,
+    err_text: str,
+    state: str,
+    cooldown_hint: Option<u64>,
+    now_ms: u64,
+) needs { std.sys.Fs, SysShim } {
+    let explicit: Option<u64> = parse_retry_after_ms(retry_after)
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            let base_ms: u64 = compute_cooldown_ms(core.backends[idx].cooldown_streak, retry_after)
+            let dur_ms: u64 = match explicit {
+                .Some(_) => base_ms,
+                .None => match cooldown_hint {
+                    .Some(h) => if h > base_ms { h } else { base_ms },
+                    .None => base_ms,
+                },
+            }
+            core.backends[idx].health_state = state.clone()
+            core.backends[idx].cooldown_until = now_ms + dur_ms
+            if core.backends[idx].cooldown_streak < 8u32 {
+                core.backends[idx].cooldown_streak += 1u32
+            }
+            if status == 429u16 { core.backends[idx].rate_limits_429 += 1u64 }
+            core.backends[idx].errors += 1u64
+            core.backends[idx].last_error = .Some("HTTP ${status}: ${clean_snippet(err_text, 180u64)}")
+        }
+    })
+    write_health_snapshot(router, now_ms)
+}
+
+pub fn mark_permanent_disable(
+    router: RouterHandle,
+    backend_id: str,
+    status: u16,
+    err_text: str,
+    state: str,
+    now_ms: u64,
+) needs { std.sys.Fs, SysShim } {
+    let snip: str = clean_snippet(err_text, 180u64)
+    let reason: str = if snip.is_empty() { "HTTP ${status}" } else { "HTTP ${status}: ${snip}" }
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            core.backends[idx].enabled = false
+            core.backends[idx].probe_status = "disabled"
+            core.backends[idx].health_state = state.clone()
+            core.backends[idx].cooldown_until = 0u64
+            core.backends[idx].disabled_reason = .Some(reason.clone())
+            core.backends[idx].errors += 1u64
+            core.backends[idx].last_error = .Some(reason.clone())
+        }
+    })
+    write_health_snapshot(router, now_ms)
+}
+
+pub fn record_success(
+    router: RouterHandle,
+    backend_id: str,
+    session_key: str,
+    endpoint: str,
+    stream: bool,
+    latency_ms: u64,
+    usage: TokenUsage,
+    now_ms: u64,
+) needs { std.sys.Fs, SysShim } {
+    let iso: str = os_iso_utc(now_ms)
+    let shash: str = sha256_short(session_key, 12u64)
+    let (usage_path, was_degraded): (str, bool) = std.sync.Shared.with_mutex<RouterCore, (str, bool)>(router.core, { mut core =>
+        let deg: bool = false
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            deg = core.backends[idx].health_state != "healthy"
+                || core.backends[idx].cooldown_until > 0u64
+                || core.backends[idx].cooldown_streak > 0u32
+            core.backends[idx].health_state = "healthy"
+            core.backends[idx].cooldown_streak = 0u32
+            core.backends[idx].cooldown_until = 0u64
+            core.backends[idx].requests += 1u64
+            core.backends[idx].recent_outcomes.push(Outcome { ts: now_ms, status: 200u16 })
+            prune_outcomes(mut core.backends[idx].recent_outcomes, now_ms)
+            core.backends[idx].input_tokens += usage.input_tokens
+            core.backends[idx].cached_read_tokens += usage.cached_read_tokens
+            core.backends[idx].output_tokens += usage.output_tokens
+            core.backends[idx].reasoning_tokens += usage.reasoning_tokens
+            push_latency(mut core.backends[idx].latencies_ms, latency_ms)
+            core.backends[idx].last_used_at = .Some(iso.clone())
+        }
+        (core.cfg.usage_log_path.clone(), deg)
+    })
+
+    if !usage_path.is_empty() {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(usage_path)?) } catch { NotFound {} => .None }
+        if parent_opt is .Some(pd) {
+            let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+        }
+        let line: str = "{\"ts\":${json_quote(iso)},\"backend\":${json_quote(backend_id)},\"sessionHash\":${json_quote(shash)},\"endpoint\":${json_quote(endpoint)},\"stream\":${if stream { "true" } else { "false" }},\"status\":200,\"latencyMs\":${latency_ms},\"inputTokens\":${usage.input_tokens},\"cachedReadTokens\":${usage.cached_read_tokens},\"outputTokens\":${usage.output_tokens},\"reasoningTokens\":${usage.reasoning_tokens}}\n"
+        let _ = os_append_text(usage_path, line)
+    }
+    if was_degraded {
+        write_health_snapshot(router, now_ms)
+    }
+}
+
+pub fn record_failure(
+    router: RouterHandle,
+    backend_id: str,
+    session_key: str,
+    endpoint: str,
+    stream: bool,
+    status: u16,
+    latency_ms: u64,
+    err_msg: str,
+    now_ms: u64,
+) needs { std.sys.Fs, SysShim } {
+    let iso: str = os_iso_utc(now_ms)
+    let shash: str = sha256_short(session_key, 12u64)
+    let snip: str = clean_snippet(err_msg, 180u64)
+    let usage_path: str = std.sync.Shared.with_mutex<RouterCore, str>(router.core, { mut core =>
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            core.backends[idx].requests += 1u64
+            core.backends[idx].recent_outcomes.push(Outcome { ts: now_ms, status })
+            prune_outcomes(mut core.backends[idx].recent_outcomes, now_ms)
+            core.backends[idx].last_used_at = .Some(iso.clone())
+        }
+        core.cfg.usage_log_path.clone()
+    })
+
+    if !usage_path.is_empty() {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(usage_path)?) } catch { NotFound {} => .None }
+        if parent_opt is .Some(pd) {
+            let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+        }
+        let line: str = "{\"ts\":${json_quote(iso)},\"backend\":${json_quote(backend_id)},\"sessionHash\":${json_quote(shash)},\"endpoint\":${json_quote(endpoint)},\"stream\":${if stream { "true" } else { "false" }},\"status\":${status},\"latencyMs\":${latency_ms},\"inputTokens\":0,\"cachedReadTokens\":0,\"outputTokens\":0,\"reasoningTokens\":0,\"error\":${json_quote(snip)}}\n"
+        let _ = os_append_text(usage_path, line)
+    }
+}
+
+// ---------- Probing & Reprobe Loop ----------
+
+pub fn read_all_http_body(handle: i64, max_bytes: u64) -> str needs { SysShim } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.with_capacity<u8>(8192u64)
+    for _ in 0..8192u64 { chunk.push(0u8) }
+    loop {
+        let n: i64 = os_http_read(handle, mut chunk)
+        if n <= 0i64 { break }
+        let take: u64 = n.to_u64()
+        if out.len() + take > max_bytes {
+            let room: u64 = if max_bytes > out.len() { max_bytes - out.len() } else { 0u64 }
+            if room > 0u64 { out.push_bytes(chunk.view_of()[0u64..room]) }
+            break
+        }
+        out.push_bytes(chunk.view_of()[0u64..take])
+    }
+    let res: Result<str, std.Malformed> = try { out.to_str()? }
+    res.ok() ?? ""
+}
+
+pub fn probe_single_backend(router: RouterHandle, backend_id: str) needs { std.sys.Fs, SysShim } {
+    let now_ms: u64 = os_unix_ms()
+    let (cfg_opt, probe_on_start): (Option<BackendConfig>, bool) =
+        std.sync.Shared.with_mutex<RouterCore, (Option<BackendConfig>, bool)>(router.core, { core =>
+            match find_backend_idx(core.backends, backend_id) {
+                .Some(idx) => (.Some(core.backends[idx].cfg.clone_cfg()), core.cfg.probe_on_start),
+                .None => (.None, false),
+            }
+        })
+    let .Some(bcfg) = cfg_opt else { return }
+
+    if !bcfg.enabled {
+        std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+            if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+                core.backends[idx].enabled = false
+                core.backends[idx].probe_status = "disabled"
+                core.backends[idx].health_state = "deprecated_or_auth"
+                core.backends[idx].disabled_reason = .Some("disabled in config")
+            }
+        })
+        return
+    }
+
+    if bcfg.backend_type == "gcp-vertex" {
+        let gate: GcpCreditGateStatus = check_gcp_credit_gate(router, true, now_ms)
+        if !gate.allowed {
+            std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+                if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+                    core.backends[idx].enabled = false
+                    core.backends[idx].probe_status = "disabled"
+                    core.backends[idx].health_state = "deprecated_or_auth"
+                    core.backends[idx].disabled_reason = .Some("gcp-credit-gate: ${gate.reason}")
+                }
+            })
+            return
+        }
+    }
+
+    let token_opt: Option<str> = get_backend_auth_token(router, backend_id, false, now_ms)
+    if bcfg.backend_type == "gcp-vertex" && token_opt.is_none() {
+        set_probe_disabled(router, backend_id, "gcloud auth print-access-token unavailable")
+        return
+    }
+    if bcfg.backend_type == "opencode-go" && token_opt.is_none() {
+        set_probe_disabled(router, backend_id, "no OpenCode Go API key found")
+        return
+    }
+    if bcfg.backend_type == "openrouter" && token_opt.is_none() {
+        set_probe_disabled(router, backend_id, "no OPENROUTER_API_KEY configured")
+        return
+    }
+
+    if !probe_on_start {
+        std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+            if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+                core.backends[idx].enabled = true
+                core.backends[idx].probe_status = "ok"
+                core.backends[idx].health_state = "healthy"
+                core.backends[idx].disabled_reason = .None
+            }
+        })
+        return
+    }
+
+    let is_responses: bool = bcfg.responses_url.is_some()
+    let url_opt: Option<str> = match bcfg.responses_url {
+        .Some(u) => .Some(u.clone()),
+        .None => match bcfg.chat_url { .Some(u) => .Some(u.clone()), .None => .None },
+    }
+    let .Some(url) = url_opt else {
+        set_probe_disabled(router, backend_id, "no upstream URL configured")
+        return
+    }
+
+    let hdrs: str = "Content-Type: application/json\n"
+    for i in 0..bcfg.extra_headers.len() {
+        hdrs.push("${bcfg.extra_headers[i].key}: ${bcfg.extra_headers[i].val}\n")
+    }
+    if token_opt is .Some(tok) {
+        hdrs.push("Authorization: Bearer ${tok}\n")
+    }
+    if bcfg.backend_type == "opencode-go" || bcfg.backend_type == "opencode-free" {
+        hdrs.push("x-opencode-session: ses_ember_probe_${sha256_short(backend_id, 12u64)}\n")
+        hdrs.push("x-opencode-request: req_probe_${random_hex(12u64)}\n")
+        hdrs.push("x-opencode-client: opencode\n")
+    }
+    if bcfg.backend_type == "openrouter" {
+        hdrs.push("http-referer: http://127.0.0.1:8319\n")
+        hdrs.push("x-title: ember-router\n")
+    }
+
+    let body_s: str = if is_responses {
+        "{\"model\":${json_quote(bcfg.model)},\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"minimal\"}}"
+    } else {
+        "{\"model\":${json_quote(bcfg.model)},\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":16}"
+    }
+
+    let h: i64 = os_http_open(HttpOpenSpec {
+        method: "POST",
+        url,
+        headers_nl: hdrs,
+        body: std.bytes.of_str(body_s),
+        connect_ms: 15_000u32,
+        receive_ms: 60_000u32,
+    })
+    if h <= 0i64 {
+        set_probe_failed(router, backend_id, "outage", "probe error: open failed", .None, os_unix_ms())
+        return
+    }
+    defer { os_http_close(h) }
+
+    let st: i32 = os_http_status(h)
+    if st <= 0i32 {
+        let err: str = os_http_error(h)
+        set_probe_failed(router, backend_id, "outage", "probe error: ${err}", .None, os_unix_ms())
+        return
+    }
+    if st >= 200i32 && st < 300i32 {
+        let _ = read_all_http_body(h, 4096u64)
+        std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+            if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+                core.backends[idx].enabled = true
+                core.backends[idx].probe_status = "ok"
+                core.backends[idx].health_state = "healthy"
+                core.backends[idx].cooldown_until = 0u64
+                core.backends[idx].cooldown_streak = 0u32
+                core.backends[idx].disabled_reason = .None
+            }
+        })
+        return
+    }
+
+    let body_err: str = read_all_http_body(h, 512u64)
+    let snip: str = clean_snippet(body_err, 160u64)
+    let reason: str = if snip.is_empty() { "probe HTTP ${st}" } else { "probe HTTP ${st}: ${snip}" }
+    let now2: u64 = os_unix_ms()
+    match classify_upstream_failure(st.to_u16(), snip) {
+        .Some(cls) => {
+            if cls.state == "throttled" {
+                std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+                    if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+                        core.backends[idx].enabled = true
+                        core.backends[idx].probe_status = "ok"
+                        core.backends[idx].health_state = "throttled"
+                        core.backends[idx].cooldown_until = now2 + 5_000u64
+                        core.backends[idx].disabled_reason = .None
+                        core.backends[idx].last_error = .Some(reason.clone())
+                    }
+                })
+            } else if cls.permanent {
+                set_probe_disabled(router, backend_id, reason)
+            } else {
+                set_probe_failed(router, backend_id, cls.state, reason, cls.cooldown_ms_hint, now2)
+            }
+        },
+        .None => set_probe_failed(router, backend_id, "outage", reason, .None, now2),
+    }
+}
+
+priv fn set_probe_disabled(router: RouterHandle, backend_id: str, reason: str) {
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            core.backends[idx].enabled = false
+            core.backends[idx].probe_status = "disabled"
+            core.backends[idx].health_state = "deprecated_or_auth"
+            core.backends[idx].disabled_reason = .Some(reason.clone())
+        }
+    })
+}
+
+priv fn set_probe_failed(router: RouterHandle, backend_id: str, state: str, reason: str, hint: Option<u64>, now_ms: u64) {
+    std.sync.Shared.with_mutex<RouterCore, ()>(router.core, { mut core =>
+        if find_backend_idx(core.backends, backend_id) is .Some(idx) {
+            core.backends[idx].enabled = false
+            core.backends[idx].probe_status = "failed"
+            core.backends[idx].health_state = state.clone()
+            core.backends[idx].disabled_reason = .Some(reason.clone())
+            if hint is .Some(ms) {
+                core.backends[idx].cooldown_until = now_ms + ms
+            }
+        }
+    })
+}
+
+pub fn probe_all_backends(router: RouterHandle) needs { std.sys.Fs, SysShim } {
+    let ids: Vec<str> = std.sync.Shared.with_mutex<RouterCore, Vec<str>>(router.core, { core =>
+        let out: Vec<str> = []
+        for i in 0..core.backends.len() { out.push(core.backends[i].cfg.id.clone()) }
+        out
+    })
+    for i in 0..ids.len() {
+        probe_single_backend(router, ids[i])
+    }
+    write_health_snapshot(router, os_unix_ms())
+}
+
+pub fn run_reprobe_tick(router: RouterHandle) needs { std.sys.Fs, SysShim } {
+    let now_ms: u64 = os_unix_ms()
+    let gate: GcpCreditGateStatus = check_gcp_credit_gate(router, true, now_ms)
+    let to_reprobe: Vec<str> = std.sync.Shared.with_mutex<RouterCore, Vec<str>>(router.core, { mut core =>
+        let list: Vec<str> = []
+        for i in 0..core.backends.len() {
+            if !gate.allowed && core.backends[i].cfg.backend_type == "gcp-vertex" && core.backends[i].enabled {
+                core.backends[i].enabled = false
+                core.backends[i].probe_status = "disabled"
+                core.backends[i].health_state = "deprecated_or_auth"
+                core.backends[i].disabled_reason = .Some("gcp-credit-gate: ${gate.reason}")
+                continue
+            }
+            if core.backends[i].cfg.backend_type == "gcp-vertex" && !gate.allowed { continue }
+            if core.backends[i].probe_status == "failed"
+                && core.backends[i].health_state != "deprecated_or_auth"
+                && core.backends[i].cooldown_until <= now_ms
+            {
+                list.push(core.backends[i].cfg.id.clone())
+            }
+        }
+        list
+    })
+    write_health_snapshot(router, now_ms)
+    for i in 0..to_reprobe.len() {
+        probe_single_backend(router, to_reprobe[i])
+        write_health_snapshot(router, os_unix_ms())
+    }
+}
+
+// ---------- Status JSON / Health Snapshot / HTML Rendering ----------
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => json_escape_into(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_f64_json(mut out: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(n) => out.push_str(fmt_fixed2(n)),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_recent_json(mut out: std.bytes.Bytes, r: RecentSummary) {
+    out.push_str("{\"requests\":${r.requests},\"rateLimits429\":${r.rate_limits_429},\"errors\":${r.errors},\"rate429Pct\":${fmt_fixed1(r.rate_429_pct)}}")
+}
+
+pub fn render_health_json(router: RouterHandle, now_ms: u64) -> str {
+    std.sync.Shared.with_mutex<RouterCore, str>(router.core, { core =>
+        let active: u64 = 0u64
+        let healthy: u64 = 0u64
+        for i in 0..core.backends.len() {
+            if core.backends[i].enabled { active += 1u64 }
+            if effective_health_state(core.backends[i], now_ms) == "healthy" { healthy += 1u64 }
+        }
+        let uptime: u64 = if now_ms > core.started_at { (now_ms - core.started_at) / 1000u64 } else { 0u64 }
+        let ok: bool = active > 0u64
+        "{\"ok\":${if ok { "true" } else { "false" }},\"status\":\"${if ok { "ok" } else { "degraded" }}\",\"port\":${core.cfg.port},\"uptimeSec\":${uptime},\"activeBackends\":${active},\"healthyBackends\":${healthy},\"totalBackends\":${core.backends.len()}}"
+    })
+}
+
+pub fn render_models_json(router: RouterHandle) -> str {
+    std.sync.Shared.with_mutex<RouterCore, str>(router.core, { core =>
+        let created: u64 = core.started_at / 1000u64
+        let aliases: Vec<str> = ["muse-ember-1.1"]
+        for i in 0..core.backends.len() {
+            for j in 0..core.backends[i].cfg.models.len() {
+                let m: str = core.backends[i].cfg.models[j]
+                if !aliases.contains(m) { aliases.push(m.clone()) }
+            }
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"object\":\"list\",\"data\":[")
+        for i in 0..aliases.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"id\":")
+            json_escape_into(mut out, aliases[i])
+            out.push_str(",\"object\":\"model\",\"created\":${created},\"owned_by\":\"ember-router\"}")
+        }
+        out.push_str("]}")
+        try { out.to_str()? } catch { std.Malformed { .. } => "{\"object\":\"list\",\"data\":[]}" }
+    })
+}
+
+pub fn render_status_json(router: RouterHandle, now_ms: u64) -> str needs { std.sys.Fs, SysShim } {
+    let gate: GcpCreditGateStatus = check_gcp_credit_gate(router, false, now_ms)
+    let started_iso: str = os_iso_utc(std.sync.Shared.with_mutex<RouterCore, u64>(router.core, { c => c.started_at }))
+
+    std.sync.Shared.with_mutex<RouterCore, str>(router.core, { mut core =>
+        prune_sessions_locked(mut core, now_ms)
+        let uptime: u64 = if now_ms > core.started_at { (now_ms - core.started_at) / 1000u64 } else { 0u64 }
+        let active_cnt: u64 = 0u64
+        let healthy_cnt: u64 = 0u64
+        let tot_req: u64 = 0u64
+        let tot_inf: u64 = 0u64
+        let tot_err: u64 = 0u64
+        let tot_429: u64 = 0u64
+        let tot_spl: u64 = 0u64
+        let tot_in: u64 = 0u64
+        let tot_ca: u64 = 0u64
+        let tot_out: u64 = 0u64
+        let tot_reas: u64 = 0u64
+        let all_lats: Vec<u64> = []
+
+        let b_json: std.bytes.Bytes = std.bytes.Bytes.new()
+        b_json.push_byte(91u8)
+        for i in 0..core.backends.len() {
+            prune_outcomes(mut core.backends[i].recent_outcomes, now_ms)
+            let b: BackendRuntime = core.backends[i]
+            let hs: str = effective_health_state(b, now_ms)
+            let is_h: bool = hs == "healthy"
+            if b.enabled { active_cnt += 1u64 }
+            if is_h { healthy_cnt += 1u64 }
+            let cd_rem: u64 = if b.cooldown_until > now_ms { (b.cooldown_until - now_ms + 999u64) / 1000u64 } else { 0u64 }
+            let cache_pct: f64 = if b.input_tokens > 0u64 {
+                ((b.cached_read_tokens.to_f64() / b.input_tokens.to_f64()) * 1000.0 + 0.5).to_u64().to_f64() / 10.0
+            } else {
+                0.0
+            }
+            let r10: RecentSummary = summarize_outcomes(b.recent_outcomes, now_ms, RECENT_10M_MS)
+            let r60: RecentSummary = summarize_outcomes(b.recent_outcomes, now_ms, RECENT_60M_MS)
+            let p50: u64 = compute_p50(b.latencies_ms)
+            let saved: f64 = compute_estimated_saved_usd(b.input_tokens, b.cached_read_tokens, b.output_tokens, core.cfg.pricing_reference)
+
+            tot_req += b.requests
+            tot_inf += b.active_in_flight
+            tot_err += b.errors
+            tot_429 += b.rate_limits_429
+            tot_spl += b.spillovers
+            tot_in += b.input_tokens
+            tot_ca += b.cached_read_tokens
+            tot_out += b.output_tokens
+            tot_reas += b.reasoning_tokens
+            for k in 0..b.latencies_ms.len() { all_lats.push(b.latencies_ms[k]) }
+
+            if i > 0u64 { b_json.push_byte(44u8) }
+            b_json.push_str("{\"id\":")
+            json_escape_into(mut b_json, b.cfg.id)
+            b_json.push_str(",\"name\":")
+            json_escape_into(mut b_json, b.cfg.name)
+            b_json.push_str(",\"type\":")
+            json_escape_into(mut b_json, b.cfg.backend_type)
+            b_json.push_str(",\"priority\":${b.cfg.priority},\"model\":")
+            json_escape_into(mut b_json, b.cfg.model)
+            b_json.push_str(",\"enabled\":${if b.enabled { "true" } else { "false" }},\"healthy\":${if is_h { "true" } else { "false" }},\"healthState\":")
+            json_escape_into(mut b_json, hs)
+            b_json.push_str(",\"probeStatus\":")
+            json_escape_into(mut b_json, b.probe_status)
+            b_json.push_str(",\"disabledReason\":")
+            push_opt_str_json(mut b_json, b.disabled_reason)
+            b_json.push_str(",\"requests\":${b.requests},\"activeInFlight\":${b.active_in_flight},\"maxConcurrent\":")
+            match resolve_max_concurrent(b.cfg) {
+                .Some(cap) => b_json.push_u64(cap),
+                .None => b_json.push_str("null"),
+            }
+            b_json.push_str(",\"spillovers\":${b.spillovers},\"errors\":${b.errors},\"rateLimits429\":${b.rate_limits_429},\"recent10m\":")
+            push_recent_json(mut b_json, r10)
+            b_json.push_str(",\"recent60m\":")
+            push_recent_json(mut b_json, r60)
+            b_json.push_str(",\"cooldownUntil\":${b.cooldown_until},\"cooldownRemainingSec\":${cd_rem},\"cooldownStreak\":${b.cooldown_streak}")
+            b_json.push_str(",\"inputTokens\":${b.input_tokens},\"cachedReadTokens\":${b.cached_read_tokens},\"outputTokens\":${b.output_tokens},\"reasoningTokens\":${b.reasoning_tokens}")
+            b_json.push_str(",\"cacheHitPct\":${fmt_fixed1(cache_pct)},\"p50LatencyMs\":${p50},\"estimatedSavedUsd\":${fmt_fixed4(saved)},\"lastUsedAt\":")
+            push_opt_str_json(mut b_json, b.last_used_at)
+            b_json.push_str(",\"lastError\":")
+            push_opt_str_json(mut b_json, b.last_error)
+            b_json.push_byte(125u8)
+        }
+        b_json.push_byte(93u8)
+
+        let tot_cache_pct: f64 = if tot_in > 0u64 {
+            ((tot_ca.to_f64() / tot_in.to_f64()) * 1000.0 + 0.5).to_u64().to_f64() / 10.0
+        } else {
+            0.0
+        }
+        let tot_saved: f64 = compute_estimated_saved_usd(tot_in, tot_ca, tot_out, core.cfg.pricing_reference)
+        let tot_p50: u64 = compute_p50(all_lats)
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"service\":{\"name\":\"ember-router\",\"host\":")
+        json_escape_into(mut out, core.cfg.host)
+        out.push_str(",\"port\":${core.cfg.port},\"startedAt\":")
+        json_escape_into(mut out, started_iso)
+        out.push_str(",\"uptimeSec\":${uptime},\"activeBackends\":${active_cnt},\"healthyBackends\":${healthy_cnt},\"totalBackends\":${core.backends.len()},\"stickySessionsCount\":${core.sessions.len()}}")
+        out.push_str(",\"pricingReference\":{\"label\":")
+        json_escape_into(mut out, core.cfg.pricing_reference.label)
+        out.push_str(",\"inputPer1M\":${fmt_fixed2(core.cfg.pricing_reference.input_per_1m)},\"cachedInputPer1M\":${fmt_fixed2(core.cfg.pricing_reference.cached_input_per_1m)},\"outputPer1M\":${fmt_fixed2(core.cfg.pricing_reference.output_per_1m)}}")
+        out.push_str(",\"gcpCreditGate\":{\"allowed\":${if gate.allowed { "true" } else { "false" }},\"remainingUsd\":")
+        push_opt_f64_json(mut out, gate.remaining_usd)
+        out.push_str(",\"effectiveRemainingUsd\":")
+        push_opt_f64_json(mut out, gate.effective_remaining_usd)
+        out.push_str(",\"localUnbilledUsd\":${fmt_fixed2(gate.local_unbilled_usd)},\"safetyBufferUsd\":${fmt_fixed2(gate.safety_buffer_usd)},\"usedUsd\":")
+        push_opt_f64_json(mut out, gate.used_usd)
+        out.push_str(",\"totalUsd\":")
+        push_opt_f64_json(mut out, gate.total_usd)
+        out.push_str(",\"asOf\":")
+        push_opt_str_json(mut out, gate.as_of)
+        out.push_str(",\"stale\":${if gate.stale { "true" } else { "false" }},\"reason\":")
+        json_escape_into(mut out, gate.reason)
+        out.push_byte(125u8)
+
+        out.push_str(",\"totals\":{\"requests\":${tot_req},\"activeInFlight\":${tot_inf},\"errors\":${tot_err},\"rateLimits429\":${tot_429},\"spillovers\":${tot_spl},\"inputTokens\":${tot_in},\"cachedReadTokens\":${tot_ca},\"outputTokens\":${tot_out},\"reasoningTokens\":${tot_reas},\"cacheHitPct\":${fmt_fixed1(tot_cache_pct)},\"p50LatencyMs\":${tot_p50},\"estimatedSavedUsd\":${fmt_fixed4(tot_saved)}}")
+        out.push_str(",\"backends\":")
+        out.push_bytes(b_json.view_of())
+        out.push_str(",\"sessions\":[")
+        let s_lim: u64 = if core.sessions.len() < 50u64 { core.sessions.len() } else { 50u64 }
+        for i in 0..s_lim {
+            let s: StickySession = core.sessions[i]
+            if i > 0u64 { out.push_byte(44u8) }
+            let idle: u64 = if now_ms > s.last_seen_at { (now_ms - s.last_seen_at) / 1000u64 } else { 0u64 }
+            out.push_str("{\"sessionHash\":")
+            json_escape_into(mut out, sha256_short(s.key, 12u64))
+            out.push_str(",\"backendId\":")
+            json_escape_into(mut out, s.backend_id)
+            out.push_str(",\"turns\":${s.turns},\"createdAt\":")
+            json_escape_into(mut out, os_iso_utc(s.created_at))
+            out.push_str(",\"lastSeenAt\":")
+            json_escape_into(mut out, os_iso_utc(s.last_seen_at))
+            out.push_str(",\"idleSec\":${idle}}")
+        }
+        out.push_str("]}")
+        try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    })
+}
+
+pub fn write_health_snapshot(router: RouterHandle, now_ms: u64) needs { std.sys.Fs, SysShim } {
+    let target_opt: Option<str> = std.sync.Shared.with_mutex<RouterCore, Option<str>>(router.core, { core =>
+        match core.cfg.health_snapshot_path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+    })
+    let .Some(target) = target_opt else { return }
+    if target.is_empty() { return }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(target)?) } catch { NotFound {} => .None }
+    if parent_opt is .Some(pd) {
+        let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
+    }
+
+    let iso: str = os_iso_utc(now_ms)
+    let started_iso: str = os_iso_utc(std.sync.Shared.with_mutex<RouterCore, u64>(router.core, { c => c.started_at }))
+    let payload: str = std.sync.Shared.with_mutex<RouterCore, str>(router.core, { mut core =>
+        let active_cnt: u64 = 0u64
+        let healthy_cnt: u64 = 0u64
+        let b_json: std.bytes.Bytes = std.bytes.Bytes.new()
+        b_json.push_byte(91u8)
+        for i in 0..core.backends.len() {
+            prune_outcomes(mut core.backends[i].recent_outcomes, now_ms)
+            let b: BackendRuntime = core.backends[i]
+            let hs: str = effective_health_state(b, now_ms)
+            let is_h: bool = hs == "healthy"
+            if b.enabled { active_cnt += 1u64 }
+            if is_h { healthy_cnt += 1u64 }
+            let cd_rem: u64 = if b.cooldown_until > now_ms { (b.cooldown_until - now_ms + 999u64) / 1000u64 } else { 0u64 }
+            let r10: RecentSummary = summarize_outcomes(b.recent_outcomes, now_ms, RECENT_10M_MS)
+            let r60: RecentSummary = summarize_outcomes(b.recent_outcomes, now_ms, RECENT_60M_MS)
+            let p50: u64 = compute_p50(b.latencies_ms)
+            if i > 0u64 { b_json.push_byte(44u8) }
+            b_json.push_str("{\"id\":")
+            json_escape_into(mut b_json, b.cfg.id)
+            b_json.push_str(",\"poolId\":")
+            json_escape_into(mut b_json, backend_pool_id(b.cfg.id))
+            b_json.push_str(",\"name\":")
+            json_escape_into(mut b_json, b.cfg.name)
+            b_json.push_str(",\"type\":")
+            json_escape_into(mut b_json, b.cfg.backend_type)
+            b_json.push_str(",\"priority\":${b.cfg.priority},\"model\":")
+            json_escape_into(mut b_json, b.cfg.model)
+            b_json.push_str(",\"enabled\":${if b.enabled { "true" } else { "false" }},\"healthy\":${if is_h { "true" } else { "false" }},\"healthState\":")
+            json_escape_into(mut b_json, hs)
+            b_json.push_str(",\"probeStatus\":")
+            json_escape_into(mut b_json, b.probe_status)
+            b_json.push_str(",\"disabledReason\":")
+            push_opt_str_json(mut b_json, b.disabled_reason)
+            b_json.push_str(",\"lastError\":")
+            push_opt_str_json(mut b_json, b.last_error)
+            b_json.push_str(",\"cooldownUntil\":${b.cooldown_until},\"cooldownRemainingSec\":${cd_rem},\"cooldownStreak\":${b.cooldown_streak},\"maxConcurrent\":")
+            match resolve_max_concurrent(b.cfg) {
+                .Some(cap) => b_json.push_u64(cap),
+                .None => b_json.push_str("null"),
+            }
+            b_json.push_str(",\"activeInFlight\":${b.active_in_flight},\"requests\":${b.requests},\"rateLimits429\":${b.rate_limits_429},\"errors\":${b.errors},\"recent10m\":")
+            push_recent_json(mut b_json, r10)
+            b_json.push_str(",\"recent60m\":")
+            push_recent_json(mut b_json, r60)
+            b_json.push_str(",\"p50LatencyMs\":${p50},\"lastUsedAt\":")
+            push_opt_str_json(mut b_json, b.last_used_at)
+            b_json.push_byte(125u8)
+        }
+        b_json.push_byte(93u8)
+
+        let uptime: u64 = if now_ms > core.started_at { (now_ms - core.started_at) / 1000u64 } else { 0u64 }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"updatedAt\":${now_ms},\"updatedAtIso\":")
+        json_escape_into(mut out, iso)
+        out.push_str(",\"service\":{\"name\":\"ember-router\",\"host\":")
+        json_escape_into(mut out, core.cfg.host)
+        out.push_str(",\"port\":${core.cfg.port},\"startedAt\":")
+        json_escape_into(mut out, started_iso)
+        out.push_str(",\"uptimeSec\":${uptime},\"activeBackends\":${active_cnt},\"healthyBackends\":${healthy_cnt},\"totalBackends\":${core.backends.len()},\"stickySessionsCount\":${core.sessions.len()}}")
+        out.push_str(",\"backends\":")
+        out.push_bytes(b_json.view_of())
+        out.push_str("}\n")
+        try { out.to_str()? } catch { std.Malformed { .. } => "{}\n" }
+    })
+    let _ = os_atomic_write_text(target, payload)
+}
+
+priv fn esc_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn render_status_html(router: RouterHandle, now_ms: u64) -> str {
+    std.sync.Shared.with_mutex<RouterCore, str>(router.core, { core =>
+        let uptime: u64 = if now_ms > core.started_at { (now_ms - core.started_at) / 1000u64 } else { 0u64 }
+        let active_cnt: u64 = 0u64
+        let healthy_cnt: u64 = 0u64
+        let tot_req: u64 = 0u64
+        let tot_inf: u64 = 0u64
+        let tot_429: u64 = 0u64
+        let tot_in: u64 = 0u64
+        let tot_ca: u64 = 0u64
+        let tot_out: u64 = 0u64
+        let tot_reas: u64 = 0u64
+        let rows: str = ""
+        let usd_sign: str = "$"
+        for i in 0..core.backends.len() {
+            let b: BackendRuntime = core.backends[i]
+            let hs: str = effective_health_state(b, now_ms)
+            if b.enabled { active_cnt += 1u64 }
+            if hs == "healthy" { healthy_cnt += 1u64 }
+            tot_req += b.requests
+            tot_inf += b.active_in_flight
+            tot_429 += b.rate_limits_429
+            tot_in += b.input_tokens
+            tot_ca += b.cached_read_tokens
+            tot_out += b.output_tokens
+            tot_reas += b.reasoning_tokens
+            let badge: str = if hs == "healthy" {
+                "<span class=\"badge ok\">Healthy</span>"
+            } else if hs == "throttled" {
+                "<span class=\"badge warn\">Throttled</span>"
+            } else if hs == "quota_exhausted" {
+                "<span class=\"badge warn\">Quota Exhausted</span>"
+            } else {
+                "<span class=\"badge disabled\">Disabled</span>"
+            }
+            let p50: u64 = compute_p50(b.latencies_ms)
+            let saved: f64 = compute_estimated_saved_usd(b.input_tokens, b.cached_read_tokens, b.output_tokens, core.cfg.pricing_reference)
+            rows.push("<tr><td class=\"mono\">#${b.cfg.priority}</td><td><strong>${esc_html(b.cfg.id)}</strong><div class=\"sub\">${esc_html(b.cfg.name)}</div></td><td>${badge}</td><td class=\"num\">${b.active_in_flight}</td><td class=\"num\">${b.requests}</td><td class=\"num\">${b.rate_limits_429}</td><td class=\"num\">${p50} ms</td><td class=\"num green\">${usd_sign}${fmt_fixed4(saved)}</td></tr>")
+        }
+        let tot_saved: f64 = compute_estimated_saved_usd(tot_in, tot_ca, tot_out, core.cfg.pricing_reference)
+        "<!doctype html><html><head><meta charset=\"utf-8\"/><title>ember-router · Status</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0b0e14;color:#e6edf3;padding:24px}.wrap{max-width:1100px;margin:0 auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px;border-bottom:1px solid #232c3d}.num{text-align:right}.mono{font-family:monospace}.sub{font-size:11px;color:#8b949e}.green{color:#4ade80}.badge{padding:2px 8px;border-radius:999px;font-size:11px}.badge.ok{background:rgba(34,197,94,.16);color:#4ade80}.badge.warn{background:rgba(234,179,8,.16);color:#fde047}.badge.disabled{background:rgba(148,163,184,.14);color:#94a3b8}a{color:#f97316}</style></head><body><div class=\"wrap\"><h1>ember-router (Blood native)</h1><p>http://${esc_html(core.cfg.host)}:${core.cfg.port}/v1 · Uptime: ${uptime}s · Pools: ${healthy_cnt}/${active_cnt} healthy · Reqs: ${tot_req} (${tot_inf} in-flight, ${tot_429} 429s) · Est. Saved: ${usd_sign}${fmt_fixed4(tot_saved)} · <a href=\"/status.json\">status.json</a> · <a href=\"/health\">health</a></p><table><thead><tr><th>Pri</th><th>Backend</th><th>Health</th><th class=\"num\">In-Flight</th><th class=\"num\">Reqs</th><th class=\"num\">429s</th><th class=\"num\">p50</th><th class=\"num\">Saved</th></tr></thead><tbody>${rows}</tbody></table></div></body></html>"
+    })
+}
