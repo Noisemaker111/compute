@@ -168,6 +168,6 @@ Run `bun run plan` in `compute-fleet/` at any time to preview changes before dep
 ## Next Steps
 
 - Connect a Linux server, local Windows sandbox, local GPU broker, or friend's PC: [Connecting Machines](machines.md)
-- Add optional GCP Spot, Boat.dev, or Colab burst providers: [Cloud Burst & Migration](cloud.md)
+- Add optional Boat.dev or Colab burst providers: [Cloud Burst & Migration](cloud.md)
 - Look up commands and configuration: [CLI & Configuration Reference](cli.md)
 - Review sandbox limits and pairing: [Security Model](security.md)

@@ -398,7 +398,7 @@ export const LEGACY: LegacySpec[] = [
     "                                    Lease a remote machine's GPU for a service port tunneled to localhost:<port> (preempts cleanly on owner games)",
   ]),
   legacy("gcp", "inspect", [
-    "compute gcp [status | ps [--fast] | sync [--no-push] | guard [--vm-day <usd>] | credit <usd> [--as-of <ISO>] | prices | sweep | door [up|down|status]] [--json]   Every rented GCP VM, disk, IP and bucket with $/h and accrued $, official hub credit & spend guard, prices, orphan sweep, the Spot door runner",
+    "compute gcp [status | ps [--fast] | sync [--no-push] | guard [--vm-day <usd>] | credit <usd> [--as-of <ISO>] | prices | sweep | door [up|down|status]] [--json]   Every rented GCP VM, disk, IP and bucket with $/h and accrued $, official hub credit, prices, orphan sweep (starting VMs is switched off in code)",
     "compute gcp record --event up|down --name <vm> [--zone z --machine m --disk-gb N --gpu L4[:N] --spot|--on-demand --egress-gb N --project-tag repo] [--no-push|--dry-run] [--json]",
     "                                    A script that made or deleted a VM itself reports it: usage row, fresh gcp-status.json, hub push",
   ]),
@@ -436,7 +436,7 @@ export const LEGACY: LegacySpec[] = [
   ]),
   legacy("host", "machines", ["compute host <list|show|add|set|mark-cancelled|init|cancel>   Rented-server registry, billing card/renewal tracking & safe cancellation (~/.compute-fleet/hosts.json, tools/compute-pool/hosts.ts)"]),
   legacy("toolchains", "machines", ["compute toolchains [status|scan|bake <vps|boat|gcp> [--host <ssh-host>] [--apply]] [--json]   Declarative repo toolchain union vs every sandbox target + idempotent pre-bake (tools/compute-pool/toolchains.ts)"]),
-  legacy("worker", "machines", ["compute worker [status | up | stop | idle-check [--stop] | launch-call] [<host>] [--json]   Host-agnostic cloud T3 worker lifecycle (GCP Spot, Boat, or flat-rate Linux SSH; loopback tunnel, spend-guarded, idle-stop; docs/cloud-t3-workers.md)"]),
+  legacy("worker", "machines", ["compute worker [status | up | stop | idle-check [--stop] | launch-call] [<host>] [--json]   Host-agnostic cloud T3 worker lifecycle (Boat or flat-rate Linux SSH; loopback tunnel, spend-guarded, idle-stop; docs/cloud-t3-workers.md)"]),
   legacy("fleet", "machines", ["compute fleet                      Slider UI URL, one-line Windows/Linux join, one-shot (--ephemeral) and uninstall commands"]),
 ];
 // `compute top start|stop|...` all reach the meter entry.
@@ -468,13 +468,13 @@ export const RUN_VERBS = ["run", "check", "test", "build", "do", "map"];
 export const NOTES = [
   "Hardware asks (--need, comma-separated; only when --gpu can't say it): cpu:16g (RAM) | disk:20g | gpu:24g | vram=24 | gpu:h100 | rtx3070",
   "  | os=linux|windows|darwin | gpu=cuda|vulkan|d3d12|metal|rocm | env-verified | quiet (a machine to itself, for a timed run:",
-  "  a Boat, Colab or GCP VM, never the shared VPS or PC; with no route to one it fails naming what is missing). CPU is the default and a Windows caller's cargo",
+  "  a Boat or Colab VM, never the shared VPS or PC; with no route to one it fails naming what is missing). CPU is the default and a Windows caller's cargo",
   "  build cross-compiles by itself, so `--need cpu` and `--need cross=...` add nothing.",
   "Repo defaults: compute.json or package.json#compute can declare os, gpu (boolean or { api, vramGb }), envVerified,",
   "artifacts (additional --out globs, interpreted in the job's working directory), and crossTarget.",
   "Flags come before the command; the first word that is not a flag starts it (`--` still works). A subcommand name wins,",
   "so `compute -- status` runs a program called status. `compute run <...>` is the same as `compute <...>`.",
-  "Money: GCP is the last place and stops at the $5 credit floor; --no-paid skips it for one job, `compute routing off gcp` for all.",
+  "Money: Google Cloud VMs are switched off in code. Boat plan hours and Colab units are still spent by jobs placed there.",
   "Boat is refused past its plan end or when its plan hours run low (never the wallet); its VM is deleted when the job ends.",
   "Exit codes: the command's own; 69 = the pool could not run it (a `compute: degraded:` line says why); 130 = stopped;",
   "75 = a job on the local PC gave it back mid-run (a game started, or the GPU passed 80 C; checked every 3 s).",

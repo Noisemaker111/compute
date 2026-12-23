@@ -2,7 +2,7 @@
 
 ## Commands
 
-Plain `compute <cmd...>` is enough. Compute picks the machine: off your PC first, never your PC while a game runs, the next place when one cannot run the job. Don't add flags to choose a machine. Flags come before the command; the first non-flag token starts it (`--` also separates them, e.g. `compute -- status`). `compute run <...>` is the same as `compute <...>`.
+Plain `compute <cmd...>` is enough. Compute picks the machine: off your PC first, the PC only when it has measured room (no GPU job while a game runs), the next place when one cannot run the job. Don't add flags to choose a machine. Flags come before the command; the first non-flag token starts it (`--` also separates them, e.g. `compute -- status`). `compute run <...>` is the same as `compute <...>`.
 
 `compute help` prints one screen. `compute help all` lists every command and flag, and `compute help <command>` shows one command.
 
@@ -47,7 +47,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute ps [--json]` | Running pool jobs (hub leases) on every machine; under each job started here, its last output line and age, CPU and RSS | `ps` |
 | `compute cost [--fast] [--json]` | Prices and balances of every provider, Cloudflare rows-read alarm, what pool jobs used (ledger ~/.compute-fleet/usage.jsonl) | |
 | `compute usage` | The same as compute cost | |
-| `compute gcp [status \| ps [--fast] \| sync [--no-push] \| guard [--vm-day <usd>] \| credit <usd> [--as-of <ISO>] \| prices \| sweep \| door [up\|down\|status]] [--json]` | Every rented GCP VM, disk, IP and bucket with $/h and accrued $, official hub credit & spend guard, prices, orphan sweep, the Spot door runner | |
+| `compute gcp [status \| ps [--fast] \| sync [--no-push] \| guard [--vm-day <usd>] \| credit <usd> [--as-of <ISO>] \| prices \| sweep \| door [up\|down\|status]] [--json]` | Every rented GCP VM, disk, IP and bucket with $/h and accrued $, official hub credit, prices, orphan sweep (starting VMs is switched off in code) | |
 | `compute gcp record --event up\|down --name <vm> [--zone z --machine m --disk-gb N --gpu L4[:N] --spot\|--on-demand --egress-gb N --project-tag repo] [--no-push\|--dry-run] [--json]` | A script that made or deleted a VM itself reports it: usage row, fresh gcp-status.json, hub push | |
 | `compute pick env [--cwd <dir>] [--json]` | Pick a T3 environment using the repo target profile and live pool | |
 
@@ -90,7 +90,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute migrate perf [--last N] [--json]` | Last run's stages vs their physics floor (~/.compute-fleet/migrations/perf.jsonl) | |
 | `compute host <list\|show\|add\|set\|mark-cancelled\|init\|cancel>` | Rented-server registry, billing card/renewal tracking & safe cancellation (~/.compute-fleet/hosts.json, tools/compute-pool/hosts.ts) | |
 | `compute toolchains [status\|scan\|bake <vps\|boat\|gcp> [--host <ssh-host>] [--apply]] [--json]` | Declarative repo toolchain union vs every sandbox target + idempotent pre-bake (tools/compute-pool/toolchains.ts) | |
-| `compute worker [status \| up \| stop \| idle-check [--stop] \| launch-call] [<host>] [--json]` | Host-agnostic cloud T3 worker lifecycle (GCP Spot, Boat, or flat-rate Linux SSH; loopback tunnel, spend-guarded, idle-stop; docs/cloud-t3-workers.md) | |
+| `compute worker [status \| up \| stop \| idle-check [--stop] \| launch-call] [<host>] [--json]` | Host-agnostic cloud T3 worker lifecycle (Boat or flat-rate Linux SSH; loopback tunnel, spend-guarded, idle-stop; docs/cloud-t3-workers.md) | |
 | `compute fleet` | Slider UI URL, one-line Windows/Linux join, one-shot (--ephemeral) and uninstall commands | |
 
 ### Setup
@@ -104,7 +104,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 
 <!-- /generated:commands -->
 
-For normal placement, leave out the legacy `--cloud` flag. `--no-paid` skips GCP for one job; `compute routing off gcp` (`compute priority` works as an alias) does it for every job. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
+For normal placement, leave out the legacy `--cloud` flag. `--no-paid` is also legacy: the only place it skips is GCP, which is already [switched off](cloud.md#google-cloud-platform-switched-off). `compute priority` works as an alias of `compute routing`. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
 
 Removed from `compute run` (each exits 2 with one line saying what to do instead): `--queue` and `--priority` (use `compute queue add`), `--gcp-hours` (pool VMs delete themselves after 2 h), `--keep-warm`, `--cpu`, `--local-gpu` (use `--gpu=3070!`), `--sync`, `--gpu-type` (use `--gpu=<tier>`), `--project`, `--name`, `--script`.
 
@@ -163,7 +163,7 @@ Declared needs: `java=17` (repeat, or `java=8+17`), `systemd=user`, `tool=bun@1.
 | `0` | Command succeeded (or `--until-*` event fired). |
 | `1` | Command exited `1`, or `--fail-on` matched (never retried). |
 | `69` | Pool could not place or start the job (`compute: degraded:` prints why; tried at up to four places). |
-| `75` | Local PC yielded mid-run (owner started a game or GPU exceeded thermal cap; tried elsewhere). |
+| `75` | Local PC yielded mid-run (a game pushed the PC over target, or a GPU job met a game or the thermal cap; tried elsewhere). |
 | `78` | Preflight: the place lacks a declared need (one `compute preflight: missing ...` line each; recorded for that place, tried elsewhere). |
 | `124` | Inactivity detected by `--stall` (CPU, I/O, and output all flat). |
 | `125` | OS crash reporter (`WerFault.exe`, `CrashReportClient.exe`) detected inside the job. |
@@ -264,6 +264,8 @@ Older local files keep working: a guard-policy key or a `hosts.json` provider wr
 
 | Variable | Effect |
 |---|---|
+| `COMPUTE_USE_NODE` | `1` makes the `compute` launcher and `compute-cli` run `tools/compute.mjs` instead of the native binary. |
+| `COMPUTE_GUARD_CAP` | `0` stops `compute-daemon.mjs` adjusting the Windows guard ceiling. |
 | `COMPUTE_STATE_DIR` | Override the `~/.compute-fleet` state directory (evaluated dynamically on every call; ideal for hermetic tests and profiles). |
 | `COMPUTE_ALLOW_REAL_CLOUD` | Set to `0` to fail closed (`RealCloudBlockedError`) before spawning any unmocked SSH, `gcloud`, `boat`, or cloud CLI process. |
 | `COMPUTE_VPS_ALIAS` / `COMPUTE_VPS_LOGIN` | SSH host and optional user configured by `compute init --vps my-server --vps-login deploy`. |

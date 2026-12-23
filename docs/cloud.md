@@ -1,56 +1,20 @@
 # Cloud Burst & Server Migration
 
-Cloud providers are optional. Use `compute --here` for local work. `--no-paid` excludes GCP for one job, but Boat plan hours and Colab units can still be consumed. Check `compute credits` before a large run.
+Cloud providers are optional. Use `compute --here` for local work. Jobs can consume Boat plan hours and Colab units. Check `compute credits` before a large run.
 
-## Google Cloud Platform (GCP Spot VMs)
+## Google Cloud Platform (switched off)
 
-Compute provisions short-lived GCP Spot VMs for CPU and GPU bursts (`T4`, `L4`, `A100`) and checks projected cost against your configured credit floor before launch. This estimate cannot cap other usage on the same billing account.
+**Compute cannot start a Google Cloud VM.** `GCP_EXECUTION_DISABLED` in `tools/compute-pool/gcp.mjs` refuses every start: pool jobs, the `door` runner, cloud T3 workers and toolchain image bakes. No routing setting or flag turns it back on, and `--no-paid` changes nothing about GCP.
 
-### Prerequisites & Configuration
-
-1. Install and authenticate the Google Cloud CLI (`gcloud auth login` and `gcloud config set project my-gcp-project`).
-2. Register your project in Compute:
-   ```bash
-   compute init --non-interactive --gcp-project my-gcp-project
-   ```
-3. Record your promotional credit or budget ceiling in `~/.compute-fleet/gcp.json`:
-   ```bash
-   compute gcp credit 50
-   ```
-   Read it again from the Billing console now and then (`compute gcp credit <usd> [--as-of <ISO>]`): the inventory meters pool VMs, disks, IPs, buckets and egress, but Vertex AI, the Gemini API and other projects on the same billing account draw on the same credit without a billing export. Two reads measure that unmetered rate, and `compute cost` and `compute credits` state it.
-
-### Spend & Safety Guards
-
-- **Hard credit floor:** Every launch checks `credit - spent - worst_case_vm_cost >= floorUsd` (default floor: `$5`). Spend since `creditAsOf` is reconstructed from the project's Admin Activity audit log and priced against the live Cloud Billing Catalog (`compute gcp prices`).
-- **Self-deleting Spot VMs:** Every pool VM launches as a Spot instance with `--max-run-duration` (`maxHours` in `~/.compute-fleet/gcp.json`, default 2 h) and `--instance-termination-action=DELETE`. Even if your workstation loses power mid-job, Google terminates and deletes the VM when the cap expires.
-- **Orphan sweep:** Every GCP launch sweeps pool-labeled VMs (`compute-pool=1`) whose Fleet Hub lease is gone, and deletes them cleanly.
-- **Last place, and switchable:** GCP is the last place compute tries. `compute routing off gcp` turns it off for every job; `--no-paid` skips it for one job. Prepaid Boat hours and Colab units can still be used.
-
-### GCP Commands
+The inventory and bookkeeping commands still work against an existing project, so you can find and remove anything left billing:
 
 ```bash
-# Live inventory of every VM, disk, IP, bucket, snapshot, and $/hr burn
-compute gcp ps
-compute gcp ps --fast      # Read from ~/.compute-fleet/gcp-status.json cache
-
-# Refresh live inventory and push to Fleet Hub
-compute gcp sync
-
-# Refresh Cloud Billing Catalog prices
-compute gcp prices
-
-# Sweep orphaned pool VMs
-compute gcp sweep
-
-# Record an externally created/deleted VM in the usage ledger and hub
-compute gcp record --event up --name bench-vm-1 --zone us-central1-a --machine g2-standard-8 --gpu L4 --spot
-compute gcp record --event down --name bench-vm-1
-```
-
-Pre-bake a golden CPU image containing your repo toolchains so Spot VMs skip runtime installs:
-
-```bash
-compute toolchains bake gcp --apply
+compute gcp ps             # VMs, disks, IPs, buckets and $/hr
+compute gcp ps --fast      # From the gcp-status.json cache
+compute gcp sync           # Refresh and push to the Fleet Hub
+compute gcp prices         # Refresh Billing Catalog prices
+compute gcp sweep          # Delete orphaned pool VMs
+compute gcp record --event down --name bench-vm-1   # Record a VM a script removed
 ```
 
 ## Boat.dev
@@ -82,7 +46,7 @@ compute routing
 compute routing move gpu fleet:workstation-2 1
 
 # Set explicit CPU order
-compute routing set cpu vps fleet:workstation-2 boat gcp pc
+compute routing set cpu vps fleet:workstation-2 boat pc
 
 # Disable or re-enable a provider globally
 compute routing off boat
@@ -92,7 +56,7 @@ compute routing on boat
 compute routing reset
 ```
 
-Valid place keys are `boat`, `vps`, `fleet:<id>`, `colab`, `gcp`, and `pc`. Routing priority governs machine selection order only—never OS process priority. `--here` and `--need local` bypass routing priority.
+Valid place keys are `boat`, `vps`, `fleet:<id>`, `colab`, and `pc` (`gcp` is accepted and ignored). Routing priority governs machine selection order only—never OS process priority. `--here` and `--need local` bypass routing priority.
 
 ## Server Catalog (`compute catalog`)
 

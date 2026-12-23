@@ -52,7 +52,7 @@ test("compute help, --help, -h and run --help print the short screen; help all p
     assert.ok(!new RegExp(`${flag}(?![\\w-])`).test(runLines), `${flag} in help all run lines`);
   }
   for (const gone of ["--cloud", "--gcp-hours", "--keep-warm", "--local-gpu", "--no-wait", "--queue"]) assert.ok(!all.out.includes(gone), `${gone} in help all`);
-  assert.match(all.out, /--no-paid skips it for one job, `compute priority off gcp` for all/);
+  assert.match(all.out, /Money: Google Cloud VMs are switched off in code/);
 });
 
 test("mistaken inspection requests explain the built-in without sending a speculative job", () => {

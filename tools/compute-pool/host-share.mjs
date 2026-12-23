@@ -11,7 +11,7 @@
 //   2. Admission (hostShareVerdict, used by place.mjs): the host is full for new heavy work when what the non-game (idle)
 //      slices already use plus the request would pass the cores games, testmaps and system services leave. Measured from
 //      cgroup cpu.stat usage over the daemon's rolling window, never from load average (idle-weight work raises load
-//      without taking anything from a game). New heavy work then goes to Boat/GCP/Colab first.
+//      without taking anything from a game). New heavy work then goes to Boat/Colab first.
 //
 // `compute status` and `compute vps-guard --status` show the split (game, measurement, system, idle cores; the busiest
 // idle-slice units; whether each login slice really is idle) and what was moved off and where (decisions.jsonl).
@@ -252,7 +252,7 @@ export function hostShareLines(split, moved = []) {
   const v = hostShareVerdict(split, 0);
   const units = (list) => list?.length ? list.map((u) => `${u.unit} ${u.cores}`).join(", ") : "none";
   const lines = [
-    `  Host split (${split.windowS} s): game ${split.gameCores} | measurement ${split.measureCores} | system ${split.systemCores} | idle slice ${split.idleCores} of ${split.cores} cores; non-game share ${v.share} cores${v.full ? " (FULL: new heavy work goes to Boat/GCP/Colab)" : ""}`,
+    `  Host split (${split.windowS} s): game ${split.gameCores} | measurement ${split.measureCores} | system ${split.systemCores} | idle slice ${split.idleCores} of ${split.cores} cores; non-game share ${v.share} cores${v.full ? " (FULL: new heavy work goes to Boat/Colab)" : ""}`,
     `    game: ${units(split.gameUnits)}`,
     `    measurement: ${units(split.measureUnits)}`,
     `    idle slice: ${units(split.idleUnits)}`,

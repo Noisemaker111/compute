@@ -8,6 +8,8 @@ Run builds, tests, and GPU jobs from your terminal. Compute can run them locally
 
 ## Install the CLI
 
+The installers set up the Node CLI. [Native builds](docs/native-daemons.md) of the CLI and resident programs are opt-in.
+
 Use **Node.js 24** and **Git**. Windows jobs also need Rust with the MSVC build tools to compile the supervisor on first use. See [platform requirements](docs/quickstart.md#prerequisites) for older Node versions and optional tools.
 
 **macOS / Linux:**
@@ -53,7 +55,7 @@ compute ps
 compute tail last -f
 ```
 
-Cloud jobs can consume credits. `--no-paid` excludes GCP but still allows prepaid Boat hours and Colab units. See [cloud costs and limits](docs/cloud.md).
+Cloud jobs can consume prepaid Boat hours and Colab units. Google Cloud VMs are switched off in code. See [cloud costs and limits](docs/cloud.md).
 
 ## See your PC on your own hub
 
@@ -89,6 +91,8 @@ cargo build --release --manifest-path apps/compute-give/Cargo.toml
 | Connect your own server | [Register a Linux worker](docs/machines.md#remote-linux-server-bare-metal-or-vps) and set its limits. |
 | Share a Windows PC | [Compute Give](apps/compute-give/README.md) pairs a PC with a short-lived code. The owner controls access. |
 | Check costs or disk usage | `compute cost` shows estimated spending. `compute disk --dry-run` previews cleanup. |
+| See what your PC is doing | `compute top` shows the last hour. [Host headroom](docs/machines.md#windows-host-headroom-guard-cap) explains the CPU ceiling. |
+| Run the native programs | [Native programs](docs/native-daemons.md) lists each binary, its source (`tools/*-blood/`) and rollback. |
 
 ## Self-Host the Fleet Hub
 
@@ -108,12 +112,13 @@ For hosting on Cloudflare, follow [the deployment guide](docs/quickstart.md#6-se
 
 - [Quickstart Guide](docs/quickstart.md) — Install, `compute init`, `compute doctor`, first jobs, local hub preview, and Cloudflare deploy.
 - [Connecting Machines](docs/machines.md) — Remote Linux servers (`vps-guard`), Windows local sandbox (`pc-sandbox`), NVIDIA GPU broker (`compute gpu`), and friend sharing (`compute-give.exe`).
-- [Cloud Burst & Migration](docs/cloud.md) — Optional cloud adapters (credit-guarded Spot VMs, Boat.dev warm reuse, Google Colab), routing priority, server catalog, and `compute migrate`.
+- [Cloud Burst & Migration](docs/cloud.md) — Optional cloud adapters (Boat.dev warm reuse, Google Colab, what is left of GCP), routing priority, server catalog, and `compute migrate`.
 - [Security Model](docs/security.md) — Windows AppContainer `--wall`, Job Objects, Linux cgroups, 6-digit pairing codes, DPAPI device tokens, timed host access, and test isolation.
 - [CLI & Configuration Reference](docs/cli.md) — Command tables, `compute.json` task schema, config files, and environment variables.
 - [Architecture](docs/architecture.md) — Placement engine, Fleet Hub binary delta codec, persistent multiplexed SSH relay (`ssh-mux`), toolchain verification gate, and Tear concurrency models.
 - [Tool provisioning](docs/fluid-tools.md) — How missing tools are resolved before a job runs.
-- [System protection proposal](docs/system-protection.md) — Planned safeguards and verification work.
+- [Native programs](docs/native-daemons.md) — Which parts are Blood binaries, how to install, test and roll them back.
+- [Cloud T3 Workers](docs/cloud-t3-workers.md) — Run whole T3 Code threads on a remote Linux host.
 
 ## Community & Security
 

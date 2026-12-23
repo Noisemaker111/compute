@@ -69,12 +69,15 @@ compute vps-guard --dry-run
 
 **Review the effect on other users before applying.** Running `compute vps-guard --apply` as root changes host-wide systemd settings. It puts builds (`compute.slice` and `compute-pool.slice`) at `CPUWeight=idle` with a `CPUQuota`, `MemoryHigh`, hard `MemoryMax`, `MemorySwapMax=0`, and `IOWeight=50` so builds cannot starve live services or push them into swap, while setting `CPUWeight=10000` and `IOWeight=10000` on live game slices/services (`system-ark\x2dmap.slice` and running `asa-*server*.service` units) at runtime with zero restarts. On a shared host, place the worker service itself inside `compute-pool.slice` with `Nice=19` and `IOSchedulingClass=idle` before enabling `"poolWork": true` in `~/.compute-fleet/hosts.json`. Check the proposed units, account names and cgroup delegation on your host. Installing this guard is optional.
 
+With that fence in place a game host can set `"poolWork": true`, take routed jobs and serve as a `door` runner: builds sit in an idle-weight slice with a hard memory limit and no swap, and the game units outrank them. `"poolWork": false` closes a host to routed jobs entirely.
+
 ### Windows Host Headroom (`guard-cap`)
 
 When `main-t3-guard` (`win-supervise.exe guard`) is active, `compute-daemon` dynamically updates `limits.json` on every `pc meter` tick:
 
 - **No game running:** ceiling `75%` / floor `30%` (leaves >=25% CPU headroom below 100% without choking normal work on brief spikes; clears CPU affinity).
 - **Game running:** whole-PC target `70%`, guard ceiling `45%` / floor `15%`, and upper-half CPU affinity (`JOB_OBJECT_LIMIT_AFFINITY`) so live games keep uncontested cores.
+- **Test rigs are not your game:** a game started from an `openark-accept` or `game-test-accept` folder is counted as agent work, so it does not switch the guard into gaming mode.
 
 ### Prepare toolchains
 
@@ -139,7 +142,7 @@ On a workstation with an NVIDIA GPU, `compute gpu` runs an event-driven loopback
 - **Tier 1 — On-Demand GPU Jobs:** `compute --gpu` jobs call `POST /acquire` before launching and `POST /release` on exit (or release automatically the instant their watched PID exits, even on crash). By default (`wait: true`), busy requests park in a strict event-driven FIFO queue (waking on release, holder exit, or owner-game exit; HTTP `408` if `timeoutMs` expires); `wait: false` returns HTTP `409` immediately while a game or another job holds the card.
 - **Tier 2 — Resident Tenants:** Long-lived local services (such as a local model gateway) register via `POST /tenants/register` with `yieldUrl`, `resumeUrl`, and `statusUrl`. The broker persists registrations in `~/.compute-fleet/gpu-tenants.json`, asks tenants to unload before granting Tier 1/0 access, and retries resume as VRAM drains.
 
-`tools/gpu-broker-blood/` provides a formally verified native single-binary Blood (`v0.0.19`) implementation of the broker (~7.5 MB RAM vs ~130 MB under Bun) alongside the Bun CLI/dispatcher in `tools/gpu-broker/`. When building Blood packages natively on Windows, use `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` with `%USERPROFILE%\.xwin\splat-desktop` (leave `%USERPROFILE%\.xwin\splat` untouched) and build from a short path (such as a junction under `%USERPROFILE%\.cache\`) to avoid Windows path-length limits during emit and link.
+The broker is normally the native binary built from `tools/gpu-broker-blood/` (~7.5 MB RAM vs ~130 MB under Bun). `compute gpu start` and `install` use it when installed; `tools/gpu-broker/` is the command dispatcher and fallback. When building Blood packages natively on Windows, use `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` with `%USERPROFILE%\.xwin\splat-desktop` (leave `%USERPROFILE%\.xwin\splat` untouched) and build from a short path (such as a junction under `%USERPROFILE%\.cache\`) to avoid Windows path-length limits during emit and link.
 
 ```bash
 compute gpu start

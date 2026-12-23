@@ -480,7 +480,7 @@ priv fn print_vps_from_daemon(
         let hcores: f64 = j_opt_f64(hs, "cores") ?? cores
         let share_raw: f64 = hcores - gc - mc - sc - 1.0
         let share: f64 = if share_raw < 0.0 { 0.0 } else { share_raw }
-        let full_tag: str = if ic > share { " (FULL: new heavy work goes to Boat/GCP/Colab)" } else { "" }
+        let full_tag: str = if ic > share { " (FULL: new heavy work goes to Boat/Colab)" } else { "" }
         println_out("  Host split (${fmt_trim_fixed(ws, 1u64)} s): game ${fmt_trim_fixed(gc, 1u64)} | measurement ${fmt_trim_fixed(mc, 1u64)} | system ${fmt_trim_fixed(sc, 1u64)} | idle slice ${fmt_trim_fixed(ic, 1u64)} of ${fmt_trim_fixed(hcores, 0u64)} cores; non-game share ${fmt_trim_fixed(share, 1u64)} cores${full_tag}")
         for (uk, ulbl) in [("gameUnits", "game"), ("measureUnits", "measurement"), ("idleUnits", "idle slice")] {
             let items: Vec<str> = []
