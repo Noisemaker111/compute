@@ -4,12 +4,12 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { markPcDown, readFleetPc } from "./fleet-load.mjs";
-import { meterTaskScript, superviseMeter, unsupervisedFromAgent } from "./pc-meter-supervisor.mjs";
+import { buildDaemonCommand, meterTaskScript, resolveNativeDaemonExe, superviseMeter, unsupervisedFromAgent } from "./pc-meter-supervisor.mjs";
 
 /** A fake meter process: stdout/stderr emitters, exit(code, signal), kill(). */
 function fakeChild(pid) {
@@ -114,4 +114,40 @@ test("the scheduled task starts the supervisor at logon and re-checks every 10 m
   assert.match(s, /-ExecutionTimeLimit \(\[TimeSpan\]::Zero\)/);
   assert.match(s, /--headless/);
   assert.match(s, /pc-meter-supervisor\.mjs/);
+});
+
+test("launcher prefers installed Blood compute-daemon binary and falls back to Node when absent or COMPUTE_DAEMON_RUNTIME=node", () => {
+  const fakeHome = mkdtempSync(path.join(os.tmpdir(), "cd-home-"));
+  try {
+    assert.equal(resolveNativeDaemonExe({ USERPROFILE: fakeHome }, "win32"), null);
+    assert.deepEqual(
+      buildDaemonCommand({ env: { USERPROFILE: fakeHome }, platform: "win32", nodeExecPath: "C:\\node\\node.exe", scriptPath: "C:\\repo\\compute-daemon.mjs", probeExe: "C:\\repo\\pc-probe.exe" }),
+      { runtime: "node", cmd: "C:\\node\\node.exe", args: ["C:\\repo\\compute-daemon.mjs"] },
+    );
+
+    const binDir = path.join(fakeHome, ".local", "bin");
+    mkdirSync(binDir, { recursive: true });
+    const winExe = path.join(binDir, "compute-daemon.exe");
+    writeFileSync(winExe, "stub");
+    assert.equal(resolveNativeDaemonExe({ USERPROFILE: fakeHome }, "win32"), winExe);
+    assert.equal(resolveNativeDaemonExe({ USERPROFILE: fakeHome, COMPUTE_DAEMON_RUNTIME: "node" }, "win32"), null);
+    assert.deepEqual(
+      buildDaemonCommand({ env: { USERPROFILE: fakeHome }, platform: "win32", probeExe: "C:\\repo\\pc-probe.exe" }),
+      { runtime: "blood", cmd: winExe, args: ["--probe-exe", "C:\\repo\\pc-probe.exe"] },
+    );
+    assert.deepEqual(
+      buildDaemonCommand({ env: { USERPROFILE: fakeHome }, platform: "win32", probeExe: null }),
+      { runtime: "blood", cmd: winExe, args: [] },
+    );
+
+    const linuxBin = path.join(binDir, "compute-daemon");
+    writeFileSync(linuxBin, "stub");
+    assert.equal(resolveNativeDaemonExe({ HOME: fakeHome }, "linux"), linuxBin);
+    assert.deepEqual(
+      buildDaemonCommand({ env: { HOME: fakeHome }, platform: "linux", probeExe: null }),
+      { runtime: "blood", cmd: linuxBin, args: [] },
+    );
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
 });

@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { statePath } from "./state-dir.mjs";
 import { nativeExe } from "../native.mjs";
-import { METER_EXITS, METER_TASK, meterTaskScript } from "./pc-meter-supervisor.mjs";
+import { buildDaemonCommand, METER_EXITS, METER_TASK, meterTaskScript } from "./pc-meter-supervisor.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** pc-probe.exe, rebuilt first when any of its sources is newer (tools/native.mjs): never an exe without `cpu`. */
@@ -313,7 +313,6 @@ export function saturationVerdict(r, { remoteIdleCores, ceilingPct, window = 15,
 }
 
 // ---------- the daemon's life on the PC: start / stop / status / install (the GPU broker's pattern) ----------
-const DAEMON = path.join(HERE, "..", "compute-daemon.mjs");
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE = "compute-pc-meter";
 /** Written by the daemon once it listens: { pid, port, startedAt }. `compute top start` waits for it (a file event). */
@@ -385,7 +384,8 @@ async function startMeter(port) {
     console.log(`PC meter running (pid ${up?.pid}, supervisor ${up?.supervisor}) on 127.0.0.1:${port} from the ${METER_TASK} task`);
     return 0;
   }
-  const line = [process.execPath, DAEMON].map(quoteArg).join(" ");
+  const plan = buildDaemonCommand({ probeExe: existsSync(PC_PROBE) ? PC_PROBE : null });
+  const line = [plan.cmd, ...plan.args].map(quoteArg).join(" ");
   const ps = [
     "$ErrorActionPreference='Stop'",
     "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}",
@@ -398,8 +398,8 @@ async function startMeter(port) {
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, env: { ...process.env, PCM_CMD: line, COMPUTE_PC_DAEMON_PORT: String(port) } });
   const pid = Number(r.stdout.trim());
   if (r.status !== 0 || !pid) return console.error(`compute top: could not launch the PC meter: ${(r.stderr || r.stdout).trim()}`), 1;
-  if (!(await ready)) return console.error(`compute top: the PC meter (pid ${pid}) did not start listening in 15 s; run \`node ${DAEMON}\` to see why`), 1;
-  console.log(`PC meter running (pid ${pid}) on 127.0.0.1:${port}, NOT supervised (nothing restarts it): \`compute top install\` makes it a scheduled task`);
+  if (!(await ready)) return console.error(`compute top: the PC meter (pid ${pid}) did not start listening in 15 s; run \`${line}\` to see why`), 1;
+  console.log(`PC meter running (pid ${pid}, ${plan.runtime}) on 127.0.0.1:${port}, NOT supervised (nothing restarts it): \`compute top install\` makes it a scheduled task`);
   return 0;
 }
 

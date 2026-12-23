@@ -28,10 +28,36 @@ import { statePath } from "./state-dir.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const METER_DAEMON = path.join(HERE, "..", "compute-daemon.mjs");
+export const METER_PROBE_EXE = path.join(HERE, "..", "compute", "pc-probe.exe");
 export const METER_TASK = "compute-pc-meter";
 export const METER_EXITS = "pc-meter-exits.jsonl";
 export const METER_LOG = "pc-meter.log";
 const LOG_MAX_BYTES = 1 << 20; // one old file kept
+
+/** Returns the installed Blood compute-daemon binary path when present (unless COMPUTE_DAEMON_RUNTIME=node). */
+export function resolveNativeDaemonExe(env = process.env, platform = process.platform) {
+  if ((env.COMPUTE_DAEMON_RUNTIME || "").trim().toLowerCase() === "node") return null;
+  const home = platform === "win32" ? (env.USERPROFILE || env.HOME || os.homedir()) : (env.HOME || os.homedir());
+  if (!home) return null;
+  const candidate = path.join(home, ".local", "bin", platform === "win32" ? "compute-daemon.exe" : "compute-daemon");
+  return existsSync(candidate) ? candidate : null;
+}
+
+/** Builds the command to launch compute-daemon: prefers the installed Blood binary, falls back to Node + compute-daemon.mjs. */
+export function buildDaemonCommand({
+  env = process.env,
+  platform = process.platform,
+  nativeExe = resolveNativeDaemonExe(env, platform),
+  nodeExecPath = process.execPath,
+  scriptPath = METER_DAEMON,
+  probeExe = platform === "win32" && existsSync(METER_PROBE_EXE) ? METER_PROBE_EXE : null,
+} = {}) {
+  if (nativeExe) {
+    const args = probeExe ? ["--probe-exe", probeExe] : [];
+    return { runtime: "blood", cmd: nativeExe, args };
+  }
+  return { runtime: "node", cmd: nodeExecPath, args: [scriptPath] };
+}
 
 /**
  * Why the meter must not run here, or null. A meter started from an agent shell lives in that session's kill-on-close
@@ -139,14 +165,18 @@ export function runSupervisor({ env = process.env } = {}) {
   mkdirSync(dir, { recursive: true });
   const log = statePath(METER_LOG);
   const stamp = () => new Date().toISOString();
-  appendCapped(log, `${stamp()} supervisor ${process.pid} up\n`);
+  const initialPlan = buildDaemonCommand({ env });
+  appendCapped(log, `${stamp()} supervisor ${process.pid} up (runtime=${initialPlan.runtime})\n`);
   const sup = superviseMeter({
-    spawnChild: () => spawn(process.execPath, [METER_DAEMON], {
-      cwd: os.homedir(),
-      env: { ...env, COMPUTE_PC_METER_SUPERVISED: String(process.pid) },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    }),
+    spawnChild: () => {
+      const plan = buildDaemonCommand({ env });
+      return spawn(plan.cmd, plan.args, {
+        cwd: os.homedir(),
+        env: { ...env, COMPUTE_PC_METER_SUPERVISED: String(process.pid) },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    },
     onOutput: (s) => appendCapped(log, s),
     onExit: (row) => {
       appendCapped(statePath(METER_EXITS), JSON.stringify({ ...row, supervisor: process.pid }) + "\n");

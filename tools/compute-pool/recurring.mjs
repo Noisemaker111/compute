@@ -51,7 +51,7 @@ export function judgeRecurring(jobs, { minEveryS = MIN_EVERY_S, budget = BUDGET 
 
 /** Background services on Jon's PC that run their own timers: name, how to find the process, and who owns it. */
 export const RESIDENT = [
-  { name: "compute daemon (PC meter)", match: /compute-daemon\.mjs/i, owner: "compute" },
+  { name: "compute daemon (PC meter)", match: /compute-daemon\.(?:mjs|exe)/i, owner: "compute" },
   { name: "compute PC meter probe", match: /compute-pc-meter[\\/]pc-probe-[^\\/]*\.exe"?\s+cpu/i, owner: "compute" },
   { name: "compute GPU broker probe", match: /(?:compute-gpu-broker[\\/]pc-probe-[^\\/]*|pc-probe)\.exe"?\s+watch/i, owner: "compute" },
   { name: "compute console guard", match: /pc-probe\.exe"?\s+guard-consoles/i, owner: "compute" },
