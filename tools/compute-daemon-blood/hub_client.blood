@@ -203,6 +203,20 @@ priv fn make_ws_url(cfg: HubConfig) -> str {
     "${base}/ws/dashboard?token=${url_encode_component(cfg.admin_token)}"
 }
 
+priv enum WsPoll {
+    Event(http.WsEvent),
+    Idle,
+    Closed(str),
+}
+
+pub fn is_ws_timeout_err(err: http.WsConnError) -> bool {
+    match err {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => true,
+        http.WsConnError.Transport(http.FetchError.Network { err: std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } }) => true,
+        _ => false,
+    }
+}
+
 /// Long-running background task: maintains `/ws/dashboard` to the Fleet Hub, syncs `/api/routing` and
 /// `/api/guard-policy`, and applies pushed `routing` and `guard-policy` messages in real time.
 pub fn run_hub_watcher(
@@ -263,28 +277,30 @@ pub fn run_hub_watcher(
                 loop {
                     if stopped.is_stopped() { break }
                     let deadline: u64 = std.sys.Clock.now() + 500_000_000u64
-                    let ev_res: Result<Option<http.WsEvent>, str> = try {
-                        .Ok(conn.next_event(deadline)?)
+                    let poll_res: WsPoll = try {
+                        match conn.next_event(deadline)? {
+                            .Some(ev) => .Event(ev),
+                            .None => .Closed("hub socket closed"),
+                        }
                     } catch {
-                        err => {
-                            let s: str = "${err}"
-                            if s.contains("Timeout") || s.contains("TimedOut") {
-                                .Ok(.None)
-                            } else {
-                                .Err(s)
-                            }
-                        },
+                        err => if is_ws_timeout_err(err) { .Idle } else { .Closed("hub socket: ${err}") },
                     }
-                    match ev_res {
-                        .Err(_) => break,
-                        .Ok(.None) => continue,
-                        .Ok(.Some(ev)) => match ev {
+                    match poll_res {
+                        .Idle => continue,
+                        .Closed(why) => {
+                            down_why = why
+                            break
+                        },
+                        .Event(ev) => match ev {
                             http.WsEvent.Message(http.WsMessage.Text(txt)) => {
                                 if txt.contains("\"routing\"") || txt.contains("\"guard-policy\"") {
                                     handle_hub_ws_text(txt, routing, mut pushed)
                                 }
                             },
-                            http.WsEvent.Closed(_) => break,
+                            http.WsEvent.Closed(_) => {
+                                down_why = "hub socket closed"
+                                break
+                            },
                             _ => (),
                         },
                     }
