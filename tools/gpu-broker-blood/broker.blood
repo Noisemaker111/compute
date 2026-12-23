@@ -1,0 +1,1347 @@
+/// Concurrent GPU broker runtime (`GpuBroker`).
+///
+/// Runs identically under:
+/// - `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock` + `std.sys.MemFs` + fake watcher/tenants (tests)
+/// - `std.tasks.PoolTasks` + `std.sys.Clock.Live` + `std.sys.Fs` + real `pc-probe.exe` + `http.ClientFetch` (native binary)
+namespace gpu_broker
+
+/// Result of an HTTP call to a broker endpoint.
+@derive(std.Eq, std.Show)
+pub struct HttpReply {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Result of `BrokerWatcher.card_probe`.
+@derive(std.Eq, std.Show)
+pub struct CardProbeResult {
+    pub free: bool,
+    pub why: str,
+}
+
+/// Result of calling a Tier 2 tenant's `yieldUrl`.
+@derive(std.Eq, std.Show)
+pub enum YieldCallResult {
+    Parked,
+    Down { error: str },
+    Refused { error: str },
+}
+
+/// Result of calling a Tier 2 tenant's `resumeUrl`.
+@derive(std.Eq, std.Show)
+pub enum ResumeCallResult {
+    Resumed { status: u16 },
+    Busy { status: u16, error: str },
+    Refused { status: u16, error: str },
+    Unreachable { error: str },
+}
+
+/// Result of calling a Tier 2 tenant's `statusUrl` at boot.
+@derive(std.Eq, std.Show)
+pub enum StatusCallResult {
+    Reachable { status: u16, loaded: Option<bool>, state: Option<str> },
+    Unreachable { error: str },
+}
+
+/// Process-table watcher, process tree terminator, and VRAM card probe seam.
+pub shareable service BrokerWatcher {
+    fn snap() -> Vec<Proc>;
+    fn watch(pid: u64);
+    fn unwatch(pid: u64);
+    fn kill_tree(pid: u64) -> bool;
+    fn card_probe(need_mb: u64) -> CardProbeResult;
+}
+
+/// Outbound HTTP calls to Tier 2 resident tenants (`yieldUrl`, `resumeUrl`, `statusUrl`).
+pub shareable service BrokerTenantHttp {
+    fn post_yield(url: str, body: str, timeout_ms: u64) -> YieldCallResult;
+    fn post_resume(url: str, body: str, timeout_ms: u64) -> ResumeCallResult;
+    fn get_status(url: str, timeout_ms: u64) -> StatusCallResult;
+}
+
+/// Configuration for constructing a [[GpuBroker]].
+pub struct BrokerConfig {
+    pub port: u16 = DEFAULT_PORT,
+    pub url: str = "http://127.0.0.1:3778",
+    pub state_file: Option<str> = .None,
+    pub log_file: Option<str> = .None,
+    pub extra_libraries: Vec<str> = [],
+    pub retry_min_ms: u64 = 1_000u64,
+    pub retry_max_ms: u64 = 30_000u64,
+    pub resume_settle_ms: u64 = 0u64,
+    pub broker_pid: u64 = 0u64,
+}
+
+/// One parked waiter's event-driven wakeup sink held inside the broker mutex.
+priv linear struct WaiterSlot {
+    priv token: u64,
+    priv sink: std.sync.Sink<HttpReply>,
+}
+
+/// Mutable broker state protected by one `Shared<Mutex<BrokerState>>`.
+priv struct BrokerState {
+    priv cfg: BrokerConfig,
+    priv arbiter: Arbiter,
+    priv memory: AgentMemory,
+    priv waiter_slots: Vec<WaiterSlot>,
+    priv foreign_watched: Vec<u64>,
+    priv active_resumes: u64,
+    priv retry_running: bool,
+    priv retry_prev_holder: str,
+    priv settle_gen: u64,
+    priv stopped: bool,
+}
+
+/// Shareable handle to a live or test GPU broker instance.
+/// Clone with [[GpuBroker.share]] and release every clone with [[GpuBroker.release]].
+pub struct GpuBroker {
+    priv state: std.sync.Shared<std.sync.Mutex<BrokerState>>,
+}
+
+priv fn release_waiter_slot(move slot: WaiterSlot) {
+    let WaiterSlot { token: _, sink } = move slot
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn deliver_slot(move slot: WaiterSlot, move reply: HttpReply) {
+    let WaiterSlot { token: _, sink } = move slot
+    let _ = sink.try_send(move reply)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn take_waiter_slot(mut slots: Vec<WaiterSlot>, token: u64) -> Option<WaiterSlot> {
+    let idx: Option<u64> = .None
+    for i in 0..slots.len() {
+        if slots[i].token == token {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(hit) = idx else { return .None }
+    let tail: Vec<WaiterSlot> = Vec.new_linear<WaiterSlot>()
+    while slots.len() > hit + 1u64 {
+        let popped: Option<WaiterSlot> = try { .Some(slots.pop_linear()?) } catch { NotFound {} => .None }
+        let .Some(s) = move popped else { break }
+        tail.push_linear(move s)
+    }
+    let target: Option<WaiterSlot> = try { .Some(slots.pop_linear()?) } catch { NotFound {} => .None }
+    while tail.len() > 0u64 {
+        let popped: Option<WaiterSlot> = try { .Some(tail.pop_linear()?) } catch { NotFound {} => .None }
+        let .Some(s) = move popped else { break }
+        slots.push_linear(move s)
+    }
+    tail.drain_with { move s => release_waiter_slot(move s) }
+    move target
+}
+
+priv fn drop_broker_state(move st: BrokerState) {
+    let BrokerState {
+        cfg: _,
+        arbiter: _,
+        memory: _,
+        waiter_slots,
+        foreign_watched: _,
+        active_resumes: _,
+        retry_running: _,
+        retry_prev_holder: _,
+        settle_gen: _,
+        stopped: _,
+    } = move st
+    waiter_slots.drain_with { move s => release_waiter_slot(move s) }
+}
+
+/// Non-generic cleanup helper usable in `layer` `defer` statements.
+pub fn release_broker(move b: GpuBroker) {
+    b.release()
+}
+
+/// Creates a new broker and loads persisted tenants/lease from `cfg.state_file` if present.
+pub fn GpuBroker.new(move cfg: BrokerConfig) -> GpuBroker needs { std.sys.Fs, std.sys.Clock } {
+    let arbiter: Arbiter = Arbiter.new()
+    if cfg.state_file is .Some(path) {
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let loaded: Option<str> = try {
+                .Some(std.sys.Fs.read_text(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if loaded is .Some(raw) {
+                let ps: PersistedState = decode_persisted_state(raw)
+                arbiter.tenants = ps.tenants
+                arbiter.persisted_holder = ps.holder
+            } else {
+                arbiter.push_event(now_iso(), "state file ${path} unreadable; starting with no tenants")
+            }
+        }
+    }
+    let st: BrokerState = BrokerState {
+        cfg,
+        arbiter,
+        memory: AgentMemory.new(),
+        waiter_slots: Vec.new_linear<WaiterSlot>(),
+        foreign_watched: [],
+        active_resumes: 0u64,
+        retry_running: false,
+        retry_prev_holder: "",
+        settle_gen: 0u64,
+        stopped: false,
+    }
+    GpuBroker { state: std.sync.Shared.new_mutex<BrokerState>(move st) }
+}
+
+pub fn GpuBroker.share(b: GpuBroker) -> GpuBroker {
+    GpuBroker { state: std.sync.Shared.share<std.sync.Mutex<BrokerState>>(b.state) }
+}
+
+pub fn GpuBroker.release(move b: GpuBroker) {
+    let GpuBroker { state } = move b
+    std.sync.Shared.release_with<std.sync.Mutex<BrokerState>>(move state, { move m =>
+        drop_broker_state(std.sync.Mutex.into_inner<BrokerState>(move m))
+    })
+}
+
+priv fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn broker_save_state(b: GpuBroker) needs { std.sys.Fs } {
+    let pair: Option<(str, str)> = std.sync.Shared.with_mutex<BrokerState, Option<(str, str)>>(b.state, { mut st =>
+        let .Some(path) = st.cfg.state_file else { return .None }
+        .Some((path.clone(), encode_persisted_state(st.arbiter)))
+    })
+    if pair is .Some((path, json)) {
+        try {
+            let parent: str = try { std.path.parent(path)? } catch { NotFound {} => "" }
+            if !parent.is_empty() {
+                let has_parent: bool = std.sys.Fs.exists(parent)?
+                if !has_parent {
+                    std.sys.Fs.make_dir_all(parent)?
+                }
+            }
+            std.sys.write_text(path, json)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
+
+priv fn broker_append_log(b: GpuBroker, line: str) needs { std.sys.Fs } {
+    let log_opt: Option<str> = std.sync.Shared.with_mutex<BrokerState, Option<str>>(b.state, { mut st =>
+        st.cfg.log_file.clone()
+    })
+    if log_opt is .Some(path) {
+        try {
+            let exists: bool = std.sys.Fs.exists(path)?
+            let prev: str = if exists {
+                try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => "", std.sys.IoError { .. } => "" }
+            } else {
+                ""
+            }
+            std.sys.write_text(path, "${prev}${line}\n")?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
+
+priv fn broker_needs_watch(st: BrokerState, pid: u64) -> bool {
+    if st.arbiter.needs_watch(pid) { return true }
+    st.foreign_watched.contains(pid)
+}
+
+priv fn broker_unwatch_if_unused(b: GpuBroker, pid: u64) needs { BrokerWatcher } {
+    let still_needed: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+        broker_needs_watch(st, pid)
+    })
+    if !still_needed {
+        BrokerWatcher.unwatch(pid)
+    }
+}
+
+/// Boot sequence: one fresh process snapshot (restoring persisted lease / checking owner games),
+/// then one status probe per persisted tenant (resuming any parked tenant if the card is free).
+pub fn GpuBroker.boot(b: GpuBroker) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (url, n_tenants): (str, u64) = std.sync.Shared.with_mutex<BrokerState, (str, u64)>(b.state, { mut st =>
+        (st.cfg.url.clone(), st.arbiter.tenants.len())
+    })
+    let ts: str = now_iso()
+    broker_append_log(b, "${ts} broker up on ${url} (${n_tenants} tenant(s))")
+    let procs: Vec<Proc> = BrokerWatcher.snap()
+    b.on_procs(procs)
+    let tenants: Vec<Tenant> = std.sync.Shared.with_mutex<BrokerState, Vec<Tenant>>(b.state, { mut st =>
+        st.arbiter.tenants.clone()
+    })
+    for t in tenants {
+        b.boot_probe(t)
+    }
+}
+
+/// Stops the broker and fails every parked waiter with `503 broker-stopping`.
+pub fn GpuBroker.stop(b: GpuBroker) {
+    let to_fail: Vec<WaiterSlot> = std.sync.Shared.with_mutex<BrokerState, Vec<WaiterSlot>>(b.state, { mut st =>
+        st.stopped = true
+        st.settle_gen += 1u64
+        st.arbiter.waiters = []
+        std.mem.replace<Vec<WaiterSlot>>(mut st.waiter_slots, Vec.new_linear<WaiterSlot>())
+    })
+    to_fail.drain_with { move slot =>
+        deliver_slot(move slot, HttpReply {
+            status: 503u16,
+            body: encode_reason_error_json("broker-stopping", "gpu-broker stopped"),
+        })
+    }
+}
+
+pub fn GpuBroker.is_stopped(b: GpuBroker) -> bool {
+    std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st => st.stopped })
+}
+
+pub fn GpuBroker.card_free(b: GpuBroker) -> bool {
+    std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st => st.arbiter.card_free() })
+}
+
+pub fn GpuBroker.queue_depth(b: GpuBroker) -> u64 {
+    std.sync.Shared.with_mutex<BrokerState, u64>(b.state, { mut st => st.arbiter.waiters.len() })
+}
+
+pub fn GpuBroker.holder_id(b: GpuBroker) -> Option<str> {
+    std.sync.Shared.with_mutex<BrokerState, Option<str>>(b.state, { mut st =>
+        match st.arbiter.holder {
+            .Some(h) => .Some(h.id.clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn GpuBroker.owner_game_count(b: GpuBroker) -> u64 {
+    std.sync.Shared.with_mutex<BrokerState, u64>(b.state, { mut st => st.arbiter.owner_games.len() })
+}
+
+pub fn GpuBroker.status_json(b: GpuBroker) -> str {
+    std.sync.Shared.with_mutex<BrokerState, str>(b.state, { mut st =>
+        encode_status_json(st.arbiter, st.cfg.broker_pid, st.cfg.url)
+    })
+}
+
+/// Checks all structural safety invariants on the live arbiter state.
+pub fn GpuBroker.check_invariants(b: GpuBroker) -> Option<str> {
+    std.sync.Shared.with_mutex<BrokerState, Option<str>>(b.state, { mut st =>
+        st.arbiter.check_invariants()
+    })
+}
+
+/// Refreshes process table once via `BrokerWatcher.snap()` and processes it.
+pub fn GpuBroker.rescan(b: GpuBroker) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let procs: Vec<Proc> = BrokerWatcher.snap()
+    b.on_procs(procs)
+}
+
+priv fn GpuBroker.boot_probe(b: GpuBroker, t: Tenant) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(surl) = t.status_url else { return }
+    let res: StatusCallResult = BrokerTenantHttp.get_status(surl, STATUS_PROBE_MS)
+    let ts: str = now_iso()
+    let should_resume_reason: Option<str> = std.sync.Shared.with_mutex<BrokerState, Option<str>>(b.state, { mut st =>
+        let .Some(idx) = st.arbiter.find_tenant_idx(t.id) else { return .None }
+        let cur: Tenant = st.arbiter.tenants[idx].clone()
+        match res {
+            .Reachable { status, loaded, state } => {
+                let ok: bool = status >= 200u16 && status < 300u16
+                let state_lo: str = match state {
+                    .Some(s) => to_lower_ascii(s),
+                    .None => "",
+                }
+                let unloaded: bool = (loaded == .Some(false))
+                    || state_lo.contains("park")
+                    || state_lo.contains("yield")
+                    || state_lo.contains("unload")
+                let next_parked: Option<TenantParked> = if cur.parked.is_some() && !unloaded && (loaded.is_some() || state.is_some()) {
+                    .None
+                } else {
+                    cur.parked.clone()
+                }
+                let updated: Tenant = Tenant {
+                    id: cur.id,
+                    resource: cur.resource,
+                    tier: cur.tier,
+                    vram_gb: cur.vram_gb,
+                    yield_url: cur.yield_url,
+                    resume_url: cur.resume_url,
+                    status_url: cur.status_url,
+                    registered_at: cur.registered_at,
+                    parked: next_parked.clone(),
+                    reachable: .Some(ok),
+                    last_error: .None,
+                    resume_pending: cur.resume_pending,
+                    last_resume_status: cur.last_resume_status,
+                }
+                try {
+                    let _ = std.Vec.replace(mut st.arbiter.tenants, idx, updated)?
+                } catch {
+                    std.NotFound { .. } => (),
+                }
+                st.arbiter.push_event(ts, "boot: ${t.id} statusUrl answered ${status}")
+                if next_parked is .Some(p) {
+                    if ok && st.arbiter.card_free() {
+                        return .Some("broker-restart (parked for ${p.reason})")
+                    }
+                }
+                .None
+            },
+            .Unreachable { error } => {
+                let updated: Tenant = Tenant {
+                    id: cur.id,
+                    resource: cur.resource,
+                    tier: cur.tier,
+                    vram_gb: cur.vram_gb,
+                    yield_url: cur.yield_url,
+                    resume_url: cur.resume_url,
+                    status_url: cur.status_url,
+                    registered_at: cur.registered_at,
+                    parked: cur.parked,
+                    reachable: .Some(false),
+                    last_error: .Some(error.clone()),
+                    resume_pending: cur.resume_pending,
+                    last_resume_status: cur.last_resume_status,
+                }
+                try {
+                    let _ = std.Vec.replace(mut st.arbiter.tenants, idx, updated)?
+                } catch {
+                    std.NotFound { .. } => (),
+                }
+                st.arbiter.push_event(ts, "boot: ${t.id} statusUrl unreachable (${error})")
+                .None
+            },
+        }
+    })
+    broker_save_state(b)
+    if should_resume_reason is .Some(reason) {
+        let _ = b.resume_tenant(t.id, reason)
+    }
+}
+
+/// Processes a fresh process table snapshot (`pc-probe watch` event or `snap()`).
+pub fn GpuBroker.on_procs(b: GpuBroker, procs: Vec<Proc>) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let ts: str = now_iso()
+    let (restored_pid, cleared_persisted, owner_act, foreign_pids): (Option<u64>, bool, Option<OwnerGameAction>, Vec<u64>) =
+        std.sync.Shared.with_mutex<BrokerState, (Option<u64>, bool, Option<OwnerGameAction>, Vec<u64>)>(b.state, { mut st =>
+            let had_persisted: bool = st.arbiter.persisted_holder.is_some()
+            let restored: Option<u64> = st.arbiter.restore_persisted_holder(procs, ts)
+            let cleared: bool = had_persisted && restored.is_none()
+            let lease_pids: Set<u64> = Set.new<u64>()
+            if st.arbiter.holder is .Some(h) {
+                let _ = lease_pids.insert(h.pid)
+            }
+            let cls: Classified = classify(procs, lease_pids, st.cfg.extra_libraries, mut st.memory)
+            st.arbiter.agent_games = cls.agent
+            let new_foreign: Vec<u64> = []
+            if st.retry_running {
+                for ag in st.arbiter.agent_games {
+                    if !st.foreign_watched.contains(ag.pid) && !st.arbiter.needs_watch(ag.pid) {
+                        st.foreign_watched.push(ag.pid)
+                        new_foreign.push(ag.pid)
+                    }
+                }
+            }
+            let act: Option<OwnerGameAction> = st.arbiter.on_owner_games(cls.owner, ts)
+            if act.is_some() {
+                st.settle_gen += 1u64
+                st.arbiter.clear_resume_pending()
+            }
+            (restored, cleared, act, new_foreign)
+        })
+
+    if restored_pid is .Some(rpid) {
+        BrokerWatcher.watch(rpid)
+    }
+    if cleared_persisted {
+        broker_save_state(b)
+    }
+    for fp in foreign_pids {
+        BrokerWatcher.watch(fp)
+    }
+
+    if owner_act is .Some(act) {
+        for gpid in act.new_game_pids {
+            BrokerWatcher.watch(gpid)
+        }
+        if act.revoked_holder is .Some(rev) {
+            if act.unwatch_revoked_pid {
+                broker_unwatch_if_unused(b, rev.pid)
+            }
+            let cut: bool = BrokerWatcher.kill_tree(rev.pid)
+            std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+                st.arbiter.record_revoked_cut(rev.id, cut)
+            })
+            broker_save_state(b)
+        }
+        let t0: u64 = now_ms()
+        for t in act.tenants_to_yield {
+            let _ = b.yield_one(t, act.reason, .Some(act.summary.clone()), true, 0u64, true)
+        }
+        let elapsed: u64 = now_ms() - t0
+        std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+            st.arbiter.metrics.last_urgent_yield_ms = .Some(elapsed)
+        })
+    }
+}
+
+/// Handles a watched PID exit event (`pc-probe watch` `{"ev":"exit","pid":...}`).
+pub fn GpuBroker.on_pid_exit(b: GpuBroker, pid: u64) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t_exit: u64 = now_ms()
+    let ts: str = now_iso()
+    let (act, slots_to_fail, should_save): (PidExitAction, Vec<WaiterSlot>, bool) =
+        std.sync.Shared.with_mutex<BrokerState, (PidExitAction, Vec<WaiterSlot>, bool)>(b.state, { mut st =>
+            let next_foreign: Vec<u64> = []
+            for fp in st.foreign_watched {
+                if fp != pid { next_foreign.push(fp) }
+            }
+            st.foreign_watched = next_foreign
+            let had_granted: bool = match st.arbiter.holder {
+                .Some(h) => h.pid == pid && h.granted,
+                .None => false,
+            }
+            let act: PidExitAction = st.arbiter.on_pid_exit(pid, ts)
+            let fail_slots: Vec<WaiterSlot> = Vec.new_linear<WaiterSlot>()
+            for w in act.dropped_waiters {
+                if take_waiter_slot(mut st.waiter_slots, w.token) is .Some(slot) {
+                    fail_slots.push_linear(move slot)
+                }
+            }
+            (act, move fail_slots, had_granted)
+        })
+
+    if should_save {
+        broker_save_state(b)
+    }
+
+    slots_to_fail.drain_with { move slot =>
+        deliver_slot(move slot, HttpReply {
+            status: 410u16,
+            body: encode_reason_error_json("holder-exited", "pid ${pid} exited while waiting"),
+        })
+    }
+
+    if act.freed_by_owner_game is .Some(label) {
+        if act.card_free_now {
+            let _ = b.after_card_free(label, t_exit)
+        }
+        return
+    }
+    if act.freed_by_holder is .Some(label) {
+        if act.card_free_now {
+            let _ = b.after_card_free(label, t_exit)
+        }
+    }
+}
+
+priv fn GpuBroker.yield_one(
+    b: GpuBroker,
+    t: Tenant,
+    reason: str,
+    summary: Option<str>,
+    urgent: bool,
+    grace_ms: u64,
+    auto_resume_if_free: bool,
+) -> YieldCallResult needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let body: str = encode_yield_body(reason, summary, urgent, grace_ms)
+    let res: YieldCallResult = BrokerTenantHttp.post_yield(t.yield_url, body, grace_ms + YIELD_SLACK_MS)
+    let ts: str = now_iso()
+    match res {
+        .Parked => {
+            let need_auto_resume: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+                let ok: bool = st.arbiter.mark_tenant_parked(t.id, reason, summary, ts)
+                ok && auto_resume_if_free && !st.stopped && st.arbiter.card_free()
+            })
+            broker_save_state(b)
+            if need_auto_resume {
+                let _ = b.schedule_resume_all(reason, now_ms())
+            }
+            .Parked
+        },
+        .Down { error } => {
+            std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+                st.arbiter.mark_tenant_yield_error(t.id, false, error, ts)
+            })
+            .Down { error }
+        },
+        .Refused { error } => {
+            std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+                st.arbiter.mark_tenant_yield_error(t.id, true, error, ts)
+            })
+            .Refused { error }
+        },
+    }
+}
+
+priv fn GpuBroker.resume_tenant(b: GpuBroker, tenant_id: str, prev_holder: str) -> bool needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let url_opt: Option<str> = std.sync.Shared.with_mutex<BrokerState, Option<str>>(b.state, { mut st =>
+        if st.stopped || !st.arbiter.card_free() { return .None }
+        let .Some(idx) = st.arbiter.find_tenant_idx(tenant_id) else { return .None }
+        if st.arbiter.tenants[idx].parked.is_none() { return .None }
+        st.active_resumes += 1u64
+        .Some(st.arbiter.tenants[idx].resume_url.clone())
+    })
+    let .Some(rurl) = url_opt else { return false }
+    let body: str = encode_resume_body(prev_holder)
+    let res: ResumeCallResult = BrokerTenantHttp.post_resume(rurl, body, RESUME_MS)
+    let ts: str = now_iso()
+    let (resumed_ok, start_retry): (bool, bool) = std.sync.Shared.with_mutex<BrokerState, (bool, bool)>(b.state, { mut st =>
+        if st.active_resumes > 0u64 { st.active_resumes -= 1u64 }
+        match res {
+            .Resumed { status } => {
+                let ok: bool = st.arbiter.mark_tenant_resumed(tenant_id, prev_holder, status, ts)
+                (ok, false)
+            },
+            .Busy { status, error } => {
+                let pending: bool = st.arbiter.mark_tenant_resume_failed(tenant_id, true, .Some(status), error, true, ts)
+                let kick_retry: bool = pending && !st.retry_running
+                if pending { st.retry_prev_holder = prev_holder.clone() }
+                (false, kick_retry)
+            },
+            .Refused { status, error } => {
+                let _ = st.arbiter.mark_tenant_resume_failed(tenant_id, true, .Some(status), error, false, ts)
+                (false, false)
+            },
+            .Unreachable { error } => {
+                let _ = st.arbiter.mark_tenant_resume_failed(tenant_id, false, .None, error, false, ts)
+                (false, false)
+            },
+        }
+    })
+    if resumed_ok {
+        broker_save_state(b)
+    }
+    if start_retry {
+        std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+            st.retry_running = true
+        })
+    }
+    resumed_ok
+}
+
+priv fn GpuBroker.resume_all(b: GpuBroker, prev_holder: str, t_freed: u64) -> Vec<str> needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let parked: Vec<Tenant> = std.sync.Shared.with_mutex<BrokerState, Vec<Tenant>>(b.state, { mut st =>
+        st.arbiter.parked_tenants()
+    })
+    let resumed: Vec<str> = []
+    for t in parked {
+        if b.resume_tenant(t.id, prev_holder) {
+            resumed.push(t.id.clone())
+        }
+    }
+    if !resumed.is_empty() {
+        let elapsed: u64 = now_ms() - t_freed
+        std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+            st.arbiter.metrics.last_exit_to_resume_ms = .Some(elapsed)
+        })
+    }
+    resumed
+}
+
+priv fn GpuBroker.schedule_resume_all(b: GpuBroker, prev_holder: str, t_freed: u64) -> Vec<str> needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (settle_ms, has_parked): (u64, bool) = std.sync.Shared.with_mutex<BrokerState, (u64, bool)>(b.state, { mut st =>
+        st.settle_gen += 1u64
+        (st.cfg.resume_settle_ms, !st.arbiter.parked_tenants().is_empty())
+    })
+    if !has_parked { return [] }
+    if settle_ms == 0u64 {
+        return b.resume_all(prev_holder, t_freed)
+    }
+    []
+}
+
+/// Runs one settle-delay check (called from a forked settle task when `resume_settle_ms > 0`).
+pub fn GpuBroker.run_resume_settle_after(b: GpuBroker, prev_holder: str, expected_gen: u64, delay_ms: u64) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    let still_valid: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+        !st.stopped && st.settle_gen == expected_gen && st.arbiter.card_free() && st.arbiter.waiters.is_empty()
+    })
+    if still_valid {
+        let _ = b.resume_all(prev_holder, now_ms())
+    }
+}
+
+/// Returns current settle generation and settle delay.
+pub fn GpuBroker.current_settle_gen(b: GpuBroker) -> (u64, u64) {
+    std.sync.Shared.with_mutex<BrokerState, (u64, u64)>(b.state, { mut st =>
+        (st.settle_gen, st.cfg.resume_settle_ms)
+    })
+}
+
+/// Drives pending `resumePending` retries (runs on a background task in `serve` or tests).
+pub fn GpuBroker.run_resume_retry_loop(b: GpuBroker) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t_start: u64 = now_ms()
+    let (min_ms, max_ms): (u64, u64) = std.sync.Shared.with_mutex<BrokerState, (u64, u64)>(b.state, { mut st =>
+        (st.cfg.retry_min_ms, st.cfg.retry_max_ms)
+    })
+    let delay: u64 = min_ms
+    let looks: u64 = 0u64
+    loop {
+        let (done, pending, prev_holder): (bool, Vec<Tenant>, str) =
+            std.sync.Shared.with_mutex<BrokerState, (bool, Vec<Tenant>, str)>(b.state, { mut st =>
+                let p: Vec<Tenant> = st.arbiter.pending_resume_tenants()
+                if p.is_empty() || st.stopped {
+                    st.retry_running = false
+                    return (true, [], "")
+                }
+                if !st.arbiter.card_free() {
+                    st.arbiter.clear_resume_pending()
+                    st.retry_running = false
+                    return (true, [], "")
+                }
+                (false, p, st.retry_prev_holder.clone())
+            })
+        if done { break }
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        let need_mb: u64 = 0u64
+        for t in pending {
+            if t.vram_gb is .Some(gb) {
+                let mb: u64 = (gb * 1024.0).to_u64()
+                if mb > need_mb { need_mb = mb }
+            }
+        }
+        let probe: CardProbeResult = BrokerWatcher.card_probe(need_mb)
+        looks += 1u64
+        let next_delay: u64 = delay * 2u64
+        delay = if next_delay > max_ms { max_ms } else { next_delay }
+        let ask_anyway: bool = !probe.free && (looks % RETRY_ASK_ANYWAY == 0u64)
+        if !probe.free && !ask_anyway { continue }
+        let any_ok: bool = false
+        for t in pending {
+            if b.resume_tenant(t.id, prev_holder) {
+                any_ok = true
+            }
+        }
+        if any_ok {
+            let elapsed: u64 = now_ms() - t_start
+            std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+                st.arbiter.metrics.last_retry_resume_ms = .Some(elapsed)
+            })
+        }
+    }
+}
+
+priv fn GpuBroker.execute_grant(
+    b: GpuBroker,
+    lease: Lease,
+    tenants_to_yield: Vec<Tenant>,
+    t0: u64,
+    cancelled: std.sync.Atomic<bool>,
+    from_drain: bool,
+) -> HttpReply needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    BrokerWatcher.watch(lease.pid)
+    std.sync.Shared.with_mutex<BrokerState, ()>(b.state, { mut st =>
+        st.settle_gen += 1u64
+        st.arbiter.clear_resume_pending()
+    })
+
+    let parked_ids: Vec<str> = []
+    let refused_list: Vec<(str, str)> = []
+    for t in tenants_to_yield {
+        let r: YieldCallResult = b.yield_one(t, "job:${lease.label}", lease.summary, false, lease.grace_ms, false)
+        match r {
+            .Parked => parked_ids.push(t.id.clone()),
+            .Down { .. } => (),
+            .Refused { error } => refused_list.push((t.id.clone(), error)),
+        }
+    }
+
+    let (revoked_msg, still_holder): (Option<str>, bool) = std.sync.Shared.with_mutex<BrokerState, (Option<str>, bool)>(b.state, { mut st =>
+        let rev: Option<str> = match st.arbiter.revoked_leases.lookup(lease.id) {
+            .Some(rv) => .Some(rv.revoked),
+            .None => .None,
+        }
+        let same: bool = match st.arbiter.holder {
+            .Some(h) => h.id == lease.id,
+            .None => false,
+        }
+        (rev, same)
+    })
+
+    if revoked_msg is .Some(rmsg) {
+        return b.abort_grant(lease, parked_ids, 409u16, "owner-game", rmsg, [], from_drain)
+    }
+    if !still_holder {
+        return b.abort_grant(lease, parked_ids, 410u16, "holder-exited", "pid ${lease.pid} exited before the lease was granted", [], from_drain)
+    }
+    if cancelled.load(std.sync.Ordering.Acquire) {
+        return b.abort_grant(lease, parked_ids, 499u16, "client-disconnected", "client disconnected before the lease was granted", [], from_drain)
+    }
+    if !refused_list.is_empty() {
+        return b.abort_grant(lease, parked_ids, 503u16, "yield-failed", "tenant refused yield", refused_list, from_drain)
+    }
+
+    let elapsed: u64 = now_ms() - t0
+    let ts: str = now_iso()
+    let granted_opt: Option<Lease> = std.sync.Shared.with_mutex<BrokerState, Option<Lease>>(b.state, { mut st =>
+        st.arbiter.mark_granted(lease.id, elapsed, ts)
+    })
+    let .Some(final_lease) = granted_opt else {
+        return b.abort_grant(lease, parked_ids, 410u16, "holder-exited", "pid ${lease.pid} exited before the lease was granted", [], from_drain)
+    }
+    broker_save_state(b)
+    HttpReply { status: 200u16, body: encode_grant_json(final_lease, parked_ids, elapsed) }
+}
+
+priv fn GpuBroker.abort_grant(
+    b: GpuBroker,
+    lease: Lease,
+    parked_ids: Vec<str>,
+    status: u16,
+    reason: str,
+    error: str,
+    refused_list: Vec<(str, str)>,
+    from_drain: bool,
+) -> HttpReply needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (card_free_now, has_waiters): (bool, bool) = std.sync.Shared.with_mutex<BrokerState, (bool, bool)>(b.state, { mut st =>
+        let _ = st.arbiter.abort_reserved(lease.id)
+        (st.arbiter.card_free(), !st.arbiter.waiters.is_empty())
+    })
+    broker_unwatch_if_unused(b, lease.pid)
+
+    if (status == 410u16 || status == 499u16) && card_free_now && has_waiters {
+        if !from_drain {
+            b.drain_queue()
+        }
+        return HttpReply { status, body: encode_abort_json(reason, error, []) }
+    }
+
+    let resumed: Vec<str> = []
+    if card_free_now {
+        for tid in parked_ids {
+            if b.resume_tenant(tid, lease.label) {
+                resumed.push(tid.clone())
+            }
+        }
+    }
+    let body: str = if status == 503u16 {
+        encode_yield_failed_json(refused_list, resumed)
+    } else {
+        encode_abort_json(reason, error, resumed)
+    }
+    let reply: HttpReply = HttpReply { status, body }
+    if status == 503u16 && card_free_now && has_waiters && !from_drain {
+        b.fail_all_waiters(reply.clone())
+    }
+    reply
+}
+
+priv fn GpuBroker.fail_all_waiters(b: GpuBroker, reply: HttpReply) needs { BrokerWatcher } {
+    let (pids, slots): (Vec<u64>, Vec<WaiterSlot>) = std.sync.Shared.with_mutex<BrokerState, (Vec<u64>, Vec<WaiterSlot>)>(b.state, { mut st =>
+        let pids: Vec<u64> = []
+        for w in st.arbiter.waiters { pids.push(w.pid) }
+        st.arbiter.waiters = []
+        let slots: Vec<WaiterSlot> = std.mem.replace<Vec<WaiterSlot>>(mut st.waiter_slots, Vec.new_linear<WaiterSlot>())
+        (pids, move slots)
+    })
+    for p in pids { broker_unwatch_if_unused(b, p) }
+    slots.drain_with { move slot =>
+        deliver_slot(move slot, reply.clone())
+    }
+}
+
+priv fn GpuBroker.after_card_free(b: GpuBroker, prev_holder: str, t_freed: u64) -> Vec<str> needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (should_drain, should_resume): (bool, bool) = std.sync.Shared.with_mutex<BrokerState, (bool, bool)>(b.state, { mut st =>
+        st.arbiter.last_holder_label = prev_holder.clone()
+        if st.stopped || !st.arbiter.card_free() { return (false, false) }
+        if !st.arbiter.waiters.is_empty() || st.arbiter.draining_queue {
+            return (!st.arbiter.draining_queue, false)
+        }
+        (false, true)
+    })
+    if should_drain {
+        b.drain_queue()
+        return []
+    }
+    if should_resume {
+        return b.schedule_resume_all(prev_holder, t_freed)
+    }
+    []
+}
+
+/// Drains the strict FIFO wait queue until a waiter is granted, the owner starts a game, or queue empties.
+pub fn GpuBroker.drain_queue(b: GpuBroker) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let entered: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+        if st.stopped || st.arbiter.draining_queue || !st.arbiter.card_free() || st.arbiter.waiters.is_empty() {
+            return false
+        }
+        st.arbiter.draining_queue = true
+        true
+    })
+    if !entered { return }
+
+    loop {
+        let head_opt: Option<WaiterEntry> = std.sync.Shared.with_mutex<BrokerState, Option<WaiterEntry>>(b.state, { mut st =>
+            if st.stopped || !st.arbiter.card_free() || st.arbiter.waiters.is_empty() {
+                return .None
+            }
+            .Some(st.arbiter.waiters[0u64].clone())
+        })
+        let .Some(head) = head_opt else { break }
+
+        let procs: Vec<Proc> = BrokerWatcher.snap()
+        b.on_procs(procs)
+
+        let bad_pid: Option<str> = check_lease_pid(procs, head.pid)
+        let ts: str = now_iso()
+
+        let step_result: Option<(Lease, Vec<Tenant>, Option<WaiterSlot>, Option<str>)> =
+            std.sync.Shared.with_mutex<BrokerState, Option<(Lease, Vec<Tenant>, Option<WaiterSlot>, Option<str>)>>(b.state, { mut st =>
+                if st.stopped || !st.arbiter.card_free() { return .None }
+                if st.arbiter.waiters.is_empty() || st.arbiter.waiters[0u64].token != head.token {
+                    return .None
+                }
+                let .Some(popped) = st.arbiter.pop_front_waiter() else { return .None }
+                let slot_opt: Option<WaiterSlot> = take_waiter_slot(mut st.waiter_slots, popped.token)
+                if bad_pid is .Some(err) {
+                    let dummy: Lease = Lease {
+                        tier: 1u8,
+                        id: popped.id,
+                        label: popped.label,
+                        pid: popped.pid,
+                        created: popped.created,
+                        summary: popped.summary,
+                        since: ts,
+                        grace_ms: popped.grace_ms,
+                        granted: false,
+                        revoked: .None,
+                    }
+                    return .Some((dummy, [], move slot_opt, .Some(err)))
+                }
+                let created_val: u64 = popped.created
+                for p in procs {
+                    if p.pid == popped.pid {
+                        created_val = p.created
+                        break
+                    }
+                }
+                let lease: Lease = Lease {
+                    tier: 1u8,
+                    id: popped.id,
+                    label: popped.label,
+                    pid: popped.pid,
+                    created: created_val,
+                    summary: popped.summary,
+                    since: ts.clone(),
+                    grace_ms: popped.grace_ms,
+                    granted: false,
+                    revoked: .None,
+                }
+                let loaded: Vec<Tenant> = st.arbiter.loaded_tenants()
+                st.arbiter.holder = .Some(lease.clone())
+                st.arbiter.push_event(ts, "tier 1: dequeued ${lease.label} (pid ${lease.pid}); ${st.arbiter.waiters.len()} still waiting")
+                .Some((lease, loaded, move slot_opt, .None))
+            })
+
+        let .Some((lease, loaded, slot_opt, bad_err)) = move step_result else {
+            let keep_going: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+                !st.stopped && st.arbiter.card_free() && !st.arbiter.waiters.is_empty()
+            })
+            if keep_going { continue } else { break }
+        }
+
+        if bad_err is .Some(err) {
+            broker_unwatch_if_unused(b, lease.pid)
+            if move slot_opt is .Some(slot) {
+                deliver_slot(move slot, HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", err) })
+            }
+            continue
+        }
+
+        let no_cancel: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let res: HttpReply = b.execute_grant(lease, loaded, now_ms(), no_cancel, true)
+        let res_status: u16 = res.status
+        let res_clone: HttpReply = res.clone()
+        if move slot_opt is .Some(slot) {
+            deliver_slot(move slot, move res)
+        }
+        if (res_status == 410u16 || res_status == 499u16) && b.card_free() && b.queue_depth() > 0u64 {
+            continue
+        }
+        if res_status == 503u16 && b.card_free() && b.queue_depth() > 0u64 {
+            b.fail_all_waiters(res_clone)
+        }
+        break
+    }
+
+    let (should_resume, prev_label, retry_drain): (bool, str, bool) =
+        std.sync.Shared.with_mutex<BrokerState, (bool, str, bool)>(b.state, { mut st =>
+            st.arbiter.draining_queue = false
+            if !st.stopped && st.arbiter.card_free() && !st.arbiter.waiters.is_empty() {
+                return (false, "", true)
+            }
+            if !st.stopped && st.arbiter.card_free() && st.arbiter.waiters.is_empty() {
+                let lbl: str = if st.arbiter.last_holder_label.is_empty() { "queue-empty" } else { st.arbiter.last_holder_label.clone() }
+                return (true, lbl, false)
+            }
+            (false, "", false)
+        })
+    if retry_drain {
+        b.drain_queue()
+    } else if should_resume {
+        let _ = b.schedule_resume_all(prev_label, now_ms())
+    }
+}
+
+/// Cancels a parked waiter (client disconnect -> 499, or timeout -> 408).
+pub fn GpuBroker.cancel_waiter(b: GpuBroker, token: u64, status: u16, reason: str, body: str) -> bool needs { BrokerWatcher, std.sys.Clock } {
+    let ts: str = now_iso()
+    let (removed, slot_opt): (Option<WaiterEntry>, Option<WaiterSlot>) =
+        std.sync.Shared.with_mutex<BrokerState, (Option<WaiterEntry>, Option<WaiterSlot>)>(b.state, { mut st =>
+            let w: Option<WaiterEntry> = st.arbiter.remove_waiter(token)
+            let s: Option<WaiterSlot> = take_waiter_slot(mut st.waiter_slots, token)
+            if w is .Some(entry) {
+                st.arbiter.push_event(ts, "tier 1: queued waiter ${entry.label} (pid ${entry.pid}) ${reason}; removed from queue (${st.arbiter.waiters.len()} still waiting)")
+                return (.Some(entry), move s)
+            }
+            (.None, move s)
+        })
+    if removed is .Some(entry) {
+        broker_unwatch_if_unused(b, entry.pid)
+        if move slot_opt is .Some(slot) {
+            deliver_slot(move slot, HttpReply { status, body: body.clone() })
+        }
+        return true
+    }
+    if move slot_opt is .Some(slot) {
+        deliver_slot(move slot, HttpReply { status, body: body.clone() })
+    }
+    false
+}
+
+/// Either an immediate HTTP reply or a parked FIFO waiter handle for event-driven awaiting.
+pub linear enum AcquireWaitStart {
+    Done { reply: HttpReply },
+    Parked {
+        ch: std.sync.Channel<HttpReply>,
+        token: u64,
+        timeout_ms: Option<u64>,
+        t_queued: u64,
+    },
+}
+
+/// Begins `POST /acquire`: returns `Done` immediately if granted/repointed/rejected, or `Parked`
+/// with an owned wakeup channel so the caller can await it (and monitor a TCP socket for EOF/RST
+/// without spawning nested tasks).
+pub fn GpuBroker.acquire_begin(
+    b: GpuBroker,
+    req: AcquireReq,
+    cancelled: std.sync.Atomic<bool>,
+) -> AcquireWaitStart needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0: u64 = now_ms()
+    let .Some(job_id) = req.job_id else {
+        return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "need jobId and pid") } }
+    }
+    if job_id.is_empty() || req.pid_invalid {
+        return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "need jobId and pid") } }
+    }
+    let .Some(pid) = req.pid else {
+        return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "need jobId and pid") } }
+    }
+    let broker_pid: u64 = std.sync.Shared.with_mutex<BrokerState, u64>(b.state, { mut st => st.cfg.broker_pid })
+    if broker_pid != 0u64 && pid == broker_pid {
+        return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "pid is the broker") } }
+    }
+    if req.resource is .Some(res_name) {
+        if res_name != RESOURCE {
+            return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "only ${RESOURCE}") } }
+        }
+    }
+    if req.wait && req.timeout_invalid {
+        return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "timeoutMs must be a non-negative finite number") } }
+    }
+
+    let is_repoint: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+        match st.arbiter.holder {
+            .Some(h) => h.id == job_id && h.granted,
+            .None => false,
+        }
+    })
+    if is_repoint {
+        return .Done { reply: b.repoint(RepointReq { job_id: .Some(job_id.clone()), pid: .Some(pid), resource: req.resource.clone() }) }
+    }
+
+    let already_q: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+        st.arbiter.has_waiter_job(job_id)
+    })
+    if already_q {
+        return .Done { reply: HttpReply { status: 409u16, body: encode_reason_error_json("already-queued", "jobId ${job_id} is already waiting in the queue") } }
+    }
+
+    let procs: Vec<Proc> = BrokerWatcher.snap()
+    b.on_procs(procs)
+    if check_lease_pid(procs, pid) is .Some(err) {
+        return .Done { reply: HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", err) } }
+    }
+    if cancelled.load(std.sync.Ordering.Acquire) {
+        return .Done { reply: HttpReply { status: 499u16, body: encode_reason_error_json("client-disconnected", "client disconnected before acquiring") } }
+    }
+
+    let created_val: u64 = 0u64
+    for p in procs {
+        if p.pid == pid {
+            created_val = p.created
+            break
+        }
+    }
+    let label: str = match req.label {
+        .Some(l) => if l.is_empty() { job_id.clone() } else { l },
+        .None => job_id.clone(),
+    }
+    let grace_ms: u64 = req.grace_ms ?? DEFAULT_GRACE_MS
+    let timeout_ms: Option<u64> = if req.wait { req.timeout_ms } else { .None }
+    let ts: str = now_iso()
+
+    let ch: std.sync.Channel<HttpReply> = std.sync.Channel.new<HttpReply>(1u64)
+    let sink: std.sync.Sink<HttpReply> = ch.sink()
+
+    let (plan, busy_body): (AcquirePlan, str) =
+        std.sync.Shared.with_mutex<BrokerState, (AcquirePlan, str)>(b.state, { mut st =>
+            let plan: AcquirePlan = st.arbiter.plan_acquire(
+                job_id,
+                label,
+                pid,
+                created_val,
+                req.summary,
+                grace_ms,
+                req.wait,
+                timeout_ms,
+                ts,
+            )
+            match plan {
+                .Queued { token, .. } => {
+                    st.waiter_slots.push_linear(WaiterSlot { token, sink: move sink })
+                    (plan, "")
+                },
+                .Reject { status, reason, error } => {
+                    std.sync.Sink.release(move sink)
+                    let body: str = if status == 409u16 && reason == "owner-game" && !st.arbiter.owner_games.is_empty() {
+                        encode_owner_game_busy_json(st.arbiter.owner_games[0u64].clone())
+                    } else if status == 409u16 && reason == "held" {
+                        encode_held_busy_json(st.arbiter)
+                    } else if status == 409u16 && reason == "queued" {
+                        encode_queued_busy_json(st.arbiter.waiters)
+                    } else if status == 408u16 {
+                        encode_timeout_json(0u64)
+                    } else {
+                        encode_reason_error_json(reason, error)
+                    }
+                    (plan, body)
+                },
+                _ => {
+                    std.sync.Sink.release(move sink)
+                    (plan, "")
+                },
+            }
+        })
+
+    match plan {
+        .Repoint { .. } => {
+            std.sync.Channel.release(move ch)
+            .Done { reply: b.repoint(RepointReq { job_id: .Some(job_id.clone()), pid: .Some(pid), resource: req.resource.clone() }) }
+        },
+        .Reject { status, .. } => {
+            std.sync.Channel.release(move ch)
+            .Done { reply: HttpReply { status, body: busy_body } }
+        },
+        .StartGrant { lease, tenants_to_yield } => {
+            std.sync.Channel.release(move ch)
+            .Done { reply: b.execute_grant(lease, tenants_to_yield, t0, cancelled, false) }
+        },
+        .Queued { token, .. } => {
+            BrokerWatcher.watch(pid)
+            .Parked { ch: move ch, token, timeout_ms, t_queued: now_ms() }
+        },
+    }
+}
+
+/// Handles `POST /acquire` (with optional `wait: true`, `timeoutMs`, and external cancellation flag).
+pub fn GpuBroker.acquire(
+    b: GpuBroker,
+    req: AcquireReq,
+    cancelled: std.sync.Atomic<bool>,
+) -> HttpReply needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match b.acquire_begin(req, cancelled) {
+        .Done { reply } => reply,
+        .Parked { ch, token, timeout_ms, t_queued } => b.await_waiter(move ch, token, timeout_ms, t_queued, cancelled),
+    }
+}
+
+priv fn GpuBroker.await_waiter(
+    b: GpuBroker,
+    move ch: std.sync.Channel<HttpReply>,
+    token: u64,
+    timeout_ms: Option<u64>,
+    t_queued: u64,
+    cancelled: std.sync.Atomic<bool>,
+) -> HttpReply needs { BrokerWatcher, std.sys.Clock } {
+    defer std.sync.Channel.release(move ch)
+    let deadline_opt: Option<u64> = match timeout_ms {
+        .Some(ms) => .Some(t_queued + ms),
+        .None => .None,
+    }
+    loop {
+        if cancelled.load(std.sync.Ordering.Acquire) {
+            let body: str = encode_reason_error_json("client-disconnected", "client disconnected while waiting")
+            let _ = b.cancel_waiter(token, 499u16, "disconnected", body.clone())
+            return HttpReply { status: 499u16, body }
+        }
+        let slice_ns: u64 = match deadline_opt {
+            .Some(dl) => {
+                let now_t: u64 = now_ms()
+                if now_t >= dl {
+                    let waited: u64 = now_t - t_queued
+                    let body: str = encode_timeout_json(waited)
+                    let _ = b.cancel_waiter(token, 408u16, "timed out", body.clone())
+                    return HttpReply { status: 408u16, body }
+                }
+                let rem_ms: u64 = dl - now_t
+                let cap_ms: u64 = if rem_ms < 25u64 { rem_ms } else { 25u64 }
+                cap_ms * 1_000_000u64
+            },
+            .None => 25_000_000u64,
+        }
+        match ch.recv_timeout(slice_ns) {
+            .Ok(reply) => return reply,
+            .Err(err) => match err {
+                std.sync.RecvTimeoutError.Closed => {
+                    return HttpReply { status: 503u16, body: encode_reason_error_json("broker-stopping", "gpu-broker stopped") }
+                },
+                std.sync.RecvTimeoutError.Timeout => continue,
+            },
+        }
+    }
+}
+
+/// Handles `POST /repoint` (and same-jobId `POST /acquire` repoint).
+pub fn GpuBroker.repoint(b: GpuBroker, req: RepointReq) -> HttpReply needs { BrokerWatcher, std.sys.Fs, std.sys.Clock } {
+    let .Some(job_id) = req.job_id else {
+        return HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "need jobId and pid") }
+    }
+    if job_id.is_empty() || req.pid_invalid {
+        return HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "need jobId and pid") }
+    }
+    let .Some(pid) = req.pid else {
+        return HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "need jobId and pid") }
+    }
+    if req.resource is .Some(res_name) {
+        if res_name != RESOURCE {
+            return HttpReply { status: 400u16, body: encode_reason_error_json("bad-request", "only ${RESOURCE}") }
+        }
+    }
+    let procs: Vec<Proc> = BrokerWatcher.snap()
+    let created_val: u64 = 0u64
+    for p in procs {
+        if p.pid == pid {
+            created_val = p.created
+            break
+        }
+    }
+    let ts: str = now_iso()
+    let rep: Option<(Lease, u64)> = std.sync.Shared.with_mutex<BrokerState, Option<(Lease, u64)>>(b.state, { mut st =>
+        st.arbiter.repoint(job_id, pid, created_val, ts)
+    })
+    let .Some((lease, prev_pid)) = rep else {
+        return HttpReply { status: 404u16, body: encode_reason_error_json("not-held", "lease ${job_id} is not held") }
+    }
+    if prev_pid != pid {
+        BrokerWatcher.watch(pid)
+        broker_unwatch_if_unused(b, prev_pid)
+        broker_save_state(b)
+    }
+    HttpReply { status: 200u16, body: encode_repoint_json(lease) }
+}
+
+/// Handles `POST /release`.
+pub fn GpuBroker.release_lease(b: GpuBroker, req: ReleaseReq) -> HttpReply needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(job_id) = req.job_id else {
+        return HttpReply { status: 404u16, body: encode_release_not_held_json() }
+    }
+    let ts: str = now_iso()
+    let plan: ReleasePlan = std.sync.Shared.with_mutex<BrokerState, ReleasePlan>(b.state, { mut st =>
+        st.arbiter.release(job_id, ts)
+    })
+    match plan {
+        .Revoked { revoked, cut } => HttpReply { status: 200u16, body: encode_release_revoked_json(revoked, cut) },
+        .NotHeld => HttpReply { status: 404u16, body: encode_release_not_held_json() },
+        .Released { label, pid, unwatch, has_waiters: _, card_free } => {
+            broker_save_state(b)
+            if unwatch {
+                broker_unwatch_if_unused(b, pid)
+            }
+            let resumed: Vec<str> = if card_free {
+                b.after_card_free(label, now_ms())
+            } else {
+                []
+            }
+            HttpReply { status: 200u16, body: encode_release_ok_json(resumed) }
+        },
+    }
+}
+
+/// Handles `POST /tenants/register`.
+pub fn GpuBroker.register_tenant(b: GpuBroker, req: RegisterTenantReq) -> HttpReply needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(id) = req.id else {
+        return HttpReply { status: 400u16, body: encode_error_json("need id, yieldUrl, resumeUrl") }
+    }
+    let .Some(yield_url) = req.yield_url else {
+        return HttpReply { status: 400u16, body: encode_error_json("need id, yieldUrl, resumeUrl") }
+    }
+    let .Some(resume_url) = req.resume_url else {
+        return HttpReply { status: 400u16, body: encode_error_json("need id, yieldUrl, resumeUrl") }
+    }
+    if id.is_empty() || yield_url.is_empty() || resume_url.is_empty() {
+        return HttpReply { status: 400u16, body: encode_error_json("need id, yieldUrl, resumeUrl") }
+    }
+    if req.resource is .Some(res_name) {
+        if res_name != RESOURCE {
+            return HttpReply { status: 400u16, body: encode_error_json("only ${RESOURCE}") }
+        }
+    }
+    let ts: str = now_iso()
+    let (tenant, card_free, busy_why): (Tenant, bool, Option<(str, Option<str>, bool, u64)>) =
+        std.sync.Shared.with_mutex<BrokerState, (Tenant, bool, Option<(str, Option<str>, bool, u64)>)>(b.state, { mut st =>
+            let t: Tenant = st.arbiter.register_tenant(id, req.vram_gb, yield_url, resume_url, req.status_url, ts)
+            let free: bool = st.arbiter.card_free()
+            let why: Option<(str, Option<str>, bool, u64)> = if !free && t.parked.is_none() {
+                if st.arbiter.holder is .Some(h) {
+                    .Some(("job:${h.label}", h.summary.clone(), false, h.grace_ms))
+                } else if !st.arbiter.owner_games.is_empty() {
+                    .Some(("owner:${st.arbiter.owner_games[0u64].name}", .Some("Owner is gaming"), true, 0u64))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            (t, free, why)
+        })
+    broker_save_state(b)
+    if busy_why is .Some((reason, summary, urgent, grace_ms)) {
+        let _ = b.yield_one(tenant.clone(), reason, summary, urgent, grace_ms, true)
+    } else if card_free && tenant.parked.is_some() {
+        let _ = b.resume_tenant(tenant.id, "register")
+    }
+    HttpReply { status: 200u16, body: encode_register_ok_json(tenant, card_free) }
+}
+
+/// Handles `DELETE /tenants/:id`.
+pub fn GpuBroker.unregister_tenant(b: GpuBroker, id: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock } {
+    let ts: str = now_iso()
+    let had: bool = std.sync.Shared.with_mutex<BrokerState, bool>(b.state, { mut st =>
+        st.arbiter.unregister_tenant(id, ts)
+    })
+    if had {
+        broker_save_state(b)
+        return HttpReply { status: 200u16, body: "{\"ok\":true}" }
+    }
+    HttpReply { status: 404u16, body: "{\"ok\":false}" }
+}

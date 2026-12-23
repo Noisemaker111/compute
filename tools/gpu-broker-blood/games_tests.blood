@@ -1,0 +1,170 @@
+/// Unit tests for `games.blood` (1:1 parity with `tools/gpu-broker/gpu-broker.test.ts` Direction A & B
+/// plus `pc-probe watch` NDJSON event parsing and `check_lease_pid`).
+namespace gpu_broker
+
+priv fn mk_proc(pid: u64, ppid: u64, name: str, visible: bool = false, path: Option<str> = .None, created: u64 = 0u64) -> Proc {
+    let c: u64 = if created == 0u64 { pid * 10u64 } else { created }
+    Proc { pid, ppid, name: name.clone(), created: c, visible, path: path.clone() }
+}
+
+priv const ARK_PATH: str = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\ARK Survival Ascended\\ShooterGame\\Binaries\\Win64\\ArkAscended.exe"
+priv const ARK_SERVER_PATH: str = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\ARK Survival Ascended Dedicated Server\\ShooterGame\\Binaries\\Win64\\ArkAscendedServer.exe"
+
+test "classify direction A ArkAscended under claude is agent game" {
+    let mem: AgentMemory = AgentMemory.new()
+    let procs: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(100u64, 90u64, "explorer.exe", true, .Some("C:\\Windows\\explorer.exe")),
+        mk_proc(200u64, 100u64, "T3 Code (Nightly).exe", true),
+        mk_proc(210u64, 200u64, "claude.exe"),
+        mk_proc(220u64, 210u64, "bash.exe"),
+        mk_proc(230u64, 220u64, "bun.exe"),
+        mk_proc(240u64, 230u64, "ArkAscended.exe", true, .Some(ARK_PATH)),
+    ]
+    let c: Classified = classify(procs, Set.new<u64>(), [], mut mem)
+    assert c.owner.is_empty()
+    assert c.agent.len() == 1u64
+    assert c.agent[0u64].name == "ArkAscended.exe"
+    assert c.agent[0u64].why.contains("claude.exe")
+}
+
+test "classify direction A pc-sandbox-supervisor under WMI is agent game" {
+    let mem: AgentMemory = AgentMemory.new()
+    let procs: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(300u64, 290u64, "WmiPrvSE.exe"),
+        mk_proc(310u64, 300u64, "bun.exe"),
+        mk_proc(320u64, 310u64, "pc-sandbox-supervisor.exe"),
+        mk_proc(330u64, 320u64, "bun.exe"),
+        mk_proc(340u64, 330u64, "ArkAscended.exe", true, .Some(ARK_PATH)),
+    ]
+    let c: Classified = classify(procs, Set.new<u64>(), [], mut mem)
+    assert c.owner.is_empty()
+    assert c.agent.len() == 1u64
+}
+
+test "classify direction A headless dedicated server is never a game" {
+    let mem: AgentMemory = AgentMemory.new()
+    let procs: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(400u64, 100u64, "ArkAscendedServer.exe", false, .Some(ARK_SERVER_PATH)),
+    ]
+    let c: Classified = classify(procs, Set.new<u64>(), [], mut mem)
+    assert c.owner.is_empty()
+    assert c.agent.is_empty()
+}
+
+test "classify direction A game under Tier 1 lease pid is job game" {
+    let mem1: AgentMemory = AgentMemory.new()
+    let mem2: AgentMemory = AgentMemory.new()
+    let procs: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(100u64, 90u64, "explorer.exe", true, .Some("C:\\Windows\\explorer.exe")),
+        mk_proc(500u64, 100u64, "WindowsTerminal.exe", true),
+        mk_proc(510u64, 500u64, "pwsh.exe"),
+        mk_proc(520u64, 510u64, "node.exe"),
+        mk_proc(530u64, 520u64, "bash.exe"),
+        mk_proc(540u64, 530u64, "ArkAscended.exe", true, .Some(ARK_PATH)),
+    ]
+    let c1: Classified = classify(procs, Set.new<u64>(), [], mut mem1)
+    assert c1.owner.len() == 1u64
+    assert c1.owner[0u64].pid == 540u64
+
+    let leases: Set<u64> = Set.new<u64>()
+    let _ = leases.insert(530u64)
+    let c2: Classified = classify(procs, leases, [], mut mem2)
+    assert c2.owner.is_empty()
+    assert c2.agent.len() == 1u64
+    assert c2.agent[0u64].why == "under GPU lease pid 530"
+}
+
+test "classify direction A AgentMemory survives launcher exit" {
+    let mem: AgentMemory = AgentMemory.new()
+    let launching: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(100u64, 90u64, "explorer.exe", true, .Some("C:\\Windows\\explorer.exe")),
+        mk_proc(600u64, 100u64, "claude.exe"),
+        mk_proc(610u64, 600u64, "bun.exe"),
+        mk_proc(620u64, 610u64, "Launcher.exe"),
+        mk_proc(630u64, 620u64, "Game.exe", false),
+    ]
+    let c0: Classified = classify(launching, Set.new<u64>(), [], mut mem)
+    assert c0.owner.is_empty()
+
+    let later: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(100u64, 90u64, "explorer.exe", true, .Some("C:\\Windows\\explorer.exe")),
+        mk_proc(600u64, 100u64, "claude.exe"),
+        mk_proc(630u64, 620u64, "Game.exe", true, .Some("D:\\SteamLibrary\\steamapps\\common\\Game\\Game.exe")),
+    ]
+    let fresh_mem: AgentMemory = AgentMemory.new()
+    assert classify(later, Set.new<u64>(), [], mut fresh_mem).owner.len() == 1u64
+
+    let c1: Classified = classify(later, Set.new<u64>(), [], mut mem)
+    assert c1.owner.is_empty()
+    assert c1.agent.len() == 1u64
+    assert c1.agent[0u64].why.contains("claude.exe")
+}
+
+test "classify direction B Steam KnownGames reused parent and non-games" {
+    let mem: AgentMemory = AgentMemory.new()
+    let steam_procs: Vec<Proc> = [
+        mk_proc(4u64, 0u64, "System"),
+        mk_proc(100u64, 90u64, "explorer.exe", true, .Some("C:\\Windows\\explorer.exe")),
+        mk_proc(700u64, 100u64, "steam.exe", true, .Some("C:\\Program Files (x86)\\Steam\\steam.exe")),
+        mk_proc(710u64, 700u64, "steamwebhelper.exe", true, .Some("C:\\Program Files (x86)\\Steam\\bin\\cef\\steamwebhelper.exe")),
+        mk_proc(720u64, 700u64, "ArkAscended.exe", true, .Some(ARK_PATH)),
+    ]
+    let cs: Classified = classify(steam_procs, Set.new<u64>(), [], mut mem)
+    assert cs.owner.len() == 1u64
+    assert cs.owner[0u64].name == "ArkAscended.exe"
+    assert cs.agent.is_empty()
+
+    // Known game outside library + another drive's Steam library
+    let mem2: AgentMemory = AgentMemory.new()
+    let mixed: Vec<Proc> = [
+        mk_proc(800u64, 100u64, "Factorio.exe", true, .Some("D:\\Games\\SteamLibrary\\steamapps\\common\\Factorio\\bin\\x64\\Factorio.exe")),
+        mk_proc(810u64, 100u64, "cs2.exe", true, .Some("E:\\cs2\\cs2.exe")),
+    ]
+    assert classify(mixed, Set.new<u64>(), [], mut mem2).owner.len() == 2u64
+
+    // Reused parent PID created AFTER child does NOT claim owner's game
+    let mem3: AgentMemory = AgentMemory.new()
+    let reused: Vec<Proc> = [
+        mk_proc(900u64, 950u64, "Game.exe", true, .Some("C:\\XboxGames\\Game\\Content\\Game.exe"), 1000u64),
+        mk_proc(950u64, 100u64, "claude.exe", false, .None, 5000u64),
+    ]
+    let cr: Classified = classify(reused, Set.new<u64>(), [], mut mem3)
+    assert cr.owner.len() == 1u64
+    assert cr.owner[0u64].pid == 900u64
+
+    // Ordinary apps are not games
+    let mem4: AgentMemory = AgentMemory.new()
+    let apps: Vec<Proc> = [
+        mk_proc(1000u64, 100u64, "chrome.exe", true, .Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")),
+        mk_proc(1010u64, 100u64, "Discord.exe", true, .Some("C:\\Users\\x\\AppData\\Local\\Discord\\app\\Discord.exe")),
+    ]
+    let ca: Classified = classify(apps, Set.new<u64>(), [], mut mem4)
+    assert ca.owner.is_empty()
+    assert ca.agent.is_empty()
+}
+
+test "parse_probe_line NDJSON and check_lease_pid agent roots" {
+    let ev1: ProbeEvent = parse_probe_line("{\"ev\":\"exit\",\"pid\":4242}")
+    assert ev1 == ProbeEvent.Exit { pid: 4242u64 }
+
+    let ev2: ProbeEvent = parse_probe_line("{\"ev\":\"procs\",\"why\":\"fg\",\"procs\":[[100,4,\"explorer.exe\",1000,true,\"C:\\\\Windows\\\\explorer.exe\"],[200,100,\"claude.exe\",2000,false,null]]}")
+    match ev2 {
+        ProbeEvent.Procs { why, procs } => {
+            assert why == "fg"
+            assert procs.len() == 2u64
+            assert procs[0u64].pid == 100u64
+            assert procs[0u64].visible
+            assert procs[1u64].name == "claude.exe"
+            assert procs[1u64].path.is_none()
+            assert check_lease_pid(procs, 200u64).is_some()
+            assert check_lease_pid(procs, 100u64).is_none()
+        },
+        _ => assert false,
+    }
+}

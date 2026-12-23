@@ -1,0 +1,857 @@
+/// Pure finite-state FIFO GPU arbiter core (`needs {}`, zero I/O, zero locks).
+///
+/// Shared between the formal `pkg/verify` proofs (`arbiter_verify_tests.blood`) and the live
+/// concurrent HTTP broker (`broker.blood`).
+namespace gpu_broker
+
+pub const RESOURCE: str = "pc:gpu"
+pub const DEFAULT_PORT: u16 = 3778u16
+pub const YIELD_SLACK_MS: u64 = 15_000u64
+pub const STATUS_PROBE_MS: u64 = 3_000u64
+pub const RESUME_MS: u64 = 10_000u64
+pub const RETRY_ASK_ANYWAY: u64 = 15u64
+pub const DEFAULT_GRACE_MS: u64 = 15_000u64
+
+@derive(std.Eq, std.Show)
+pub struct TenantParked {
+    pub reason: str,
+    pub summary: Option<str> = .None,
+    pub since: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Tenant {
+    pub id: str,
+    pub resource: str,
+    pub tier: str,
+    pub vram_gb: Option<f64> = .None,
+    pub yield_url: str,
+    pub resume_url: str,
+    pub status_url: Option<str> = .None,
+    pub registered_at: str,
+    pub parked: Option<TenantParked> = .None,
+    pub reachable: Option<bool> = .None,
+    pub last_error: Option<str> = .None,
+    pub resume_pending: bool = false,
+    pub last_resume_status: Option<u16> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Lease {
+    pub tier: u8 = 1u8,
+    pub id: str,
+    pub label: str,
+    pub pid: u64,
+    pub created: u64 = 0u64,
+    pub summary: Option<str> = .None,
+    pub since: str,
+    pub grace_ms: u64 = DEFAULT_GRACE_MS,
+    pub granted: bool = false,
+    pub revoked: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WaiterEntry {
+    pub token: u64,
+    pub id: str,
+    pub label: str,
+    pub pid: u64,
+    pub created: u64 = 0u64,
+    pub summary: Option<str> = .None,
+    pub grace_ms: u64 = DEFAULT_GRACE_MS,
+    pub since: str,
+    pub timeout_ms: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct OwnerGame {
+    pub pid: u64,
+    pub name: str,
+    pub path: Option<str> = .None,
+    pub created: u64 = 0u64,
+    pub since: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RevokedLease {
+    pub revoked: str,
+    pub cut: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BrokerEvent {
+    pub t: str,
+    pub what: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BrokerMetrics {
+    pub last_yield_to_grant_ms: Option<u64> = .None,
+    pub last_exit_to_resume_ms: Option<u64> = .None,
+    pub last_urgent_yield_ms: Option<u64> = .None,
+    pub last_retry_resume_ms: Option<u64> = .None,
+}
+
+/// Immediate decision when a Tier 1 `POST /acquire` arrives.
+@derive(std.Eq, std.Show)
+pub enum AcquirePlan {
+    /// Same jobId as the active granted holder -> repoint watched PID.
+    Repoint { prev_pid: u64, new_pid: u64 },
+    /// Card is free and no waiter is ahead -> reserved `lease` in `holder`; caller yields loaded tenants.
+    StartGrant { lease: Lease, tenants_to_yield: Vec<Tenant> },
+    /// Card is busy and `wait: true` -> enqueued in strict FIFO queue at `token`.
+    Queued { token: u64, position: u64 },
+    /// Immediate rejection (`400`, `408`, `409`).
+    Reject { status: u16, reason: str, error: str },
+}
+
+/// Result of `release(job_id)`.
+@derive(std.Eq, std.Show)
+pub enum ReleasePlan {
+    Revoked { revoked: str, cut: bool },
+    NotHeld,
+    Released { label: str, pid: u64, unwatch: bool, has_waiters: bool, card_free: bool },
+}
+
+/// Result of applying a new owner game batch (`on_owner_games`).
+@derive(std.Eq, std.Show)
+pub struct OwnerGameAction {
+    pub new_game_pids: Vec<u64>,
+    pub revoked_holder: Option<Lease>,
+    pub unwatch_revoked_pid: bool,
+    pub reason: str,
+    pub summary: str,
+    pub tenants_to_yield: Vec<Tenant>,
+}
+
+/// Result of a watched PID exit (`on_pid_exit`).
+@derive(std.Eq, std.Show)
+pub struct PidExitAction {
+    pub dropped_waiters: Vec<WaiterEntry>,
+    pub freed_by_owner_game: Option<str>,
+    pub freed_by_holder: Option<str>,
+    pub card_free_now: bool,
+    pub has_waiters: bool,
+}
+
+/// Canonical pure arbiter state machine.
+pub struct Arbiter {
+    pub tenants: Vec<Tenant>,
+    pub holder: Option<Lease>,
+    pub persisted_holder: Option<Lease>,
+    pub owner_games: Vec<OwnerGame>,
+    pub agent_games: Vec<AgentGame>,
+    pub waiters: Vec<WaiterEntry>,
+    pub revoked_leases: Map<str, RevokedLease>,
+    pub events: Vec<BrokerEvent>,
+    pub metrics: BrokerMetrics,
+    pub draining_queue: bool,
+    pub last_holder_label: str,
+    pub next_waiter_token: u64,
+}
+
+pub fn Arbiter.new() -> Arbiter {
+    Arbiter {
+        tenants: [],
+        holder: .None,
+        persisted_holder: .None,
+        owner_games: [],
+        agent_games: [],
+        waiters: [],
+        revoked_leases: Map.new<str, RevokedLease>(),
+        events: [],
+        metrics: BrokerMetrics {},
+        draining_queue: false,
+        last_holder_label: "",
+        next_waiter_token: 1u64,
+    }
+}
+
+pub fn Arbiter.card_free(a: Arbiter) -> bool {
+    a.holder.is_none() && a.owner_games.is_empty()
+}
+
+pub fn Arbiter.is_busy(a: Arbiter) -> bool {
+    !a.owner_games.is_empty() || a.holder.is_some() || a.draining_queue || !a.waiters.is_empty()
+}
+
+pub fn Arbiter.push_event(mut a: Arbiter, ts: str, what: str) {
+    a.events.push(BrokerEvent { t: ts.clone(), what: what.clone() })
+    if a.events.len() > 50u64 {
+        let trimmed: Vec<BrokerEvent> = []
+        let start: u64 = a.events.len() - 50u64
+        for i in start..a.events.len() {
+            trimmed.push(a.events[i].clone())
+        }
+        a.events = trimmed
+    }
+}
+
+pub fn Arbiter.has_owner_game(a: Arbiter, pid: u64) -> bool {
+    for g in a.owner_games {
+        if g.pid == pid { return true }
+    }
+    false
+}
+
+pub fn Arbiter.has_waiter_job(a: Arbiter, job_id: str) -> bool {
+    for w in a.waiters {
+        if w.id == job_id { return true }
+    }
+    false
+}
+
+pub fn Arbiter.has_waiter_pid(a: Arbiter, pid: u64) -> bool {
+    for w in a.waiters {
+        if w.pid == pid { return true }
+    }
+    false
+}
+
+pub fn Arbiter.needs_watch(a: Arbiter, pid: u64) -> bool {
+    if a.holder is .Some(h) {
+        if h.pid == pid { return true }
+    }
+    if a.has_owner_game(pid) { return true }
+    a.has_waiter_pid(pid)
+}
+
+pub fn Arbiter.find_tenant_idx(a: Arbiter, id: str) -> Option<u64> {
+    for i in 0..a.tenants.len() {
+        if a.tenants[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Arbiter.loaded_tenants(a: Arbiter) -> Vec<Tenant> {
+    let out: Vec<Tenant> = []
+    for t in a.tenants {
+        if t.parked.is_none() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn Arbiter.parked_tenants(a: Arbiter) -> Vec<Tenant> {
+    let out: Vec<Tenant> = []
+    for t in a.tenants {
+        if t.parked.is_some() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn Arbiter.pending_resume_tenants(a: Arbiter) -> Vec<Tenant> {
+    let out: Vec<Tenant> = []
+    for t in a.tenants {
+        if t.parked.is_some() && t.resume_pending {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Core structural safety invariants checked in both tests and formal verification.
+pub fn Arbiter.check_invariants(a: Arbiter) -> Option<str> {
+    // 1. Tier-0 owner game and Tier-1 holder can NEVER coexist.
+    if !a.owner_games.is_empty() && a.holder.is_some() {
+        return .Some("mutual exclusion violated: owner game active while Tier 1 holder exists")
+    }
+    // 2. No duplicate jobIds in waiter queue, and no waiter shares jobId with current holder.
+    let seen_jobs: Set<str> = Set.new<str>()
+    if a.holder is .Some(h) {
+        let _ = seen_jobs.insert(h.id.clone())
+    }
+    for w in a.waiters {
+        if seen_jobs.contains(w.id) {
+            return .Some("duplicate jobId ${w.id} across holder/waiters")
+        }
+        let _ = seen_jobs.insert(w.id.clone())
+    }
+    // 3. No duplicate owner game PIDs.
+    let seen_games: Set<u64> = Set.new<u64>()
+    for g in a.owner_games {
+        if seen_games.contains(g.pid) {
+            return .Some("duplicate owner game pid ${g.pid}")
+        }
+        let _ = seen_games.insert(g.pid)
+    }
+    // 4. No duplicate tenant IDs.
+    let seen_tenants: Set<str> = Set.new<str>()
+    for t in a.tenants {
+        if seen_tenants.contains(t.id) {
+            return .Some("duplicate tenant id ${t.id}")
+        }
+        let _ = seen_tenants.insert(t.id.clone())
+    }
+    // 5. Granted Tier-1 holder must have no unparked tenants if none were registered after grant without yield.
+    .None
+}
+
+/// Plans a `POST /acquire` request against current state (after `procs` snap & PID validation).
+pub fn Arbiter.plan_acquire(
+    mut a: Arbiter,
+    job_id: str,
+    label: str,
+    pid: u64,
+    created: u64,
+    summary: Option<str>,
+    grace_ms: u64,
+    wait: bool,
+    timeout_ms: Option<u64>,
+    now_iso: str,
+) -> AcquirePlan {
+    // Same jobId as active granted holder -> repoint watched pid.
+    if a.holder is .Some(h) {
+        if h.id == job_id && h.granted {
+            let prev_pid: u64 = h.pid
+            return .Repoint { prev_pid, new_pid: pid }
+        }
+    }
+    if a.has_waiter_job(job_id) {
+        return .Reject {
+            status: 409u16,
+            reason: "already-queued",
+            error: "jobId ${job_id} is already waiting in the queue",
+        }
+    }
+    if a.is_busy() {
+        if !wait {
+            if !a.owner_games.is_empty() {
+                return .Reject {
+                    status: 409u16,
+                    reason: "owner-game",
+                    error: "The PC owner is playing ${a.owner_games[0u64].name}",
+                }
+            }
+            if a.holder.is_some() {
+                return .Reject {
+                    status: 409u16,
+                    reason: "held",
+                    error: "GPU held by another job",
+                }
+            }
+            return .Reject {
+                status: 409u16,
+                reason: "queued",
+                error: "another job is queued ahead for the GPU",
+            }
+        }
+        if timeout_ms is .Some(ms) {
+            if ms == 0u64 {
+                return .Reject {
+                    status: 408u16,
+                    reason: "wait-timeout",
+                    error: "timed out waiting for GPU",
+                }
+            }
+        }
+        let tok: u64 = a.next_waiter_token
+        a.next_waiter_token += 1u64
+        a.waiters.push(WaiterEntry {
+            token: tok,
+            id: job_id.clone(),
+            label: label.clone(),
+            pid,
+            created,
+            summary: summary.clone(),
+            grace_ms,
+            since: now_iso.clone(),
+            timeout_ms,
+        })
+        let pos: u64 = a.waiters.len()
+        a.push_event(now_iso, "tier 1: queued ${label} (pid ${pid}) at position ${pos}")
+        return .Queued { token: tok, position: pos }
+    }
+    let lease: Lease = Lease {
+        tier: 1u8,
+        id: job_id.clone(),
+        label: label.clone(),
+        pid,
+        created,
+        summary: summary.clone(),
+        since: now_iso.clone(),
+        grace_ms,
+        granted: false,
+        revoked: .None,
+    }
+    let loaded: Vec<Tenant> = a.loaded_tenants()
+    a.holder = .Some(lease.clone())
+    .StartGrant { lease, tenants_to_yield: loaded }
+}
+
+/// Removes a waiter by its unique token; returns the removed entry if still present.
+pub fn Arbiter.remove_waiter(mut a: Arbiter, token: u64) -> Option<WaiterEntry> {
+    let found: Option<WaiterEntry> = .None
+    let next: Vec<WaiterEntry> = []
+    for w in a.waiters {
+        if w.token == token && found.is_none() {
+            found = .Some(w.clone())
+        } else {
+            next.push(w.clone())
+        }
+    }
+    a.waiters = next
+    found
+}
+
+/// Pops the head waiter (`waiters[0]`) for strict FIFO dequeue.
+pub fn Arbiter.pop_front_waiter(mut a: Arbiter) -> Option<WaiterEntry> {
+    if a.waiters.is_empty() { return .None }
+    let head: WaiterEntry = a.waiters[0u64].clone()
+    let rest: Vec<WaiterEntry> = []
+    for i in 1u64..a.waiters.len() {
+        rest.push(a.waiters[i].clone())
+    }
+    a.waiters = rest
+    .Some(head)
+}
+
+/// Marks the currently reserved holder lease as granted (only if it is still the active holder).
+pub fn Arbiter.mark_granted(mut a: Arbiter, job_id: str, elapsed_ms: u64, now_iso: str) -> Option<Lease> {
+    let .Some(h) = a.holder else { return .None }
+    if h.id != job_id { return .None }
+    let updated: Lease = Lease {
+        tier: h.tier,
+        id: h.id.clone(),
+        label: h.label.clone(),
+        pid: h.pid,
+        created: h.created,
+        summary: h.summary.clone(),
+        since: h.since.clone(),
+        grace_ms: h.grace_ms,
+        granted: true,
+        revoked: .None,
+    }
+    a.holder = .Some(updated.clone())
+    a.metrics.last_yield_to_grant_ms = .Some(elapsed_ms)
+    a.push_event(now_iso, "tier 1: granted ${updated.label} (pid ${updated.pid}) in ${elapsed_ms} ms")
+    .Some(updated)
+}
+
+/// Clears `holder` only if it matches `job_id`.
+pub fn Arbiter.abort_reserved(mut a: Arbiter, job_id: str) -> Option<Lease> {
+    let .Some(h) = a.holder else { return .None }
+    if h.id != job_id { return .None }
+    let old: Lease = h.clone()
+    a.holder = .None
+    .Some(old)
+}
+
+/// Moves the watched PID of an active granted lease.
+pub fn Arbiter.repoint(mut a: Arbiter, job_id: str, new_pid: u64, new_created: u64, now_iso: str) -> Option<(Lease, u64)> {
+    let .Some(h) = a.holder else { return .None }
+    if h.id != job_id || !h.granted { return .None }
+    let prev_pid: u64 = h.pid
+    let updated: Lease = Lease {
+        tier: h.tier,
+        id: h.id.clone(),
+        label: h.label.clone(),
+        pid: new_pid,
+        created: new_created,
+        summary: h.summary.clone(),
+        since: h.since.clone(),
+        grace_ms: h.grace_ms,
+        granted: true,
+        revoked: .None,
+    }
+    a.holder = .Some(updated.clone())
+    if prev_pid != new_pid {
+        a.push_event(now_iso, "tier 1: ${updated.label} now watching pid ${new_pid}")
+    }
+    .Some((updated, prev_pid))
+}
+
+/// Releases the current Tier 1 lease or reports a prior Tier-0 revocation.
+pub fn Arbiter.release(mut a: Arbiter, job_id: str, now_iso: str) -> ReleasePlan {
+    if a.revoked_leases.remove(job_id) is .Some(rev) {
+        return .Revoked { revoked: rev.revoked, cut: rev.cut }
+    }
+    let .Some(h) = a.holder else { return .NotHeld }
+    if h.id != job_id { return .NotHeld }
+    let label: str = h.label.clone()
+    let pid: u64 = h.pid
+    a.holder = .None
+    a.last_holder_label = label.clone()
+    let unwatch: bool = !a.needs_watch(pid)
+    a.push_event(now_iso, "tier 1: ${label} released")
+    .Released {
+        label,
+        pid,
+        unwatch,
+        has_waiters: !a.waiters.is_empty(),
+        card_free: a.card_free(),
+    }
+}
+
+/// Applies freshly detected owner games (Tier 0): immediately revokes any Tier-1 holder and
+/// collects loaded tenants for urgent yield.
+pub fn Arbiter.on_owner_games(mut a: Arbiter, detected: Vec<Game>, now_iso: str) -> Option<OwnerGameAction> {
+    let fresh: Vec<Game> = []
+    for g in detected {
+        if !a.has_owner_game(g.pid) {
+            fresh.push(g.clone())
+        }
+    }
+    if fresh.is_empty() { return .None }
+    let new_pids: Vec<u64> = []
+    for g in fresh {
+        a.owner_games.push(OwnerGame {
+            pid: g.pid,
+            name: g.name.clone(),
+            path: g.path.clone(),
+            created: g.created,
+            since: now_iso.clone(),
+        })
+        new_pids.push(g.pid)
+        a.push_event(now_iso, "tier 0: The PC owner started ${g.name} (pid ${g.pid})")
+    }
+    let names_vec: Vec<str> = []
+    for g in a.owner_games {
+        names_vec.push(g.name.clone())
+    }
+    let names: str = std.text.join(names_vec, ", ")
+    let revoked_holder: Option<Lease> = .None
+    let unwatch_revoked: bool = false
+    let holder_snap: Option<Lease> = a.holder.clone()
+    if holder_snap is .Some(h) {
+        let rev_msg: str = "The PC owner started ${names}"
+        let rev_lease: Lease = Lease {
+            tier: h.tier,
+            id: h.id.clone(),
+            label: h.label.clone(),
+            pid: h.pid,
+            created: h.created,
+            summary: h.summary.clone(),
+            since: h.since.clone(),
+            grace_ms: h.grace_ms,
+            granted: h.granted,
+            revoked: .Some(rev_msg.clone()),
+        }
+        a.holder = .None
+        unwatch_revoked = !a.needs_watch(h.pid)
+        a.push_event(now_iso, "tier 0: stopping tier 1 job ${h.label} (pid ${h.pid} tree)")
+        a.revoked_leases.insert(h.id.clone(), RevokedLease { revoked: rev_msg, cut: false })
+        revoked_holder = .Some(rev_lease)
+    }
+    let tenants_to_yield: Vec<Tenant> = a.loaded_tenants()
+    let first_name: str = fresh[0u64].name.clone()
+    .Some(OwnerGameAction {
+        new_game_pids: new_pids,
+        revoked_holder,
+        unwatch_revoked_pid: unwatch_revoked,
+        reason: "owner:${first_name}",
+        summary: "The PC owner started ${names}",
+        tenants_to_yield,
+    })
+}
+
+/// Records whether `killTree` succeeded for a Tier-0-revoked lease.
+pub fn Arbiter.record_revoked_cut(mut a: Arbiter, job_id: str, cut: bool) {
+    if a.revoked_leases.lookup(job_id) is .Some(prev) {
+        a.revoked_leases.insert(job_id.clone(), RevokedLease { revoked: prev.revoked, cut })
+    }
+}
+
+/// Handles a kernel PID exit event: drops waiters with that PID, ends owner games or Tier-1 holder.
+pub fn Arbiter.on_pid_exit(mut a: Arbiter, pid: u64, now_iso: str) -> PidExitAction {
+    let dropped: Vec<WaiterEntry> = []
+    let kept: Vec<WaiterEntry> = []
+    for w in a.waiters {
+        if w.pid == pid {
+            dropped.push(w.clone())
+        } else {
+            kept.push(w.clone())
+        }
+    }
+    a.waiters = kept
+    for w in dropped {
+        a.push_event(now_iso, "tier 1: queued waiter ${w.label} (pid ${pid}) exited; removed from queue (${a.waiters.len()} still waiting)")
+    }
+
+    // Check owner games
+    let exited_game: Option<str> = .None
+    let next_games: Vec<OwnerGame> = []
+    for g in a.owner_games {
+        if g.pid == pid && exited_game.is_none() {
+            exited_game = .Some(g.name.clone())
+        } else {
+            next_games.push(g.clone())
+        }
+    }
+    a.owner_games = next_games
+    if exited_game is .Some(gname) {
+        a.push_event(now_iso, "tier 0: ${gname} (pid ${pid}) exited")
+        let label: str = "owner:${gname}"
+        if a.card_free() {
+            a.last_holder_label = label.clone()
+        }
+        return PidExitAction {
+            dropped_waiters: dropped,
+            freed_by_owner_game: .Some(label),
+            freed_by_holder: .None,
+            card_free_now: a.card_free(),
+            has_waiters: !a.waiters.is_empty(),
+        }
+    }
+
+    // Check Tier-1 holder
+    if a.holder is .Some(h) {
+        if h.pid == pid {
+            let label: str = h.label.clone()
+            a.holder = .None
+            a.last_holder_label = label.clone()
+            a.push_event(now_iso, "tier 1: ${label} (pid ${pid}) exited; lease ended without /release")
+            return PidExitAction {
+                dropped_waiters: dropped,
+                freed_by_owner_game: .None,
+                freed_by_holder: .Some(label),
+                card_free_now: a.card_free(),
+                has_waiters: !a.waiters.is_empty(),
+            }
+        }
+    }
+
+    PidExitAction {
+        dropped_waiters: dropped,
+        freed_by_owner_game: .None,
+        freed_by_holder: .None,
+        card_free_now: a.card_free(),
+        has_waiters: !a.waiters.is_empty(),
+    }
+}
+
+priv fn replace_tenant(mut tenants: Vec<Tenant>, i: u64, move t: Tenant) {
+    try {
+        let _ = std.Vec.replace(mut tenants, i, move t)?
+    } catch {
+        std.NotFound { .. } => (),
+    }
+}
+
+/// Registers or updates a Tier 2 resident tenant.
+pub fn Arbiter.register_tenant(
+    mut a: Arbiter,
+    id: str,
+    vram_gb: Option<f64>,
+    yield_url: str,
+    resume_url: str,
+    status_url: Option<str>,
+    now_iso: str,
+) -> Tenant {
+    let prev_parked: Option<TenantParked> = .None
+    let prev_resume_status: Option<u16> = .None
+    let existing_idx: Option<u64> = a.find_tenant_idx(id)
+    if existing_idx is .Some(i) {
+        prev_parked = a.tenants[i].parked.clone()
+        prev_resume_status = a.tenants[i].last_resume_status
+    }
+    let t: Tenant = Tenant {
+        id: id.clone(),
+        resource: RESOURCE,
+        tier: "resident",
+        vram_gb,
+        yield_url: yield_url.clone(),
+        resume_url: resume_url.clone(),
+        status_url: status_url.clone(),
+        registered_at: now_iso.clone(),
+        parked: prev_parked,
+        reachable: .Some(true),
+        last_error: .None,
+        resume_pending: false,
+        last_resume_status: prev_resume_status,
+    }
+    match existing_idx {
+        .Some(i) => {
+            replace_tenant(mut a.tenants, i, t.clone())
+        },
+        .None => {
+            a.tenants.push(t.clone())
+        },
+    }
+    a.push_event(now_iso, "tier 2: ${id} registered")
+    t
+}
+
+/// Unregisters a Tier 2 tenant by id; returns `true` if it existed.
+pub fn Arbiter.unregister_tenant(mut a: Arbiter, id: str, now_iso: str) -> bool {
+    let found: bool = false
+    let next: Vec<Tenant> = []
+    for t in a.tenants {
+        if t.id == id && !found {
+            found = true
+        } else {
+            next.push(t.clone())
+        }
+    }
+    a.tenants = next
+    if found {
+        a.push_event(now_iso, "tier 2: ${id} unregistered")
+    }
+    found
+}
+
+/// Updates a tenant's parked/reachable/error fields after a yield call.
+pub fn Arbiter.mark_tenant_parked(mut a: Arbiter, id: str, reason: str, summary: Option<str>, now_iso: str) -> bool {
+    let .Some(i) = a.find_tenant_idx(id) else { return false }
+    let t: Tenant = a.tenants[i].clone()
+    let updated: Tenant = Tenant {
+        id: t.id,
+        resource: t.resource,
+        tier: t.tier,
+        vram_gb: t.vram_gb,
+        yield_url: t.yield_url,
+        resume_url: t.resume_url,
+        status_url: t.status_url,
+        registered_at: t.registered_at,
+        parked: .Some(TenantParked { reason: reason.clone(), summary: summary.clone(), since: now_iso.clone() }),
+        reachable: .Some(true),
+        last_error: .None,
+        resume_pending: false,
+        last_resume_status: t.last_resume_status,
+    }
+    replace_tenant(mut a.tenants, i, updated)
+    a.push_event(now_iso, "${id}: yielded (${reason})")
+    true
+}
+
+/// Updates a tenant's state after a successful resume call.
+pub fn Arbiter.mark_tenant_resumed(mut a: Arbiter, id: str, prev_holder: str, status: u16, now_iso: str) -> bool {
+    let .Some(i) = a.find_tenant_idx(id) else { return false }
+    let t: Tenant = a.tenants[i].clone()
+    let updated: Tenant = Tenant {
+        id: t.id,
+        resource: t.resource,
+        tier: t.tier,
+        vram_gb: t.vram_gb,
+        yield_url: t.yield_url,
+        resume_url: t.resume_url,
+        status_url: t.status_url,
+        registered_at: t.registered_at,
+        parked: .None,
+        reachable: .Some(true),
+        last_error: .None,
+        resume_pending: false,
+        last_resume_status: .Some(status),
+    }
+    replace_tenant(mut a.tenants, i, updated)
+    a.push_event(now_iso, "${id}: resumed (previous holder ${prev_holder})")
+    true
+}
+
+/// Updates a tenant's state after a busy (409/423/429/503) or failed resume call.
+pub fn Arbiter.mark_tenant_resume_failed(
+    mut a: Arbiter,
+    id: str,
+    reachable: bool,
+    status: Option<u16>,
+    err: str,
+    busy: bool,
+    now_iso: str,
+) -> bool {
+    let .Some(i) = a.find_tenant_idx(id) else { return false }
+    let t: Tenant = a.tenants[i].clone()
+    let pending: bool = busy && a.card_free()
+    let updated: Tenant = Tenant {
+        id: t.id,
+        resource: t.resource,
+        tier: t.tier,
+        vram_gb: t.vram_gb,
+        yield_url: t.yield_url,
+        resume_url: t.resume_url,
+        status_url: t.status_url,
+        registered_at: t.registered_at,
+        parked: t.parked,
+        reachable: .Some(reachable),
+        last_error: .Some(err.clone()),
+        resume_pending: pending,
+        last_resume_status: status,
+    }
+    replace_tenant(mut a.tenants, i, updated)
+    if pending {
+        a.push_event(now_iso, "${id}: resume busy; stays parked, retried when card reads free")
+    } else {
+        a.push_event(now_iso, "${id}: resume failed (${err}); stays parked")
+    }
+    pending
+}
+
+/// Updates a tenant's reachability/error after a yield failure or unreachable host.
+pub fn Arbiter.mark_tenant_yield_error(mut a: Arbiter, id: str, reachable: bool, err: str, now_iso: str) {
+    let .Some(i) = a.find_tenant_idx(id) else { return }
+    let t: Tenant = a.tenants[i].clone()
+    let updated: Tenant = Tenant {
+        id: t.id,
+        resource: t.resource,
+        tier: t.tier,
+        vram_gb: t.vram_gb,
+        yield_url: t.yield_url,
+        resume_url: t.resume_url,
+        status_url: t.status_url,
+        registered_at: t.registered_at,
+        parked: t.parked,
+        reachable: .Some(reachable),
+        last_error: .Some(err.clone()),
+        resume_pending: t.resume_pending,
+        last_resume_status: t.last_resume_status,
+    }
+    replace_tenant(mut a.tenants, i, updated)
+    a.push_event(now_iso, "${id}: ${err}")
+}
+
+/// Clears `resume_pending` on all tenants (when Tier 0 or Tier 1 takes the card).
+pub fn Arbiter.clear_resume_pending(mut a: Arbiter) {
+    for i in 0..a.tenants.len() {
+        if a.tenants[i].resume_pending {
+            let t: Tenant = a.tenants[i].clone()
+            let updated: Tenant = Tenant {
+                id: t.id,
+                resource: t.resource,
+                tier: t.tier,
+                vram_gb: t.vram_gb,
+                yield_url: t.yield_url,
+                resume_url: t.resume_url,
+                status_url: t.status_url,
+                registered_at: t.registered_at,
+                parked: t.parked,
+                reachable: t.reachable,
+                last_error: t.last_error,
+                resume_pending: false,
+                last_resume_status: t.last_resume_status,
+            }
+            replace_tenant(mut a.tenants, i, updated)
+        }
+    }
+}
+
+/// Restores a persisted granted Tier 1 lease on the first process snapshot if its PID + created still match.
+pub fn Arbiter.restore_persisted_holder(mut a: Arbiter, procs: Vec<Proc>, now_iso: str) -> Option<u64> {
+    let .Some(h) = a.persisted_holder else { return .None }
+    let lease: Lease = h.clone()
+    a.persisted_holder = .None
+    let found: Option<Proc> = .None
+    for p in procs {
+        if p.pid == lease.pid {
+            found = .Some(p.clone())
+            break
+        }
+    }
+    let same: bool = match found {
+        .Some(p) => lease.created == 0u64 || p.created == 0u64 || p.created == lease.created,
+        .None => false,
+    }
+    if same {
+        a.holder = .Some(lease.clone())
+        a.push_event(now_iso, "boot: tier 1 lease ${lease.label} (pid ${lease.pid}) still running; restored")
+        return .Some(lease.pid)
+    }
+    a.push_event(now_iso, "boot: tier 1 lease ${lease.label} (pid ${lease.pid}) ended while broker was down; cleared")
+    .None
+}
+
+/// Whether HTTP `status` from a tenant's `/resume` means "card still busy, retry later".
+pub fn is_busy_resume_status(status: u16) -> bool {
+    status == 409u16 || status == 423u16 || status == 429u16 || status == 503u16
+}

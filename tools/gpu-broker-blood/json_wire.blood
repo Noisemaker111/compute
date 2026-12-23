@@ -1,0 +1,743 @@
+/// Exact camelCase JSON wire codec matching `tools/gpu-broker/gpu-broker.ts` and
+/// `tools/compute-pool/gpu-broker-client.mjs` byte-for-byte.
+namespace gpu_broker
+
+/// Parsed `POST /acquire` request body.
+@derive(std.Eq, std.Show)
+pub struct AcquireReq {
+    pub job_id: Option<str> = .None,
+    pub label: Option<str> = .None,
+    pub pid: Option<u64> = .None,
+    pub pid_invalid: bool = false,
+    pub summary: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    pub grace_ms: Option<u64> = .None,
+    pub wait: bool = false,
+    pub timeout_ms: Option<u64> = .None,
+    pub timeout_invalid: bool = false,
+}
+
+/// Parsed `POST /repoint` request body.
+@derive(std.Eq, std.Show)
+pub struct RepointReq {
+    pub job_id: Option<str> = .None,
+    pub pid: Option<u64> = .None,
+    pub pid_invalid: bool = false,
+    pub resource: Option<str> = .None,
+}
+
+/// Parsed `POST /release` request body.
+@derive(std.Eq, std.Show)
+pub struct ReleaseReq {
+    pub job_id: Option<str> = .None,
+}
+
+/// Parsed `POST /tenants/register` request body.
+@derive(std.Eq, std.Show)
+pub struct RegisterTenantReq {
+    pub id: Option<str> = .None,
+    pub resource: Option<str> = .None,
+    pub vram_gb: Option<f64> = .None,
+    pub yield_url: Option<str> = .None,
+    pub resume_url: Option<str> = .None,
+    pub status_url: Option<str> = .None,
+}
+
+/// Persisted state file shape (`gpu-tenants.json`), wire-compatible with Bun `gpu-broker.ts`.
+pub struct PersistedState {
+    pub tenants: Vec<Tenant>,
+    pub holder: Option<Lease>,
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(std.json.encode<str>(s))
+}
+
+priv fn push_json_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => push_json_str(mut b, s),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_json_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => b.push_u64(n),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_json_opt_u16(mut b: std.bytes.Bytes, v: Option<u16>) {
+    match v {
+        .Some(n) => b.push_u64(n.to_u64()),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_json_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(flag) => b.push_str(if flag { "true" } else { "false" }),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_json_opt_f64(mut b: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(x) => b.push_str(std.json.encode<f64>(x)),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn push_json_str_vec(mut b: std.bytes.Bytes, xs: Vec<str>) {
+    b.push_byte(91u8) // '['
+    for i in 0..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        push_json_str(mut b, xs[i])
+    }
+    b.push_byte(93u8) // ']'
+}
+
+pub fn push_lease_json(mut b: std.bytes.Bytes, l: Lease) {
+    b.push_str("{\"tier\":")
+    b.push_u64(l.tier.to_u64())
+    b.push_str(",\"id\":")
+    push_json_str(mut b, l.id)
+    b.push_str(",\"label\":")
+    push_json_str(mut b, l.label)
+    b.push_str(",\"pid\":")
+    b.push_u64(l.pid)
+    b.push_str(",\"created\":")
+    b.push_u64(l.created)
+    b.push_str(",\"summary\":")
+    push_json_opt_str(mut b, l.summary)
+    b.push_str(",\"since\":")
+    push_json_str(mut b, l.since)
+    b.push_str(",\"graceMs\":")
+    b.push_u64(l.grace_ms)
+    b.push_str(",\"granted\":")
+    b.push_str(if l.granted { "true" } else { "false" })
+    b.push_str(",\"revoked\":")
+    push_json_opt_str(mut b, l.revoked)
+    b.push_byte(125u8)
+}
+
+pub fn push_public_holder_json(mut b: std.bytes.Bytes, a: Arbiter) {
+    if a.holder is .Some(h) {
+        b.push_str("{\"tier\":1,\"id\":")
+        push_json_str(mut b, h.id)
+        b.push_str(",\"label\":")
+        push_json_str(mut b, h.label)
+        b.push_str(",\"pid\":")
+        b.push_u64(h.pid)
+        b.push_str(",\"summary\":")
+        push_json_opt_str(mut b, h.summary)
+        b.push_str(",\"since\":")
+        push_json_str(mut b, h.since)
+        b.push_str(",\"granted\":")
+        b.push_str(if h.granted { "true" } else { "false" })
+        b.push_byte(125u8)
+        return
+    }
+    if !a.owner_games.is_empty() {
+        let g: OwnerGame = a.owner_games[0u64].clone()
+        b.push_str("{\"tier\":0,\"id\":\"owner\",\"label\":")
+        push_json_str(mut b, g.name)
+        b.push_str(",\"pid\":")
+        b.push_u64(g.pid)
+        b.push_str(",\"summary\":")
+        push_json_str(mut b, "Owner is gaming (${g.name})")
+        b.push_str(",\"since\":")
+        push_json_str(mut b, g.since)
+        b.push_byte(125u8)
+        return
+    }
+    b.push_str("null")
+}
+
+pub fn push_waiters_json(mut b: std.bytes.Bytes, waiters: Vec<WaiterEntry>) {
+    b.push_byte(91u8)
+    for i in 0..waiters.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let w: WaiterEntry = waiters[i].clone()
+        b.push_str("{\"position\":")
+        b.push_u64(i + 1u64)
+        b.push_str(",\"jobId\":")
+        push_json_str(mut b, w.id)
+        b.push_str(",\"label\":")
+        push_json_str(mut b, w.label)
+        b.push_str(",\"pid\":")
+        b.push_u64(w.pid)
+        b.push_str(",\"summary\":")
+        push_json_opt_str(mut b, w.summary)
+        b.push_str(",\"since\":")
+        push_json_str(mut b, w.since)
+        b.push_str(",\"timeoutMs\":")
+        push_json_opt_u64(mut b, w.timeout_ms)
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+}
+
+pub fn push_tenant_json(mut b: std.bytes.Bytes, t: Tenant, include_live: bool) {
+    b.push_str("{\"id\":")
+    push_json_str(mut b, t.id)
+    b.push_str(",\"resource\":")
+    push_json_str(mut b, t.resource)
+    b.push_str(",\"tier\":")
+    push_json_str(mut b, t.tier)
+    b.push_str(",\"vramGb\":")
+    push_json_opt_f64(mut b, t.vram_gb)
+    b.push_str(",\"yieldUrl\":")
+    push_json_str(mut b, t.yield_url)
+    b.push_str(",\"resumeUrl\":")
+    push_json_str(mut b, t.resume_url)
+    b.push_str(",\"statusUrl\":")
+    push_json_opt_str(mut b, t.status_url)
+    b.push_str(",\"registeredAt\":")
+    push_json_str(mut b, t.registered_at)
+    b.push_str(",\"parked\":")
+    match t.parked {
+        .Some(p) => {
+            b.push_str("{\"reason\":")
+            push_json_str(mut b, p.reason)
+            b.push_str(",\"summary\":")
+            push_json_opt_str(mut b, p.summary)
+            b.push_str(",\"since\":")
+            push_json_str(mut b, p.since)
+            b.push_byte(125u8)
+        },
+        .None => b.push_str("null"),
+    }
+    if include_live {
+        b.push_str(",\"reachable\":")
+        push_json_opt_bool(mut b, t.reachable)
+        b.push_str(",\"lastError\":")
+        push_json_opt_str(mut b, t.last_error)
+        b.push_str(",\"resumePending\":")
+        b.push_str(if t.resume_pending { "true" } else { "false" })
+        b.push_str(",\"lastResumeStatus\":")
+        push_json_opt_u16(mut b, t.last_resume_status)
+    }
+    b.push_byte(125u8)
+}
+
+/// Encodes `GET /status` JSON response.
+pub fn encode_status_json(a: Arbiter, broker_pid: u64, url: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"ok\":true,\"resource\":")
+    push_json_str(mut b, RESOURCE)
+    b.push_str(",\"pid\":")
+    b.push_u64(broker_pid)
+    b.push_str(",\"url\":")
+    push_json_str(mut b, url)
+    b.push_str(",\"holder\":")
+    push_public_holder_json(mut b, a)
+    b.push_str(",\"queueDepth\":")
+    b.push_u64(a.waiters.len())
+    b.push_str(",\"waiters\":")
+    push_waiters_json(mut b, a.waiters)
+    b.push_str(",\"tenants\":[")
+    for i in 0..a.tenants.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        push_tenant_json(mut b, a.tenants[i].clone(), true)
+    }
+    b.push_str("],\"parked\":[")
+    let parked_idx: u64 = 0u64
+    for t in a.tenants {
+        if t.parked is .Some(p) {
+            if parked_idx > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"id\":")
+            push_json_str(mut b, t.id)
+            b.push_str(",\"reason\":")
+            push_json_str(mut b, p.reason)
+            b.push_str(",\"summary\":")
+            push_json_opt_str(mut b, p.summary)
+            b.push_str(",\"since\":")
+            push_json_str(mut b, p.since)
+            b.push_str(",\"resumePending\":")
+            b.push_str(if t.resume_pending { "true" } else { "false" })
+            b.push_byte(125u8)
+            parked_idx += 1u64
+        }
+    }
+    b.push_str("],\"agentGames\":[")
+    for i in 0..a.agent_games.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let g: AgentGame = a.agent_games[i].clone()
+        b.push_str("{\"pid\":")
+        b.push_u64(g.pid)
+        b.push_str(",\"name\":")
+        push_json_str(mut b, g.name)
+        b.push_str(",\"why\":")
+        push_json_str(mut b, g.why)
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"ownerGame\":")
+    if a.owner_games.is_empty() {
+        b.push_str("null")
+    } else {
+        b.push_byte(91u8)
+        for i in 0..a.owner_games.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            let g: OwnerGame = a.owner_games[i].clone()
+            b.push_str("{\"pid\":")
+            b.push_u64(g.pid)
+            b.push_str(",\"name\":")
+            push_json_str(mut b, g.name)
+            b.push_str(",\"path\":")
+            push_json_opt_str(mut b, g.path)
+            b.push_str(",\"since\":")
+            push_json_str(mut b, g.since)
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+    }
+    b.push_str(",\"metrics\":{\"lastYieldToGrantMs\":")
+    push_json_opt_u64(mut b, a.metrics.last_yield_to_grant_ms)
+    b.push_str(",\"lastExitToResumeMs\":")
+    push_json_opt_u64(mut b, a.metrics.last_exit_to_resume_ms)
+    b.push_str(",\"lastUrgentYieldMs\":")
+    push_json_opt_u64(mut b, a.metrics.last_urgent_yield_ms)
+    b.push_str(",\"lastRetryResumeMs\":")
+    push_json_opt_u64(mut b, a.metrics.last_retry_resume_ms)
+    b.push_str("},\"events\":[")
+    let ev_start: u64 = if a.events.len() > 20u64 { a.events.len() - 20u64 } else { 0u64 }
+    for i in ev_start..a.events.len() {
+        if i > ev_start { b.push_byte(44u8) }
+        b.push_str("{\"t\":")
+        push_json_str(mut b, a.events[i].t)
+        b.push_str(",\"what\":")
+        push_json_str(mut b, a.events[i].what)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `gpu-tenants.json` state file (compatible with Bun `gpu-broker.ts`).
+pub fn encode_persisted_state(a: Arbiter) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"resource\":")
+    push_json_str(mut b, RESOURCE)
+    b.push_str(",\"tenants\":[")
+    for i in 0..a.tenants.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        push_tenant_json(mut b, a.tenants[i].clone(), false)
+    }
+    b.push_str("],\"holder\":")
+    match a.holder {
+        .Some(h) => {
+            if h.granted {
+                push_lease_json(mut b, h)
+            } else {
+                b.push_str("null")
+            }
+        },
+        .None => b.push_str("null"),
+    }
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Decodes `gpu-tenants.json` state file.
+pub fn decode_persisted_state(raw: str) -> PersistedState {
+    let tenants: Vec<Tenant> = []
+    let holder: Option<Lease> = .None
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+        if c.opt_field("tenants")? is .Some(arr) {
+            let cur: std.json.Cursor = arr
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                let id: str = item.opt_str("id")? ?? ""
+                let yield_url: str = item.opt_str("yieldUrl")? ?? ""
+                let resume_url: str = item.opt_str("resumeUrl")? ?? ""
+                if id.is_empty() || yield_url.is_empty() || resume_url.is_empty() { continue }
+                let resource: str = item.opt_str("resource")? ?? RESOURCE
+                let tier: str = item.opt_str("tier")? ?? "resident"
+                let vram_gb: Option<f64> = opt_nullable_f64(item, "vramGb")?
+                let status_url: Option<str> = opt_nullable_str(item, "statusUrl")?
+                let registered_at: str = item.opt_str("registeredAt")? ?? ""
+                let parked: Option<TenantParked> = match item.opt_field("parked")? {
+                    .Some(pc) => match pc.kind()? {
+                        std.json.Kind.Null => .None,
+                        _ => {
+                            let reason: str = pc.opt_str("reason")? ?? ""
+                            let summary: Option<str> = opt_nullable_str(pc, "summary")?
+                            let since: str = pc.opt_str("since")? ?? ""
+                            .Some(TenantParked { reason, summary, since })
+                        },
+                    },
+                    .None => .None,
+                }
+                tenants.push(Tenant {
+                    id,
+                    resource,
+                    tier,
+                    vram_gb,
+                    yield_url,
+                    resume_url,
+                    status_url,
+                    registered_at,
+                    parked,
+                    reachable: .None,
+                    last_error: .None,
+                    resume_pending: false,
+                    last_resume_status: .None,
+                })
+            }
+        }
+        if c.opt_field("holder")? is .Some(hc) {
+            if !(hc.kind()? is std.json.Kind.Null) {
+                let granted: bool = hc.opt_bool("granted")? ?? false
+                let pid_opt: Option<u64> = opt_nullable_u64(hc, "pid")?
+                if granted && pid_opt is .Some(pid) {
+                    let id: str = hc.opt_str("id")? ?? ""
+                    let label: str = hc.opt_str("label")? ?? id.clone()
+                    let created: u64 = opt_nullable_u64(hc, "created")? ?? 0u64
+                    let summary: Option<str> = opt_nullable_str(hc, "summary")?
+                    let since: str = hc.opt_str("since")? ?? ""
+                    let grace_ms: u64 = opt_nullable_u64(hc, "graceMs")? ?? DEFAULT_GRACE_MS
+                    holder = .Some(Lease {
+                        tier: 1u8,
+                        id,
+                        label,
+                        pid,
+                        created,
+                        summary,
+                        since,
+                        grace_ms,
+                        granted: true,
+                        revoked: .None,
+                    })
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    PersistedState { tenants, holder }
+}
+
+priv fn opt_nullable_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => match v.kind()? {
+            std.json.Kind.Null => .None,
+            _ => .Some(v.as_str()?),
+        },
+        .None => .None,
+    }
+}
+
+priv fn opt_nullable_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => match v.kind()? {
+            std.json.Kind.Null => .None,
+            _ => .Some(v.as_u64()?),
+        },
+        .None => .None,
+    }
+}
+
+priv fn opt_nullable_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => match v.kind()? {
+            std.json.Kind.Null => .None,
+            _ => .Some(v.as_f64()?),
+        },
+        .None => .None,
+    }
+}
+
+/// Parses `POST /acquire` JSON payload.
+pub fn parse_acquire_req(body: [u8]) -> AcquireReq {
+    if body.len() == 0u64 { return AcquireReq {} }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        if !(c.kind()? is std.json.Kind.Object) { return AcquireReq {} }
+        let job_id: Option<str> = opt_nullable_str(c, "jobId")?
+        let label: Option<str> = opt_nullable_str(c, "label")?
+        let summary: Option<str> = opt_nullable_str(c, "summary")?
+        let resource: Option<str> = opt_nullable_str(c, "resource")?
+        let wait: bool = match c.opt_field("wait")? {
+            .Some(v) => match v.kind()? {
+                std.json.Kind.Bool => v.as_bool()?,
+                _ => false,
+            },
+            .None => false,
+        }
+        let pid: Option<u64> = .None
+        let pid_invalid: bool = false
+        if c.opt_field("pid")? is .Some(pv) {
+            match pv.kind()? {
+                std.json.Kind.Number => {
+                    let n: i64 = try { pv.as_i64()? } catch { std.json.Bad { .. } => -1i64 }
+                    if n > 0i64 { pid = .Some(n.to_u64()) } else { pid_invalid = true }
+                },
+                std.json.Kind.Null => (),
+                _ => { pid_invalid = true },
+            }
+        }
+        let grace_ms: Option<u64> = match c.opt_field("graceMs")? {
+            .Some(gv) => match gv.kind()? {
+                std.json.Kind.Number => {
+                    let n: i64 = try { gv.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                    .Some(if n > 0i64 { n.to_u64() } else { 0u64 })
+                },
+                _ => .None,
+            },
+            .None => .None,
+        }
+        let timeout_ms: Option<u64> = .None
+        let timeout_invalid: bool = false
+        if c.opt_field("timeoutMs")? is .Some(tv) {
+            match tv.kind()? {
+                std.json.Kind.Null => (),
+                std.json.Kind.Number => {
+                    let x: f64 = try { tv.as_f64()? } catch { std.json.Bad { .. } => -1.0 }
+                    if x < 0.0 || x != x {
+                        timeout_invalid = true
+                    } else {
+                        timeout_ms = .Some(x.to_u64())
+                    }
+                },
+                _ => { timeout_invalid = true },
+            }
+        }
+        AcquireReq { job_id, label, pid, pid_invalid, summary, resource, grace_ms, wait, timeout_ms, timeout_invalid }
+    } catch {
+        std.json.Bad { .. } => AcquireReq {},
+    }
+}
+
+/// Parses `POST /repoint` JSON payload.
+pub fn parse_repoint_req(body: [u8]) -> RepointReq {
+    if body.len() == 0u64 { return RepointReq {} }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        if !(c.kind()? is std.json.Kind.Object) { return RepointReq {} }
+        let job_id: Option<str> = opt_nullable_str(c, "jobId")?
+        let resource: Option<str> = opt_nullable_str(c, "resource")?
+        let pid: Option<u64> = .None
+        let pid_invalid: bool = false
+        if c.opt_field("pid")? is .Some(pv) {
+            match pv.kind()? {
+                std.json.Kind.Number => {
+                    let n: i64 = try { pv.as_i64()? } catch { std.json.Bad { .. } => -1i64 }
+                    if n > 0i64 { pid = .Some(n.to_u64()) } else { pid_invalid = true }
+                },
+                std.json.Kind.Null => (),
+                _ => { pid_invalid = true },
+            }
+        }
+        RepointReq { job_id, pid, pid_invalid, resource }
+    } catch {
+        std.json.Bad { .. } => RepointReq {},
+    }
+}
+
+/// Parses `POST /release` JSON payload.
+pub fn parse_release_req(body: [u8]) -> ReleaseReq {
+    if body.len() == 0u64 { return ReleaseReq {} }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        if !(c.kind()? is std.json.Kind.Object) { return ReleaseReq {} }
+        ReleaseReq { job_id: opt_nullable_str(c, "jobId")? }
+    } catch {
+        std.json.Bad { .. } => ReleaseReq {},
+    }
+}
+
+/// Parses `POST /tenants/register` JSON payload.
+pub fn parse_register_req(body: [u8]) -> RegisterTenantReq {
+    if body.len() == 0u64 { return RegisterTenantReq {} }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        if !(c.kind()? is std.json.Kind.Object) { return RegisterTenantReq {} }
+        RegisterTenantReq {
+            id: opt_nullable_str(c, "id")?,
+            resource: opt_nullable_str(c, "resource")?,
+            vram_gb: opt_nullable_f64(c, "vramGb")?,
+            yield_url: opt_nullable_str(c, "yieldUrl")?,
+            resume_url: opt_nullable_str(c, "resumeUrl")?,
+            status_url: opt_nullable_str(c, "statusUrl")?,
+        }
+    } catch {
+        std.json.Bad { .. } => RegisterTenantReq {},
+    }
+}
+
+/// Encodes simple `{ ok: false, error }` JSON response.
+pub fn encode_error_json(error: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("{\"ok\":false,\"error\":")
+    push_json_str(mut b, error)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `{ ok: false, reason, error }` JSON response.
+pub fn encode_reason_error_json(reason: str, error: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("{\"ok\":false,\"reason\":")
+    push_json_str(mut b, reason)
+    b.push_str(",\"error\":")
+    push_json_str(mut b, error)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `{ ok: false, reason, error, resumed }` JSON response.
+pub fn encode_abort_json(reason: str, error: str, resumed: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"ok\":false,\"reason\":")
+    push_json_str(mut b, reason)
+    b.push_str(",\"error\":")
+    push_json_str(mut b, error)
+    b.push_str(",\"resumed\":")
+    push_json_str_vec(mut b, resumed)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `408 wait-timeout` response.
+pub fn encode_timeout_json(waited_ms: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"ok\":false,\"reason\":\"wait-timeout\",\"waitedMs\":")
+    b.push_u64(waited_ms)
+    b.push_str(",\"error\":")
+    push_json_str(mut b, "timed out waiting for GPU after ${waited_ms} ms")
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `200` granted acquire response.
+pub fn encode_grant_json(lease: Lease, yielded: Vec<str>, ms: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":true,\"lease\":")
+    push_lease_json(mut b, lease)
+    b.push_str(",\"yielded\":")
+    push_json_str_vec(mut b, yielded)
+    b.push_str(",\"ms\":")
+    b.push_u64(ms)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+/// Encodes `200` repointed acquire/repoint response.
+pub fn encode_repoint_json(lease: Lease) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":true,\"lease\":")
+    push_lease_json(mut b, lease)
+    b.push_str(",\"repointed\":true}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+/// Encodes `409 owner-game` busy response.
+pub fn encode_owner_game_busy_json(g: OwnerGame) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"ok\":false,\"reason\":\"owner-game\",\"game\":{\"pid\":")
+    b.push_u64(g.pid)
+    b.push_str(",\"name\":")
+    push_json_str(mut b, g.name)
+    b.push_str(",\"since\":")
+    push_json_str(mut b, g.since)
+    b.push_str("}}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `409 held` busy response.
+pub fn encode_held_busy_json(a: Arbiter) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"ok\":false,\"reason\":\"held\",\"holder\":")
+    push_public_holder_json(mut b, a)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `409 queued` busy response.
+pub fn encode_queued_busy_json(waiters: Vec<WaiterEntry>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"ok\":false,\"reason\":\"queued\",\"queueDepth\":")
+    b.push_u64(waiters.len())
+    b.push_str(",\"waiters\":")
+    push_waiters_json(mut b, waiters)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `503 yield-failed` response.
+pub fn encode_yield_failed_json(failed_ids: Vec<(str, str)>, resumed: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"ok\":false,\"reason\":\"yield-failed\",\"tenants\":[")
+    for i in 0..failed_ids.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let (tid, terr): (str, str) = failed_ids[i].clone()
+        b.push_str("{\"id\":")
+        push_json_str(mut b, tid)
+        b.push_str(",\"error\":")
+        push_json_str(mut b, terr)
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"resumed\":")
+    push_json_str_vec(mut b, resumed)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Encodes `POST /release` responses.
+pub fn encode_release_ok_json(resumed: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"ok\":true,\"revoked\":null,\"resumed\":")
+    push_json_str_vec(mut b, resumed)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+pub fn encode_release_revoked_json(revoked: str, cut: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"ok\":true,\"revoked\":")
+    push_json_str(mut b, revoked)
+    b.push_str(",\"cut\":")
+    b.push_str(if cut { "true" } else { "false" })
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+pub fn encode_release_not_held_json() -> str {
+    "{\"ok\":false,\"reason\":\"not-held\"}"
+}
+
+pub fn encode_register_ok_json(t: Tenant, card_free: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":true,\"tenant\":")
+    push_tenant_json(mut b, t, true)
+    b.push_str(",\"cardFree\":")
+    b.push_str(if card_free { "true" } else { "false" })
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+/// Encodes yield POST body sent to a Tier 2 tenant.
+pub fn encode_yield_body(reason: str, summary: Option<str>, urgent: bool, grace_ms: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"reason\":")
+    push_json_str(mut b, reason)
+    b.push_str(",\"summary\":")
+    push_json_opt_str(mut b, summary)
+    b.push_str(",\"urgent\":")
+    b.push_str(if urgent { "true" } else { "false" })
+    b.push_str(",\"graceMs\":")
+    b.push_u64(grace_ms)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Encodes resume POST body sent to a Tier 2 tenant.
+pub fn encode_resume_body(previous_holder: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("{\"reason\":\"card-free\",\"previousHolder\":")
+    push_json_str(mut b, previous_holder)
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

@@ -1,0 +1,343 @@
+/// Process-ancestry game classifier (1:1 port of `tools/gpu-broker/games.ts`).
+///
+/// Classifies `pc-probe watch` process tables into the owner's own games (Tier 0 on `pc:gpu`) vs
+/// games started by an agent, Compute, or a Tier 1 GPU lease, strictly by process ancestry and
+/// visible window + library/known-game path — never by name-kill lists.
+namespace gpu_broker
+
+/// One process row from `pc-probe watch`.
+@derive(std.Eq, std.Show)
+pub struct Proc {
+    pub pid: u64,
+    pub ppid: u64,
+    pub name: str,
+    pub created: u64,
+    pub visible: bool,
+    pub path: Option<str> = .None,
+}
+
+/// A visible game process.
+@derive(std.Eq, std.Show)
+pub struct Game {
+    pub pid: u64,
+    pub name: str,
+    pub path: Option<str> = .None,
+    pub created: u64 = 0u64,
+}
+
+/// A visible game started by an agent, Compute, or a Tier 1 GPU lease.
+@derive(std.Eq, std.Show)
+pub struct AgentGame {
+    pub pid: u64,
+    pub name: str,
+    pub path: Option<str> = .None,
+    pub created: u64 = 0u64,
+    pub why: str,
+}
+
+/// Classification result for one process table snapshot.
+@derive(std.Eq, std.Show)
+pub struct Classified {
+    pub owner: Vec<Game>,
+    pub agent: Vec<AgentGame>,
+}
+
+/// Parsed event line emitted by `pc-probe.exe watch`.
+@derive(std.Eq, std.Show)
+pub enum ProbeEvent {
+    Procs { why: str, procs: Vec<Proc> },
+    Exit { pid: u64 },
+    Ignored,
+}
+
+/// ASCII-lowercases a string (all process names and Windows library markers are ASCII).
+pub fn to_lower_ascii(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalizes `/` to `\` and ASCII-lowercases a Windows path for case-insensitive matching.
+pub fn normalize_win_path_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 47u8 {
+            b.push_byte(92u8)
+        } else if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Whether `name` is an agent or Compute root process whose descendants are never the PC owner's games.
+pub fn is_agent_root(name: str) -> bool {
+    let lo: str = to_lower_ascii(name)
+    if lo == "claude.exe"
+        || lo == "codex.exe"
+        || lo == "opencode.exe"
+        || lo == "agy.exe"
+        || lo == "pc-sandbox-supervisor.exe"
+        || lo == "worker-exec.exe"
+        || lo == "compute-give.exe"
+    {
+        return true
+    }
+    // Matches /^t3 code\b.*\.exe$/i
+    if lo.starts_with("t3 code") && lo.ends_with(".exe") {
+        if lo.len() == 11u64 {
+            return true
+        }
+        let next: u8 = lo.byte(7u64)
+        let is_word: bool = (next >= 97u8 && next <= 122u8) || (next >= 48u8 && next <= 57u8) || next == 95u8
+        return !is_word
+    }
+    false
+}
+
+/// Known games outside standard game library folders (mirrors `pc-probe.cs` KnownGames & `games.ts`).
+pub fn is_known_game(name: str) -> bool {
+    let lo: str = to_lower_ascii(name)
+    lo == "marathon.exe"
+        || lo == "shootergame.exe"
+        || lo == "factorio.exe"
+        || lo == "subnautica2.exe"
+        || lo == "subnautica.exe"
+        || lo == "borderlands2.exe"
+        || lo == "rob run.exe"
+        || lo == "simulator.exe"
+        || lo == "cs2.exe"
+        || lo == "valorant-win64-shipping.exe"
+        || lo == "eldenring.exe"
+        || lo == "helldivers2.exe"
+}
+
+/// Whether a lowercased, backslash-normalized path sits inside a known game library folder.
+priv fn in_library_marker(lo_path: str) -> bool {
+    lo_path.contains("\\steamapps\\common\\")
+        || lo_path.contains("\\epic games\\")
+        || lo_path.contains("\\gog games\\")
+        || lo_path.contains("\\gog galaxy\\games\\")
+        || lo_path.contains("\\xboxgames\\")
+        || lo_path.contains("\\riot games\\")
+        || lo_path.contains("\\ea games\\")
+        || lo_path.contains("\\ubisoft game launcher\\games\\")
+        || lo_path.contains("\\battle.net\\")
+}
+
+/// Whether `p` is a visible game window (in KnownGames, a game library, or an `extra_libraries` dir).
+pub fn is_game(p: Proc, extra_libraries: Vec<str>) -> bool {
+    if !p.visible { return false }
+    if is_known_game(p.name) { return true }
+    let .Some(raw_path) = p.path else { return false }
+    let lo: str = normalize_win_path_lower(raw_path)
+    if in_library_marker(lo) { return true }
+    for dir in extra_libraries {
+        let norm: str = normalize_win_path_lower(dir)
+        let prefix: str = if norm.ends_with("\\") { norm } else { "${norm}\\" }
+        if lo.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Remembers processes (`pid@created`) already seen under an agent or lease so a game stays the
+/// agent's even after its launcher exits.
+pub struct AgentMemory {
+    priv seen: Map<str, str>,
+}
+
+pub fn AgentMemory.new() -> AgentMemory {
+    AgentMemory { seen: Map.new<str, str>() }
+}
+
+priv fn proc_mem_key(pid: u64, created: u64) -> str {
+    "${pid}@${created}"
+}
+
+pub fn AgentMemory.get(m: AgentMemory, pid: u64, created: u64) -> Option<str> {
+    m.seen.lookup(proc_mem_key(pid, created))
+}
+
+pub fn AgentMemory.set(mut m: AgentMemory, pid: u64, created: u64, why: str) {
+    m.seen.insert(proc_mem_key(pid, created), why.clone())
+}
+
+/// Drops entries for processes absent from `live` (they exited).
+pub fn AgentMemory.prune(mut m: AgentMemory, live: Vec<Proc>) {
+    let keep: Set<str> = Set.new<str>()
+    for p in live {
+        let _ = keep.insert(proc_mem_key(p.pid, p.created))
+    }
+    let stale: Vec<str> = []
+    for k in m.seen.keys_view() {
+        if !keep.contains(k) {
+            stale.push(k.clone())
+        }
+    }
+    for k in stale {
+        let _ = m.seen.remove(k)
+    }
+}
+
+/// Returns the parent chain of `pid` (itself first), stopping at a missing parent, PID cycle,
+/// or a reused PID where `parent.created > cur.created`.
+pub fn ancestry(by_pid: Map<u64, Proc>, pid: u64) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    let seen: Set<u64> = Set.new<u64>()
+    let cur_opt: Option<Proc> = by_pid.lookup(pid)
+    loop {
+        let .Some(cur) = cur_opt else { break }
+        if seen.contains(cur.pid) { break }
+        let _ = seen.insert(cur.pid)
+        let next_ppid: u64 = cur.ppid
+        let cur_pid: u64 = cur.pid
+        let cur_created: u64 = cur.created
+        out.push(move cur)
+        if next_ppid == 0u64 || next_ppid == cur_pid { break }
+        let .Some(parent) = by_pid.lookup(next_ppid) else { break }
+        if parent.created != 0u64 && cur_created != 0u64 && parent.created > cur_created {
+            break
+        }
+        cur_opt = .Some(move parent)
+    }
+    out
+}
+
+/// Why an agent owns this process chain, or `.None` when nothing but the PC owner started it.
+pub fn agent_owner(chain: Vec<Proc>, lease_pids: Set<u64>) -> Option<str> {
+    for a in chain {
+        if lease_pids.contains(a.pid) {
+            return .Some("under GPU lease pid ${a.pid}")
+        }
+        if is_agent_root(a.name) {
+            return .Some("under ${a.name} (pid ${a.pid})")
+        }
+    }
+    .None
+}
+
+/// Classifies every visible game in `procs` into `owner` (Tier 0) vs `agent` (non-Tier-0).
+pub fn classify(
+    procs: Vec<Proc>,
+    lease_pids: Set<u64>,
+    extra_libraries: Vec<str>,
+    mut memory: AgentMemory,
+) -> Classified {
+    let by_pid: Map<u64, Proc> = Map.new<u64, Proc>()
+    for p in procs {
+        by_pid.insert(p.pid, p.clone())
+    }
+    let owner: Vec<Game> = []
+    let agent: Vec<AgentGame> = []
+    memory.prune(procs)
+    for p in procs {
+        let chain: Vec<Proc> = ancestry(by_pid, p.pid)
+        let why_opt: Option<str> = match agent_owner(chain, lease_pids) {
+            .Some(w) => .Some(w),
+            .None => {
+                let found: Option<str> = .None
+                for a in chain {
+                    if memory.get(a.pid, a.created) is .Some(w) {
+                        found = .Some(w)
+                        break
+                    }
+                }
+                found
+            },
+        }
+        if why_opt is .Some(w) {
+            memory.set(p.pid, p.created, w)
+        }
+        if !is_game(p, extra_libraries) { continue }
+        match why_opt {
+            .Some(w) => {
+                agent.push(AgentGame {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    created: p.created,
+                    why: w,
+                })
+            },
+            .None => {
+                owner.push(Game {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    created: p.created,
+                })
+            },
+        }
+    }
+    Classified { owner, agent }
+}
+
+/// Refuses leasing an agent/Compute root PID itself (killing its tree on Tier 0 would kill the agent).
+pub fn check_lease_pid(procs: Vec<Proc>, pid: u64) -> Option<str> {
+    for p in procs {
+        if p.pid == pid && is_agent_root(p.name) {
+            return .Some("pid ${pid} is ${p.name}; lease the job's own process instead")
+        }
+    }
+    .None
+}
+
+/// Parses one NDJSON line emitted by `pc-probe.exe watch`.
+/// Format:
+///   {"ev":"procs","why":"...","procs":[[pid,ppid,name,created,visible,path],...]}
+///   {"ev":"exit","pid":1234}
+pub fn parse_probe_line(line: str) -> ProbeEvent {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() { return .Ignored }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        let ev: str = c.opt_str("ev")? ?? ""
+        if ev == "exit" {
+            if c.opt_u64("pid")? is .Some(pid) {
+                return .Exit { pid }
+            }
+            return .Ignored
+        }
+        if ev == "procs" {
+            let why: str = c.opt_str("why")? ?? "?"
+            let procs: Vec<Proc> = []
+            if c.opt_field("procs")? is .Some(arr) {
+                let cur: std.json.Cursor = arr
+                loop {
+                    let .Some(row) = cur.next_elem()? else { break }
+                    let row_cur: std.json.Cursor = row
+                    let .Some(c0) = row_cur.next_elem()? else { continue }
+                    let pid: u64 = c0.as_u64()?
+                    let .Some(c1) = row_cur.next_elem()? else { continue }
+                    let ppid: u64 = c1.as_u64()?
+                    let .Some(c2) = row_cur.next_elem()? else { continue }
+                    let name: str = c2.as_str()?
+                    let .Some(c3) = row_cur.next_elem()? else { continue }
+                    let created: u64 = c3.as_u64()?
+                    let .Some(c4) = row_cur.next_elem()? else { continue }
+                    let visible: bool = c4.as_bool()?
+                    let .Some(c5) = row_cur.next_elem()? else { continue }
+                    let path_opt: Option<str> = match c5.kind()? {
+                        std.json.Kind.Null => .None,
+                        _ => .Some(c5.as_str()?),
+                    }
+                    procs.push(Proc { pid, ppid, name, created, visible, path: path_opt })
+                }
+            }
+            return .Procs { why, procs }
+        }
+        .Ignored
+    } catch {
+        std.json.Bad { .. } => .Ignored,
+    }
+}

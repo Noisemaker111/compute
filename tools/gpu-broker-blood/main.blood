@@ -1,0 +1,214 @@
+/// Native Blood CLI entry point for `gpu-broker.exe` (`pc:gpu` Tier 0 / Tier 1 / Tier 2 arbiter).
+///
+/// Usage:
+///   gpu-broker serve [--port 3778] [--state-file F] [--log F] [--probe-exe F] [--no-probe] [--settle-ms 20000]
+///   gpu-broker status [--port 3778] [--json]
+///   gpu-broker --version
+namespace gpu_broker
+
+priv fn find_flag(args: Vec<str>, name: str) -> Option<str> {
+    let want: str = "--${name}"
+    for i in 0..args.len() {
+        if args[i] == want && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    let want: str = "--${name}"
+    for a in args {
+        if a == want { return true }
+    }
+    false
+}
+
+priv fn parse_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
+    let raw: Option<str> = match find_flag(args, "port") {
+        .Some(v) => .Some(v),
+        .None => std.sys.Env.var("COMPUTE_GPU_BROKER_PORT"),
+    }
+    let .Some(s) = raw else { return DEFAULT_PORT }
+    try {
+        let n: u64 = std.num.parse_u64(s)?
+        if n <= 65535u64 { n.to_u16() } else { DEFAULT_PORT }
+    } catch {
+        std.Malformed { .. } => DEFAULT_PORT,
+        std.Overflow { .. } => DEFAULT_PORT,
+    }
+}
+
+priv fn default_fleet_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COMPUTE_STATE_DIR") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    let home: str = match std.sys.Env.var("USERPROFILE") {
+        .Some(h) => h,
+        .None => std.sys.Env.var("HOME") ?? ".",
+    }
+    std.path.join(home, ".compute-fleet")
+}
+
+priv fn parse_state_file(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    if find_flag(args, "state-file") is .Some(p) { return .Some(p) }
+    if std.sys.Env.var("COMPUTE_GPU_BROKER_STATE") is .Some(p) {
+        if !p.is_empty() { return .Some(p) }
+    }
+    .Some(std.path.join(default_fleet_dir(), "gpu-tenants.json"))
+}
+
+priv fn parse_u64_flag(args: Vec<str>, name: str, fallback: u64) -> u64 {
+    let .Some(s) = find_flag(args, name) else { return fallback }
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn run_status_cmd(port: u16, as_json: bool) -> u8 needs { http.Client, std.sys.Stdio } {
+    let url: str = "http://127.0.0.1:${port}/status"
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 2_000u64,
+            headers_ms: 2_000u64,
+            total_ms: 2_000u64,
+            idle_ms: 2_000u64,
+        })
+    let resp_opt: Option<http.ClientResponse> = try {
+        .Some(http.Client.execute(req)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(resp) = resp_opt else {
+        if as_json {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("{\"ok\":false,\"running\":false}\n"))? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("gpu-broker: not running on 127.0.0.1:${port}\n"))? } catch { std.sys.IoError { .. } => () }
+        return 3u8
+    }
+    let body: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { std.Malformed { .. } => "{}" }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${body}\n"))? } catch { std.sys.IoError { .. } => () }
+    0u8
+}
+
+priv fn retry_supervisor(
+    broker: GpuBroker,
+) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while !broker.is_stopped() {
+        broker.run_resume_retry_loop()
+        std.sys.Clock.sleep(std.time.millis(250i64))
+    }
+}
+
+priv fn pump_worker(
+    probe_exe_ch: std.sync.Channel<str>,
+    hub: ProbeHub,
+    broker: GpuBroker,
+) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let exe_opt: Option<str> = try { .Some(probe_exe_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    let .Some(probe_exe) = exe_opt else { return }
+    run_probe_pump(probe_exe, hub, broker)
+}
+
+priv fn run_serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let req_port: u16 = parse_port(args)
+    let state_file: Option<str> = parse_state_file(args)
+    let log_file: Option<str> = find_flag(args, "log")
+    let settle_ms: u64 = parse_u64_flag(args, "settle-ms", 0u64)
+    let no_probe: bool = has_flag(args, "no-probe")
+    let probe_exe_opt: Option<str> = match find_flag(args, "probe-exe") {
+        .Some(p) => .Some(p),
+        .None => std.sys.Env.var("COMPUTE_PC_PROBE_EXE"),
+    }
+
+    let bound_opt: Option<(std.os.Fd, u16)> = try {
+        .Some(bind_loopback_listener(req_port)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some((listener, actual_port)) = move bound_opt else {
+        std.sys.Stdio.eprintln("gpu-broker: could not listen on 127.0.0.1:${req_port}")
+        return 1u8
+    }
+    let url: str = "http://127.0.0.1:${actual_port}"
+    let self_pid: u64 = std.sys.Process.pid().to_u64()
+    let cfg: BrokerConfig = BrokerConfig {
+        port: actual_port,
+        url: url.clone(),
+        state_file,
+        log_file,
+        resume_settle_ms: settle_ms,
+        broker_pid: self_pid,
+    }
+    let broker: GpuBroker = GpuBroker.new(move cfg)
+    defer broker.release()
+
+    let use_probe: bool = !no_probe && probe_exe_opt.is_some()
+    if use_probe {
+        let probe_exe: str = probe_exe_opt ?? ""
+        let hub: ProbeHub = ProbeHub.new()
+        let hub_for_layer: ProbeHub = hub.share()
+        let exe_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move exe_ch)
+        let _ = exe_ch.try_send(probe_exe)
+        provide { LiveProbeWatcher(move hub_for_layer), LiveTenantHttp } {
+            scope {
+                let pump_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let h_child: ProbeHub = hub.share()
+                    let b_child: GpuBroker = broker.share()
+                    defer h_child.release()
+                    defer b_child.release()
+                    pump_worker(exe_ch, h_child, b_child)
+                }
+                let retry_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let b_retry: GpuBroker = broker.share()
+                    defer b_retry.release()
+                    retry_supervisor(b_retry)
+                }
+                broker.boot()
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("gpu-broker: ${url} owns ${RESOURCE} (pid ${self_pid})\n"))? } catch { std.sys.IoError { .. } => () }
+                serve_listener_loop(broker, move listener)
+                std.tasks.Task.join_ok(move retry_task)
+                std.tasks.Task.join_ok(move pump_task)
+            }
+        }
+        hub.release()
+    } else {
+        provide { NoProbeWatcher, LiveTenantHttp } {
+            broker.boot()
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("gpu-broker: ${url} owns ${RESOURCE} (pid ${self_pid}, no-probe)\n"))? } catch { std.sys.IoError { .. } => () }
+            serve_listener_loop(broker, move listener)
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("usage: gpu-broker <serve|status|--version> [--port N] [--state-file F] [--no-probe] [--probe-exe F]\n"))? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+        let cmd: str = args[0u64].clone()
+        if cmd == "--version" || cmd == "-V" {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("gpu-broker 0.1.0 (blood)\n"))? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+        if cmd == "status" {
+            return run_status_cmd(parse_port(args), has_flag(args, "json"))
+        }
+        if cmd == "serve" {
+            return run_serve_cmd(args)
+        }
+        std.sys.Stdio.eprintln("gpu-broker: unknown command '${cmd}'")
+        2u8
+    }
+}

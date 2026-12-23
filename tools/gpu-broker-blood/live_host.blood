@@ -1,0 +1,306 @@
+/// Live Windows host adapters for `GpuBroker`:
+/// - [[LiveTenantHttp]]: loopback HTTP/1.1 client calls to registered Tier 2 tenants via `http.Client`
+/// - [[NoProbeWatcher]]: lightweight watcher for `--no-probe` loopback testing & benchmarking
+/// - [[LiveProbeWatcher]]: real Windows `pc-probe.exe watch` child process + `taskkill /T /F` + `nvidia-smi`
+namespace gpu_broker
+
+/// Live Tier 2 tenant HTTP adapter using `http.Client` (wired with `http.ClientFetch` allowing loopback HTTP).
+pub layer LiveTenantHttp: BrokerTenantHttp needs { http.Client } {
+    fn post_yield(url: str, body: str, timeout_ms: u64) -> YieldCallResult {
+        let req: http.ClientRequest = http.ClientRequest.post(url)
+            .with_json_body(body)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 3_000u64,
+                headers_ms: timeout_ms,
+                total_ms: timeout_ms,
+                idle_ms: timeout_ms,
+            })
+        try {
+            let resp: http.ClientResponse = http.Client.execute(req)?
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                .Parked
+            } else {
+                .Refused { error: "yield answered ${resp.status}" }
+            }
+        } catch {
+            err => match err {
+                http.ClientError.Request { kind, .. } => match kind {
+                    http.RequestError.Timeout { .. } => .Refused { error: "yield timed out after ${timeout_ms} ms" },
+                    _ => .Down { error: "tenant unreachable" },
+                },
+                _ => .Down { error: "tenant error" },
+            },
+        }
+    }
+
+    fn post_resume(url: str, body: str, timeout_ms: u64) -> ResumeCallResult {
+        let req: http.ClientRequest = http.ClientRequest.post(url)
+            .with_json_body(body)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 3_000u64,
+                headers_ms: timeout_ms,
+                total_ms: timeout_ms,
+                idle_ms: timeout_ms,
+            })
+        try {
+            let resp: http.ClientResponse = http.Client.execute(req)?
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                .Resumed { status: resp.status }
+            } else if is_busy_resume_status(resp.status) {
+                .Busy { status: resp.status, error: "resume answered ${resp.status}" }
+            } else {
+                .Refused { status: resp.status, error: "resume answered ${resp.status}" }
+            }
+        } catch {
+            _ => .Unreachable { error: "resume connection failed" },
+        }
+    }
+
+    fn get_status(url: str, timeout_ms: u64) -> StatusCallResult {
+        let req: http.ClientRequest = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 2_000u64,
+                headers_ms: timeout_ms,
+                total_ms: timeout_ms,
+                idle_ms: timeout_ms,
+            })
+        try {
+            let resp: http.ClientResponse = http.Client.execute(req)?
+            let loaded: Option<bool> = .None
+            let state: Option<str> = .None
+            try {
+                let c: std.json.Cursor = std.json.Cursor.new(resp.body.view_of())
+                loaded = c.opt_bool("loaded")?
+                state = c.opt_str("state")?
+            } catch {
+                std.json.Bad { .. } => (),
+            }
+            .Reachable { status: resp.status, loaded, state }
+        } catch {
+            _ => .Unreachable { error: "statusUrl unreachable" },
+        }
+    }
+}
+
+/// Runs `taskkill /PID <pid> /T /F` on Windows (or `kill -9` on POSIX).
+pub fn os_kill_tree(pid: u64) -> bool needs { std.sys.Process } {
+    if std.os.target() is std.os.Os.Windows {
+        let cmd: std.sys.Command = std.sys.argv_command(["taskkill", "/PID", "${pid}", "/T", "/F"])
+        try {
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+            out.status is std.sys.Exit.Code { code: 0u8 }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        try {
+            std.sys.Process.kill(pid, 9i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+/// Queries VRAM via `nvidia-smi` (matches `nvidiaSmiCardProbe` in `gpu-broker.ts`).
+pub fn os_nvidia_card_probe(need_mb: u64) -> CardProbeResult needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("nvidia-smi")
+    std.sys.arg(mut cmd, "--query-gpu=memory.used,memory.total")
+    std.sys.arg(mut cmd, "--format=csv,noheader,nounits")
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            return CardProbeResult { free: true, why: "nvidia-smi unavailable; the tenant decides" }
+        }
+        let lines: Vec<str> = out.stdout.trim().lines()
+        if lines.is_empty() {
+            return CardProbeResult { free: true, why: "nvidia-smi gave no VRAM numbers; the tenant decides" }
+        }
+        let cols: Vec<str> = lines[0u64].split(",")
+        if cols.len() < 2u64 {
+            return CardProbeResult { free: true, why: "nvidia-smi parse failed; the tenant decides" }
+        }
+        let used: u64 = try { std.num.parse_u64(cols[0u64].trim())? } catch { _ => 0u64 }
+        let total: u64 = try { std.num.parse_u64(cols[1u64].trim())? } catch { _ => 0u64 }
+        if total == 0u64 {
+            return CardProbeResult { free: true, why: "nvidia-smi gave zero total VRAM; the tenant decides" }
+        }
+        let free_mb: u64 = if total >= used { total - used } else { 0u64 }
+        CardProbeResult {
+            free: free_mb >= need_mb,
+            why: "${used} of ${total} MB VRAM in use, ${free_mb} MB free, ${need_mb} MB needed",
+        }
+    } catch {
+        std.sys.IoError { .. } => CardProbeResult { free: true, why: "nvidia-smi unavailable; the tenant decides" },
+    }
+}
+
+/// Lightweight live watcher without `pc-probe.exe` (for `--no-probe` loopback testing & benchmarks).
+pub layer NoProbeWatcher: BrokerWatcher needs { std.sys.Process } {
+    fn snap() -> Vec<Proc> { [] }
+    fn watch(_pid: u64) {}
+    fn unwatch(_pid: u64) {}
+    fn kill_tree(pid: u64) -> bool { os_kill_tree(pid) }
+    fn card_probe(need_mb: u64) -> CardProbeResult { os_nvidia_card_probe(need_mb) }
+}
+
+/// Shared state for a live `pc-probe.exe watch` child process.
+priv struct ProbeHubState {
+    priv cmds: Vec<str>,
+    priv latest: Vec<Proc>,
+    priv seq: u64,
+    priv closed: bool,
+}
+
+pub struct ProbeHub {
+    priv state: std.sync.Shared<std.sync.Mutex<ProbeHubState>>,
+}
+
+pub fn ProbeHub.new() -> ProbeHub {
+    ProbeHub {
+        state: std.sync.Shared.new_mutex<ProbeHubState>(ProbeHubState {
+            cmds: [],
+            latest: [],
+            seq: 0u64,
+            closed: false,
+        }),
+    }
+}
+
+pub fn ProbeHub.share(h: ProbeHub) -> ProbeHub {
+    ProbeHub { state: std.sync.Shared.share<std.sync.Mutex<ProbeHubState>>(h.state) }
+}
+
+pub fn ProbeHub.release(move h: ProbeHub) {
+    let ProbeHub { state } = move h
+    std.sync.Shared.release_mutex<ProbeHubState>(move state)
+}
+
+pub fn release_probe_hub(move h: ProbeHub) {
+    h.release()
+}
+
+pub fn ProbeHub.send_cmd(h: ProbeHub, line: str) {
+    std.sync.Shared.with_mutex<ProbeHubState, ()>(h.state, { mut st =>
+        st.cmds.push(line.clone())
+    })
+}
+
+pub fn ProbeHub.take_cmds(h: ProbeHub) -> Vec<str> {
+    std.sync.Shared.with_mutex<ProbeHubState, Vec<str>>(h.state, { mut st =>
+        std.mem.replace<Vec<str>>(mut st.cmds, [])
+    })
+}
+
+pub fn ProbeHub.record_procs(h: ProbeHub, procs: Vec<Proc>) {
+    std.sync.Shared.with_mutex<ProbeHubState, ()>(h.state, { mut st =>
+        st.latest = procs.clone()
+        st.seq += 1u64
+    })
+}
+
+pub fn ProbeHub.mark_closed(h: ProbeHub) {
+    std.sync.Shared.with_mutex<ProbeHubState, ()>(h.state, { mut st =>
+        st.closed = true
+    })
+}
+
+pub fn ProbeHub.request_snap(h: ProbeHub) -> Vec<Proc> needs { std.sys.Clock } {
+    let start_seq: u64 = std.sync.Shared.with_mutex<ProbeHubState, u64>(h.state, { mut st =>
+        st.cmds.push("snap\n")
+        st.seq
+    })
+    let waited_ms: u64 = 0u64
+    while waited_ms < 3_000u64 {
+        let (done, procs): (bool, Vec<Proc>) = std.sync.Shared.with_mutex<ProbeHubState, (bool, Vec<Proc>)>(h.state, { mut st =>
+            if st.seq > start_seq || st.closed {
+                (true, st.latest.clone())
+            } else {
+                (false, [])
+            }
+        })
+        if done { return procs }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        waited_ms += 5u64
+    }
+    std.sync.Shared.with_mutex<ProbeHubState, Vec<Proc>>(h.state, { mut st => st.latest.clone() })
+}
+
+/// Live `pc-probe.exe watch` watcher backed by [[ProbeHub]].
+pub layer LiveProbeWatcher(move hub: ProbeHub): BrokerWatcher needs { std.sys.Process, std.sys.Clock } {
+    defer release_probe_hub(move hub)
+
+    fn snap() -> Vec<Proc> { hub.request_snap() }
+    fn watch(pid: u64) { hub.send_cmd("watch ${pid}\n") }
+    fn unwatch(pid: u64) { hub.send_cmd("unwatch ${pid}\n") }
+    fn kill_tree(pid: u64) -> bool { os_kill_tree(pid) }
+    fn card_probe(need_mb: u64) -> CardProbeResult { os_nvidia_card_probe(need_mb) }
+}
+
+/// Pumps `pc-probe.exe watch` stdin commands and stdout NDJSON events into `broker` and `hub`.
+pub fn run_probe_pump(
+    probe_exe: str,
+    hub: ProbeHub,
+    broker: GpuBroker,
+) needs { BrokerWatcher, BrokerTenantHttp, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let cmd: std.sys.Command = std.sys.command(probe_exe.clone())
+    std.sys.arg(mut cmd, "watch")
+    cmd.stderr = std.sys.Stream.Null
+    let child_opt: Option<std.sys.PipeChild> = try {
+        .Some(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = move child_opt else {
+        hub.mark_closed()
+        return
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let text_acc: str = ""
+    loop {
+        if broker.is_stopped() { break }
+        let pending_cmds: Vec<str> = hub.take_cmds()
+        for line in pending_cmds {
+            try {
+                child.write_all(std.bytes.of_str(line))?
+            } catch {
+                std.sys.IoError { .. } => {
+                    hub.mark_closed()
+                    child.abort()
+                    return
+                },
+            }
+        }
+        buf.clear()
+        let n: u64 = try {
+            child.read_within(mut buf, 20_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                std.sys.IoKind.TimedOut => continue,
+                std.sys.IoKind.WouldBlock => continue,
+                _ => break,
+            },
+        }
+        if n == 0u64 { break }
+        let chunk: str = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        text_acc.push(chunk)
+        loop {
+            let nl_opt: Option<u64> = try { Option.Some(text_acc.find("\n")?) } catch { NotFound {} => Option.None }
+            let .Some(nl) = nl_opt else { break }
+            let line: str = text_acc[0u64..nl].clone()
+            text_acc = text_acc[(nl + 1u64)..text_acc.len()].clone()
+            match parse_probe_line(line) {
+                .Procs { procs, .. } => {
+                    hub.record_procs(procs.clone())
+                    broker.on_procs(procs)
+                },
+                .Exit { pid } => {
+                    broker.on_pid_exit(pid)
+                },
+                .Ignored => (),
+            }
+        }
+    }
+    hub.mark_closed()
+    child.abort()
+}

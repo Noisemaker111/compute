@@ -1,0 +1,861 @@
+/// Deterministic fiber (`Tasks.Deterministic` + `SimClock`) and zero-socket HTTP loopback
+/// (`http.Call.Loopback`) tests matching `tools/gpu-broker/gpu-broker.test.ts`.
+namespace gpu_broker
+
+// ---------- Deterministic FakeWatcher + MockTenant layers ----------
+
+priv struct FakeWatcherState {
+    priv procs: Vec<Proc>,
+    priv watched: Vec<u64>,
+    priv killed: Vec<u64>,
+    priv card_free_flag: bool,
+    priv card_probes: u64,
+}
+
+priv struct FakeWatcherCtrl {
+    priv state: std.sync.Shared<std.sync.Mutex<FakeWatcherState>>,
+}
+
+priv fn fake_watcher_new() -> FakeWatcherCtrl {
+    let base: Vec<Proc> = [
+        Proc { pid: 4u64, ppid: 0u64, name: "System", created: 1u64, visible: false, path: .None },
+        Proc { pid: 100u64, ppid: 4u64, name: "explorer.exe", created: 2u64, visible: true, path: .Some("C:\\Windows\\explorer.exe") },
+        Proc { pid: 5001u64, ppid: 100u64, name: "job-a.exe", created: 101u64, visible: false, path: .None },
+        Proc { pid: 5002u64, ppid: 100u64, name: "job-b.exe", created: 102u64, visible: false, path: .None },
+        Proc { pid: 5003u64, ppid: 100u64, name: "job-c.exe", created: 103u64, visible: false, path: .None },
+        Proc { pid: 5004u64, ppid: 100u64, name: "job-d.exe", created: 104u64, visible: false, path: .None },
+        Proc { pid: 5005u64, ppid: 100u64, name: "job-e.exe", created: 105u64, visible: false, path: .None },
+        Proc { pid: 6001u64, ppid: 100u64, name: "child-5001.exe", created: 201u64, visible: false, path: .None },
+        Proc { pid: 2000u64, ppid: 100u64, name: "claude.exe", created: 50u64, visible: false, path: .None },
+    ]
+    FakeWatcherCtrl {
+        state: std.sync.Shared.new_mutex<FakeWatcherState>(FakeWatcherState {
+            procs: base,
+            watched: [],
+            killed: [],
+            card_free_flag: true,
+            card_probes: 0u64,
+        }),
+    }
+}
+
+priv fn FakeWatcherCtrl.share(w: FakeWatcherCtrl) -> FakeWatcherCtrl {
+    FakeWatcherCtrl { state: std.sync.Shared.share<std.sync.Mutex<FakeWatcherState>>(w.state) }
+}
+
+priv fn FakeWatcherCtrl.release(move w: FakeWatcherCtrl) {
+    let FakeWatcherCtrl { state } = move w
+    std.sync.Shared.release_mutex<FakeWatcherState>(move state)
+}
+
+priv fn release_fake_watcher(move w: FakeWatcherCtrl) { w.release() }
+
+priv fn FakeWatcherCtrl.add_owner_game(w: FakeWatcherCtrl, pid: u64, name: str) {
+    std.sync.Shared.with_mutex<FakeWatcherState, ()>(w.state, { mut st =>
+        st.procs.push(Proc {
+            pid,
+            ppid: 100u64,
+            name: name.clone(),
+            created: 500u64 + pid,
+            visible: true,
+            path: .Some("C:\\Steam\\steamapps\\common\\FakeOwner\\${name}"),
+        })
+    })
+}
+
+priv fn FakeWatcherCtrl.remove_pid(w: FakeWatcherCtrl, pid: u64) {
+    std.sync.Shared.with_mutex<FakeWatcherState, ()>(w.state, { mut st =>
+        let next: Vec<Proc> = []
+        for p in st.procs {
+            if p.pid != pid { next.push(p.clone()) }
+        }
+        st.procs = next
+    })
+}
+
+priv fn FakeWatcherCtrl.set_card_free(w: FakeWatcherCtrl, free: bool) {
+    std.sync.Shared.with_mutex<FakeWatcherState, ()>(w.state, { mut st => st.card_free_flag = free })
+}
+
+priv fn FakeWatcherCtrl.card_probe_count(w: FakeWatcherCtrl) -> u64 {
+    std.sync.Shared.with_mutex<FakeWatcherState, u64>(w.state, { mut st => st.card_probes })
+}
+
+priv fn FakeWatcherCtrl.killed_pids(w: FakeWatcherCtrl) -> Vec<u64> {
+    std.sync.Shared.with_mutex<FakeWatcherState, Vec<u64>>(w.state, { mut st => st.killed.clone() })
+}
+
+priv fn FakeWatcherCtrl.is_watched(w: FakeWatcherCtrl, pid: u64) -> bool {
+    std.sync.Shared.with_mutex<FakeWatcherState, bool>(w.state, { mut st => st.watched.contains(pid) })
+}
+
+priv layer FakeWatcherLayer(move ctrl: FakeWatcherCtrl): BrokerWatcher {
+    defer release_fake_watcher(move ctrl)
+
+    fn snap() -> Vec<Proc> {
+        std.sync.Shared.with_mutex<FakeWatcherState, Vec<Proc>>(ctrl.state, { mut st => st.procs.clone() })
+    }
+
+    fn watch(pid: u64) {
+        std.sync.Shared.with_mutex<FakeWatcherState, ()>(ctrl.state, { mut st =>
+            if !st.watched.contains(pid) { st.watched.push(pid) }
+        })
+    }
+
+    fn unwatch(pid: u64) {
+        std.sync.Shared.with_mutex<FakeWatcherState, ()>(ctrl.state, { mut st =>
+            let next: Vec<u64> = []
+            for p in st.watched {
+                if p != pid { next.push(p) }
+            }
+            st.watched = next
+        })
+    }
+
+    fn kill_tree(pid: u64) -> bool {
+        std.sync.Shared.with_mutex<FakeWatcherState, bool>(ctrl.state, { mut st =>
+            st.killed.push(pid)
+            true
+        })
+    }
+
+    fn card_probe(_need_mb: u64) -> CardProbeResult {
+        std.sync.Shared.with_mutex<FakeWatcherState, CardProbeResult>(ctrl.state, { mut st =>
+            st.card_probes += 1u64
+            CardProbeResult {
+                free: st.card_free_flag,
+                why: if st.card_free_flag { "1.1 GB of 8 GB VRAM in use" } else { "7.6 GB of 8 GB VRAM in use" },
+            }
+        })
+    }
+}
+
+priv struct MockTenantState {
+    priv yields: Vec<str>,
+    priv resumes: Vec<str>,
+    priv status_probes: u64,
+    priv parked: bool,
+    priv refuse_yield_url: Option<str>,
+    priv resume_status: u16,
+    priv resume_busy_until_calls: u64,
+}
+
+priv struct MockTenantCtrl {
+    priv state: std.sync.Shared<std.sync.Mutex<MockTenantState>>,
+}
+
+priv fn mock_tenant_new() -> MockTenantCtrl {
+    MockTenantCtrl {
+        state: std.sync.Shared.new_mutex<MockTenantState>(MockTenantState {
+            yields: [],
+            resumes: [],
+            status_probes: 0u64,
+            parked: false,
+            refuse_yield_url: .None,
+            resume_status: 200u16,
+            resume_busy_until_calls: 0u64,
+        }),
+    }
+}
+
+priv fn MockTenantCtrl.share(t: MockTenantCtrl) -> MockTenantCtrl {
+    MockTenantCtrl { state: std.sync.Shared.share<std.sync.Mutex<MockTenantState>>(t.state) }
+}
+
+priv fn MockTenantCtrl.release(move t: MockTenantCtrl) {
+    let MockTenantCtrl { state } = move t
+    std.sync.Shared.release_mutex<MockTenantState>(move state)
+}
+
+priv fn release_mock_tenant(move t: MockTenantCtrl) { t.release() }
+
+priv fn MockTenantCtrl.yield_count(t: MockTenantCtrl) -> u64 {
+    std.sync.Shared.with_mutex<MockTenantState, u64>(t.state, { mut st => st.yields.len() })
+}
+
+priv fn MockTenantCtrl.resume_count(t: MockTenantCtrl) -> u64 {
+    std.sync.Shared.with_mutex<MockTenantState, u64>(t.state, { mut st => st.resumes.len() })
+}
+
+priv fn MockTenantCtrl.status_probe_count(t: MockTenantCtrl) -> u64 {
+    std.sync.Shared.with_mutex<MockTenantState, u64>(t.state, { mut st => st.status_probes })
+}
+
+priv fn MockTenantCtrl.last_yield(t: MockTenantCtrl) -> str {
+    std.sync.Shared.with_mutex<MockTenantState, str>(t.state, { mut st =>
+        if st.yields.is_empty() { "" } else { st.yields[st.yields.len() - 1u64].clone() }
+    })
+}
+
+priv fn MockTenantCtrl.last_resume(t: MockTenantCtrl) -> str {
+    std.sync.Shared.with_mutex<MockTenantState, str>(t.state, { mut st =>
+        if st.resumes.is_empty() { "" } else { st.resumes[st.resumes.len() - 1u64].clone() }
+    })
+}
+
+priv fn MockTenantCtrl.set_refuse_yield_url(t: MockTenantCtrl, url: str) {
+    std.sync.Shared.with_mutex<MockTenantState, ()>(t.state, { mut st => st.refuse_yield_url = .Some(url.clone()) })
+}
+
+priv fn MockTenantCtrl.set_resume_status(t: MockTenantCtrl, status: u16) {
+    std.sync.Shared.with_mutex<MockTenantState, ()>(t.state, { mut st => st.resume_status = status })
+}
+
+priv fn MockTenantCtrl.set_resume_busy_until(t: MockTenantCtrl, n: u64) {
+    std.sync.Shared.with_mutex<MockTenantState, ()>(t.state, { mut st => st.resume_busy_until_calls = n })
+}
+
+priv layer MockTenantLayer(move ctrl: MockTenantCtrl): BrokerTenantHttp {
+    defer release_mock_tenant(move ctrl)
+
+    fn post_yield(url: str, body: str, _timeout_ms: u64) -> YieldCallResult {
+        std.sync.Shared.with_mutex<MockTenantState, YieldCallResult>(ctrl.state, { mut st =>
+            if st.refuse_yield_url is .Some(bad) {
+                if url == bad {
+                    return .Refused { error: "yield answered 503" }
+                }
+            }
+            st.yields.push(body.clone())
+            st.parked = true
+            .Parked
+        })
+    }
+
+    fn post_resume(_url: str, body: str, _timeout_ms: u64) -> ResumeCallResult {
+        std.sync.Shared.with_mutex<MockTenantState, ResumeCallResult>(ctrl.state, { mut st =>
+            st.resumes.push(body.clone())
+            if st.resume_busy_until_calls > 0u64 && st.resumes.len() <= st.resume_busy_until_calls {
+                return .Busy { status: 409u16, error: "resume answered 409" }
+            }
+            if st.resume_status != 200u16 {
+                return .Busy { status: st.resume_status, error: "resume answered ${st.resume_status}" }
+            }
+            st.parked = false
+            .Resumed { status: 200u16 }
+        })
+    }
+
+    fn get_status(_url: str, _timeout_ms: u64) -> StatusCallResult {
+        std.sync.Shared.with_mutex<MockTenantState, StatusCallResult>(ctrl.state, { mut st =>
+            st.status_probes += 1u64
+            .Reachable {
+                status: 200u16,
+                loaded: .Some(!st.parked),
+                state: .Some(if st.parked { "parked" } else { "loaded" }),
+            }
+        })
+    }
+}
+
+priv fn body_text(r: http.ClientResponse) -> str {
+    try { std.text.from_utf8_slice(r.body.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+priv const REG_MODEL_SERVER: str = "{\"id\":\"model-server\",\"resource\":\"pc:gpu\",\"tier\":\"resident\",\"vramGb\":6.5,\"yieldUrl\":\"http://127.0.0.1:9999/yield\",\"resumeUrl\":\"http://127.0.0.1:9999/resume\",\"statusUrl\":\"http://127.0.0.1:9999/status\"}"
+
+// ---------- 1. http.Call.Loopback tests (all endpoints, security, persistence, restart, 503 rollback) ----------
+
+test "loopback HTTP security and all 6 routes" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let broker: GpuBroker = GpuBroker.new(BrokerConfig {
+            port: 3778u16,
+            url: "http://127.0.0.1:3778",
+            state_file: .Some("/state/gpu-tenants.json"),
+            broker_pid: 4242u64,
+        })
+        broker.boot()
+        let b_app: GpuBroker = broker.share()
+        defer broker.release()
+
+        provide { BrokerApp(move b_app), http.Call.Loopback } {
+            // Security: Origin header rejected with 403
+            let evil_origin: http.ClientRequest = http.ClientRequest.get("http://127.0.0.1:3778/status")
+                .with_header("Origin", "https://evil.example")?
+            assert http.Call.execute(evil_origin)?.status == 403u16
+
+            // Security: non-loopback Host header rejected with 403
+            let evil_host: http.ClientRequest = http.ClientRequest.get("http://evil.example/status")
+            assert http.Call.execute(evil_host)?.status == 403u16
+
+            // GET /status succeeds on loopback
+            let st0: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:3778/status"))?
+            assert st0.status == 200u16
+            let st0_txt: str = body_text(st0)
+            assert st0_txt.contains("\"resource\":\"pc:gpu\"")
+            assert st0_txt.contains("\"queueDepth\":0")
+
+            // POST /tenants/register persists to MemFs
+            let reg: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/tenants/register").with_json_body(REG_MODEL_SERVER)
+            )?
+            assert reg.status == 200u16
+            assert std.sys.Fs.read_text("/state/gpu-tenants.json")?.contains("model-server")
+
+            // POST /acquire with broker's own PID rejected 400
+            let self_pid_req: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/acquire").with_json_body("{\"jobId\":\"bad\",\"pid\":4242}")
+            )?
+            assert self_pid_req.status == 400u16
+
+            // POST /acquire with agent root PID (claude.exe = 2000) rejected 400
+            let agent_pid_req: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/acquire").with_json_body("{\"jobId\":\"bad2\",\"pid\":2000}")
+            )?
+            assert agent_pid_req.status == 400u16
+
+            // POST /acquire grants lease and yields model-server
+            let acq: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/acquire")
+                    .with_json_body("{\"jobId\":\"ark-1\",\"label\":\"ark-verify\",\"pid\":5001,\"summary\":\"verify launch\",\"graceMs\":2000}")
+            )?
+            assert acq.status == 200u16
+            assert body_text(acq).contains("\"yielded\":[\"model-server\"]")
+            assert t.yield_count() == 1u64
+            assert t.last_yield().contains("\"urgent\":false")
+            assert w.is_watched(5001u64)
+
+            // POST /repoint moves watched PID to child process 6001
+            let rep: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/repoint")
+                    .with_json_body("{\"jobId\":\"ark-1\",\"pid\":6001,\"resource\":\"pc:gpu\"}")
+            )?
+            assert rep.status == 200u16
+            assert body_text(rep).contains("\"repointed\":true")
+            assert w.is_watched(6001u64)
+            assert !w.is_watched(5001u64)
+
+            // Same-jobId POST /acquire also repoints back to 5001
+            let rep2: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/acquire")
+                    .with_json_body("{\"jobId\":\"ark-1\",\"pid\":5001,\"resource\":\"pc:gpu\"}")
+            )?
+            assert rep2.status == 200u16
+            assert body_text(rep2).contains("\"repointed\":true")
+            assert w.is_watched(5001u64)
+
+            // Non-wait second job gets 409 held
+            let busy: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/acquire")
+                    .with_json_body("{\"jobId\":\"bench-2\",\"label\":\"bench\",\"pid\":5002}")
+            )?
+            assert busy.status == 409u16
+            assert body_text(busy).contains("\"reason\":\"held\"")
+
+            // Unknown release returns 404 without corrupting holder
+            let unk: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/release").with_json_body("{\"jobId\":\"nope\"}")
+            )?
+            assert unk.status == 404u16
+            assert broker.holder_id() == .Some("ark-1")
+
+            // POST /release resumes model-server
+            let rel: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/release").with_json_body("{\"jobId\":\"ark-1\"}")
+            )?
+            assert rel.status == 200u16
+            assert body_text(rel).contains("\"resumed\":[\"model-server\"]")
+            assert t.resume_count() == 1u64
+            assert t.last_resume().contains("\"previousHolder\":\"ark-verify\"")
+
+            // DELETE /tenants/model-server unregisters cleanly
+            let del: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.delete("http://127.0.0.1:3778/tenants/model-server")
+            )?
+            assert del.status == 200u16
+            assert broker.check_invariants().is_none()
+        }
+    }
+}
+
+test "loopback HTTP 503 yield-failed rollback" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    t.set_refuse_yield_url("http://127.0.0.1:9998/yield")
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let broker: GpuBroker = GpuBroker.new(BrokerConfig { state_file: .Some("/state/stuck.json") })
+        broker.boot()
+        let b_app: GpuBroker = broker.share()
+        defer broker.release()
+
+        provide { BrokerApp(move b_app), http.Call.Loopback } {
+            let _ = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/tenants/register").with_json_body(REG_MODEL_SERVER)
+            )?
+            let _ = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/tenants/register")
+                    .with_json_body("{\"id\":\"stuck\",\"yieldUrl\":\"http://127.0.0.1:9998/yield\",\"resumeUrl\":\"http://127.0.0.1:9998/resume\"}")
+            )?
+            let r: http.ClientResponse = http.Call.execute(
+                http.ClientRequest.post("http://127.0.0.1:3778/acquire").with_json_body("{\"jobId\":\"j1\",\"pid\":5001,\"graceMs\":0}")
+            )?
+            assert r.status == 503u16
+            let rb: str = body_text(r)
+            assert rb.contains("\"reason\":\"yield-failed\"")
+            assert rb.contains("\"id\":\"stuck\"")
+            assert t.resume_count() == 1u64
+            assert broker.card_free()
+        }
+    }
+}
+
+test "persistence across restart restores live lease and clears dead lease" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let state_path: str = "/state/restart.json"
+        // Broker A acquires a lease while job 5001 is alive
+        let ba: GpuBroker = GpuBroker.new(BrokerConfig { state_file: .Some(state_path.clone()) })
+        ba.boot()
+        let _ = ba.register_tenant(parse_register_req(std.bytes.of_str(REG_MODEL_SERVER)))
+        let r1: HttpReply = ba.acquire(parse_acquire_req(std.bytes.of_str("{\"jobId\":\"ark\",\"label\":\"Ark\",\"pid\":5001}")), std.sync.Atomic.new<bool>(false))
+        assert r1.status == 200u16
+        assert t.yield_count() == 1u64
+        ba.stop()
+        ba.release()
+
+        // Broker B starts while pid 5001 is STILL running -> restores lease, does NOT resume model-server
+        let bb: GpuBroker = GpuBroker.new(BrokerConfig { state_file: .Some(state_path.clone()) })
+        bb.boot()
+        assert bb.holder_id() == .Some("ark")
+        assert t.status_probe_count() == 1u64
+        assert t.resume_count() == 0u64
+        // Second job gets 409 from restored lease
+        let r2: HttpReply = bb.acquire(parse_acquire_req(std.bytes.of_str("{\"jobId\":\"late\",\"pid\":5002}")), std.sync.Atomic.new<bool>(false))
+        assert r2.status == 409u16
+        // Stop B, kill pid 5001 while broker is down
+        bb.stop()
+        bb.release()
+        w.remove_pid(5001u64)
+
+        // Broker C boots: sees pid 5001 gone -> clears stale lease and resumes parked tenant!
+        let bc: GpuBroker = GpuBroker.new(BrokerConfig { state_file: .Some(state_path.clone()) })
+        bc.boot()
+        assert bc.holder_id().is_none()
+        assert t.resume_count() == 1u64
+        assert t.last_resume().contains("broker-restart")
+        bc.release()
+    }
+}
+
+// ---------- 2. Tasks.Deterministic + SimClock concurrent FIFO wait queue tests ----------
+
+priv fn wait_acquire_task(
+    broker: GpuBroker,
+    job_id: str,
+    label: str,
+    pid: u64,
+    timeout_ms: Option<u64>,
+    cancel_flag: std.sync.Atomic<bool>,
+) -> HttpReply needs { BrokerWatcher, BrokerTenantHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    broker.acquire(
+        AcquireReq {
+            job_id: .Some(job_id.clone()),
+            label: .Some(label.clone()),
+            pid: .Some(pid),
+            wait: true,
+            timeout_ms,
+        },
+        cancel_flag,
+    )
+}
+
+test "deterministic strict FIFO wait queue and zero ping-pong" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let broker: GpuBroker = GpuBroker.new(BrokerConfig {})
+        defer broker.release()
+        broker.boot()
+        let _ = broker.register_tenant(parse_register_req(std.bytes.of_str(REG_MODEL_SERVER)))
+
+        // A takes the card
+        let r_a: HttpReply = broker.acquire(
+            AcquireReq { job_id: .Some("job-a"), label: .Some("job-a"), pid: .Some(5001u64) },
+            std.sync.Atomic.new<bool>(false),
+        )
+        assert r_a.status == 200u16
+        assert t.yield_count() == 1u64
+
+        scope {
+            let task_b: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b1: GpuBroker = broker.share()
+                defer b1.release()
+                wait_acquire_task(b1, "job-b", "dxvk-b", 5002u64, .None, std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 1u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+
+            let task_c: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b2: GpuBroker = broker.share()
+                defer b2.release()
+                wait_acquire_task(b2, "job-c", "dxvk-c", 5003u64, .None, std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 2u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+
+            // /status surfaces exact FIFO order
+            let st: str = broker.status_json()
+            assert st.contains("\"queueDepth\":2")
+            assert st.contains("\"position\":1,\"jobId\":\"job-b\"")
+            assert st.contains("\"position\":2,\"jobId\":\"job-c\"")
+
+            // Non-wait caller D gets 409 held
+            let r_d: HttpReply = broker.acquire(
+                AcquireReq { job_id: .Some("job-d"), label: .Some("no-wait"), pid: .Some(5004u64), wait: false },
+                std.sync.Atomic.new<bool>(false),
+            )
+            assert r_d.status == 409u16
+            assert r_d.body.contains("\"reason\":\"held\"")
+
+            // Duplicate queued jobId gets 409 already-queued
+            let r_dup: HttpReply = broker.acquire(
+                AcquireReq { job_id: .Some("job-b"), label: .Some("dup"), pid: .Some(5002u64), wait: true },
+                std.sync.Atomic.new<bool>(false),
+            )
+            assert r_dup.status == 409u16
+            assert r_dup.body.contains("\"reason\":\"already-queued\"")
+
+            // Release A -> hands straight to B with ZERO tenant resume/yield ping-pong!
+            let rel_a: HttpReply = broker.release_lease(ReleaseReq { job_id: .Some("job-a") })
+            assert rel_a.status == 200u16
+            assert rel_a.body.contains("\"resumed\":[]")
+
+            let res_b: HttpReply = std.tasks.Task.join_ok(move task_b)
+            assert res_b.status == 200u16
+            assert res_b.body.contains("\"id\":\"job-b\"")
+            assert res_b.body.contains("\"yielded\":[]")
+            assert broker.holder_id() == .Some("job-b")
+            assert broker.queue_depth() == 1u64
+            assert t.yield_count() == 1u64
+            assert t.resume_count() == 0u64
+
+            // Release B -> hands straight to C
+            let rel_b: HttpReply = broker.release_lease(ReleaseReq { job_id: .Some("job-b") })
+            assert rel_b.body.contains("\"resumed\":[]")
+            let res_c: HttpReply = std.tasks.Task.join_ok(move task_c)
+            assert res_c.status == 200u16
+            assert res_c.body.contains("\"id\":\"job-c\"")
+            assert t.yield_count() == 1u64
+            assert t.resume_count() == 0u64
+
+            // Release C -> queue empty -> tenant resumes once!
+            let rel_c: HttpReply = broker.release_lease(ReleaseReq { job_id: .Some("job-c") })
+            assert rel_c.body.contains("\"resumed\":[\"model-server\"]")
+            assert t.resume_count() == 1u64
+            assert broker.card_free()
+            assert broker.queue_depth() == 0u64
+            assert broker.check_invariants().is_none()
+        }
+    }
+}
+
+test "deterministic holder crash waiter disconnect exit and timeout" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let broker: GpuBroker = GpuBroker.new(BrokerConfig {})
+        defer broker.release()
+        broker.boot()
+        let _ = broker.register_tenant(parse_register_req(std.bytes.of_str(REG_MODEL_SERVER)))
+
+        // A holds the card
+        let r_a: HttpReply = broker.acquire(
+            AcquireReq { job_id: .Some("job-a"), pid: .Some(5001u64) },
+            std.sync.Atomic.new<bool>(false),
+        )
+        assert r_a.status == 200u16
+
+        let cancel_b: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            // Waiter B: disconnects mid-wait -> 499
+            let task_b: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b1: GpuBroker = broker.share()
+                defer b1.release()
+                wait_acquire_task(b1, "job-b", "job-b", 5002u64, .None, cancel_b)
+            }
+            while broker.queue_depth() < 1u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+
+            // Waiter C: PID exits while waiting -> 410
+            let task_c: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b2: GpuBroker = broker.share()
+                defer b2.release()
+                wait_acquire_task(b2, "job-c", "job-c", 5003u64, .None, std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 2u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+
+            // Waiter D: times out via timeoutMs=80 -> 408
+            let task_d: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b3: GpuBroker = broker.share()
+                defer b3.release()
+                wait_acquire_task(b3, "job-d", "job-d", 5004u64, .Some(80u64), std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 3u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+
+            // Waiter E: healthy waiter that must still get the card!
+            let task_e: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b4: GpuBroker = broker.share()
+                defer b4.release()
+                wait_acquire_task(b4, "job-e", "job-e", 5005u64, .None, std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 4u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+
+            // Drop B (disconnect), C (PID exit), D (timeout)
+            cancel_b.store(true, std.sync.Ordering.Release)
+            let res_b: HttpReply = std.tasks.Task.join_ok(move task_b)
+            assert res_b.status == 499u16
+            assert res_b.body.contains("\"reason\":\"client-disconnected\"")
+
+            broker.on_pid_exit(5003u64)
+            let res_c: HttpReply = std.tasks.Task.join_ok(move task_c)
+            assert res_c.status == 410u16
+            assert res_c.body.contains("\"reason\":\"holder-exited\"")
+
+            let res_d: HttpReply = std.tasks.Task.join_ok(move task_d)
+            assert res_d.status == 408u16
+            assert res_d.body.contains("\"reason\":\"wait-timeout\"")
+
+            assert broker.queue_depth() == 1u64
+
+            // Holder A crashes without /release -> wakes healthy waiter E immediately with zero ping-pong!
+            broker.on_pid_exit(5001u64)
+            let res_e: HttpReply = std.tasks.Task.join_ok(move task_e)
+            assert res_e.status == 200u16
+            assert res_e.body.contains("\"id\":\"job-e\"")
+            assert t.yield_count() == 1u64
+            assert t.resume_count() == 0u64
+
+            // Release E -> tenant resumes
+            let _ = broker.release_lease(ReleaseReq { job_id: .Some("job-e") })
+            assert t.resume_count() == 1u64
+            assert broker.check_invariants().is_none()
+        }
+    }
+}
+
+test "deterministic Tier-0 preemption parks waiters then grants FIFO" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let broker: GpuBroker = GpuBroker.new(BrokerConfig {})
+        defer broker.release()
+        broker.boot()
+        let _ = broker.register_tenant(parse_register_req(std.bytes.of_str(REG_MODEL_SERVER)))
+
+        // Job A acquires card
+        let r_a: HttpReply = broker.acquire(
+            AcquireReq { job_id: .Some("a"), label: .Some("a"), pid: .Some(5001u64) },
+            std.sync.Atomic.new<bool>(false),
+        )
+        assert r_a.status == 200u16
+
+        scope {
+            let task_b: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b1: GpuBroker = broker.share()
+                defer b1.release()
+                wait_acquire_task(b1, "b", "b", 5002u64, .None, std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 1u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+
+            // Owner starts game -> A is killed, Tier 0 owns card, B stays parked!
+            w.add_owner_game(9001u64, "FakeOwner.exe")
+            broker.rescan()
+            assert w.killed_pids().contains(5001u64)
+            assert broker.owner_game_count() == 1u64
+            assert broker.holder_id().is_none()
+            assert broker.queue_depth() == 1u64
+
+            // Non-wait caller D gets 409 owner-game
+            let r_d: HttpReply = broker.acquire(
+                AcquireReq { job_id: .Some("d"), pid: .Some(5004u64), wait: false },
+                std.sync.Atomic.new<bool>(false),
+            )
+            assert r_d.status == 409u16
+            assert r_d.body.contains("\"reason\":\"owner-game\"")
+
+            // Waiter C queues behind B while owner plays
+            let task_c: std.tasks.Task<HttpReply, std.tasks.NoError> = fork {
+                let b2: GpuBroker = broker.share()
+                defer b2.release()
+                wait_acquire_task(b2, "c", "c", 5003u64, .None, std.sync.Atomic.new<bool>(false))
+            }
+            while broker.queue_depth() < 2u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+
+            // /release for revoked job A reports revocation reason + cut:true
+            let rel_a: HttpReply = broker.release_lease(ReleaseReq { job_id: .Some("a") })
+            assert rel_a.status == 200u16
+            assert rel_a.body.contains("FakeOwner.exe")
+            assert rel_a.body.contains("\"cut\":true")
+
+            // Owner closes game -> B granted first (strict FIFO), zero tenant resume ping-pong!
+            w.remove_pid(9001u64)
+            broker.on_pid_exit(9001u64)
+            let res_b: HttpReply = std.tasks.Task.join_ok(move task_b)
+            assert res_b.status == 200u16
+            assert res_b.body.contains("\"id\":\"b\"")
+            assert t.resume_count() == 0u64
+
+            // B releases -> C granted -> C releases -> tenant resumes once
+            let _ = broker.release_lease(ReleaseReq { job_id: .Some("b") })
+            let res_c: HttpReply = std.tasks.Task.join_ok(move task_c)
+            assert res_c.status == 200u16
+            assert res_c.body.contains("\"id\":\"c\"")
+            let _ = broker.release_lease(ReleaseReq { job_id: .Some("c") })
+            assert t.resume_count() == 1u64
+            assert broker.check_invariants().is_none()
+        }
+    }
+}
+
+test "deterministic resumePending retry and resumeSettleMs anti-ping-pong" {
+    let w: FakeWatcherCtrl = fake_watcher_new()
+    defer w.release()
+    let t: MockTenantCtrl = mock_tenant_new()
+    defer t.release()
+    w.set_card_free(false)
+    // First 2 resume attempts answer 409 busy; 3rd answers 200
+    t.set_resume_busy_until(2u64)
+    let w_layer: FakeWatcherCtrl = w.share()
+    let t_layer: MockTenantCtrl = t.share()
+
+    provide {
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        FakeWatcherLayer(move w_layer),
+        MockTenantLayer(move t_layer),
+    } {
+        let broker: GpuBroker = GpuBroker.new(BrokerConfig { retry_min_ms: 10u64, retry_max_ms: 20u64 })
+        defer broker.release()
+        broker.boot()
+        let _ = broker.register_tenant(parse_register_req(std.bytes.of_str(REG_MODEL_SERVER)))
+
+        let _ = broker.acquire(AcquireReq { job_id: .Some("ark"), label: .Some("ark"), pid: .Some(5001u64) }, std.sync.Atomic.new<bool>(false))
+        // Kill job -> 1st resume answers 409 -> resumePending=true
+        broker.on_pid_exit(5001u64)
+        assert t.resume_count() == 1u64
+        assert broker.status_json().contains("\"resumePending\":true")
+
+        // Retry loop probes busy card: 15th busy look asks tenant anyway (2nd resume -> 409), then card becomes free -> 3rd resume -> 200!
+        scope {
+            let retry_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let b1: GpuBroker = broker.share()
+                defer b1.release()
+                b1.run_resume_retry_loop()
+            }
+            while w.card_probe_count() < 15u64 {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            // After 15 busy looks, tenant was asked a 2nd time despite busy probe
+            while t.resume_count() < 2u64 {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            w.set_card_free(true)
+            std.tasks.Task.join_ok(move retry_task)
+        }
+        assert t.resume_count() == 3u64
+        assert broker.status_json().contains("\"resumePending\":false")
+        assert broker.status_json().contains("\"parked\":[]")
+
+        // Now test resumeSettleMs anti-ping-pong
+        let b2: GpuBroker = GpuBroker.new(BrokerConfig { resume_settle_ms: 100u64 })
+        defer b2.release()
+        b2.boot()
+        let _ = b2.register_tenant(parse_register_req(std.bytes.of_str(REG_MODEL_SERVER)))
+        let _ = b2.acquire(AcquireReq { job_id: .Some("r1"), pid: .Some(5001u64) }, std.sync.Atomic.new<bool>(false))
+        let y_before: u64 = t.yield_count()
+        let res_before: u64 = t.resume_count()
+        let rel1: HttpReply = b2.release_lease(ReleaseReq { job_id: .Some("r1") })
+        assert rel1.body.contains("\"resumed\":[]")
+        let (gen1, delay1): (u64, u64) = b2.current_settle_gen()
+        scope {
+            let s1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let bs: GpuBroker = b2.share()
+                defer bs.release()
+                bs.run_resume_settle_after("r1", gen1, delay1)
+            }
+            // Second job arrives before settle window expires -> cancels settle, 0 extra resume/yield!
+            std.sys.Clock.sleep(std.time.millis(20i64))
+            let r2: HttpReply = b2.acquire(AcquireReq { job_id: .Some("r2"), pid: .Some(5002u64) }, std.sync.Atomic.new<bool>(false))
+            assert r2.status == 200u16
+            assert r2.body.contains("\"yielded\":[]")
+            std.tasks.Task.join_ok(move s1)
+            assert t.yield_count() == y_before
+            assert t.resume_count() == res_before
+        }
+        // Release r2 and let settle window complete -> resumes once!
+        let _ = b2.release_lease(ReleaseReq { job_id: .Some("r2") })
+        let (gen2, delay2): (u64, u64) = b2.current_settle_gen()
+        b2.run_resume_settle_after("r2", gen2, delay2)
+        assert t.resume_count() == res_before + 1u64
+    }
+}
