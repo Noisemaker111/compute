@@ -77,7 +77,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute pair revoke <device> [--json]` | Revoke a paired PC immediately (stops jobs, closes socket, deletes device token) | `pair.revoke` |
 | `compute disk [--dry-run \| --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--prune-captures] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--json] [path ...]` | Reclaimable build output, settled worktrees, stale job dirs, old releases, unpacked frames & raw .rdc captures (tools/compute-pool/disk-hygiene.ts; dry run by default) | |
 | `compute pc-sandbox <start\|stop\|status\|pair\|limits\|pause\|resume\|install\|uninstall>` | Windows Job Object T3 server sandbox on the local PC (tools/pc-sandbox/pc-sandbox.ts) | |
-| `compute gpu <status\|start\|stop\|install\|uninstall\|serve>` | Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/gpu-broker.ts) | |
+| `compute gpu <status\|start\|stop\|install\|uninstall\|serve>` | Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/, native Blood binary in tools/gpu-broker-blood/) | |
 | `compute catalog [list] [--bare-metal] [--dedicated] [--nvme] [--in-stock] [--max-ping <ms>] [--sort monthly\|ping\|ram\|boost] [--json]` | Hosting offers we researched vs the current server (also the dashboard's Servers tab, #servers) | |
 | `compute catalog import <file.json> [--replace]` | Add/update offers from a list or { offers: [...] }; --replace drops the rest | |
 | `compute catalog add --provider P --plan X --kind bare-metal --region us-central --city C --cpu "..." --cores 8 --ram 64 --storage "2x 1 TB NVMe" --nvme --monthly 49 --url https://... [--ping 22 --ping-estimated --threads 16 --ghz 5.3 --setup 0 --stock in-stock --bandwidth .. --notes .. --tags a,b --ecc --term .. --checked 2026-12-09 --current] or compute catalog add --json '{"provider":...}'   One offer (same provider + plan updates it); tools/compute-pool/catalog.mjs` |  | |
@@ -104,7 +104,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 
 <!-- /generated:commands -->
 
-For normal placement, leave out the legacy `--cloud` flag. `--no-paid` skips GCP for one job; `compute priority off gcp` does it for every job. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
+For normal placement, leave out the legacy `--cloud` flag. `--no-paid` skips GCP for one job; `compute routing off gcp` (`compute priority` works as an alias) does it for every job. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
 
 Removed from `compute run` (each exits 2 with one line saying what to do instead): `--queue` and `--priority` (use `compute queue add`), `--gcp-hours` (pool VMs delete themselves after 2 h), `--keep-warm`, `--cpu`, `--local-gpu` (use `--gpu=3070!`), `--sync`, `--gpu-type` (use `--gpu=<tier>`), `--project`, `--name`, `--script`.
 

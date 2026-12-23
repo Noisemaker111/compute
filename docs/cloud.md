@@ -24,7 +24,7 @@ Compute provisions short-lived GCP Spot VMs for CPU and GPU bursts (`T4`, `L4`, 
 - **Hard credit floor:** Every launch checks `credit - spent - worst_case_vm_cost >= floorUsd` (default floor: `$5`). Spend since `creditAsOf` is reconstructed from the project's Admin Activity audit log and priced against the live Cloud Billing Catalog (`compute gcp prices`).
 - **Self-deleting Spot VMs:** Every pool VM launches as a Spot instance with `--max-run-duration` (`maxHours` in `~/.compute-fleet/gcp.json`, default 2 h) and `--instance-termination-action=DELETE`. Even if your workstation loses power mid-job, Google terminates and deletes the VM when the cap expires.
 - **Orphan sweep:** Every GCP launch sweeps pool-labeled VMs (`compute-pool=1`) whose Fleet Hub lease is gone, and deletes them cleanly.
-- **Last place, and switchable:** GCP is the last place compute tries. `compute priority off gcp` turns it off for every job; `--no-paid` skips it for one job. Prepaid Boat hours and Colab units can still be used.
+- **Last place, and switchable:** GCP is the last place compute tries. `compute routing off gcp` turns it off for every job; `--no-paid` skips it for one job. Prepaid Boat hours and Colab units can still be used.
 
 ### GCP Commands
 
@@ -70,26 +70,26 @@ Compute can route `--gpu` jobs to Google Colab sessions (`L4`, `T4`, `A100`, `H1
 - Reports live Compute Unit (CU) balance and estimated hours remaining in `compute status` and `compute cost`.
 - Never purchases compute units automatically.
 
-## Routing Priority (`compute priority`)
+## Routing Priority (`compute routing`)
 
-Control the exact machine preference order for CPU and GPU jobs independently—from the CLI or the Fleet Hub dashboard's **Routing priority** panel (`/api/routing`):
+Control the exact machine preference order for CPU and GPU jobs independently—from the CLI (`compute priority` works as an alias) or the Fleet Hub dashboard's **Routing priority** panel (`/api/routing`):
 
 ```bash
 # Show current CPU and GPU routing order and disabled places
-compute priority
+compute routing
 
 # Move a fleet machine to first place for GPU jobs
-compute priority move gpu fleet:workstation-2 1
+compute routing move gpu fleet:workstation-2 1
 
 # Set explicit CPU order
-compute priority set cpu vps fleet:workstation-2 boat gcp pc
+compute routing set cpu vps fleet:workstation-2 boat gcp pc
 
 # Disable or re-enable a provider globally
-compute priority off boat
-compute priority on boat
+compute routing off boat
+compute routing on boat
 
 # Restore default ordering
-compute priority reset
+compute routing reset
 ```
 
 Valid place keys are `boat`, `vps`, `fleet:<id>`, `colab`, `gcp`, and `pc`. Routing priority governs machine selection order only—never OS process priority. `--here` and `--need local` bypass routing priority.

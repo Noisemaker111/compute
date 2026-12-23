@@ -129,8 +129,10 @@ compute pc-sandbox start --user compute-agent
 On a workstation with an NVIDIA GPU, `compute gpu` runs an event-driven loopback broker (`127.0.0.1:3778`) that arbitrates VRAM across three strict tiers without polling loops or hard-coded kill lists:
 
 - **Tier 0 — Interactive Games:** Detected by process ancestry via `pc-probe watch` (foreground window changes and kernel PID exit waits). Any game the owner starts wins immediately: loaded resident tenants receive an urgent yield, any running Tier 1 pool job is stopped, and parked tenants resume automatically when the game exits.
-- **Tier 1 — On-Demand GPU Jobs:** `compute --gpu` jobs call `POST /acquire` before launching and `POST /release` on exit (or release automatically the instant their watched PID exits, even on crash). Returns HTTP `409` while a game or another job holds the card.
+- **Tier 1 — On-Demand GPU Jobs:** `compute --gpu` jobs call `POST /acquire` before launching and `POST /release` on exit (or release automatically the instant their watched PID exits, even on crash). By default (`wait: true`), busy requests park in a strict event-driven FIFO queue (waking on release, holder exit, or owner-game exit; HTTP `408` if `timeoutMs` expires); `wait: false` returns HTTP `409` immediately while a game or another job holds the card.
 - **Tier 2 — Resident Tenants:** Long-lived local services (such as a local model gateway) register via `POST /tenants/register` with `yieldUrl`, `resumeUrl`, and `statusUrl`. The broker persists registrations in `~/.compute-fleet/gpu-tenants.json`, asks tenants to unload before granting Tier 1/0 access, and retries resume as VRAM drains.
+
+`tools/gpu-broker-blood/` provides a formally verified native single-binary Blood (`v0.0.19`) implementation of the broker (~7.5 MB RAM vs ~130 MB under Bun) alongside the Bun CLI/dispatcher in `tools/gpu-broker/`. When building Blood packages natively on Windows, use `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` with `%USERPROFILE%\.xwin\splat-desktop` (leave `%USERPROFILE%\.xwin\splat` untouched) and build from a short path (such as a junction under `%USERPROFILE%\.cache\`) to avoid Windows path-length limits during emit and link.
 
 ```bash
 compute gpu start

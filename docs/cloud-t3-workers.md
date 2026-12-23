@@ -43,7 +43,7 @@ One codebase supports three drivers (`gcp`, `boat`, `ssh`) configured in `~/.com
 - **Remote worktree isolation is available**: On T3 0.1.16, `worktreeLaunchWithoutBaseRef: true` was verified live. The older note about missing worktree isolation for remote writers is resolved.
 - **Use a fresh worker identity**: Every worker user must have its own freshly generated `environment-id`. Never copy an existing `.t3/userdata/environment-id` from another host or user; doing so collides with the existing environment identity.
 - **Standalone server bundle**: The built `t3code-custom` bundle at `apps/server/dist/bin.mjs` runs standalone on Node 24 when accompanied by the native/runtime packages `@ff-labs/fff-node`, `ffi-rs`, `koffi`, `undici`, `node-pty`, and `proper-lockfile` plus transitive dependencies. Exclude `*.map` files from the deployed bundle. A worker footprint is approximately 620 MB of disk and 860 MB of RAM for the `t3` server plus one active OpenCode worker; budget about 0.5 GB of RAM per additional OpenCode worker.
-- **Host contention matters**: A shared host already running the door runner, compute pool jobs, and test servers experiences CPU and disk contention and is not a good fit for 10 parallel workers. A clean dedicated remote worker host is recommended for 10 parallel workers; so far, 3 concurrent OpenCode workers have been verified live on the shared host (4/4 landed through door, ~0.5 GB RAM each plus ~0.4 GB for the 	3 server).
+- **Host contention matters**: A shared host already running the door runner, compute pool jobs, and test servers experiences CPU and disk contention and is not a good fit for 10 parallel workers. A clean dedicated remote worker host is recommended for 10 parallel workers; so far, 3 concurrent OpenCode workers have been verified live on the shared host (4/4 landed through door, ~0.5 GB RAM each plus ~0.4 GB for the `t3` server).
 
 ## 4. Provider Compliance & Sign-In Steps on a Second Linux Machine
 
@@ -93,7 +93,7 @@ Google free credit is **$0.00** (real money already billed: `$7.38`), so **every
 
 | Option | Specs & Worker Headroom | Cost (Price List / Live Billing) | Notes |
 | --- | --- | --- | --- |
-| **Current paid VPS (already paid)** | 12 vCPU / 48 GB / 400 GB SSD (~7 workers alone, or door + 2–3) | **$0 extra until Dec 29**; renew **$30/mo ($1.00/day)** EU / **$39.60/mo** US | Currently carries the door runner until Dec 27 cutover; renewing covers both door + workers for 1/4 of GCP real money. |
+| **Current paid VPS (retiring Dec 29)** | 12 vCPU / 48 GB / 400 GB SSD (~7 workers alone, or door + 2–3) | **$0 extra until Dec 29** (expiring; not a long-term host) | Retiring/expiring Dec 29 — do not configure or rely on it as a long-term host; replace before expiry. |
 | **Boat.dev (already paid)** | 8 vCPU / 16 GB (~3 workers/host) | **$0 extra until ~Dec 26–29** (106 plan h + 139 pack h left; pool burns ~31 h/day); `$100/mo` plan = +$80/mo | Great for burst / stop-when-idle (`$0/h` stopped, 14-day snapshot), but current `$20` plan hours are nearly exhausted by pool builds. |
 | **Google Colab (already paid)** | 2,065 CU left (lapsing ~Mar 22) | **$0 extra** | Ephemeral VMs only — good for `compute` builds/GPU, unsuitable as a persistent T3 worker host. |
 | **GCP Spot — REAL MONEY** | Worker VM (4 vCPU / 16 GB / 100 GB, ~2–3 workers) | **$0.060/h** running (**$0.014/h** stopped) -> **$1.43/day ($43/mo)** 24/7, **$0.88/day ($27/mo)** at 12 h/day | Cloud Billing Catalog, US region, 2026-12-21. **Blocked at `$0` credit.** |

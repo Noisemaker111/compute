@@ -405,7 +405,7 @@ export const LEGACY: LegacySpec[] = [
   legacy("pick-env", "inspect", ["compute pick env [--cwd <dir>] [--json]   Pick a T3 environment using the repo target profile and live pool"], ["pick", "env"]),
   legacy("disk", "machines", ["compute disk [--dry-run | --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--prune-captures] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--json] [path ...]   Reclaimable build output, settled worktrees, stale job dirs, old releases, unpacked frames & raw .rdc captures (tools/compute-pool/disk-hygiene.ts; dry run by default)"]),
   legacy("pc-sandbox", "machines", ["compute pc-sandbox <start|stop|status|pair|limits|pause|resume|install|uninstall>   Windows Job Object T3 server sandbox on the local PC (tools/pc-sandbox/pc-sandbox.ts)"]),
-  legacy("gpu", "machines", ["compute gpu <status|start|stop|install|uninstall|serve>   Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/gpu-broker.ts)"]),
+  legacy("gpu", "machines", ["compute gpu <status|start|stop|install|uninstall|serve>   Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/, native Blood binary in tools/gpu-broker-blood/)"]),
   legacy("catalog", "machines", [
     "compute catalog [list] [--bare-metal] [--dedicated] [--nvme] [--in-stock] [--max-ping <ms>] [--sort monthly|ping|ram|boost] [--json]",
     "                                    Hosting offers we researched vs the current server (also the dashboard's Servers tab, #servers)",
@@ -474,7 +474,7 @@ export const NOTES = [
   "artifacts (additional --out globs, interpreted in the job's working directory), and crossTarget.",
   "Flags come before the command; the first word that is not a flag starts it (`--` still works). A subcommand name wins,",
   "so `compute -- status` runs a program called status. `compute run <...>` is the same as `compute <...>`.",
-  "Money: GCP is the last place and stops at the $5 credit floor; --no-paid skips it for one job, `compute priority off gcp` for all.",
+  "Money: GCP is the last place and stops at the $5 credit floor; --no-paid skips it for one job, `compute routing off gcp` for all.",
   "Boat is refused past its plan end or when its plan hours run low (never the wallet); its VM is deleted when the job ends.",
   "Exit codes: the command's own; 69 = the pool could not run it (a `compute: degraded:` line says why); 130 = stopped;",
   "75 = a job on the local PC gave it back mid-run (a game started, or the GPU passed 80 C; checked every 3 s).",

@@ -16,6 +16,7 @@ Keep local configuration and notes outside the tracked tree. This repository ign
 - **Bun 1.2+** (for `compute-fleet/` and TypeScript test suites)
 - **Git**
 - **Windows** needs Git Bash, Rust with MSVC build tools, and the .NET Framework C# compiler for the native helpers.
+- **Blood `v0.0.19`** (optional, for `tools/gpu-broker-blood/`): on Windows, use `%LOCALAPPDATA%\Programs\Blood\bin\blood.exe` with `%USERPROFILE%\.xwin\splat-desktop` (never modify `%USERPROFILE%\.xwin\splat`) and build from a short path (such as a junction under `%USERPROFILE%\.cache\`).
 
 ## Before your first commit
 
@@ -86,7 +87,8 @@ If a Tear run finds a failure, it prints a deterministic `tpbt1_...` replay toke
 
 - `tools/compute.mjs` — CLI entrypoint and command dispatcher
 - `tools/compute-pool/` — Placement, workspace sync, `ssh-mux`, supervisor, tasks, cloud adapters, `vps-guard`, `disk-hygiene`, `migrate`, `hosts`, `toolchains`
-- `tools/gpu-broker/` — Local NVIDIA GPU tenant broker
+- `tools/gpu-broker/` — Local NVIDIA GPU tenant broker CLI (`compute gpu`), Bun runtime implementation, and Tear model
+- `tools/gpu-broker-blood/` — Formally verified native single-binary Blood (`v0.0.19`) GPU broker (~7.5 MB RAM vs ~130 MB Bun)
 - `tools/pc-sandbox/` — Windows Job Object T3 sandbox daemon
 - `compute-fleet/` — Self-hosted Cloudflare Worker, `FleetHub` Durable Object, React dashboard, and worker agent (`worker-agent/`)
 - `apps/compute-give/` — Standalone Rust desktop app for friend sharing on Windows
