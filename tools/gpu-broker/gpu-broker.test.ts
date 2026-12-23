@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import os from "node:os";
 import path from "node:path";
 import { AgentMemory, classify, type Proc } from "./games.ts";
-import { GpuBroker, PROBE_EXE, ProbeWatcher, type Watcher, YIELD_SLACK_MS } from "./gpu-broker.ts";
+import { buildServeCommand, GpuBroker, PROBE_EXE, ProbeWatcher, resolveNativeBrokerExe, type Watcher, YIELD_SLACK_MS } from "./gpu-broker.ts";
 import { premise } from "../premise.mjs";
 import net from "node:net";
 
@@ -1090,5 +1090,71 @@ describe("FIFO wait queue (deterministic watcher)", () => {
     expect((f2.b.status() as any).queueDepth).toBe(0);
     expect((f2.b.status() as any).holder).toBeNull();
     await f2.b.stop();
+  });
+});
+
+describe("launcher runtime selection (Blood binary with Bun fallback)", () => {
+  test("prefers installed ~/.local/bin/gpu-broker.exe, honors COMPUTE_GPU_BROKER_RUNTIME=bun, and falls back to Bun when absent", () => {
+    const fakeHome = tmp("gb-home-");
+    try {
+      // Absent -> null -> Bun fallback
+      expect(resolveNativeBrokerExe({ USERPROFILE: fakeHome }, "win32")).toBeNull();
+      const bunPlan = buildServeCommand(["--port", "3799"], {
+        nativeExe: null,
+        bunExecPath: "C:\\bun\\bun.exe",
+        scriptPath: "C:\\repo\\gpu-broker.ts",
+      });
+      expect(bunPlan).toEqual({
+        runtime: "bun",
+        argv: ["C:\\bun\\bun.exe", "C:\\repo\\gpu-broker.ts", "serve", "--port", "3799"],
+      });
+
+      // Present under ~/.local/bin/gpu-broker.exe -> Blood native binary
+      const binDir = path.join(fakeHome, ".local", "bin");
+      mkdirSync(binDir, { recursive: true });
+      const fakeExe = path.join(binDir, "gpu-broker.exe");
+      writeFileSync(fakeExe, "stub");
+      expect(resolveNativeBrokerExe({ USERPROFILE: fakeHome }, "win32")).toBe(fakeExe);
+
+      // Explicit COMPUTE_GPU_BROKER_RUNTIME=bun forces fallback even when .exe exists
+      expect(resolveNativeBrokerExe({ USERPROFILE: fakeHome, COMPUTE_GPU_BROKER_RUNTIME: "bun" }, "win32")).toBeNull();
+
+      // Blood serve command forwards state-file, log, and probe-exe without duplicating explicit flags
+      const bloodPlan = buildServeCommand(["--port", "3799"], {
+        nativeExe: fakeExe,
+        stateFile: "C:\\state\\gpu-tenants.json",
+        logFile: "C:\\state\\gpu-broker.log",
+        probeExe: "C:\\probe\\pc-probe.exe",
+      });
+      expect(bloodPlan).toEqual({
+        runtime: "blood",
+        argv: [
+          fakeExe,
+          "serve",
+          "--port",
+          "3799",
+          "--state-file",
+          "C:\\state\\gpu-tenants.json",
+          "--log",
+          "C:\\state\\gpu-broker.log",
+          "--probe-exe",
+          "C:\\probe\\pc-probe.exe",
+        ],
+      });
+
+      // Explicit flags and --no-probe are preserved without duplicating
+      const explicitPlan = buildServeCommand(["--state-file", "X", "--log", "Y", "--no-probe"], {
+        nativeExe: fakeExe,
+        stateFile: "C:\\ignored",
+        logFile: "C:\\ignored.log",
+        probeExe: "C:\\probe\\pc-probe.exe",
+      });
+      expect(explicitPlan).toEqual({
+        runtime: "blood",
+        argv: [fakeExe, "serve", "--state-file", "X", "--log", "Y", "--no-probe"],
+      });
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 });

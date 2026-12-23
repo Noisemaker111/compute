@@ -2,11 +2,11 @@
 // gpu-broker — the one owner of the local GPU (`pc:gpu`): owner's games (Tier 0), on-demand GPU jobs (Tier 1, `compute run --need rtx3070`, launch tests) and resident tenants (Tier 2) hand the card over by events, with no polling clock, no priorities and no name-kill lists.
 //
 // Usage: bun tools/gpu-broker/gpu-broker.ts <command>   (or `compute gpu <command>`)
-//   serve [--port 3778] [--state-file F] [--log F]   run the broker here (loopback HTTP on 127.0.0.1)
-//   start [same flags]   launch `serve` detached from the caller (WMI Win32_Process.Create) and wait until it answers
+//   serve [--port 3778] [--state-file F] [--log F]   run the Bun broker here (loopback HTTP on 127.0.0.1)
+//   start [same flags]   launch `serve` detached headless (prefers installed native Blood gpu-broker.exe, falls back to Bun) and wait until it answers
 //   stop                 stop the running broker (its watcher exits with it; parked tenants are resumed on next start)
 //   status [--json]      what holds the card, tenants, parked tenants, the owner's game, last latencies
-//   install | uninstall  per-user logon entry (HKCU Run, no admin) that runs `serve` headless
+//   install | uninstall  per-user logon entry (HKCU Run, no admin) that runs `serve` headless (prefers Blood gpu-broker.exe, falls back to Bun)
 // Port: --port or COMPUTE_GPU_BROKER_PORT (default 3778). Tenants: --state-file or COMPUTE_GPU_BROKER_STATE (default
 // ~/.compute-fleet/gpu-tenants.json). The running broker's pid/port: ~/.compute-fleet/gpu-broker.json.
 //
@@ -70,6 +70,16 @@ export interface Watcher {
   close(): void;
 }
 
+/** Private copy of pc-probe.exe so rebuilding tools/compute/pc-probe.exe never collides with a running broker. */
+export function prepareProbeExeCopy(exe = PROBE_EXE): string {
+  const st = statSync(exe);
+  const dir = path.join(os.tmpdir(), "compute-gpu-broker");
+  mkdirSync(dir, { recursive: true });
+  const copy = path.join(dir, `pc-probe-${Math.round(st.mtimeMs)}-${st.size}.exe`);
+  if (!existsSync(copy)) copyFileSync(exe, copy);
+  return copy;
+}
+
 /**
  * Runs a private copy of pc-probe.exe (`watch` mode) so rebuilding pc-probe.exe never collides with a running broker.
  */
@@ -82,11 +92,7 @@ export class ProbeWatcher implements Watcher {
   readonly ready: Promise<Proc[]>;
 
   constructor(exe = PROBE_EXE) {
-    const st = statSync(exe);
-    const dir = path.join(os.tmpdir(), "compute-gpu-broker");
-    mkdirSync(dir, { recursive: true });
-    const copy = path.join(dir, `pc-probe-${Math.round(st.mtimeMs)}-${st.size}.exe`);
-    if (!existsSync(copy)) copyFileSync(exe, copy);
+    const copy = prepareProbeExeCopy(exe);
     this.child = spawn(copy, ["watch"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     this.ready = new Promise((resolve, reject) => {
       this.waiting.push(resolve);
@@ -1081,8 +1087,68 @@ const quoteArg = (a: string) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"`
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE = "compute-gpu-broker";
 
-/** Resolves when the launched broker writes its runtime file and answers (fs event), or fails the moment its process is gone. */
-function waitStarted(pid: number, port: number): Promise<number> {
+export type ServeCommandPlan = {
+  runtime: "blood" | "bun";
+  argv: string[];
+};
+
+/**
+ * Finds the installed standalone Blood `gpu-broker` binary (`~/.local/bin/gpu-broker.exe` on Windows,
+ * `~/.local/bin/gpu-broker` on POSIX) or `COMPUTE_GPU_BROKER_EXE`. Returns null when absent or when
+ * `COMPUTE_GPU_BROKER_RUNTIME=bun` forces the Bun fallback.
+ */
+export function resolveNativeBrokerExe(env: Record<string, string | undefined> = process.env, platform: NodeJS.Platform = process.platform): string | null {
+  if (env.COMPUTE_GPU_BROKER_RUNTIME?.toLowerCase() === "bun") return null;
+  const override = env.COMPUTE_GPU_BROKER_EXE?.trim();
+  if (override) return existsSync(override) ? path.resolve(override) : null;
+  const home = (platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME || env.USERPROFILE) || HOME;
+  const binName = platform === "win32" ? "gpu-broker.exe" : "gpu-broker";
+  const installed = path.join(home, ".local", "bin", binName);
+  return existsSync(installed) ? installed : null;
+}
+
+/**
+ * Builds the `serve` command line for `start` and `install`: prefers the standalone Blood binary
+ * (forwarding exact `--state-file`, `--log`, and `--probe-exe` parity), falling back cleanly to Bun
+ * when the native binary is absent.
+ */
+export function buildServeCommand(
+  rest: string[],
+  o: {
+    nativeExe?: string | null;
+    probeExe?: string | null;
+    stateFile?: string;
+    logFile?: string;
+    scriptPath?: string;
+    bunExecPath?: string;
+  } = {},
+): ServeCommandPlan {
+  const nativeExe = o.nativeExe !== undefined ? o.nativeExe : resolveNativeBrokerExe();
+  if (nativeExe) {
+    const args: string[] = ["serve", ...rest];
+    if (flag(rest, "state-file") === undefined) args.push("--state-file", o.stateFile ?? stateFrom(rest));
+    if (flag(rest, "log") === undefined) args.push("--log", o.logFile ?? DEFAULT_LOG);
+    if (!rest.includes("--no-probe") && flag(rest, "probe-exe") === undefined) {
+      const probe = o.probeExe !== undefined ? o.probeExe : existsSync(PROBE_EXE) ? prepareProbeExeCopy(PROBE_EXE) : null;
+      if (probe) args.push("--probe-exe", probe);
+    }
+    return { runtime: "blood", argv: [nativeExe, ...args] };
+  }
+  return {
+    runtime: "bun",
+    argv: [o.bunExecPath ?? process.execPath, o.scriptPath ?? path.join(import.meta.dir, "gpu-broker.ts"), "serve", ...rest],
+  };
+}
+
+function writeRuntimeFile(info: { pid: number; port: number; url: string; stateFile: string; runtime: "blood" | "bun" }) {
+  mkdirSync(FLEET_DIR, { recursive: true });
+  const tmp = `${RUNTIME_FILE}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ ...info, startedAt: now() }, null, 2));
+  renameSync(tmp, RUNTIME_FILE);
+}
+
+/** Resolves when the launched broker answers `/status` (or writes its runtime file), or fails the moment its launcher process exits. */
+function waitStarted(launcherPid: number, port: number, o: { stateFile: string; runtime: "blood" | "bun" }): Promise<number> {
   return new Promise((resolve) => {
     let done = false;
     const finish = (code: number, msg: string) => {
@@ -1093,18 +1159,28 @@ function waitStarted(pid: number, port: number): Promise<number> {
       (code ? console.error : console.log)(msg);
       resolve(code);
     };
-    const check = async () => {
+    const check = async (): Promise<boolean> => {
+      if (done) return true;
       try {
-        const rt = JSON.parse(readFileSync(RUNTIME_FILE, "utf8")) as { pid: number };
-        if (rt.pid !== pid) return;
         const s = await getStatus(port);
-        finish(0, `gpu-broker ready on ${s.url} (pid ${s.pid}), ${s.tenants.length} tenant(s)`);
-      } catch {}
+        if (!s?.ok || typeof s.pid !== "number") return false;
+        writeRuntimeFile({ pid: s.pid, port, url: s.url, stateFile: o.stateFile, runtime: o.runtime });
+        finish(0, `gpu-broker ready on ${s.url} (pid ${s.pid}, ${o.runtime}), ${s.tenants.length} tenant(s)`);
+        return true;
+      } catch {
+        return false;
+      }
     };
     mkdirSync(FLEET_DIR, { recursive: true });
     const w = watch(FLEET_DIR, (_e, f) => f && String(f) === path.basename(RUNTIME_FILE) && void check());
     // Liveness, not a deadline: a broker that died during startup ends the wait at once.
-    const live = setInterval(() => (pidAlive(pid) ? void check() : finish(1, `gpu-broker (pid ${pid}) exited during startup; see ${DEFAULT_LOG}`)), 1000);
+    const live = setInterval(async () => {
+      if (await check()) return;
+      if (!pidAlive(launcherPid)) {
+        if (await check()) return;
+        finish(1, `gpu-broker (pid ${launcherPid}) exited during startup; see ${DEFAULT_LOG}`);
+      }
+    }, 150);
     void check();
   });
 }
@@ -1130,7 +1206,7 @@ export async function main(argv: string[]): Promise<number> {
         console.error(`gpu-broker: could not listen on 127.0.0.1:${port} (${(e as Error).message})`);
         return 1;
       }
-      writeFileSync(RUNTIME_FILE, JSON.stringify({ pid: process.pid, port, url: broker.url, stateFile: broker.stateFile, startedAt: now() }, null, 2));
+      writeRuntimeFile({ pid: process.pid, port, url: broker.url, stateFile: broker.stateFile, runtime: "bun" });
       console.log(`gpu-broker: ${broker.url} owns ${RESOURCE} (${broker.tenants.size} tenant(s))`);
       return new Promise<number>(() => {}); // serve until stopped
     }
@@ -1140,7 +1216,11 @@ export async function main(argv: string[]): Promise<number> {
         console.log(`gpu-broker already running (pid ${s.pid}) on ${s.url}`);
         return 0;
       } catch {}
-      const line = [process.execPath, path.join(import.meta.dir, "gpu-broker.ts"), "serve", ...rest].map(quoteArg).join(" ");
+      const stateFile = stateFrom(rest);
+      const plan = buildServeCommand(rest, { stateFile });
+      const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
+      const launchArgv = process.platform === "win32" && existsSync(conhost) ? [conhost, "--headless", ...plan.argv] : plan.argv;
+      const line = launchArgv.map(quoteArg).join(" ");
       const ps = [
         "$ErrorActionPreference='Stop'",
         "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}",
@@ -1151,7 +1231,7 @@ export async function main(argv: string[]): Promise<number> {
       const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, env: { ...process.env, GB_CMD: line } });
       const pid = Number(r.stdout.trim());
       if (r.status !== 0 || !pid) throw new Error(`could not launch the broker: ${(r.stderr || r.stdout).trim()}`);
-      return waitStarted(pid, port);
+      return waitStarted(pid, port, { stateFile, runtime: plan.runtime });
     }
     case "stop": {
       let pid: number | null = null;
@@ -1192,10 +1272,11 @@ export async function main(argv: string[]): Promise<number> {
     }
     case "install": {
       const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
-      const value = [conhost, "--headless", process.execPath, path.join(import.meta.dir, "gpu-broker.ts"), "serve"].map(quoteArg).join(" ");
+      const plan = buildServeCommand(rest, { probeExe: existsSync(PROBE_EXE) ? PROBE_EXE : null });
+      const value = [conhost, "--headless", ...plan.argv].map(quoteArg).join(" ");
       const r = spawnSync("reg.exe", ["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", value, "/f"], { encoding: "utf8", windowsHide: true });
       if (r.status !== 0) throw new Error(`reg add failed: ${r.stderr || r.stdout}`);
-      console.log(`gpu-broker will start at logon (${RUN_KEY}\\${RUN_VALUE}):\n  ${value}`);
+      console.log(`gpu-broker (${plan.runtime}) will start at logon (${RUN_KEY}\\${RUN_VALUE}):\n  ${value}`);
       return 0;
     }
     case "uninstall": {

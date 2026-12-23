@@ -53,7 +53,7 @@ export function judgeRecurring(jobs, { minEveryS = MIN_EVERY_S, budget = BUDGET 
 export const RESIDENT = [
   { name: "compute daemon (PC meter)", match: /compute-daemon\.mjs/i, owner: "compute" },
   { name: "compute PC meter probe", match: /compute-pc-meter[\\/]pc-probe-[^\\/]*\.exe"?\s+cpu/i, owner: "compute" },
-  { name: "compute GPU broker probe", match: /compute-gpu-broker[\\/]pc-probe-[^\\/]*\.exe"?\s+watch/i, owner: "compute" },
+  { name: "compute GPU broker probe", match: /(?:compute-gpu-broker[\\/]pc-probe-[^\\/]*|pc-probe)\.exe"?\s+watch/i, owner: "compute" },
   { name: "compute console guard", match: /pc-probe\.exe"?\s+guard-consoles/i, owner: "compute" },
   { name: "compute ssh-mux", match: /ssh-mux\.mjs\s+--daemon/i, owner: "compute" },
   { name: "T3 guard (win-supervise guard)", match: /win-supervise\.exe"?\s+guard\b/i, owner: "compute (samples every 1 s until T3 restarts on the 15 s build)" },
