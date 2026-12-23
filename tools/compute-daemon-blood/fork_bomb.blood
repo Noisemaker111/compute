@@ -1,0 +1,895 @@
+/// Zero-overhead fork-bomb circuit breaker for `compute-daemon`.
+///
+/// Runs piggybacked on the existing 5-second tick (zero extra polling).
+/// Fast path performs a single Toolhelp32 snapshot with ZERO `OpenProcess` calls;
+/// full image paths are queried ONLY when a repeating cycle candidate (depth >= 8)
+/// or identical-binary storm (>= 150 procs) is actually detected.
+namespace compute_daemon
+
+pub const FORK_BOMB_STORM_THRESHOLD: u64 = 150u64
+pub const FORK_BOMB_CYCLE_DEPTH: u64 = 8u64
+pub const FORK_BOMB_MAX_PERIOD: u64 = 4u64
+pub const FORK_BOMB_MAX_CHAIN_WALK: u64 = 64u64
+pub const FORK_BOMB_SNAP_CAP_BYTES: u64 = 524_288u64
+pub const FORK_BOMB_LOG_MAX_BYTES: u64 = 1_048_576u64
+pub const FORK_BOMB_ALERT_COOLDOWN_MS: u64 = 60_000u64
+
+@derive(Copy)
+pub enum ForkBombKind {
+    Storm,
+    Cycle,
+}
+
+pub fn fork_bomb_kind_str(kind: ForkBombKind) -> str {
+    match kind {
+        .Storm => "storm",
+        .Cycle => "cycle",
+    }
+}
+
+pub struct ProcEntry {
+    pub pid: u64,
+    pub ppid: u64,
+    pub name: str,
+    pub norm_name: str,
+}
+
+pub struct CycleCandidate {
+    pub name: str,
+    pub leaf_pid: u64,
+    pub chain_pids: Vec<u64>,
+    pub basename_period: u64,
+}
+
+pub struct ForkBombTrigger {
+    pub kind: ForkBombKind,
+    pub name: str,
+    pub count: u64,
+    pub depth: u64,
+    pub period: u64,
+    pub root_pid: u64,
+    pub chain: str,
+    pub kill_pids: Vec<u64>,
+}
+
+pub struct ForkBombState {
+    pub snap_buf: Vec<u8>,
+    pub last_alert_key: str,
+    pub last_alert_ms: u64,
+    pub total_triggers: u64,
+    pub total_killed: u64,
+}
+
+pub fn ForkBombState.new() -> ForkBombState {
+    ForkBombState {
+        snap_buf: [],
+        last_alert_key: "",
+        last_alert_ms: 0u64,
+        total_triggers: 0u64,
+        total_killed: 0u64,
+    }
+}
+
+priv fn ensure_snap_buf(mut state: ForkBombState) {
+    if state.snap_buf.len() >= FORK_BOMB_SNAP_CAP_BYTES { return }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(FORK_BOMB_SNAP_CAP_BYTES)
+    for _ in 0..FORK_BOMB_SNAP_CAP_BYTES { buf.push(0u8) }
+    state.snap_buf = buf
+}
+
+pub struct ForkBombKillReport {
+    pub kind: str,
+    pub name: str,
+    pub count: u64,
+    pub depth: u64,
+    pub period: u64,
+    pub killed: u64,
+    pub failed: u64,
+    pub chain: str,
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Lowercases process basename and strips trailing `.exe` so Windows/POSIX names match uniformly.
+pub fn normalize_proc_name(raw: str) -> str {
+    let lower: str = to_ascii_lower(raw.trim())
+    if lower.ends_with(".exe") && lower.len() > 4u64 {
+        lower[0u64..(lower.len() - 4u64)].clone()
+    } else {
+        lower
+    }
+}
+
+/// Lowercases full executable path and normalizes `/` to `\`.
+pub fn normalize_proc_path(raw: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else if c == 47u8 {
+            b.push_byte(92u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Explicit allowlist of legitimate OS, browser, T3/desktop, game, and self processes.
+/// Expects a normalized basename (lowercased, without `.exe`).
+pub fn is_fork_bomb_allowlisted(norm_name: str) -> bool {
+    match norm_name {
+        // Windows OS core
+        "idle" | "system" | "registry" | "memory compression" | "smss" | "csrss" |
+        "wininit" | "winlogon" | "services" | "lsass" | "lsm" | "svchost" | "conhost" |
+        "openconsole" | "windowsterminal" | "dwm" | "explorer" | "sihost" | "ctfmon" |
+        "fontdrvhost" | "runtimebroker" | "dllhost" | "taskhostw" | "searchhost" |
+        "searchindexer" | "startmenuexperiencehost" | "textinputhost" |
+        "shellexperiencehost" | "applicationframehost" | "wmiprvse" | "audiodg" |
+        "spoolsv" | "werfault" | "smartscreen" | "msmpeng" | "mpdefendercoreservice" |
+        "securityhealthsystray" | "nvcontainer" | "nvdisplay.container" | "taskmgr" |
+        // Browsers, Electron, T3, desktop apps
+        "chrome" | "msedge" | "msedgewebview2" | "firefox" | "brave" | "arc" |
+        "electron" | "t3 code" | "t3code" | "discord" | "spotify" | "steam" |
+        "steamwebhelper" | "code" |
+        // Games & JVM
+        "shootergame" | "shootergameserver" | "factorio" | "java" | "javaw" |
+        // Self-protection for compute daemons
+        "compute-daemon" | "pc-watch" | "pc-probe" => true,
+        _ => false,
+    }
+}
+
+priv fn is_protected_pid(pid: u64, self_pid: u64, supervisor_pid: u64) -> bool {
+    pid <= 4u64 || pid == self_pid || (supervisor_pid > 0u64 && pid == supervisor_pid)
+}
+
+/// Parses `<pid>\t<ppid>\t<exe_name>\n` lines emitted by `cd_proc_snapshot`.
+pub fn parse_proc_snapshot(raw: str) -> Vec<ProcEntry> {
+    let out: Vec<ProcEntry> = []
+    for line in raw.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts: Vec<str> = trimmed.split("\t")
+        if parts.len() < 3u64 { continue }
+        let pid_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[0u64])?) } catch { _ => .None }
+        let ppid_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1u64])?) } catch { _ => .None }
+        let .Some(pid) = pid_opt else { continue }
+        let .Some(ppid) = ppid_opt else { continue }
+        let name: str = parts[2u64].clone()
+        let norm_name: str = normalize_proc_name(name)
+        out.push(ProcEntry { pid, ppid, name, norm_name })
+    }
+    out
+}
+
+/// Returns `Some((period, run_len))` if `labels` begins with a repeating pattern of
+/// period `1..=max_period` spanning at least `min_len` contiguous entries.
+pub fn find_repeating_prefix(labels: Vec<str>, min_len: u64, max_period: u64) -> Option<(u64, u64)> {
+    let n: u64 = labels.len()
+    if n < min_len { return .None }
+    let limit_p: u64 = if max_period < n { max_period } else { n }
+    for p in 1u64..=limit_p {
+        let run: u64 = p
+        while run < n && labels[run] == labels[run - p] {
+            run += 1u64
+        }
+        if run >= min_len {
+            return .Some((p, run))
+        }
+    }
+    .None
+}
+
+priv fn build_pid_index(procs: Vec<ProcEntry>) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..procs.len() {
+        m.insert(procs[i].pid, i)
+    }
+    m
+}
+
+priv fn build_children_map(procs: Vec<ProcEntry>) -> Map<u64, Vec<u64>> {
+    let kids: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    for i in 0..procs.len() {
+        let ppid: u64 = procs[i].ppid
+        if ppid <= 4u64 || ppid == procs[i].pid { continue }
+        if kids.get_view(ppid) is .Some(_) {
+            let existing: Vec<u64> = kids.remove(ppid) ?? []
+            existing.push(i)
+            kids.insert(ppid, existing)
+        } else {
+            kids.insert(ppid, [i])
+        }
+    }
+    kids
+}
+
+/// Computes `(depth_from_root, pid)` pairs for a subtree rooted at `root_pid`,
+/// excluding allowlisted names and protected PIDs, ordered **deepest/leaf children first**.
+priv fn collect_subtree_leaf_first(
+    procs: Vec<ProcEntry>,
+    pid_idx: Map<u64, u64>,
+    children: Map<u64, Vec<u64>>,
+    root_pid: u64,
+    self_pid: u64,
+    supervisor_pid: u64,
+) -> Vec<u64> {
+    let queue_idx: Vec<u64> = []
+    let queue_depth: Vec<u64> = []
+    let visited: Set<u64> = Set.new<u64>()
+    let .Some(root_i) = pid_idx.lookup(root_pid) else { return [] }
+    queue_idx.push(root_i)
+    queue_depth.push(0u64)
+    visited.insert(root_pid)
+
+    let q_pos: u64 = 0u64
+    let items: Vec<(u64, u64)> = [] // (depth, pid)
+    while q_pos < queue_idx.len() {
+        let idx: u64 = queue_idx[q_pos]
+        let depth: u64 = queue_depth[q_pos]
+        q_pos += 1u64
+        let p: ProcEntry = procs[idx]
+        if is_fork_bomb_allowlisted(p.norm_name) { continue }
+        if !is_protected_pid(p.pid, self_pid, supervisor_pid) {
+            items.push((depth, p.pid))
+        }
+        if children.get_view(p.pid) is .Some(kid_list) {
+            for k in 0..kid_list.len() {
+                let ci: u64 = kid_list[k]
+                let cpid: u64 = procs[ci].pid
+                if visited.contains(cpid) { continue }
+                visited.insert(cpid)
+                queue_idx.push(ci)
+                queue_depth.push(depth + 1u64)
+            }
+        }
+    }
+
+    // Sort deepest first, then highest PID first (newest/leaf children first).
+    items.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less }
+        else if a.0 < b.0 { Ordering.Greater }
+        else if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        out.push(items[i].1)
+    }
+    out
+}
+
+priv fn compute_proc_depth(
+    pid: u64,
+    procs: Vec<ProcEntry>,
+    pid_idx: Map<u64, u64>,
+) -> u64 {
+    let depth: u64 = 0u64
+    let cur_pid: u64 = pid
+    let seen: Set<u64> = Set.new<u64>()
+    while depth < FORK_BOMB_MAX_CHAIN_WALK {
+        if seen.contains(cur_pid) { break }
+        seen.insert(cur_pid)
+        let .Some(idx) = pid_idx.lookup(cur_pid) else { break }
+        let ppid: u64 = procs[idx].ppid
+        if ppid <= 4u64 || ppid == cur_pid { break }
+        if !pid_idx.contains(ppid) { break }
+        depth += 1u64
+        cur_pid = ppid
+    }
+    depth
+}
+
+priv fn format_chain_from_pairs(pairs_leaf_first: Vec<(u64, str)>, max_shown: u64) -> str {
+    let n: u64 = pairs_leaf_first.len()
+    if n == 0u64 { return "" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let start_idx: u64 = if n > max_shown { n - max_shown } else { 0u64 }
+    let emitted: u64 = 0u64
+    // Emit parent -> child order (reverse of leaf-first).
+    let i: u64 = n
+    while i > start_idx {
+        i -= 1u64
+        if emitted > 0u64 { b.push_str(" -> ") }
+        emitted += 1u64
+        let (pid, label): (u64, str) = pairs_leaf_first[i]
+        b.push_str(label)
+        b.push_byte(40u8) // '('
+        b.push_u64(pid)
+        b.push_byte(41u8) // ')'
+    }
+    if start_idx > 0u64 {
+        b.push_str(" -> ... (+")
+        b.push_u64(start_idx)
+        b.push_str(" more)")
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Fast storm detection: finds any non-allowlisted basename with `>= threshold` processes.
+/// Returns `ForkBombTrigger` ordered deepest/newest-first, or `.None` if healthy.
+pub fn detect_storm_trigger(
+    procs: Vec<ProcEntry>,
+    self_pid: u64,
+    supervisor_pid: u64,
+    threshold: u64,
+) -> Option<ForkBombTrigger> {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..procs.len() {
+        let p: ProcEntry = procs[i]
+        if is_protected_pid(p.pid, self_pid, supervisor_pid) { continue }
+        if is_fork_bomb_allowlisted(p.norm_name) { continue }
+        let prev: u64 = counts.lookup(p.norm_name) ?? 0u64
+        counts.insert(p.norm_name.clone(), prev + 1u64)
+    }
+
+    let worst_name: str = ""
+    let worst_count: u64 = 0u64
+    let ks: [str] = counts.keys_view()
+    for i in 0..ks.len() {
+        let k: str = ks[i]
+        let c: u64 = counts.lookup(k) ?? 0u64
+        if c >= threshold && (c > worst_count || (c == worst_count && k < worst_name)) {
+            worst_name = k.clone()
+            worst_count = c
+        }
+    }
+    if worst_count < threshold { return .None }
+
+    let pid_idx: Map<u64, u64> = build_pid_index(procs)
+    let matched: Vec<(u64, u64)> = [] // (depth, pid)
+    let deepest_pid: u64 = 0u64
+    let deepest_depth: u64 = 0u64
+    for i in 0..procs.len() {
+        let p: ProcEntry = procs[i]
+        if p.norm_name != worst_name { continue }
+        if is_protected_pid(p.pid, self_pid, supervisor_pid) { continue }
+        let d: u64 = compute_proc_depth(p.pid, procs, pid_idx)
+        matched.push((d, p.pid))
+        if d > deepest_depth || (d == deepest_depth && p.pid > deepest_pid) {
+            deepest_depth = d
+            deepest_pid = p.pid
+        }
+    }
+    matched.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less }
+        else if a.0 < b.0 { Ordering.Greater }
+        else if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let kill_pids: Vec<u64> = []
+    for i in 0..matched.len() {
+        kill_pids.push(matched[i].1)
+    }
+
+    let chain_pairs: Vec<(u64, str)> = []
+    let cur_pid: u64 = deepest_pid
+    let seen: Set<u64> = Set.new<u64>()
+    let hops: u64 = 0u64
+    while hops < 12u64 {
+        if seen.contains(cur_pid) { break }
+        seen.insert(cur_pid)
+        let .Some(idx) = pid_idx.lookup(cur_pid) else { break }
+        let pe: ProcEntry = procs[idx]
+        chain_pairs.push((pe.pid, pe.name.clone()))
+        if pe.ppid <= 4u64 || pe.ppid == pe.pid { break }
+        cur_pid = pe.ppid
+        hops += 1u64
+    }
+
+    .Some(ForkBombTrigger {
+        kind: ForkBombKind.Storm,
+        name: worst_name,
+        count: worst_count,
+        depth: deepest_depth,
+        period: 1u64,
+        root_pid: if !chain_pairs.is_empty() { chain_pairs[chain_pairs.len() - 1u64].0 } else { deepest_pid },
+        chain: format_chain_from_pairs(chain_pairs, 12u64),
+        kill_pids,
+    })
+}
+
+/// Fast zero-`OpenProcess` pass: detects any non-allowlisted repeating ancestor chain
+/// (`A -> A -> ...` or `A -> B -> A -> B -> ...`) of depth >= `min_depth`.
+pub fn find_cycle_candidates(
+    procs: Vec<ProcEntry>,
+    self_pid: u64,
+    supervisor_pid: u64,
+    min_depth: u64,
+) -> Vec<CycleCandidate> {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..procs.len() {
+        let p: ProcEntry = procs[i]
+        if is_fork_bomb_allowlisted(p.norm_name) { continue }
+        let prev: u64 = counts.lookup(p.norm_name) ?? 0u64
+        counts.insert(p.norm_name.clone(), prev + 1u64)
+    }
+
+    let pid_idx: Map<u64, u64> = build_pid_index(procs)
+    let candidates: Vec<CycleCandidate> = []
+    for i in 0..procs.len() {
+        let start: ProcEntry = procs[i]
+        if is_protected_pid(start.pid, self_pid, supervisor_pid) { continue }
+        if is_fork_bomb_allowlisted(start.norm_name) { continue }
+        // Every member of a period 1..4 cycle of depth >= 8 appears at least twice.
+        if (counts.lookup(start.norm_name) ?? 0u64) < 2u64 { continue }
+
+        let chain_pids: Vec<u64> = []
+        let chain_names: Vec<str> = []
+        let seen: Set<u64> = Set.new<u64>()
+        let cur_pid: u64 = start.pid
+        let steps: u64 = 0u64
+        while steps < FORK_BOMB_MAX_CHAIN_WALK {
+            if seen.contains(cur_pid) { break }
+            seen.insert(cur_pid)
+            let .Some(idx) = pid_idx.lookup(cur_pid) else { break }
+            let pe: ProcEntry = procs[idx]
+            if is_fork_bomb_allowlisted(pe.norm_name) { break }
+            chain_pids.push(pe.pid)
+            chain_names.push(pe.norm_name.clone())
+            if pe.ppid <= 4u64 || pe.ppid == pe.pid { break }
+            cur_pid = pe.ppid
+            steps += 1u64
+        }
+
+        if find_repeating_prefix(chain_names, min_depth, FORK_BOMB_MAX_PERIOD) is .Some((period, run_len)) {
+            let trimmed_pids: Vec<u64> = []
+            for j in 0..run_len {
+                trimmed_pids.push(chain_pids[j])
+            }
+            candidates.push(CycleCandidate {
+                name: start.norm_name.clone(),
+                leaf_pid: start.pid,
+                chain_pids: trimmed_pids,
+                basename_period: period,
+            })
+        }
+    }
+    candidates
+}
+
+/// Verifies a cycle candidate against resolved full executable paths (`pid -> full_path`)
+/// and returns a `ForkBombTrigger` targeting the full subtree under the topmost repeating ancestor.
+pub fn verify_cycle_candidate(
+    procs: Vec<ProcEntry>,
+    cand: CycleCandidate,
+    full_paths: Map<u64, str>,
+    self_pid: u64,
+    supervisor_pid: u64,
+    min_depth: u64,
+) -> Option<ForkBombTrigger> {
+    let norm_paths: Vec<str> = []
+    let disp_pairs: Vec<(u64, str)> = []
+    for i in 0..cand.chain_pids.len() {
+        let pid: u64 = cand.chain_pids[i]
+        let .Some(fp) = full_paths.lookup(pid) else { break }
+        if fp.is_empty() { break }
+        norm_paths.push(normalize_proc_path(fp))
+        disp_pairs.push((pid, fp))
+    }
+
+    let .Some((period, run_len)) = find_repeating_prefix(norm_paths, min_depth, FORK_BOMB_MAX_PERIOD) else {
+        return .None
+    }
+
+    let root_pid: u64 = cand.chain_pids[run_len - 1u64]
+    let pid_idx: Map<u64, u64> = build_pid_index(procs)
+    let children: Map<u64, Vec<u64>> = build_children_map(procs)
+    let kill_pids: Vec<u64> = collect_subtree_leaf_first(procs, pid_idx, children, root_pid, self_pid, supervisor_pid)
+    if kill_pids.is_empty() { return .None }
+
+    let trimmed_disp: Vec<(u64, str)> = []
+    for i in 0..run_len {
+        let (dpid, dpath): (u64, str) = disp_pairs[i]
+        trimmed_disp.push((dpid, dpath.clone()))
+    }
+
+    // Friendly cycle label: e.g. "bun" for alternating shim paths of bun.exe, or "a->b" for distinct names.
+    let label: str = if period == 1u64 {
+        cand.name.clone()
+    } else {
+        let names_in_period: Vec<str> = []
+        let all_same: bool = true
+        let first_name: str = ""
+        for i in 0..period {
+            let pid: u64 = cand.chain_pids[i]
+            let nm: str = if pid_idx.lookup(pid) is .Some(idx) { procs[idx].norm_name.clone() } else { cand.name.clone() }
+            if i == 0u64 { first_name = nm.clone() }
+            else if nm != first_name { all_same = false }
+            names_in_period.push(nm)
+        }
+        if all_same { first_name } else { std.text.join(names_in_period, "->") }
+    }
+
+    .Some(ForkBombTrigger {
+        kind: ForkBombKind.Cycle,
+        name: label,
+        count: kill_pids.len(),
+        depth: run_len,
+        period,
+        root_pid,
+        chain: format_chain_from_pairs(trimmed_disp, 16u64),
+        kill_pids,
+    })
+}
+
+/// Pure end-to-end detector used by deterministic unit tests (no OS calls).
+pub fn detect_fork_bomb_pure(
+    procs: Vec<ProcEntry>,
+    full_paths: Map<u64, str>,
+    self_pid: u64,
+    supervisor_pid: u64,
+    storm_threshold: u64,
+    min_cycle_depth: u64,
+) -> Option<ForkBombTrigger> {
+    if detect_storm_trigger(procs, self_pid, supervisor_pid, storm_threshold) is .Some(t) {
+        return .Some(t)
+    }
+    let cands: Vec<CycleCandidate> = find_cycle_candidates(procs, self_pid, supervisor_pid, min_cycle_depth)
+    // Prefer the deepest candidate so we capture the true root-to-leaf chain.
+    let best: Option<ForkBombTrigger> = .None
+    for i in 0..cands.len() {
+        if verify_cycle_candidate(procs, cands[i], full_paths, self_pid, supervisor_pid, min_cycle_depth) is .Some(t) {
+            let take: bool = match best {
+                .None => true,
+                .Some(prev) => t.depth > prev.depth || (t.depth == prev.depth && t.count > prev.count),
+            }
+            if take { best = .Some(t) }
+        }
+    }
+    best
+}
+
+pub fn fork_bomb_log_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.path.join(user_home(), ".cache"), "compute"), "fork-bomb.log")
+}
+
+pub fn hq_inbox_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.path.join(user_home(), ".cache"), "hq"), "inbox.json")
+}
+
+pub fn format_fork_bomb_log_line(at_iso: str, r: ForkBombKillReport) -> str {
+    "${at_iso} [fork-bomb] kind=${r.kind} name=${r.name} period=${r.period} depth=${r.depth} count=${r.count} killed=${r.killed} failed=${r.failed} chain=${r.chain}\n"
+}
+
+pub fn format_fork_bomb_alert_summary(r: ForkBombKillReport) -> str {
+    if r.kind == "cycle" {
+        "Fork-bomb breaker stopped recursive ${r.name} cycle (depth ${r.depth}, period ${r.period}): killed ${r.killed}/${r.count} procs."
+    } else {
+        "Fork-bomb breaker stopped ${r.name} storm (${r.count} procs, depth ${r.depth}): killed ${r.killed}/${r.count} procs."
+    }
+}
+
+/// Atomically writes/replaces the `"fork-bomb"` entry in `~/.cache/hq/inbox.json` matching
+/// `hq/tools/inbox.ts` schema while preserving every other existing item.
+/// Direct file write avoids spawning `bun` during or right after a fork bomb!
+pub fn write_hq_fork_bomb_alert(
+    inbox_file: str,
+    at_iso: str,
+    summary: str,
+    proof_path: str,
+) needs { std.sys.Fs } {
+    let items_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let first: bool = true
+
+    let existing_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(inbox_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if existing_opt is .Some(existing) {
+        let _ok: bool = try {
+            let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(existing).view_of())
+            if root.kind()? is std.json.Kind.Object {
+                let items_c: std.json.Cursor = root.field("items")?
+                if items_c.kind()? is std.json.Kind.Object {
+                    loop {
+                        let f_opt: Option<std.json.Field> = items_c.next_field()?
+                        let .Some(f) = f_opt else { break }
+                        let k: str = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => continue }
+                        if k == "fork-bomb" { continue }
+                        let .Some(raw_v) = cursor_raw_str(f.value) else { continue }
+                        if !first { items_buf.push_byte(44u8) }
+                        first = false
+                        push_json_str(mut items_buf, k)
+                        items_buf.push_byte(58u8)
+                        items_buf.push_str(raw_v)
+                    }
+                }
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+    }
+
+    if !first { items_buf.push_byte(44u8) }
+    items_buf.push_str("\"fork-bomb\":{\"ask\":\"fork-bomb\",\"state\":\"broken\",\"priority\":\"wake\",\"summary\":")
+    push_json_str(mut items_buf, summary)
+    items_buf.push_str(",\"from\":\"compute-daemon\",\"at\":")
+    push_json_str(mut items_buf, at_iso)
+    items_buf.push_str(",\"proof\":")
+    push_json_str(mut items_buf, proof_path)
+    items_buf.push_str(",\"why\":\"prod-broken\",\"readAt\":null,\"wokeAt\":")
+    push_json_str(mut items_buf, at_iso)
+    items_buf.push_byte(125u8)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_buf.len() + 32u64)
+    out.push_str("{\"items\":{")
+    out.push_bytes(items_buf.view_of())
+    out.push_str("}}\n")
+    if (try out.to_str()) is .Ok(out_s) {
+        write_atomic_str(inbox_file, out_s)
+    }
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Zero-syscall fast check directly over `PcMeter.procs` (already populated every 5 s by `pc-probe cpu`).
+/// Uses a single reused `Vec<u64>` for cycle tracking (no per-process `Set` allocations) and skips
+/// non-repeating names in O(1). Returns `true` ONLY if a storm (>= 150) or cycle candidate (depth >= 8) exists.
+pub fn meter_procs_has_fork_bomb_candidate(
+    procs: Map<u64, ProcInfo>,
+    self_pid: u64,
+    supervisor_pid: u64,
+) -> bool {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    let allow_cache: Map<str, bool> = Map.new<str, bool>()
+    let pids: [u64] = procs.keys_view()
+    for i in 0..pids.len() {
+        let pid: u64 = pids[i]
+        if is_protected_pid(pid, self_pid, supervisor_pid) { continue }
+        let .Some(p) = procs.get_view(pid) else { continue }
+        let allowed: bool = match allow_cache.lookup(p.name) {
+            .Some(v) => v,
+            .None => {
+                let v: bool = is_fork_bomb_allowlisted(normalize_proc_name(p.name))
+                allow_cache.insert(p.name.clone(), v)
+                v
+            },
+        }
+        if allowed { continue }
+        let next_c: u64 = (counts.lookup(p.name) ?? 0u64) + 1u64
+        if next_c >= FORK_BOMB_STORM_THRESHOLD { return true }
+        counts.insert(p.name.clone(), next_c)
+    }
+
+    // Reused scratch buffers across all candidate walks (zero heap churn per process).
+    let chain_names: Vec<str> = Vec.with_capacity<str>(FORK_BOMB_MAX_CHAIN_WALK)
+    let seen: Vec<u64> = Vec.with_capacity<u64>(FORK_BOMB_MAX_CHAIN_WALK)
+    for i in 0..pids.len() {
+        let start_pid: u64 = pids[i]
+        if is_protected_pid(start_pid, self_pid, supervisor_pid) { continue }
+        let .Some(sp) = procs.get_view(start_pid) else { continue }
+        if (allow_cache.lookup(sp.name) ?? false) { continue }
+        if (counts.lookup(sp.name) ?? 0u64) < 2u64 { continue }
+
+        chain_names.clear()
+        seen.clear()
+        let cur_pid: u64 = start_pid
+        let steps: u64 = 0u64
+        while steps < FORK_BOMB_MAX_CHAIN_WALK {
+            if vec_contains_u64(seen, cur_pid) { break }
+            seen.push(cur_pid)
+            let .Some(pe) = procs.get_view(cur_pid) else { break }
+            if (allow_cache.lookup(pe.name) ?? false) { break }
+            chain_names.push(pe.name.clone())
+            if pe.ppid <= 4u64 || pe.ppid == cur_pid { break }
+            cur_pid = pe.ppid
+            steps += 1u64
+        }
+        if find_repeating_prefix(chain_names, FORK_BOMB_CYCLE_DEPTH, FORK_BOMB_MAX_PERIOD).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Copies `PcMeter.procs` into `Vec<ProcEntry>` and `start_ms` map ONLY when a candidate fired.
+pub fn snapshot_from_meter_procs(procs: Map<u64, ProcInfo>) -> (Vec<ProcEntry>, Map<u64, u64>) {
+    let entries: Vec<ProcEntry> = []
+    let starts: Map<u64, u64> = Map.new<u64, u64>()
+    let pids: [u64] = procs.keys_view()
+    for i in 0..pids.len() {
+        let pid: u64 = pids[i]
+        let .Some(p) = procs.get_view(pid) else { continue }
+        let nm: str = p.name.clone()
+        entries.push(ProcEntry {
+            pid,
+            ppid: p.ppid,
+            name: nm.clone(),
+            norm_name: normalize_proc_name(nm),
+        })
+        if p.created > 0u64 {
+            starts.insert(pid, p.created)
+        }
+    }
+    (entries, starts)
+}
+
+/// Runs verification, suspend+kill, follow-up sweep, log, and HQ alert on an already-built snapshot.
+pub fn verify_and_stop_from_entries(
+    mut state: ForkBombState,
+    procs: Vec<ProcEntry>,
+    mut start_times: Map<u64, u64>,
+    self_pid: u64,
+    supervisor_pid: u64,
+) -> Option<ForkBombKillReport> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SysShim } {
+    if procs.is_empty() { return .None }
+
+    let trigger_opt: Option<ForkBombTrigger> = detect_storm_trigger(
+        procs,
+        self_pid,
+        supervisor_pid,
+        FORK_BOMB_STORM_THRESHOLD,
+    )
+
+    if trigger_opt.is_none() {
+        let cands: Vec<CycleCandidate> = find_cycle_candidates(
+            procs,
+            self_pid,
+            supervisor_pid,
+            FORK_BOMB_CYCLE_DEPTH,
+        )
+        if cands.is_empty() { return .None }
+
+        // Only now (cycle candidate found!) query full paths via OpenProcess.
+        let full_paths: Map<u64, str> = Map.new<u64, str>()
+        let best: Option<ForkBombTrigger> = .None
+        for i in 0..cands.len() {
+            let c: CycleCandidate = cands[i]
+            for j in 0..c.chain_pids.len() {
+                let pid: u64 = c.chain_pids[j]
+                if full_paths.contains(pid) { continue }
+                if os_proc_info(pid) is .Some((fp, st_ms)) {
+                    full_paths.insert(pid, fp)
+                    if st_ms > 0u64 { start_times.insert(pid, st_ms) }
+                } else {
+                    full_paths.insert(pid, "")
+                }
+            }
+            if verify_cycle_candidate(procs, c, full_paths, self_pid, supervisor_pid, FORK_BOMB_CYCLE_DEPTH) is .Some(t) {
+                let take: bool = match best {
+                    .None => true,
+                    .Some(prev) => t.depth > prev.depth || (t.depth == prev.depth && t.count > prev.count),
+                }
+                if take { best = .Some(t) }
+            }
+        }
+        trigger_opt = best
+    }
+
+    let .Some(trigger) = trigger_opt else { return .None }
+
+    // Freeze & kill immediately! For verified cycles we pass captured start_ms for PID-reuse
+    // safety on the chain; for huge storms (150-9,000+ procs) skip per-PID pre-queries so
+    // NtSuspendProcess freezes the entire storm within milliseconds.
+    let list_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trigger.kill_pids.len() * 24u64)
+    for i in 0..trigger.kill_pids.len() {
+        let pid: u64 = trigger.kill_pids[i]
+        let st_ms: u64 = match trigger.kind {
+            .Cycle => start_times.lookup(pid) ?? 0u64,
+            .Storm => 0u64,
+        }
+        list_buf.push_u64(pid)
+        list_buf.push_byte(9u8) // '\t'
+        list_buf.push_u64(st_ms)
+        list_buf.push_byte(10u8) // '\n'
+    }
+
+    let pid_list_s: str = try { list_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let (killed, failed): (u64, u64) = os_suspend_and_kill_list(pid_list_s, self_pid, supervisor_pid)
+
+    // For active fast-spawning bombs, do up to 2 quick follow-up sweeps for newborns.
+    let rounds: u64 = 0u64
+    while rounds < 2u64 && killed > 0u64 {
+        rounds += 1u64
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        ensure_snap_buf(mut state)
+        let .Some(rescan_txt) = os_proc_snapshot_into(mut state.snap_buf) else { break }
+        let rescan_procs: Vec<ProcEntry> = parse_proc_snapshot(rescan_txt)
+        let extra_opt: Option<ForkBombTrigger> = match trigger.kind {
+            .Storm => detect_storm_trigger(rescan_procs, self_pid, supervisor_pid, 20u64),
+            .Cycle => {
+                let rc: Vec<CycleCandidate> = find_cycle_candidates(rescan_procs, self_pid, supervisor_pid, FORK_BOMB_CYCLE_DEPTH)
+                if rc.is_empty() {
+                    .None
+                } else {
+                    let fp_map: Map<u64, str> = Map.new<u64, str>()
+                    for j in 0..rc[0u64].chain_pids.len() {
+                        let p: u64 = rc[0u64].chain_pids[j]
+                        if os_proc_info(p) is .Some((fp, _)) { fp_map.insert(p, fp) }
+                    }
+                    verify_cycle_candidate(rescan_procs, rc[0u64], fp_map, self_pid, supervisor_pid, FORK_BOMB_CYCLE_DEPTH)
+                }
+            },
+        }
+        let .Some(extra) = extra_opt else { break }
+        if extra.name != trigger.name { break }
+        let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(extra.kill_pids.len() * 16u64)
+        for i in 0..extra.kill_pids.len() {
+            eb.push_u64(extra.kill_pids[i])
+            eb.push_str("\t0\n")
+        }
+        let es: str = try { eb.to_str()? } catch { std.Malformed { .. } => "" }
+        let (ek, ef): (u64, u64) = os_suspend_and_kill_list(es, self_pid, supervisor_pid)
+        killed += ek
+        failed += ef
+        if ek == 0u64 { break }
+    }
+
+    let now_ms: u64 = os_unix_ms()
+    let at_iso: str = os_iso_utc(now_ms)
+    let report: ForkBombKillReport = ForkBombKillReport {
+        kind: fork_bomb_kind_str(trigger.kind),
+        name: trigger.name.clone(),
+        count: trigger.count,
+        depth: trigger.depth,
+        period: trigger.period,
+        killed,
+        failed,
+        chain: trigger.chain.clone(),
+    }
+
+    state.total_triggers += 1u64
+    state.total_killed += killed
+
+    let log_path: str = fork_bomb_log_path()
+    append_capped_log(log_path, format_fork_bomb_log_line(at_iso, report), FORK_BOMB_LOG_MAX_BYTES)
+    let summary: str = format_fork_bomb_alert_summary(report)
+    fleet_emit("fork_bomb.kill", summary)
+
+    let alert_key: str = "${report.kind}:${report.name}"
+    let cooled: bool = state.last_alert_key != alert_key || state.last_alert_ms == 0u64 || (now_ms >= state.last_alert_ms && now_ms - state.last_alert_ms >= FORK_BOMB_ALERT_COOLDOWN_MS)
+    if cooled {
+        write_hq_fork_bomb_alert(hq_inbox_path(), at_iso, summary, log_path)
+        state.last_alert_key = alert_key
+        state.last_alert_ms = now_ms
+    }
+
+    .Some(report)
+}
+
+/// Runs one zero-overhead circuit-breaker check using `cd_proc_check_fast` (fallback when `pc-probe`
+/// is disabled or exited). Returns `Some(report)` only when a real fork bomb was detected and killed.
+pub fn check_and_stop_fork_bomb(
+    mut state: ForkBombState,
+    self_pid: u64,
+    supervisor_pid: u64,
+) -> Option<ForkBombKillReport> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SysShim } {
+    // Zero-allocation C fast path: skips all Blood parsing/Maps/Sets/OpenProcess on healthy ticks.
+    if os_proc_check_fast(
+        self_pid,
+        supervisor_pid,
+        FORK_BOMB_STORM_THRESHOLD,
+        FORK_BOMB_CYCLE_DEPTH,
+    ) <= 0i32 {
+        return .None
+    }
+    ensure_snap_buf(mut state)
+    let .Some(snap_txt) = os_proc_snapshot_into(mut state.snap_buf) else { return .None }
+    let procs: Vec<ProcEntry> = parse_proc_snapshot(snap_txt)
+    let start_times: Map<u64, u64> = Map.new<u64, u64>()
+    verify_and_stop_from_entries(mut state, procs, mut start_times, self_pid, supervisor_pid)
+}

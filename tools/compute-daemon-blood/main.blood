@@ -281,10 +281,33 @@ priv fn win_tick_loop(
     let push_every_raw: u64 = round_u64(600_000.0 / tick_ms.to_f64())
     let push_every: u64 = if push_every_raw == 0u64 { 1u64 } else { push_every_raw }
     let ticks: u64 = 0u64
+    let fb_state: ForkBombState = ForkBombState.new()
+    let sup_pid: u64 = ctx.supervisor ?? 0u64
 
     while !ctx.is_stopped() {
         sleep_interruptible(tick_ms, ctx.stopped)
         if ctx.is_stopped() { break }
+        if use_probe {
+            // Zero-syscall fast path: reuse `pc-probe cpu`'s already-collected process table.
+            let (probe_dead, hit, entries, starts): (bool, bool, Vec<ProcEntry>, Map<u64, u64>) =
+                std.sync.Shared.with_mutex<WinShared, (bool, bool, Vec<ProcEntry>, Map<u64, u64>)>(ctx.win, { st =>
+                    if st.probe_exited || st.meter.procs.is_empty() {
+                        (st.probe_exited, false, [], Map.new<u64, u64>())
+                    } else if meter_procs_has_fork_bomb_candidate(st.meter.procs, ctx.pid, sup_pid) {
+                        let (e, s): (Vec<ProcEntry>, Map<u64, u64>) = snapshot_from_meter_procs(st.meter.procs)
+                        (false, true, e, s)
+                    } else {
+                        (false, false, [], Map.new<u64, u64>())
+                    }
+                })
+            if hit {
+                let _fb: Option<ForkBombKillReport> = verify_and_stop_from_entries(mut fb_state, entries, mut starts, ctx.pid, sup_pid)
+            } else if probe_dead {
+                let _fb: Option<ForkBombKillReport> = check_and_stop_fork_bomb(mut fb_state, ctx.pid, sup_pid)
+            }
+        } else {
+            let _fb: Option<ForkBombKillReport> = check_and_stop_fork_bomb(mut fb_state, ctx.pid, sup_pid)
+        }
         win_reconcile_run_jobs(ctx)
         if use_probe { win_ask_probe(ctx) }
         win_save_load(ctx, mut guard_cap, mut last_written_at, mut last_cpu_saved, mut last_ram_saved, false)

@@ -24,6 +24,21 @@ pub shareable extern service SysShim {
     fn cd_stop_requested() -> i32 = "cd_stop_requested";
     fn cd_try_lock_supervisor(win_mutex_name: std.ffi.CStr, posix_lock_path: std.ffi.CStr) -> i64 = "cd_try_lock_supervisor";
     fn cd_unlock_supervisor(handle: i64) = "cd_unlock_supervisor";
+    fn cd_proc_check_fast(
+        self_pid: u32,
+        supervisor_pid: u32,
+        storm_threshold: u32,
+        min_cycle_depth: u32,
+    ) -> i32 = "cd_proc_check_fast";
+    fn cd_proc_snapshot(mut out_buf: [u8]) -> i64 = "cd_proc_snapshot";
+    fn cd_proc_info(pid: u32, mut path_buf: [u8], mut start_ms_out: u64) -> i64 = "cd_proc_info";
+    fn cd_suspend_and_kill_list(
+        pid_list: std.ffi.CStr,
+        self_pid: u32,
+        supervisor_pid: u32,
+        mut killed_out: u32,
+        mut failed_out: u32,
+    ) -> i32 = "cd_suspend_and_kill_list";
 }
 
 @derive(Copy)
@@ -140,4 +155,58 @@ pub fn os_try_lock_supervisor(win_mutex_name: str, posix_lock_path: str) -> i64 
 
 pub fn os_unlock_supervisor(handle: i64) needs { SysShim } {
     SysShim.cd_unlock_supervisor(handle)
+}
+
+/// Zero-allocation fast-path fork-bomb pre-screen (0 = healthy, 1 = storm, 2 = cycle, -1 = error).
+pub fn os_proc_check_fast(
+    self_pid: u64,
+    supervisor_pid: u64,
+    storm_threshold: u64,
+    min_cycle_depth: u64,
+) -> i32 needs { SysShim } {
+    let sp: u32 = if self_pid <= 4_294_967_295u64 { self_pid.to_u32() } else { 0u32 }
+    let sup: u32 = if supervisor_pid <= 4_294_967_295u64 { supervisor_pid.to_u32() } else { 0u32 }
+    SysShim.cd_proc_check_fast(sp, sup, storm_threshold.to_u32(), min_cycle_depth.to_u32())
+}
+
+/// Fast process snapshot using a caller-owned reusable byte buffer (zero per-tick allocs).
+/// Returns UTF-8 text lines `<pid>\t<ppid>\t<exe_name>\n` on success, or `.None` on failure/empty.
+pub fn os_proc_snapshot_into(mut buf: Vec<u8>) -> Option<str> needs { SysShim } {
+    let cap: u64 = buf.len()
+    if cap < 4u64 { return .None }
+    let n: i64 = SysShim.cd_proc_snapshot(mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    if len > cap { return .None }
+    try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..len])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Queries full executable path and unix creation time (ms) for a single PID.
+/// Returns `(full_path, start_ms)` if available.
+pub fn os_proc_info(pid: u64) -> Option<(str, u64)> needs { SysShim } {
+    if pid <= 4u64 || pid > 4_294_967_295u64 { return .None }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    for _ in 0..1024u64 { buf.push(0u8) }
+    let start_ms: u64 = 0u64
+    let n: i64 = SysShim.cd_proc_info(pid.to_u32(), mut buf.items.slice_mut(0u64, 1024u64), mut start_ms)
+    if n <= 0i64 { return .None }
+    let len: u64 = n.to_u64()
+    if len > 1024u64 { return .None }
+    let path: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => return .None }
+    .Some((path, start_ms))
+}
+
+/// Suspends all listed PIDs first, then terminates them in order (newest/leaf children first).
+/// `pid_list` is newline-separated `"<pid>\t<expected_start_ms>"`. Returns `(killed, failed)`.
+pub fn os_suspend_and_kill_list(pid_list: str, self_pid: u64, supervisor_pid: u64) -> (u64, u64) needs { SysShim } {
+    if pid_list.is_empty() { return (0u64, 0u64) }
+    provide { std.mem.Arena } {
+        let c_list: std.ffi.CStr = try { std.ffi.CStr.from_str(pid_list)? } catch { std.Malformed { .. } => return (0u64, 0u64) }
+        let sp: u32 = if self_pid <= 4_294_967_295u64 { self_pid.to_u32() } else { 0u32 }
+        let sup: u32 = if supervisor_pid <= 4_294_967_295u64 { supervisor_pid.to_u32() } else { 0u32 }
+        let killed: u32 = 0u32
+        let failed: u32 = 0u32
+        let _rc: i32 = SysShim.cd_suspend_and_kill_list(c_list, sp, sup, mut killed, mut failed)
+        (killed.to_u64(), failed.to_u64())
+    }
 }

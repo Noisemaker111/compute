@@ -1,16 +1,17 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <sys/stat.h>
 #else
 #include <unistd.h>
-#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/file.h>
@@ -465,5 +466,446 @@ void cd_unlock_supervisor(int64_t handle) {
     CloseHandle((HANDLE)(uintptr_t)handle);
 #else
     close((int)(handle - 1));
+#endif
+}
+
+/* ---------- Zero-overhead process snapshot & fork-bomb killer ---------- */
+
+#ifdef _WIN32
+static uint64_t cd_ft_to_unix_ms(FILETIME ft) {
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch = 116444736000000000ULL;
+    return t > epoch ? (t - epoch) / 10000ULL : 0ULL;
+}
+
+typedef LONG (NTAPI *fn_NtSuspendProcess)(HANDLE ProcessHandle);
+static fn_NtSuspendProcess g_nt_suspend = NULL;
+static int g_nt_suspend_checked = 0;
+
+static fn_NtSuspendProcess get_nt_suspend(void) {
+    if (!g_nt_suspend_checked) {
+        HMODULE h = GetModuleHandleA("ntdll.dll");
+        if (h) {
+            g_nt_suspend = (fn_NtSuspendProcess)GetProcAddress(h, "NtSuspendProcess");
+        }
+        g_nt_suspend_checked = 1;
+    }
+    return g_nt_suspend;
+}
+#endif
+
+/*
+ * Zero-allocation fast-path fork-bomb pre-screen via CreateToolhelp32Snapshot.
+ * Uses reusable buffers, zero OpenProcess calls, zero UTF-8 conversions, zero Blood allocs.
+ * Returns:
+ *   0 : healthy (no non-allowlisted storm >= storm_threshold and no cycle candidate >= min_cycle_depth)
+ *   1 : storm candidate detected
+ *   2 : cycle candidate detected
+ *  -1 : snapshot error
+ */
+#ifdef _WIN32
+static int cd_is_allowlisted_name_w(const wchar_t *raw) {
+    char buf[128];
+    size_t len = 0;
+    while (raw[len] && len + 1 < sizeof(buf)) {
+        wchar_t wc = raw[len];
+        char c = (wc < 128) ? (char)wc : '?';
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        buf[len++] = c;
+    }
+    buf[len] = '\0';
+    while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t')) buf[--len] = '\0';
+    if (len > 4 && memcmp(buf + len - 4, ".exe", 4) == 0) {
+        len -= 4;
+        buf[len] = '\0';
+    }
+    static const char *const kAllow[] = {
+        "idle", "system", "registry", "memory compression", "smss", "csrss",
+        "wininit", "winlogon", "services", "lsass", "lsm", "svchost", "conhost",
+        "openconsole", "windowsterminal", "dwm", "explorer", "sihost", "ctfmon",
+        "fontdrvhost", "runtimebroker", "dllhost", "taskhostw", "searchhost",
+        "searchindexer", "startmenuexperiencehost", "textinputhost",
+        "shellexperiencehost", "applicationframehost", "wmiprvse", "audiodg",
+        "spoolsv", "werfault", "smartscreen", "msmpeng", "mpdefendercoreservice",
+        "securityhealthsystray", "nvcontainer", "nvdisplay.container", "taskmgr",
+        "chrome", "msedge", "msedgewebview2", "firefox", "brave", "arc",
+        "electron", "t3 code", "t3code", "discord", "spotify", "steam",
+        "steamwebhelper", "code",
+        "shootergame", "shootergameserver", "factorio", "java", "javaw",
+        "compute-daemon", "pc-watch", "pc-probe"
+    };
+    const size_t n = sizeof(kAllow) / sizeof(kAllow[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(buf, kAllow[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static uint64_t cd_hash_norm_name_w(const wchar_t *raw) {
+    char buf[260];
+    size_t len = 0;
+    while (raw[len] && len + 1 < sizeof(buf)) {
+        wchar_t wc = raw[len];
+        char c = (wc < 128) ? (char)wc : '?';
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        buf[len++] = c;
+    }
+    while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t')) len--;
+    if (len > 4 && memcmp(buf + len - 4, ".exe", 4) == 0) len -= 4;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)buf[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+typedef struct {
+    uint32_t pid;
+    uint32_t ppid;
+    uint64_t hash;
+    uint8_t allow;
+    uint8_t prot;
+} FastProcEntry;
+
+typedef struct {
+    uint64_t key;
+    uint32_t val;
+} FastHashSlot;
+
+static FastProcEntry *g_fp = NULL;
+static size_t g_fp_cap = 0;
+static FastHashSlot *g_cnt_tab = NULL;
+static size_t g_cnt_cap = 0;
+static FastHashSlot *g_pid_tab = NULL;
+static size_t g_pid_cap = 0;
+#endif
+
+int32_t cd_proc_check_fast(
+    uint32_t self_pid,
+    uint32_t supervisor_pid,
+    uint32_t storm_threshold,
+    uint32_t min_cycle_depth
+) {
+#ifdef _WIN32
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+
+    if (g_fp_cap == 0) {
+        g_fp_cap = 1024;
+        g_fp = (FastProcEntry *)malloc(g_fp_cap * sizeof(FastProcEntry));
+        if (!g_fp) { g_fp_cap = 0; CloseHandle(snap); return -1; }
+    }
+
+    size_t n = 0;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    BOOL ok = Process32FirstW(snap, &pe);
+    while (ok) {
+        if (n == g_fp_cap) {
+            size_t ncap = g_fp_cap * 2;
+            FastProcEntry *nb = (FastProcEntry *)realloc(g_fp, ncap * sizeof(FastProcEntry));
+            if (!nb) break;
+            g_fp = nb;
+            g_fp_cap = ncap;
+        }
+        uint32_t pid = (uint32_t)pe.th32ProcessID;
+        uint32_t ppid = (uint32_t)pe.th32ParentProcessID;
+        uint8_t allow = (uint8_t)cd_is_allowlisted_name_w(pe.szExeFile);
+        uint8_t prot = (uint8_t)(pid <= 4u || pid == self_pid || (supervisor_pid > 0u && pid == supervisor_pid));
+        g_fp[n].pid = pid;
+        g_fp[n].ppid = ppid;
+        g_fp[n].hash = allow ? 0ULL : cd_hash_norm_name_w(pe.szExeFile);
+        g_fp[n].allow = allow;
+        g_fp[n].prot = prot;
+        n++;
+        ok = Process32NextW(snap, &pe);
+    }
+    CloseHandle(snap);
+    if (n == 0) return 0;
+
+    size_t need = 256;
+    while (need < n * 2) need *= 2;
+    if (g_cnt_cap < need) {
+        FastHashSlot *nb = (FastHashSlot *)realloc(g_cnt_tab, need * sizeof(FastHashSlot));
+        if (!nb) return -1;
+        g_cnt_tab = nb;
+        g_cnt_cap = need;
+    }
+    if (g_pid_cap < need) {
+        FastHashSlot *nb = (FastHashSlot *)realloc(g_pid_tab, need * sizeof(FastHashSlot));
+        if (!nb) return -1;
+        g_pid_tab = nb;
+        g_pid_cap = need;
+    }
+    size_t cmask = g_cnt_cap - 1;
+    size_t pmask = g_pid_cap - 1;
+    memset(g_cnt_tab, 0, g_cnt_cap * sizeof(FastHashSlot));
+    memset(g_pid_tab, 0, g_pid_cap * sizeof(FastHashSlot));
+
+    int storm = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t pk = (uint64_t)g_fp[i].pid + 1ULL;
+        size_t pslot = (size_t)((pk * 11400714819323198485ULL) >> 32) & pmask;
+        while (g_pid_tab[pslot].key != 0ULL && g_pid_tab[pslot].key != pk) pslot = (pslot + 1) & pmask;
+        g_pid_tab[pslot].key = pk;
+        g_pid_tab[pslot].val = (uint32_t)i;
+
+        if (!g_fp[i].allow && !g_fp[i].prot) {
+            uint64_t hk = g_fp[i].hash;
+            size_t cslot = (size_t)hk & cmask;
+            while (g_cnt_tab[cslot].key != 0ULL && g_cnt_tab[cslot].key != hk) cslot = (cslot + 1) & cmask;
+            g_cnt_tab[cslot].key = hk;
+            g_cnt_tab[cslot].val++;
+            if (g_cnt_tab[cslot].val >= storm_threshold) storm = 1;
+        }
+    }
+    if (storm) return 1;
+
+    /* Cycle candidate check: only walk non-allowlisted nodes whose name hash appears >= 2 times. */
+    uint64_t chain[64];
+    uint32_t seen_pids[64];
+    for (size_t i = 0; i < n; i++) {
+        if (g_fp[i].allow || g_fp[i].prot) continue;
+        uint64_t hk = g_fp[i].hash;
+        size_t cslot = (size_t)hk & cmask;
+        while (g_cnt_tab[cslot].key != 0ULL && g_cnt_tab[cslot].key != hk) cslot = (cslot + 1) & cmask;
+        if (g_cnt_tab[cslot].val < 2u) continue;
+
+        uint32_t len = 0;
+        uint32_t cur = g_fp[i].pid;
+        while (len < 64u) {
+            int dup = 0;
+            for (uint32_t s = 0; s < len; s++) {
+                if (seen_pids[s] == cur) { dup = 1; break; }
+            }
+            if (dup) break;
+            uint64_t pk = (uint64_t)cur + 1ULL;
+            size_t pslot = (size_t)((pk * 11400714819323198485ULL) >> 32) & pmask;
+            while (g_pid_tab[pslot].key != 0ULL && g_pid_tab[pslot].key != pk) pslot = (pslot + 1) & pmask;
+            if (g_pid_tab[pslot].key == 0ULL) break;
+            const FastProcEntry *e = &g_fp[g_pid_tab[pslot].val];
+            if (e->allow) break;
+            seen_pids[len] = cur;
+            chain[len] = e->hash;
+            len++;
+            if (e->ppid <= 4u || e->ppid == cur) break;
+            cur = e->ppid;
+        }
+        if (len < min_cycle_depth) continue;
+        for (uint32_t p = 1u; p <= 4u && p < len; p++) {
+            uint32_t run = p;
+            while (run < len && chain[run] == chain[run - p]) run++;
+            if (run >= min_cycle_depth) return 2;
+        }
+    }
+    return 0;
+#else
+    (void)self_pid;
+    (void)supervisor_pid;
+    (void)storm_threshold;
+    (void)min_cycle_depth;
+    return 0;
+#endif
+}
+
+/*
+ * Fast process snapshot via CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).
+ * Zero OpenProcess calls on normal ticks.
+ * Emits lines of "<pid>\t<ppid>\t<exe_name>\n" into out_buf.
+ * Returns bytes written (>= 0), or -1 on OS snapshot failure.
+ */
+int64_t cd_proc_snapshot(uint8_t *out_buf, uint64_t out_cap) {
+    if (!out_buf || out_cap < 4) return -1;
+#ifdef _WIN32
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+
+    uint64_t pos = 0;
+    uint64_t cap = out_cap;
+    char *buf = (char *)out_buf;
+    buf[0] = '\0';
+
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    BOOL ok = Process32FirstW(snap, &pe);
+    while (ok) {
+        char exe_u8[260];
+        int n = WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, exe_u8, (int)sizeof(exe_u8), NULL, NULL);
+        if (n <= 0) {
+            memcpy(exe_u8, "unknown", 8);
+        } else {
+            for (int i = 0; exe_u8[i]; i++) {
+                if (exe_u8[i] == '\t' || exe_u8[i] == '\n' || exe_u8[i] == '\r') exe_u8[i] = '_';
+            }
+        }
+        char line[320];
+        int ln = snprintf(
+            line,
+            sizeof(line),
+            "%lu\t%lu\t%s\n",
+            (unsigned long)pe.th32ProcessID,
+            (unsigned long)pe.th32ParentProcessID,
+            exe_u8
+        );
+        if (ln > 0) {
+            if (pos + (uint64_t)ln >= cap) break;
+            memcpy(buf + pos, line, (size_t)ln);
+            pos += (uint64_t)ln;
+        }
+        ok = Process32NextW(snap, &pe);
+    }
+    CloseHandle(snap);
+    buf[pos] = '\0';
+    return (int64_t)pos;
+#else
+    out_buf[0] = '\0';
+    return 0;
+#endif
+}
+
+/*
+ * Queries full executable image path and creation time (unix ms) for a single PID.
+ * Called ONLY when a cycle candidate or storm trigger fires (never on normal idle ticks).
+ * Returns path byte length (> 0) on success, 0 if exited/denied/unavailable.
+ */
+int64_t cd_proc_info(uint32_t pid, uint8_t *path_buf, uint64_t path_cap, uint64_t *start_ms_out) {
+    if (start_ms_out) *start_ms_out = 0;
+    if (pid <= 4 || !path_buf || path_cap < 4) return 0;
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    FILETIME ct, et, kt, ut;
+    if (start_ms_out && GetProcessTimes(h, &ct, &et, &kt, &ut)) {
+        *start_ms_out = cd_ft_to_unix_ms(ct);
+    }
+    wchar_t path_w[1024];
+    DWORD plen = (DWORD)(sizeof(path_w) / sizeof(path_w[0]));
+    int64_t ret = 0;
+    if (QueryFullProcessImageNameW(h, 0, path_w, &plen) && plen > 0) {
+        int u8len = WideCharToMultiByte(CP_UTF8, 0, path_w, -1, (char *)path_buf, (int)(path_cap - 1), NULL, NULL);
+        if (u8len > 1) {
+            path_buf[u8len - 1] = '\0';
+            ret = (int64_t)(u8len - 1);
+        }
+    }
+    CloseHandle(h);
+    return ret;
+#else
+    (void)path_buf;
+    (void)path_cap;
+    return 0;
+#endif
+}
+
+/*
+ * Suspends every pinned offending PID first (via NtSuspendProcess) so spawning stops
+ * immediately, then terminates them in the exact order given (newest/leaf children first).
+ * `pid_list` is newline-separated "<pid>\t<expected_start_ms>" (0 skips start-time check).
+ */
+int32_t cd_suspend_and_kill_list(
+    const char *pid_list,
+    uint32_t self_pid,
+    uint32_t supervisor_pid,
+    uint32_t *killed_out,
+    uint32_t *failed_out
+) {
+    if (killed_out) *killed_out = 0;
+    if (failed_out) *failed_out = 0;
+    if (!pid_list || !*pid_list) return 0;
+#ifdef _WIN32
+    typedef struct {
+        uint32_t pid;
+        HANDLE h;
+    } PinnedProc;
+
+    size_t cap = 256;
+    size_t len = 0;
+    PinnedProc *arr = (PinnedProc *)malloc(cap * sizeof(PinnedProc));
+    if (!arr) return -1;
+
+    uint32_t killed = 0;
+    uint32_t failed = 0;
+    fn_NtSuspendProcess p_suspend = get_nt_suspend();
+
+    const char *p = pid_list;
+    while (*p) {
+        while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+
+        char *endp = NULL;
+        unsigned long raw_pid = strtoul(p, &endp, 10);
+        unsigned long long expected_ms = 0;
+        if (endp && endp < eol && *endp == '\t') {
+            expected_ms = strtoull(endp + 1, NULL, 10);
+        }
+        p = eol;
+
+        if (raw_pid <= 4UL || raw_pid > 0xFFFFFFFFUL) continue;
+        uint32_t pid = (uint32_t)raw_pid;
+        if (pid == self_pid || (supervisor_pid > 0 && pid == supervisor_pid)) continue;
+
+        HANDLE h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME,
+            FALSE,
+            pid
+        );
+        if (!h) {
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+        }
+        if (!h) {
+            failed++;
+            continue;
+        }
+        if (expected_ms > 0) {
+            FILETIME ct, et, kt, ut;
+            if (GetProcessTimes(h, &ct, &et, &kt, &ut)) {
+                uint64_t actual = cd_ft_to_unix_ms(ct);
+                uint64_t diff = actual > expected_ms ? (actual - expected_ms) : (expected_ms - actual);
+                if (diff >= 2000ULL) {
+                    /* Recycled PID — never touch it. */
+                    CloseHandle(h);
+                    continue;
+                }
+            }
+        }
+        if (p_suspend) {
+            p_suspend(h);
+        }
+        if (len == cap) {
+            size_t ncap = cap * 2;
+            PinnedProc *nb = (PinnedProc *)realloc(arr, ncap * sizeof(PinnedProc));
+            if (nb) {
+                arr = nb;
+                cap = ncap;
+            }
+        }
+        if (len < cap) {
+            arr[len].pid = pid;
+            arr[len].h = h;
+            len++;
+        } else {
+            if (TerminateProcess(h, 1)) killed++;
+            else failed++;
+            CloseHandle(h);
+        }
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        if (TerminateProcess(arr[i].h, 1)) killed++;
+        else failed++;
+        CloseHandle(arr[i].h);
+    }
+    free(arr);
+
+    if (killed_out) *killed_out = killed;
+    if (failed_out) *failed_out = failed;
+    return (int32_t)killed;
+#else
+    (void)self_pid;
+    (void)supervisor_pid;
+    return 0;
 #endif
 }

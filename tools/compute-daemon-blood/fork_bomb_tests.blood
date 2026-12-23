@@ -1,0 +1,237 @@
+/// Deterministic unit tests for the fork-bomb circuit breaker (zero real fork bombs spawned).
+namespace compute_daemon
+
+test "fork-bomb detects synthetic A->B->A exec-shim/mise cycle at depth >= 8 and kills leaf-first" {
+    // Build: explorer(100) -> exec-shim\bun.exe(101) -> mise\shims\bun.exe(102) -> ... (10 hops)
+    // Plus an unrelated sibling process (999) that must NOT be touched.
+    let procs: Vec<ProcEntry> = [
+        ProcEntry { pid: 100u64, ppid: 4u64, name: "explorer.exe", norm_name: "explorer" },
+        ProcEntry { pid: 999u64, ppid: 100u64, name: "notepad.exe", norm_name: "notepad" },
+    ]
+    let full_paths: Map<u64, str> = Map.new<u64, str>()
+    full_paths.insert(100u64, "C:\\Windows\\explorer.exe")
+    full_paths.insert(999u64, "C:\\Windows\\System32\\notepad.exe")
+
+    let prev: u64 = 100u64
+    for i in 0u64..10u64 {
+        let pid: u64 = 101u64 + i
+        procs.push(ProcEntry { pid, ppid: prev, name: "bun.exe", norm_name: "bun" })
+        let path: str = if i % 2u64 == 0u64 {
+            "C:\\test-home\\.local\\exec-shim\\bun.exe"
+        } else {
+            "C:\\test-home\\AppData\\Local\\mise\\shims\\bun.exe"
+        }
+        full_paths.insert(pid, path)
+        prev = pid
+    }
+
+    let trig_opt: Option<ForkBombTrigger> = detect_fork_bomb_pure(
+        procs,
+        full_paths,
+        5000u64,
+        5001u64,
+        FORK_BOMB_STORM_THRESHOLD,
+        FORK_BOMB_CYCLE_DEPTH,
+    )
+    let .Some(trig) = trig_opt else {
+        assert(false)
+        return
+    }
+    assert(trig.kind is ForkBombKind.Cycle)
+    assert(trig.name == "bun")
+    assert(trig.period == 2u64)
+    assert(trig.depth == 10u64)
+    assert(trig.root_pid == 101u64)
+    assert(trig.kill_pids.len() == 10u64)
+    // Leaf child (110) must be killed BEFORE its parent (109), down to root (101).
+    assert(trig.kill_pids[0u64] == 110u64)
+    assert(trig.kill_pids[1u64] == 109u64)
+    assert(trig.kill_pids[9u64] == 101u64)
+    // Explorer and unrelated sibling must never be targeted.
+    assert(!trig.kill_pids.contains(100u64))
+    assert(!trig.kill_pids.contains(999u64))
+    // Chain must record parent -> child direction with both shim paths.
+    assert(trig.chain.contains("exec-shim\\bun.exe(101) ->"))
+    assert(trig.chain.contains("mise\\shims\\bun.exe(102)"))
+    assert(trig.chain.contains("(110)"))
+}
+
+test "fork-bomb detects distinct-name A->B->A cycle at depth 8 and ignores depth 6" {
+    let short_procs: Vec<ProcEntry> = [
+        ProcEntry { pid: 200u64, ppid: 4u64, name: "cmd.exe", norm_name: "cmd" },
+    ]
+    let short_paths: Map<u64, str> = Map.new<u64, str>()
+    let prev: u64 = 200u64
+    for i in 0u64..6u64 {
+        let pid: u64 = 201u64 + i
+        let nm: str = if i % 2u64 == 0u64 { "shim-a.exe" } else { "shim-b.exe" }
+        let norm: str = if i % 2u64 == 0u64 { "shim-a" } else { "shim-b" }
+        short_procs.push(ProcEntry { pid, ppid: prev, name: nm.clone(), norm_name: norm })
+        short_paths.insert(pid, "C:\\bin\\${nm}")
+        prev = pid
+    }
+    assert(detect_fork_bomb_pure(short_procs, short_paths, 5000u64, 5001u64, 150u64, 8u64).is_none())
+
+    // Extend to depth 8 -> must trigger period-2 cycle!
+    short_procs.push(ProcEntry { pid: 207u64, ppid: 206u64, name: "shim-a.exe", norm_name: "shim-a" })
+    short_paths.insert(207u64, "C:\\bin\\shim-a.exe")
+    short_procs.push(ProcEntry { pid: 208u64, ppid: 207u64, name: "shim-b.exe", norm_name: "shim-b" })
+    short_paths.insert(208u64, "C:\\bin\\shim-b.exe")
+
+    let .Some(trig) = detect_fork_bomb_pure(short_procs, short_paths, 5000u64, 5001u64, 150u64, 8u64) else {
+        assert(false)
+        return
+    }
+    assert(trig.kind is ForkBombKind.Cycle)
+    assert(trig.period == 2u64)
+    assert(trig.depth == 8u64)
+    assert(trig.kill_pids[0u64] == 208u64)
+    assert(trig.kill_pids[7u64] == 201u64)
+}
+
+test "fork-bomb ignores non-repeating full paths and legitimate pwsh->pwsh-real wrappers" {
+    let procs: Vec<ProcEntry> = [
+        ProcEntry { pid: 300u64, ppid: 4u64, name: "pwsh.exe", norm_name: "pwsh" },
+        ProcEntry { pid: 301u64, ppid: 300u64, name: "pwsh-real.exe", norm_name: "pwsh-real" },
+    ]
+    let paths: Map<u64, str> = Map.new<u64, str>()
+    paths.insert(300u64, "C:\\test-home\\.local\\pwsh7\\pwsh.exe")
+    paths.insert(301u64, "C:\\Program Files\\PowerShell\\7\\pwsh.exe")
+
+    // 9 nested binaries with the same basename but 9 DISTINCT full paths -> not a verified cycle.
+    let prev: u64 = 301u64
+    for i in 0u64..9u64 {
+        let pid: u64 = 400u64 + i
+        procs.push(ProcEntry { pid, ppid: prev, name: "worker.exe", norm_name: "worker" })
+        paths.insert(pid, "C:\\runs\\stage-${i}\\worker.exe")
+        prev = pid
+    }
+    assert(detect_fork_bomb_pure(procs, paths, 5000u64, 5001u64, 150u64, 8u64).is_none())
+}
+
+test "fork-bomb detects 150-proc storm, ignores 149-proc, and respects allowlist and self/supervisor PIDs" {
+    // 149 non-allowlisted processes -> below threshold, NO trigger.
+    let procs_149: Vec<ProcEntry> = [
+        ProcEntry { pid: 5000u64, ppid: 5001u64, name: "rogue.exe", norm_name: "rogue" },
+        ProcEntry { pid: 5001u64, ppid: 4u64, name: "rogue.exe", norm_name: "rogue" },
+    ]
+    for i in 0u64..149u64 {
+        procs_149.push(ProcEntry { pid: 6000u64 + i, ppid: 100u64, name: "rogue.exe", norm_name: "rogue" })
+    }
+    // self(5000) and supervisor(5001) are excluded from counts -> effective count 149.
+    assert(detect_storm_trigger(procs_149, 5000u64, 5001u64, 150u64).is_none())
+
+    // Add 150th process (as a child of 6000 so depth ordering is tested) -> MUST trigger!
+    procs_149.push(ProcEntry { pid: 7000u64, ppid: 6000u64, name: "rogue.exe", norm_name: "rogue" })
+    let .Some(trig) = detect_storm_trigger(procs_149, 5000u64, 5001u64, 150u64) else {
+        assert(false)
+        return
+    }
+    assert(trig.kind is ForkBombKind.Storm)
+    assert(trig.name == "rogue")
+    assert(trig.count == 150u64)
+    assert(trig.kill_pids.len() == 150u64)
+    // Deepest child (7000) must be first; self/supervisor must never be targeted.
+    assert(trig.kill_pids[0u64] == 7000u64)
+    assert(!trig.kill_pids.contains(5000u64))
+    assert(!trig.kill_pids.contains(5001u64))
+
+    // 200 processes of every key allowlisted OS/browser/T3/game binary -> NEVER trigger.
+    let allowed: Vec<str> = [
+        "svchost.exe", "chrome.exe", "msedge.exe", "electron.exe",
+        "conhost.exe", "ShooterGame.exe", "factorio.exe", "java.exe",
+        "compute-daemon.exe", "pc-watch.exe",
+    ]
+    let allow_procs: Vec<ProcEntry> = []
+    let next_pid: u64 = 10_000u64
+    for a in allowed {
+        let nm: str = normalize_proc_name(a)
+        for _ in 0u64..200u64 {
+            allow_procs.push(ProcEntry { pid: next_pid, ppid: 4u64, name: a.clone(), norm_name: nm.clone() })
+            next_pid += 1u64
+        }
+    }
+    assert(detect_storm_trigger(allow_procs, 5000u64, 5001u64, 150u64).is_none())
+}
+
+test "fork-bomb parses snapshot lines and preserves existing HQ inbox items" {
+    let raw: str = "100\t4\texplorer.exe\n101\t100\tbun.exe\n\nbadline\n102\t101\tShooterGame.exe\n"
+    let parsed: Vec<ProcEntry> = parse_proc_snapshot(raw)
+    assert(parsed.len() == 3u64)
+    assert(parsed[0u64].pid == 100u64)
+    assert(parsed[0u64].norm_name == "explorer")
+    assert(parsed[2u64].norm_name == "shootergame")
+    assert(is_fork_bomb_allowlisted(parsed[2u64].norm_name))
+
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cd-fb-inbox-")?
+        defer tmp.close_quiet()
+        let inbox: str = std.path.join(tmp.path(), "inbox.json")
+        write_atomic_str(inbox, "{\"items\":{\"42\":{\"ask\":\"42\",\"state\":\"done\",\"priority\":\"digest\",\"summary\":\"old\",\"from\":null,\"at\":\"2026-12-23T00:00:00.000Z\",\"readAt\":null}}}\n")
+
+        let rep: ForkBombKillReport = ForkBombKillReport {
+            kind: "cycle",
+            name: "bun",
+            count: 10u64,
+            depth: 10u64,
+            period: 2u64,
+            killed: 10u64,
+            failed: 0u64,
+            chain: "exec-shim\\bun.exe(101) -> mise\\shims\\bun.exe(102)",
+        }
+        let summary: str = format_fork_bomb_alert_summary(rep)
+        let log_line: str = format_fork_bomb_log_line("2026-12-23T22:55:00.000Z", rep)
+        assert(log_line.contains("[fork-bomb] kind=cycle name=bun period=2 depth=10 count=10 killed=10 failed=0"))
+        assert(summary.contains("recursive bun cycle"))
+
+        write_hq_fork_bomb_alert(inbox, "2026-12-23T22:55:00.000Z", summary, "C:\\tmp\\fork-bomb.log")
+        let out: str = std.sys.Fs.read_text(inbox)?
+        assert(out.contains("\"42\":{\"ask\":\"42\""))
+        assert(out.contains("\"fork-bomb\":{\"ask\":\"fork-bomb\",\"state\":\"broken\",\"priority\":\"wake\""))
+        assert(out.contains("\"why\":\"prod-broken\""))
+        assert(out.contains("\"readAt\":null"))
+        assert(out.contains("\"wokeAt\":\"2026-12-23T22:55:00.000Z\""))
+    }
+}
+
+test "live windows process snapshot runs fast with zero false triggers" {
+    provide { std.sys.Host, SysShim } {
+        if !(std.os.target() is std.os.Os.Windows) { return }
+        let self_pid: u64 = std.sys.Process.pid().to_u64()
+        let fast_rc: i32 = os_proc_check_fast(self_pid, 0u64, FORK_BOMB_STORM_THRESHOLD, FORK_BOMB_CYCLE_DEPTH)
+        assert(fast_rc == 0i32)
+
+        let state: ForkBombState = ForkBombState.new()
+        ensure_snap_buf(mut state)
+        let .Some(raw) = os_proc_snapshot_into(mut state.snap_buf) else {
+            assert(false)
+            return
+        }
+        let procs: Vec<ProcEntry> = parse_proc_snapshot(raw)
+        let storm: Option<ForkBombTrigger> = detect_storm_trigger(procs, self_pid, 0u64, FORK_BOMB_STORM_THRESHOLD)
+        let cands: Vec<CycleCandidate> = find_cycle_candidates(procs, self_pid, 0u64, FORK_BOMB_CYCLE_DEPTH)
+        assert(procs.len() > 20u64)
+        assert(storm.is_none())
+        assert(cands.is_empty())
+    }
+}
+
+test "meter_procs zero-syscall fast check detects cycle and storm without false positives" {
+    let procs: Map<u64, ProcInfo> = Map.new<u64, ProcInfo>()
+    procs.insert(100u64, ProcInfo { ppid: 4u64, name: "explorer.exe", created: 1u64, cpu: 0u64, ws: 0u64, read_b: 0u64, write_b: 0u64, agent: .None, agent_game: false })
+    for i in 0u64..200u64 {
+        procs.insert(2000u64 + i, ProcInfo { ppid: 4u64, name: "conhost.exe", created: 1u64, cpu: 0u64, ws: 0u64, read_b: 0u64, write_b: 0u64, agent: .None, agent_game: false })
+    }
+    assert(!meter_procs_has_fork_bomb_candidate(procs, 5000u64, 5001u64))
+
+    let prev: u64 = 100u64
+    for i in 0u64..8u64 {
+        let pid: u64 = 101u64 + i
+        procs.insert(pid, ProcInfo { ppid: prev, name: "bun.exe", created: 10u64 + i, cpu: 0u64, ws: 0u64, read_b: 0u64, write_b: 0u64, agent: .None, agent_game: false })
+        prev = pid
+    }
+    assert(meter_procs_has_fork_bomb_candidate(procs, 5000u64, 5001u64))
+    let (entries, starts): (Vec<ProcEntry>, Map<u64, u64>) = snapshot_from_meter_procs(procs)
+    assert(entries.len() == 209u64)
+    assert(starts.lookup(101u64) == .Some(10u64))
+}
