@@ -1,0 +1,488 @@
+/// Persistent FleetHub WebSocket client: hello handshake, 1 Hz binary delta telemetry + 15 s keepalive,
+/// per-core sparse delta frames, inbound message dispatch, and exponential reconnect backoff.
+namespace compute_worker
+
+pub fn build_hello_json(
+    cfg: WorkerConfig,
+    hw: HardwareInfo,
+    tel: TelemetrySnapshot,
+    capabilities: WorkerCapabilities,
+    facts_raw: Option<str>,
+    caps: Vec<str>,
+    env_verify: Option<EnvVerifyResult>,
+) -> str {
+    let ev_ok: bool = match env_verify { .Some(e) => e.ok, .None => false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"type\":\"hello\",\"nodeId\":")
+    push_json_str(mut out, cfg.node_id)
+    out.push_str(",\"label\":")
+    push_json_str(mut out, cfg.label)
+    out.push_str(",\"ownerToken\":")
+    push_json_str(mut out, cfg.owner_token)
+    out.push_str(",\"hardware\":")
+    write_hardware_json(mut out, hw)
+    out.push_str(",\"telemetry\":")
+    write_telemetry_json(mut out, tel)
+    out.push_str(",\"capabilities\":")
+    write_capabilities_json(mut out, capabilities)
+    if facts_raw is .Some(fr) {
+        if !fr.is_empty() {
+            out.push_str(",\"facts\":")
+            out.push_str(fr)
+        }
+    }
+    out.push_str(",\"caps\":[")
+    let first: bool = true
+    for c in caps {
+        if c == "env-verified" && !ev_ok { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        push_json_str(mut out, c)
+    }
+    out.push_byte(93u8)
+    out.push_str(",\"envVerify\":")
+    match env_verify {
+        .Some(ev) => write_env_verify_json(mut out, ev),
+        .None => out.push_str("null"),
+    }
+    if cfg.dedicated {
+        out.push_str(",\"dedicated\":true")
+    }
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"hello\"}" }
+}
+
+pub fn make_worker_ws_url(cfg: WorkerConfig) -> str {
+    let base: str = if cfg.hub_url.starts_with("https://") {
+        "wss://${cfg.hub_url[8u64..cfg.hub_url.len()]}"
+    } else if cfg.hub_url.starts_with("http://") {
+        "ws://${cfg.hub_url[7u64..cfg.hub_url.len()]}"
+    } else {
+        cfg.hub_url.clone()
+    }
+    "${base}/ws/worker?id=${url_encode_component(cfg.node_id)}&token=${url_encode_component(cfg.ws_token)}"
+}
+
+pub fn is_ws_timeout_err(err: http.WsConnError) -> bool {
+    match err {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => true,
+        http.WsConnError.Transport(http.FetchError.Network { err: std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } }) => true,
+        _ => false,
+    }
+}
+
+priv enum WsPoll {
+    Event(http.WsEvent),
+    Idle,
+    Closed(u16, str),
+}
+
+priv fn sleep_interruptible(ctx: WorkerContext, ms: u64) needs { std.sys.Clock, SysShim } {
+    let rem: u64 = ms
+    while rem > 0u64 && !ctx.is_stopped() && !os_stop_requested() {
+        let step: u64 = if rem > 100u64 { 100u64 } else { rem }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+}
+
+priv fn check_guest_http_status(cfg: WorkerConfig) -> u16 needs { http.Client } {
+    let url: str = "${cfg.hub_url}/ws/worker?id=${url_encode_component(cfg.node_id)}&token=${url_encode_component(cfg.ws_token)}"
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000u64, headers_ms: 8_000u64, total_ms: 8_000u64, idle_ms: 8_000u64 })
+    let res: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    match res {
+        .Ok(resp) => resp.status,
+        .Err(_) => 0u16,
+    }
+}
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    let _r: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n").view_of())? }
+}
+
+pub fn run_ws_client_loop(
+    ctx: WorkerContext,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, SysShim } {
+    let ws_url: str = make_worker_ws_url(ctx.cfg)
+    let allow_insecure: bool = ws_url.starts_with("ws://")
+    let backoff_ms: u64 = 1_000u64
+    let extra_headers: Vec<(str, str)> = []
+
+    while !ctx.is_stopped() && !os_stop_requested() {
+        let dial_cfg: http.WsDialConfig = http.WsDialConfig {
+            allow_insecure,
+            allow_private_ips: true,
+            connect_timeout_ms: 8_000u64,
+            client: http.WsClientConfig {},
+        }
+        let conn_res: Result<http.WsConn, str> = try {
+            let c: http.WsConn = http.WsConn.connect(ws_url, extra_headers.view_of(), .None, dial_cfg)?
+            .Ok(move c)
+        } catch {
+            err => .Err("${err}"),
+        }
+        match move conn_res {
+            .Err(why) => {
+                if ctx.cfg.guest {
+                    let st: u16 = check_guest_http_status(ctx.cfg)
+                    if st == 401u16 || st == 403u16 || st == 409u16 {
+                        log_line("compute-worker: the hub refused this invite (${st}); ask the pool owner for a new code")
+                        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st_w =>
+                            st_w.leave_requested = true
+                            st_w.leave_reason = "the hub refused this invite (${st})"
+                            st_w.stopped = true
+                        })
+                        return
+                    }
+                }
+                std.sys.Stdio.eprintln("Disconnected (${why}); reconnecting in ${backoff_ms / 1000u64}s...")
+                sleep_interruptible(ctx, backoff_ms)
+                backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
+            },
+            .Ok(conn) => {
+                backoff_ms = 1_000u64
+                let connected_at_ms: u64 = os_unix_ms()
+                std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                    st.ws_connected = true
+                    st.connected_at_ms = connected_at_ms
+                    st.out_queue.clear()
+                })
+
+                let tel: TelemetrySnapshot = collect_telemetry_live(ctx)
+                let facts_raw: Option<str> = probe_worker_facts_json(!ctx.cfg.ephemeral)
+                let door_blocked: bool = door_runner_job_block(.None, false).is_some()
+                ctx.sync_cap(DOOR_RUNNER_CAP, door_blocked)
+
+                let (hw, capabilities, caps, env_v, pending_p): (HardwareInfo, WorkerCapabilities, Vec<str>, Option<EnvVerifyResult>, Option<LimitPatch>) =
+                    std.sync.Shared.with_mutex<WorkerShared, (HardwareInfo, WorkerCapabilities, Vec<str>, Option<EnvVerifyResult>, Option<LimitPatch>)>(ctx.shared, { st =>
+                        let c_caps: WorkerCapabilities = WorkerCapabilities {
+                            os_name: st.capabilities.os_name.clone(),
+                            gpu_apis: st.capabilities.gpu_apis.clone(),
+                            gpu_software: st.capabilities.gpu_software,
+                            cross_targets: st.capabilities.cross_targets.clone(),
+                        }
+                        let ev_c: Option<EnvVerifyResult> = match st.env_verify { .Some(e) => .Some(e.clone_ev()), .None => .None }
+                        let pp_c: Option<LimitPatch> = match st.pending_patch { .Some(p) => .Some(p.clone_patch()), .None => .None }
+                        (st.hardware.clone_hw(), c_caps, st.caps.clone(), ev_c, pp_c)
+                    })
+
+                let hello: str = build_hello_json(ctx.cfg, hw, tel.clone_snap(), capabilities, facts_raw, caps, env_v)
+                let send_r: Result<(), http.WsConnError> = try {
+                    conn.send_text(hello, std.sys.Clock.now() + 5_000_000_000u64)?
+                }
+                if send_r.is_err() {
+                    conn.abort()
+                    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.ws_connected = false })
+                    sleep_interruptible(ctx, backoff_ms)
+                    continue
+                }
+
+                let delta_enc: TelemetryDeltaEncoder = TelemetryDeltaEncoder.new()
+                let _ = delta_enc.encode(0u64, telemetry_to_wire_sample(tel.clone_snap()), false)
+                let core_enc: CoreUtilDeltaEncoder = CoreUtilDeltaEncoder.new(2u8)
+                core_enc.seed(tel.core_util_pct.view_of())
+                let last_frame_sent_ms: u64 = os_mono_ms()
+                let next_tick_ms: u64 = last_frame_sent_ms + TELEMETRY_INTERVAL_MS
+                log_line("Connected to ${ctx.cfg.hub_url} as ${ctx.cfg.label} (1 Hz binary delta telemetry)")
+                if pending_p is .Some(pp) {
+                    let _ = push_limits_to_hub(ctx, pp)
+                }
+
+                let close_code: u16 = 1006u16
+                let close_reason: str = "closed"
+
+                scope {
+                    let job_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    loop {
+                        if ctx.is_stopped() || os_stop_requested() {
+                            close_code = 1000u16
+                            close_reason = "shutdown"
+                            break
+                        }
+
+                        // 1. Drain outbound queue (job chunks, outputs, exits, process events)
+                        let out_batch: Vec<WsOutMsg> = std.sync.Shared.with_mutex<WorkerShared, Vec<WsOutMsg>>(ctx.shared, { mut st =>
+                            std.mem.replace<Vec<WsOutMsg>>(mut st.out_queue, [])
+                        })
+                        let tx_failed: bool = for msg in out_batch {
+                            let dl: u64 = std.sys.Clock.now() + 5_000_000_000u64
+                            match msg {
+                                .Text(t) => {
+                                    let r: Result<(), http.WsConnError> = try { conn.send_text(t, dl)? }
+                                    if r.is_err() { break true }
+                                    last_frame_sent_ms = os_mono_ms()
+                                },
+                                .Binary(b) => {
+                                    let r: Result<(), http.WsConnError> = try { conn.send_binary(b.view_of(), dl)? }
+                                    if r.is_err() { break true }
+                                    last_frame_sent_ms = os_mono_ms()
+                                },
+                                .Close(code, why) => {
+                                    close_code = code
+                                    close_reason = why.clone()
+                                    break true
+                                },
+                            }
+                        } else {
+                            false
+                        }
+                        if tx_failed { break }
+
+                        // 2. 1 Hz binary delta telemetry + 15 s keepalive + sparse core util
+                        let now_m: u64 = os_mono_ms()
+                        if now_m >= next_tick_ms {
+                            next_tick_ms = now_m + TELEMETRY_INTERVAL_MS
+                            let t: TelemetrySnapshot = collect_telemetry_live(ctx)
+                            let dl: u64 = std.sys.Clock.now() + 5_000_000_000u64
+                            let sent_ok: bool = true
+                            match delta_enc.encode(0u64, telemetry_to_wire_sample(t.clone_snap()), false) {
+                                .Some(frame) => {
+                                    let r: Result<(), http.WsConnError> = try { conn.send_binary(frame.view_of(), dl)? }
+                                    sent_ok = r.is_ok()
+                                    last_frame_sent_ms = now_m
+                                },
+                                .None => {
+                                    if now_m >= last_frame_sent_ms + KEEPALIVE_INTERVAL_MS {
+                                        let ka: Vec<u8> = encode_telemetry_keepalive(0u64)
+                                        let r: Result<(), http.WsConnError> = try { conn.send_binary(ka.view_of(), dl)? }
+                                        sent_ok = r.is_ok()
+                                        last_frame_sent_ms = now_m
+                                    }
+                                },
+                            }
+                            if !sent_ok { break }
+                            if !t.core_util_pct.is_empty() {
+                                if core_enc.encode(0u64, t.core_util_pct.view_of(), false) is .Some(cframe) {
+                                    let r2: Result<(), http.WsConnError> = try { conn.send_binary(cframe.view_of(), dl)? }
+                                    if r2.is_err() { break }
+                                    last_frame_sent_ms = now_m
+                                }
+                            }
+                        }
+
+                        // 3. Poll inbound WS event with short 25 ms slice so outbound job chunks flush promptly
+                        let poll_dl: u64 = std.sys.Clock.now() + 25_000_000u64
+                        let poll_res: WsPoll = try {
+                            match conn.next_event(poll_dl)? {
+                                .Some(ev) => .Event(ev),
+                                .None => .Closed(1006u16, "eof"),
+                            }
+                        } catch {
+                            err => if is_ws_timeout_err(err) { .Idle } else { .Closed(1006u16, "${err}") },
+                        }
+                        match poll_res {
+                            .Idle => continue,
+                            .Closed(code, why) => {
+                                close_code = code
+                                close_reason = why.clone()
+                                break
+                            },
+                            .Event(ev) => match ev {
+                                http.WsEvent.Message(http.WsMessage.Text(txt)) => {
+                                    if handle_inbound_ws_json(ctx, txt) is .Some(item) {
+                                        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                                            st.launch_queue.push(move item)
+                                        })
+                                        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                            let c_w: WorkerContext = ctx.share()
+                                            defer c_w.release()
+                                            let next_opt: Option<(JobRequest, Option<Vec<u8>>)> = std.sync.Shared.with_mutex<WorkerShared, Option<(JobRequest, Option<Vec<u8>>)>>(c_w.shared, { mut st =>
+                                                try { .Some(st.launch_queue.pop()?) } catch { NotFound {} => .None }
+                                            })
+                                            if next_opt is .Some((req, tgz_opt)) {
+                                                run_job_live(c_w, req, tgz_opt)
+                                            }
+                                        }
+                                        job_tasks.push_linear(move h)
+                                    }
+                                },
+                                http.WsEvent.Message(http.WsMessage.Binary(bytes)) => {
+                                    let txt: str = bytes_to_str_lossy(bytes.view_of())
+                                    if !txt.is_empty() {
+                                        if handle_inbound_ws_json(ctx, txt) is .Some(item) {
+                                            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                                                st.launch_queue.push(move item)
+                                            })
+                                            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                                let c_w: WorkerContext = ctx.share()
+                                                defer c_w.release()
+                                                let next_opt: Option<(JobRequest, Option<Vec<u8>>)> = std.sync.Shared.with_mutex<WorkerShared, Option<(JobRequest, Option<Vec<u8>>)>>(c_w.shared, { mut st =>
+                                                    try { .Some(st.launch_queue.pop()?) } catch { NotFound {} => .None }
+                                                })
+                                                if next_opt is .Some((req, tgz_opt)) {
+                                                    run_job_live(c_w, req, tgz_opt)
+                                                }
+                                            }
+                                            job_tasks.push_linear(move h)
+                                        }
+                                    }
+                                },
+                                http.WsEvent.Closed(cl) => {
+                                    match cl {
+                                        http.WsClosed.Clean(http.WsClose.NoStatus) => { close_code = 1005u16; close_reason = "" },
+                                        http.WsClosed.Clean(http.WsClose.Status { code, reason }) => { close_code = code; close_reason = reason.clone() },
+                                        http.WsClosed.Abnormal => { close_code = 1006u16; close_reason = "abrupt" },
+                                    }
+                                    break
+                                },
+                                _ => (),
+                            },
+                        }
+                    }
+
+                    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.ws_connected = false })
+                    conn.abort()
+                    if ctx.is_stopped() || os_stop_requested() {
+                        let _ = stop_all_jobs_live(ctx)
+                    }
+                    job_tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                }
+
+                if ctx.is_stopped() || os_stop_requested() { break }
+                if ctx.cfg.guest && (close_code == 4001u16 || close_code == 4003u16) {
+                    log_line("compute-worker: the hub ended this machine's access (${close_reason})")
+                    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                        st.leave_requested = true
+                        st.leave_reason = "the hub ended this machine's access (${close_code})"
+                        st.stopped = true
+                    })
+                    return
+                }
+                std.sys.Stdio.eprintln("Disconnected (code ${close_code}); reconnecting in ${backoff_ms / 1000u64}s...")
+                sleep_interruptible(ctx, backoff_ms)
+                backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
+            },
+        }
+    }
+}
+
+priv fn handle_inbound_ws_json(
+    ctx: WorkerContext,
+    txt: str,
+) -> Option<(JobRequest, Option<Vec<u8>>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, SysShim } {
+    let type_r: Result<Option<str>, std.json.Bad> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        c.opt_str("type")?
+    }
+    let msg_type: str = (type_r.ok() ?? .None) ?? ""
+    if msg_type.is_empty() { return .None }
+
+    if msg_type == "limits" {
+        let cores: u64 = std.sync.Shared.with_mutex<WorkerShared, u64>(ctx.shared, { st => st.hardware.cores })
+        let lim_r: Result<WorkerLimits, std.json.Bad> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+            let lc: std.json.Cursor = c.field("limits")?
+            parse_limits_cursor(lc, cores)
+        }
+        if lim_r is .Ok(lim) {
+            let state_s: str = if lim.enabled { "ON" } else { "PAUSED" }
+            log_line("Updated sliders: ${state_s} | ${lim.max_cores}c, CPU cap ${lim.max_cpu_pct}% | ${lim.max_ram_gb}G RAM | GPU ${lim.gpu_mode} (${lim.max_vram_gb}G, stop at ${lim.max_gpu_temp_c} C) | Disk ${lim.max_disk_gb}G (keep ${lim.min_free_disk_gb}G free)")
+            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.limits = .Some(lim) })
+        }
+        return .None
+    }
+
+    if msg_type == "run_job" {
+        let info_r: Result<(u64, str), std.json.Bad> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+            (c.opt_u64("wsChunks")? ?? 0u64, c.opt_str("jobId")? ?? "")
+        }
+        let .Ok((ws_chunks, job_id)) = info_r else { return .None }
+        if job_id.is_empty() { return .None }
+        if ws_chunks > 0u64 {
+            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                st.pending_inputs.insert(job_id, PendingInput {
+                    msg_json: txt.clone(),
+                    ws_chunks,
+                    parts: Map.new<u64, str>(),
+                })
+            })
+            return .None
+        }
+        if parse_job_request(txt, false) is .Some(req) {
+            return .Some((req, .None))
+        }
+        return .None
+    }
+
+    if msg_type == "job_input" {
+        let info_r: Result<(str, u64, str), std.json.Bad> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+            (c.opt_str("jobId")? ?? "", c.opt_u64("seq")? ?? 0u64, c.opt_str("data")? ?? "")
+        }
+        let .Ok((job_id, seq, data)) = info_r else { return .None }
+        if job_id.is_empty() { return .None }
+        let ready: Option<(str, Vec<u8>)> = std.sync.Shared.with_mutex<WorkerShared, Option<(str, Vec<u8>)>>(ctx.shared, { mut st =>
+            let .Some(pend) = st.pending_inputs.remove(job_id) else { return .None }
+            pend.parts.insert(seq, data)
+            if pend.parts.len() == pend.ws_chunks {
+                let b64_all: str = ""
+                for i in 0..pend.ws_chunks {
+                    if pend.parts.lookup(i) is .Some(part) { b64_all.push(part) }
+                }
+                let raw_tgz: Vec<u8> = base64_decode(b64_all)
+                .Some((pend.msg_json, raw_tgz))
+            } else {
+                st.pending_inputs.insert(job_id.clone(), pend)
+                .None
+            }
+        })
+        if ready is .Some((orig_json, tgz)) {
+            if parse_job_request(orig_json, false) is .Some(req) {
+                return .Some((req, .Some(tgz)))
+            }
+        }
+        return .None
+    }
+
+    if msg_type == "cancel_job" {
+        let j_r: Result<Option<str>, std.json.Bad> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+            c.opt_str("jobId")?
+        }
+        if (j_r.ok() ?? .None) is .Some(job_id) {
+            if !job_id.is_empty() { let _ = cancel_job_live(ctx, job_id) }
+        }
+        return .None
+    }
+
+    if msg_type == "host_access_expired" {
+        let r_res: Result<Option<str>, std.json.Bad> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+            c.opt_str("reason")?
+        }
+        let reason: str = (r_res.ok() ?? .None) ?? "host access ended by hub"
+        enforce_host_access_end(ctx, reason, HostAccessEndOpts { from_expiry: false, push_to_hub: true })
+        return .None
+    }
+
+    if msg_type == "gpu_service_start" {
+        match parse_job_request(txt, true) {
+            .Some(req) if !req.cmd.is_empty() => {
+                return .Some((req, .None))
+            },
+            _ => {
+                let lid_r: Result<str, std.json.Bad> = try {
+                    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+                    c.opt_str("leaseId")? ?? (c.opt_str("id")? ?? (c.opt_str("jobId")? ?? ""))
+                }
+                let lid: str = lid_r.ok() ?? ""
+                ctx.enqueue_text("{\"type\":\"gpu_service_exit\",\"leaseId\":${json_str(lid)},\"jobId\":${json_str(lid)},\"code\":2,\"reason\":\"gpu_service_start requires leaseId and serviceCmd\"}")
+            },
+        }
+        return .None
+    }
+
+    if msg_type == "gpu_service_stop" {
+        let lid_r: Result<str, std.json.Bad> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+            c.opt_str("leaseId")? ?? (c.opt_str("id")? ?? (c.opt_str("jobId")? ?? ""))
+        }
+        let lid: str = lid_r.ok() ?? ""
+        if !lid.is_empty() {
+            let _ = cancel_job_live(ctx, lid)
+        }
+    }
+    .None
+}

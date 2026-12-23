@@ -1,0 +1,465 @@
+/// Comprehensive unit and integration tests for `compute_worker` (protocol parity, sandbox policy,
+/// binary wire codec, hardware parsers, loopback control API, and live dual-pipe subprocess runner).
+namespace compute_worker
+
+test "sha256 and base64 match reference vectors" {
+    assert(sha256_hex_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(manifest_digest_text("  a = 1\r\nb = 2  \r\n") == manifest_digest_text("a = 1\nb = 2"))
+    let raw: Vec<u8> = std.bytes.of_str("hello compute-worker!")
+    let enc: str = base64_encode(raw.view_of())
+    assert(enc == "aGVsbG8gY29tcHV0ZS13b3JrZXIh")
+    let dec: Vec<u8> = base64_decode(enc)
+    assert(dec.len() == raw.len())
+    for i in 0..raw.len() { assert(dec[i] == raw[i]) }
+    assert(safe_equal("secret-token-123", "secret-token-123"))
+    assert(!safe_equal("secret-token-123", "secret-token-124"))
+    assert(!safe_equal("short", "longer"))
+}
+
+test "binary telemetry delta encoder matches telemetry-wire.ts byte-for-byte" {
+    let ka: Vec<u8> = encode_telemetry_keepalive(0u64)
+    assert(ka.len() == 4u64)
+    assert(ka[0u64] == FRAME_TELEMETRY_DELTA)
+    assert(ka[1u64] == 0u8 && ka[2u64] == 0u8 && ka[3u64] == 0u8)
+
+    let enc: TelemetryDeltaEncoder = TelemetryDeltaEncoder.new()
+    let s1: WireTelemetrySample = WireTelemetrySample {
+        cpu_pct: 42u8,
+        cpu_temp_c: .Some(61u8),
+        gpu_util_pct: 0u8,
+        gpu_temp_c: .None,
+        vram_used_mb: 0u64,
+        ram_free_mb: 44000u64,
+        disk_free_gb: 280u64,
+        frame_drops: 0u64,
+        wake_p99_tenths_ms: 12u64,
+        active_game: .None,
+        workspace_used_mb: 0u64,
+    }
+    let f1_opt: Option<Vec<u8>> = enc.encode(0u64, s1.clone_sample(), false)
+    assert(f1_opt.is_some())
+    if f1_opt is .Some(f1) {
+        let dec_opt: Option<DecodedTelemetryDelta> = decode_telemetry_delta(f1.view_of())
+        assert(dec_opt.is_some())
+        if dec_opt is .Some(d) {
+            assert(d.node_slot == 0u64)
+            assert(d.sample.cpu_pct == 42u8)
+            assert(d.sample.cpu_temp_c is .Some(61u8))
+            assert(d.sample.ram_free_mb == 44000u64)
+            assert(d.sample.disk_free_gb == 280u64)
+            assert(d.sample.wake_p99_tenths_ms == 12u64)
+        }
+    }
+
+    // Identical sample -> 0 bytes (None)
+    assert(enc.encode(0u64, s1.clone_sample(), false).is_none())
+
+    // Small RAM jitter (<32 MB) -> 0 bytes
+    let s2: WireTelemetrySample = s1.clone_sample()
+    s2.ram_free_mb = 44010u64
+    assert(enc.encode(0u64, s2, false).is_none())
+
+    // Active game change -> encoded with known game code (ShooterGame = 2)
+    let s3: WireTelemetrySample = s1.clone_sample()
+    s3.active_game = .Some("ShooterGame")
+    let f3_opt: Option<Vec<u8>> = enc.encode(0u64, s3, false)
+    assert(f3_opt.is_some())
+    if f3_opt is .Some(f3) {
+        let d3: Option<DecodedTelemetryDelta> = decode_telemetry_delta(f3.view_of())
+        assert(d3.is_some())
+        if d3 is .Some(dec) {
+            assert((dec.mask & BIT_ACTIVE_GAME) != 0u16)
+            assert(dec.sample.active_game is .Some("ShooterGame"))
+        }
+    }
+}
+
+test "binary process event and sparse core util round-trip" {
+    let ev: ProcessEventInput = ProcessEventInput {
+        node_slot: 0u64,
+        phase: .Start,
+        kind: .Gpu,
+        job_num: 7u64,
+        ts_delta_ms: 1500u64,
+        exit_code: .None,
+        duration_ms: .None,
+        cores: .Some(8u8),
+        repo: .Some("OpenARK"),
+        cmd: .Some("cargo test --release"),
+    }
+    let raw: Vec<u8> = encode_process_event(ev)
+    assert(raw[0u64] == FRAME_PROCESS_EVENT)
+    let dec: Option<ProcessEventInput> = decode_process_event(raw.view_of())
+    assert(dec.is_some())
+    if dec is .Some(d) {
+        assert(d.phase is .Start)
+        assert(d.kind is .Gpu)
+        assert(d.job_num == 7u64)
+        assert(d.ts_delta_ms == 1500u64)
+        assert(d.cores is .Some(8u8))
+        assert(d.repo is .Some("OpenARK"))
+        assert(d.cmd is .Some("cargo test --release"))
+    }
+
+    let cenc: CoreUtilDeltaEncoder = CoreUtilDeltaEncoder.new(2u8)
+    let base: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+    cenc.seed(base.view_of())
+    // Below threshold (diff = 1) -> None
+    let tiny: Vec<u8> = [11u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+    assert(cenc.encode(0u64, tiny.view_of(), false).is_none())
+    // 1 core moved -> sparse frame (tag, slot, flags=0, total=8, count=1, idx=2, val=55) => 7 bytes < 12 bytes full
+    let one: Vec<u8> = [10u8, 20u8, 55u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+    let sf_opt: Option<Vec<u8>> = cenc.encode(0u64, one.view_of(), false)
+    assert(sf_opt.is_some())
+    if sf_opt is .Some(sf) {
+        assert(sf.len() == 7u64)
+        assert(sf[0u64] == FRAME_CORE_UTIL)
+        assert(sf[2u64] == 0u8)
+        assert(sf[3u64] == 8u8)
+        assert(sf[4u64] == 1u8)
+        assert(sf[5u64] == 2u8)
+        assert(sf[6u64] == 55u8)
+    }
+}
+
+test "limits patching, profiles, clamping, and allowance checks" {
+    let base: WorkerLimits = default_limits(12u64)
+    assert(base.max_cores == 6u64)
+    assert(effective_cpu_pct(base.clone_limits(), 12u64) == 50u64)
+
+    let p1_res: Result<LimitPatch, str> = parse_limit_patch_json("{\"profile\":\"work\",\"maxGpuTempC\":99}")
+    assert(p1_res.is_ok())
+    if p1_res is .Ok(p1) {
+        let next: WorkerLimits = apply_limit_patch(base.clone_limits(), p1)
+        assert(next.max_cpu_pct == 40u64)
+        assert(next.max_ram_pct is .Some(40u64))
+        assert(next.max_gpu_pct is .Some(0u64))
+        assert(next.max_gpu_temp_c == 85u64)
+        assert(next.auto_pause_on_game)
+        assert(next.profile is .Some("work"))
+
+        // Moving a slider turns profile to custom
+        if parse_limit_patch_json("{\"maxCpuPct\":75}") is .Ok(p2) {
+            let custom: WorkerLimits = apply_limit_patch(next, p2)
+            assert(custom.max_cpu_pct == 75u64)
+            assert(custom.profile is .Some("custom"))
+        }
+    }
+
+    // Reject unknown field and empty object
+    assert(parse_limit_patch_json("{\"bogus\":1}").is_err())
+    assert(parse_limit_patch_json("{}").is_err())
+    assert(parse_limit_patch_json("[]").is_err())
+
+    // Over-temp check
+    assert(over_temp(base.clone_limits(), .Some(75u64)).is_some())
+    assert(over_temp(base.clone_limits(), .Some(74u64)).is_none())
+
+    // Allowance checks
+    let paused: WorkerLimits = base.clone_limits()
+    paused.enabled = false
+    assert(check_local_allowance(.Some(paused), "cpu", 64.0, 8.0, 200u64, 0u64, .None, .None).is_some())
+    assert(check_local_allowance(.Some(base.clone_limits()), "gpu", 64.0, 8.0, 200u64, 0u64, .None, .None).is_some())
+    assert(check_local_allowance(.Some(base), "cpu", 64.0, 8.0, 200u64, 0u64, .None, .None).is_none())
+}
+
+test "friend PC wall fail-closed matrix and dual-clock host access" {
+    assert(is_friend_mode("cg_abc123", .None))
+    assert(is_friend_mode("join_tok", .Some("1")))
+    assert(!is_friend_mode("join_tok", .None))
+
+    // Friend on Linux -> refused
+    let p_lin: SandboxPlan = job_sandbox_plan(SandboxPlanInput { require_wall: true, want_wall: true, host_access_allowed: false, request_host_access: false, is_win: false, has_win_exec: false, wall_ok: .Some(true) })
+    assert(!p_lin.ok)
+    // Friend on Windows without helper -> refused
+    let p_noexe: SandboxPlan = job_sandbox_plan(SandboxPlanInput { require_wall: true, want_wall: true, host_access_allowed: false, request_host_access: false, is_win: true, has_win_exec: false, wall_ok: .Some(true) })
+    assert(!p_noexe.ok)
+    // Friend on Windows with failed probe -> refused
+    let p_fail: SandboxPlan = job_sandbox_plan(SandboxPlanInput { require_wall: true, want_wall: true, host_access_allowed: false, request_host_access: false, is_win: true, has_win_exec: true, wall_ok: .Some(false) })
+    assert(!p_fail.ok)
+    // Friend on Windows with working wall -> ok + wall=true
+    let p_ok: SandboxPlan = job_sandbox_plan(SandboxPlanInput { require_wall: true, want_wall: true, host_access_allowed: false, request_host_access: false, is_win: true, has_win_exec: true, wall_ok: .Some(true) })
+    assert(p_ok.ok && p_ok.wall)
+    // Friend requesting hostAccess without active timer -> refused
+    let p_ha_no: SandboxPlan = job_sandbox_plan(SandboxPlanInput { require_wall: true, want_wall: true, host_access_allowed: false, request_host_access: true, is_win: true, has_win_exec: true, wall_ok: .Some(true) })
+    assert(!p_ha_no.ok)
+    // Friend requesting hostAccess with active timer -> ok + wall=false
+    let p_ha_ok: SandboxPlan = job_sandbox_plan(SandboxPlanInput { require_wall: true, want_wall: true, host_access_allowed: true, request_host_access: true, is_win: true, has_win_exec: true, wall_ok: .Some(true) })
+    assert(p_ha_ok.ok && !p_ha_ok.wall)
+
+    // Dual-clock host access expiry: fails if EITHER wall clock or monotonic clock passes
+    let ha: HostAccessState = parse_host_access_env(.Some("200000"), .Some("60000"), .Some("1"), 100_000u64, 5_000u64)
+    assert(ha.enabled)
+    assert(is_host_access_active(ha, 130_000u64, 35_000u64))
+    assert(!is_host_access_active(ha, 170_000u64, 35_000u64)) // wall passed
+    assert(!is_host_access_active(ha, 130_000u64, 70_000u64)) // mono passed
+}
+
+test "linux scope argv, cpu quota, and overlayfs paths" {
+    assert(linux_cpu_quota_for(100u64, 12u64).is_none())
+    assert(linux_cpu_quota_for(50u64, 8u64) is .Some(400u64))
+    let (bin, args): (str, Vec<str>) = linux_job_argv(LinuxJobSpec {
+        unit: "cw-abcd1234-job-j1.scope",
+        cmd: "echo hi",
+        cpu_quota_pct: .Some(400u64),
+        mem_max_mb: 4096u64,
+        mem_high_pct: 75u64,
+        io_weight: 50u64,
+        has_systemd: true,
+        bind_to: .Some("compute-worker.service"),
+        cwd: .Some("/tmp/w"),
+        has_cpu_ctl: true,
+        has_mem_ctl: true,
+        has_io_ctl: true,
+    })
+    assert(bin == "systemd-run")
+    assert(args.contains("--unit=cw-abcd1234-job-j1.scope"))
+    assert(args.contains("CPUQuota=400%"))
+    assert(args.contains("MemoryMax=4096M"))
+    assert(args.contains("BindsTo=compute-worker.service"))
+
+    assert(overlay_mount_argv("fuse", OverlayPaths { lower: "/a/l", upper: "/a/u", work: "/a/w", merged: "/a/m" }).is_ok())
+    assert(overlay_mount_argv("fuse", OverlayPaths { lower: "/a,bad/l", upper: "/a/u", work: "/a/w", merged: "/a/m" }).is_err())
+}
+
+test "hardware, dmi memory, gpu, verify json, and facts parsers" {
+    assert(clean_cpu_model("Intel(R) Xeon(R) CPU E3-1270 v6 @ 3.80GHz") == "Intel Xeon E3-1270 v6")
+    assert(clean_cpu_model("AMD Ryzen 9 5900X 12-Core Processor") == "AMD Ryzen 9 5900X")
+    assert(format_smbios_ram(26u64, 3200u64, true) is .Some("DDR4-3200 ECC"))
+    assert(format_smbios_ram(34u64, 5600u64, false) is .Some("DDR5-5600"))
+
+    let cpuinfo: str = "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\ncpu cores\t: 2\n\nprocessor\t: 1\nphysical id\t: 0\ncore id\t\t: 1\ncpu cores\t: 2\n\nprocessor\t: 2\nphysical id\t: 0\ncore id\t\t: 0\ncpu cores\t: 2\n"
+    assert(parse_linux_physical_cores(cpuinfo) is .Some(2u64))
+
+    let dmi: str = "Handle 0x0010\nPhysical Memory Array\n\tError Correction Type: Single-bit ECC\n\nHandle 0x0011\nMemory Device\n\tSize: 32768 MB\n\tType: DDR4\n\tSpeed: 2400 MT/s\n\tConfigured Memory Speed: 2400 MT/s\n"
+    assert(parse_linux_dmi_memory(dmi) is .Some("DDR4-2400 ECC"))
+
+    let gpu: Option<GpuSample> = parse_gpu_sample("NVIDIA GeForce RTX 3070, 41, 1740, 8192, 46")
+    assert(gpu.is_some())
+    if gpu is .Some(g) {
+        assert(g.name == "NVIDIA GeForce RTX 3070")
+        assert(g.util_pct == 41u64)
+        assert(g.vram_used_mb == 1740u64)
+        assert(g.temp_c is .Some(46u64))
+    }
+
+    let ev_ok: EnvVerifyResult = parse_verify_json("{\"ok\":true,\"passed\":3,\"total\":3,\"results\":[{\"name\":\"node\",\"ok\":true}]}", 0i32, "2026-12-23T00:00:00.000Z", .Some("sha256:0123456789abcdef"))
+    assert(ev_ok.ok && ev_ok.passed == 3u64 && ev_ok.failed.is_empty())
+    let ev_bad: EnvVerifyResult = parse_verify_json("{\"ok\":false,\"passed\":1,\"total\":2,\"results\":[{\"name\":\"node\",\"ok\":true},{\"name\":\"cargo\",\"ok\":false}]}", 1i32, "2026-12-23T00:00:00.000Z", .None)
+    assert(!ev_bad.ok && ev_bad.failed.len() == 1u64 && ev_bad.failed[0u64] == "cargo")
+
+    let facts_opt: Option<str> = parse_probe_facts_json("os linux\nhost worker-host\nthreads 8\nramGb 62.5\ndiskFreeGb 280\nrootfs ext4\nsystemdUser 1\ntool cargo 1.85.0\ntool docker -\n", true, "worker hello (worker-host)", "2026-12-23T00:00:00.000Z")
+    assert(facts_opt.is_some())
+    if facts_opt is .Some(fj) {
+        assert(fj.contains("\"os\":\"linux\""))
+        assert(fj.contains("\"systemdUser\":true"))
+        assert(fj.contains("\"cargo\":\"1.85.0\""))
+        assert(fj.contains("\"docker\":null"))
+    }
+}
+
+test "glob matching and match_outs on temp directory" {
+    assert(glob_matches("dist/**/*.bin", "dist/a/b/out.bin"))
+    assert(glob_matches("dist/**/*.bin", "dist/out.bin"))
+    assert(!glob_matches("dist/*.bin", "dist/a/out.bin"))
+    assert(glob_matches("report-?.txt", "report-1.txt"))
+    assert(!glob_matches("report-?.txt", "report-12.txt"))
+
+    provide { std.sys.Host, SysShim } {
+        let root: str = std.path.join(tmp_dir(), "cw-outs-${random_hex(6u64)}")
+        make_dir_quiet(root)
+        defer { let _ = os_remove_tree(root) }
+        make_dir_quiet(std.path.join(root, "out/sub"))
+        assert(write_text_ok(std.path.join(root, "out/a.txt"), "a"))
+        assert(write_text_ok(std.path.join(root, "out/sub/b.log"), "b"))
+        let (matched, missed): (Vec<str>, Vec<str>) = match_outs(root, ["out/**/*.log", "out/a.txt", "nope/*.xyz"])
+        assert(matched.len() == 2u64)
+        assert(matched.contains("out/sub/b.log"))
+        assert(matched.contains("out/a.txt"))
+        assert(missed.len() == 1u64 && missed[0u64] == "nope/*.xyz")
+    }
+}
+
+test "live loopback control API enforces auth, origin/host, status, and limit patch" {
+    provide { std.sys.Host, SysShim } {
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            let env_snap: std.sys.EnvMap = std.sys.Env.snapshot()
+            provide { std.sys.Env.Fixed(move env_snap) } {
+                let root: str = std.path.join(tmp_dir(), "cw-ctrl-${random_hex(6u64)}")
+                make_dir_quiet(root)
+                defer { let _ = os_remove_tree(root) }
+                let cfg: WorkerConfig = WorkerConfig {
+                    hub_url: "https://compute.example.com",
+                    ws_token: "tok",
+                    join_token: "tok",
+                    invite_token: "",
+                    device_id: "",
+                    node_id: "test-node-123456",
+                    label: "test-node",
+                    owner_token: "owner-tok-0123456789abcdef0123456789abcdef",
+                    control_token: "ctrl-token-0123456789abcdef0123456789abcdef",
+                    state_dir: root.clone(),
+                    workspace_dir: std.path.join(root, "work"),
+                    store_dir: std.path.join(root, "store"),
+                    config_file: std.path.join(root, "config.json"),
+                    guest: false,
+                    friend: false,
+                    dedicated: false,
+                    ephemeral: false,
+                    no_wall: false,
+                    win_exec_exe: .None,
+                }
+                let hw: HardwareInfo = HardwareInfo {
+                    hostname: "test-box",
+                    platform: os_platform(),
+                    arch: os_arch(),
+                    cores: 8u64,
+                    cpu_model: .Some("Test Xeon"),
+                    physical_cores: .Some(4u64),
+                    ram_total_gb: 32.0,
+                    ram_model: .Some("DDR4"),
+                    disk_total_gb: 500u64,
+                    disk_model: .Some("NVMe"),
+                    gpu_name: .None,
+                    vram_total_gb: 0.0,
+                }
+                let shared: WorkerShared = WorkerShared {
+                    stopped: false,
+                    leave_requested: false,
+                    leave_reason: "",
+                    ws_connected: true,
+                    connected_at_ms: os_unix_ms(),
+                    limits: .Some(default_limits(8u64)),
+                    pending_patch: .None,
+                    host_access: HostAccessState.disabled(),
+                    wall_ready: .None,
+                    caps: ["workspace", "outs", "binary-telemetry", "gpu-service"],
+                    hardware: hw,
+                    capabilities: WorkerCapabilities { os_name: .Some("linux"), gpu_apis: [], gpu_software: false, cross_targets: [] },
+                    env_verify: .None,
+                    sandbox: SandboxInfo.default_for(root),
+                    latest_gpu: .None,
+                    last_win_temp_c: .None,
+                    last_win_game: .None,
+                    prev_cpu_times: os_cpu_times(),
+                    jitter: JitterState.new(),
+                    last_telemetry: .None,
+                    running_jobs: Map.new<str, RunningJob>(),
+                    pending_inputs: Map.new<str, PendingInput>(),
+                    next_job_num: 1u64,
+                    out_queue: [],
+                    launch_queue: [],
+                    last_cache_check_ms: 0u64,
+                    kache_present: false,
+                }
+                let ctx: WorkerContext = WorkerContext {
+                    cfg: cfg.clone_cfg(),
+                    shared: std.sync.Shared.new_mutex<WorkerShared>(shared),
+                }
+                defer ctx.release()
+
+                let bind_r: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_control_listener(0u16)? }
+                assert(bind_r.is_ok())
+                let .Ok((listener, port)) = move bind_r else { return }
+
+                scope {
+                    let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        let c_w: WorkerContext = ctx.share()
+                        defer c_w.release()
+                        // 1. Missing auth -> 401
+                        let r401: Result<http.ClientResponse, http.ClientError> = try {
+                            http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${port}/status"))?
+                        }
+                        assert(r401.is_ok())
+                        if r401 is .Ok(resp) { assert(resp.status == 401u16) }
+
+                        // 2. Origin header -> 403
+                        let req403_r: Result<http.ClientRequest, http.InvalidHeader> = try {
+                            http.ClientRequest.get("http://127.0.0.1:${port}/status")
+                                .with_bearer(c_w.cfg.control_token)?
+                                .with_header("Origin", "https://evil.example")?
+                        }
+                        assert(req403_r.is_ok())
+                        if req403_r is .Ok(req403) {
+                            let r403: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req403)? }
+                            assert(r403.is_ok())
+                            if r403 is .Ok(resp) { assert(resp.status == 403u16) }
+                        }
+
+                        // 3. Valid GET /status -> 200 with connected:true & nodeId
+                        let req_st_r: Result<http.ClientRequest, http.InvalidHeader> = try {
+                            http.ClientRequest.get("http://127.0.0.1:${port}/status").with_bearer(c_w.cfg.control_token)?
+                        }
+                        assert(req_st_r.is_ok())
+                        if req_st_r is .Ok(req_st) {
+                            let r_st: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req_st)? }
+                            assert(r_st.is_ok())
+                            if r_st is .Ok(resp) {
+                                assert(resp.status == 200u16)
+                                let body: str = bytes_to_str_lossy(resp.body.view_of())
+                                assert(body.contains("\"connected\":true"))
+                                assert(body.contains("\"nodeId\":\"test-node-123456\""))
+                                assert(body.contains("\"hardware\":"))
+                                assert(body.contains("\"telemetry\":"))
+                            }
+                        }
+
+                        // 4. Valid POST /limits -> 200 and updates state
+                        let req_lim_r: Result<http.ClientRequest, http.InvalidHeader> = try {
+                            http.ClientRequest.post("http://127.0.0.1:${port}/limits")
+                                .with_bearer(c_w.cfg.control_token)?
+                                .with_json_body("{\"maxCpuPct\":80}")
+                        }
+                        assert(req_lim_r.is_ok())
+                        if req_lim_r is .Ok(req_lim) {
+                            let r_lim: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req_lim)? }
+                            assert(r_lim.is_ok())
+                            if r_lim is .Ok(resp) {
+                                assert(resp.status == 200u16)
+                                let body: str = bytes_to_str_lossy(resp.body.view_of())
+                                assert(body.contains("\"maxCpuPct\":80"))
+                            }
+                        }
+
+                        // 5. POST /pause -> enabled:false
+                        let req_p_r: Result<http.ClientRequest, http.InvalidHeader> = try {
+                            http.ClientRequest.post("http://127.0.0.1:${port}/pause").with_bearer(c_w.cfg.control_token)?
+                        }
+                        assert(req_p_r.is_ok())
+                        if req_p_r is .Ok(req_p) {
+                            let r_p: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req_p)? }
+                            assert(r_p.is_ok())
+                            if r_p is .Ok(resp) {
+                                assert(resp.status == 200u16)
+                                let body: str = bytes_to_str_lossy(resp.body.view_of())
+                                assert(body.contains("\"enabled\":false"))
+                            }
+                        }
+
+                        std.sync.Shared.with_mutex<WorkerShared, ()>(c_w.shared, { mut st => st.stopped = true })
+                    }
+                    serve_control_listener(ctx, move listener, false)
+                    std.tasks.Task.join_ok(move cli)
+                }
+            }
+        }
+    }
+}
+
+test "dual-pipe subprocess capture separates stdout and stderr" {
+    provide { std.sys.Host, SysShim } {
+        let r: RunCapture = if os_is_windows() {
+            run_capture("cmd.exe", ["/d", "/c", "echo out-hello & echo err-hello 1>&2"], "", "", 5000u64)
+        } else {
+            run_capture("sh", ["-c", "printf 'out-hello\\n'; printf 'err-hello\\n' >&2"], "", "", 5000u64)
+        }
+        assert(r.ok && r.code == 0i32)
+        assert(r.stdout.contains("out-hello"))
+        assert(r.stderr.contains("err-hello"))
+    }
+}

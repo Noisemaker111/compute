@@ -1,0 +1,740 @@
+/// Ultra-compact binary delta & process-event wire codec matching `compute-fleet/shared/telemetry-wire.ts` byte-for-byte.
+namespace compute_worker
+
+pub const FRAME_TELEMETRY_DELTA: u8 = 0x01u8
+pub const FRAME_PROCESS_EVENT: u8 = 0x02u8
+pub const FRAME_NODE_INDEX: u8 = 0x03u8
+pub const FRAME_CORE_UTIL: u8 = 0x04u8
+
+pub const CORE_UTIL_FLAG_FULL: u8 = 1u8
+pub const MAX_WIRE_CORES: u64 = 255u64
+
+pub const BIT_CPU_PCT: u16 = 1u16 << 0u16
+pub const BIT_CPU_TEMP_C: u16 = 1u16 << 1u16
+pub const BIT_GPU_UTIL_PCT: u16 = 1u16 << 2u16
+pub const BIT_GPU_TEMP_C: u16 = 1u16 << 3u16
+pub const BIT_VRAM_USED_MB: u16 = 1u16 << 4u16
+pub const BIT_RAM_FREE_MB: u16 = 1u16 << 5u16
+pub const BIT_DISK_FREE_GB: u16 = 1u16 << 6u16
+pub const BIT_FRAME_DROPS: u16 = 1u16 << 7u16
+pub const BIT_WAKE_P99_TENTHS_MS: u16 = 1u16 << 8u16
+pub const BIT_ACTIVE_GAME: u16 = 1u16 << 9u16
+pub const BIT_WORKSPACE_USED_MB: u16 = 1u16 << 10u16
+
+pub const TEMP_NULL_SENTINEL: u8 = 0xffu8
+pub const GAME_NONE_CODE: u8 = 0x00u8
+pub const GAME_CUSTOM_CODE: u8 = 0xffu8
+
+pub const PROC_FLAG_HAS_EXIT: u8 = 1u8 << 4u8
+pub const PROC_FLAG_HAS_LABELS: u8 = 1u8 << 5u8
+pub const PROC_FLAG_HAS_CORES: u8 = 1u8 << 6u8
+pub const PROC_FLAG_HAS_DURATION: u8 = 1u8 << 7u8
+
+pub const MAX_WIRE_REPO_BYTES: u64 = 24u64
+pub const MAX_WIRE_CMD_BYTES: u64 = 40u64
+
+pub struct WireTelemetrySample {
+    pub cpu_pct: u8,
+    pub cpu_temp_c: Option<u8>,
+    pub gpu_util_pct: u8,
+    pub gpu_temp_c: Option<u8>,
+    pub vram_used_mb: u64,
+    pub ram_free_mb: u64,
+    pub disk_free_gb: u64,
+    pub frame_drops: u64,
+    pub wake_p99_tenths_ms: u64,
+    pub active_game: Option<str>,
+    pub workspace_used_mb: u64,
+}
+
+pub struct TelemetryThresholds {
+    pub cpu_pct: u64,
+    pub cpu_temp_c: u64,
+    pub gpu_util_pct: u64,
+    pub gpu_temp_c: u64,
+    pub vram_used_mb: u64,
+    pub ram_free_mb: u64,
+    pub disk_free_gb: u64,
+    pub frame_drops: u64,
+    pub wake_p99_tenths_ms: u64,
+    pub workspace_used_mb: u64,
+}
+
+pub fn default_telemetry_thresholds() -> TelemetryThresholds {
+    TelemetryThresholds {
+        cpu_pct: 1u64,
+        cpu_temp_c: 1u64,
+        gpu_util_pct: 1u64,
+        gpu_temp_c: 1u64,
+        vram_used_mb: 16u64,
+        ram_free_mb: 32u64,
+        disk_free_gb: 1u64,
+        frame_drops: 1u64,
+        wake_p99_tenths_ms: 5u64,
+        workspace_used_mb: 32u64,
+    }
+}
+
+pub fn WireTelemetrySample.clone_sample(s: WireTelemetrySample) -> WireTelemetrySample {
+    WireTelemetrySample {
+        cpu_pct: s.cpu_pct,
+        cpu_temp_c: s.cpu_temp_c,
+        gpu_util_pct: s.gpu_util_pct,
+        gpu_temp_c: s.gpu_temp_c,
+        vram_used_mb: s.vram_used_mb,
+        ram_free_mb: s.ram_free_mb,
+        disk_free_gb: s.disk_free_gb,
+        frame_drops: s.frame_drops,
+        wake_p99_tenths_ms: s.wake_p99_tenths_ms,
+        active_game: s.active_game.clone(),
+        workspace_used_mb: s.workspace_used_mb,
+    }
+}
+
+pub fn encode_varint(val: u64, mut out: std.bytes.Bytes) {
+    let v: u32 = if val > 0xffff_ffffu64 { 0xffff_ffffu32 } else { val.to_u32() }
+    while v >= 0x80u32 {
+        out.push_byte(((v & 0x7fu32) | 0x80u32).to_u8())
+        v = v >> 7u32
+    }
+    out.push_byte((v & 0x7fu32).to_u8())
+}
+
+priv fn decode_varint(bytes: [u8], offset: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let pos: u64 = offset
+    while pos < bytes.len() && shift <= 28u64 {
+        let b: u8 = bytes[pos]
+        pos += 1u64
+        value = value + ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some((value, pos))
+        }
+        shift += 7u64
+    }
+    .None
+}
+
+pub fn truncate_utf8_clean(s: str, max_bytes: u64) -> Vec<u8> {
+    let clean: str = collapse_ws(s)
+    let raw: Vec<u8> = std.bytes.of_str(clean)
+    if raw.len() <= max_bytes { return raw }
+    let end: u64 = max_bytes
+    while end > 0u64 && (raw[end] & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    raw.slice(0u64, end)
+}
+
+priv fn norm_game_key(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn encode_game_code(game: Option<str>) -> u8 {
+    let .Some(g) = game else { return GAME_NONE_CODE }
+    let trimmed: str = g.trim()
+    if trimmed.is_empty() { return GAME_NONE_CODE }
+    let norm: str = norm_game_key(trimmed)
+    if norm == "marathon" { return 1u8 }
+    if norm == "shootergame" { return 2u8 }
+    if norm == "factorio" { return 3u8 }
+    if norm == "subnautica" { return 4u8 }
+    if norm == "subnautica2" { return 5u8 }
+    if norm == "borderlands2" { return 6u8 }
+    if norm == "robrun" { return 7u8 }
+    if norm == "cs2" { return 8u8 }
+    if norm == "valorant" || norm.starts_with("valorant") { return 9u8 }
+    if norm == "eldenring" { return 10u8 }
+    if norm == "helldivers2" { return 11u8 }
+    GAME_CUSTOM_CODE
+}
+
+priv fn decode_game_code(code: u8) -> Option<str> {
+    if code == 1u8 { return .Some("Marathon") }
+    if code == 2u8 { return .Some("ShooterGame") }
+    if code == 3u8 { return .Some("Factorio") }
+    if code == 4u8 { return .Some("Subnautica") }
+    if code == 5u8 { return .Some("Subnautica2") }
+    if code == 6u8 { return .Some("Borderlands2") }
+    if code == 7u8 { return .Some("RobRun") }
+    if code == 8u8 { return .Some("CS2") }
+    if code == 9u8 { return .Some("Valorant") }
+    if code == 10u8 { return .Some("EldenRing") }
+    if code == 11u8 { return .Some("Helldivers2") }
+    .None
+}
+
+priv fn encode_temp_byte(t: Option<u8>) -> u8 {
+    match t {
+        .Some(v) => if v > 254u8 { 254u8 } else { v },
+        .None => TEMP_NULL_SENTINEL,
+    }
+}
+
+priv fn decode_temp_byte(b: u8) -> Option<u8> {
+    if b == TEMP_NULL_SENTINEL { .None } else { .Some(b) }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn changed_num(prev: u64, next: u64, threshold: u64, edge1: u64, edge2: u64) -> bool {
+    if abs_diff_u64(prev, next) >= threshold { return true }
+    if (prev == 0u64) != (next == 0u64) { return true }
+    if edge1 > 0u64 && (prev >= edge1) != (next >= edge1) { return true }
+    if edge2 > 0u64 && (prev >= edge2) != (next >= edge2) { return true }
+    false
+}
+
+priv fn changed_opt_temp(prev: Option<u8>, next: Option<u8>, threshold: u64) -> bool {
+    match (prev, next) {
+        (.None, .None) => false,
+        (.Some(a), .Some(b)) => abs_diff_u64(a.to_u64(), b.to_u64()) >= threshold,
+        _ => true,
+    }
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub fn normalize_wire_sample(raw: WireTelemetrySample) -> WireTelemetrySample {
+    let game: Option<str> = match raw.active_game {
+        .Some(g) => {
+            let t: str = g.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+    WireTelemetrySample {
+        cpu_pct: if raw.cpu_pct > 100u8 { 100u8 } else { raw.cpu_pct },
+        cpu_temp_c: match raw.cpu_temp_c { .Some(v) => .Some(if v > 254u8 { 254u8 } else { v }), .None => .None },
+        gpu_util_pct: if raw.gpu_util_pct > 100u8 { 100u8 } else { raw.gpu_util_pct },
+        gpu_temp_c: match raw.gpu_temp_c { .Some(v) => .Some(if v > 254u8 { 254u8 } else { v }), .None => .None },
+        vram_used_mb: clamp_u64(raw.vram_used_mb, 0u64, 0xffff_ffffu64),
+        ram_free_mb: clamp_u64(raw.ram_free_mb, 0u64, 0xffff_ffffu64),
+        disk_free_gb: clamp_u64(raw.disk_free_gb, 0u64, 0xffff_ffffu64),
+        frame_drops: clamp_u64(raw.frame_drops, 0u64, 0xffff_ffffu64),
+        wake_p99_tenths_ms: clamp_u64(raw.wake_p99_tenths_ms, 0u64, 0xffff_ffffu64),
+        active_game: game,
+        workspace_used_mb: clamp_u64(raw.workspace_used_mb, 0u64, 0xffff_ffffu64),
+    }
+}
+
+pub fn encode_telemetry_delta(node_slot: u64, mask: u16, sample: WireTelemetrySample) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_byte(FRAME_TELEMETRY_DELTA)
+    encode_varint(node_slot, mut out)
+    out.push_byte(((mask >> 8u16) & 0xffu16).to_u8())
+    out.push_byte((mask & 0xffu16).to_u8())
+    if (mask & BIT_CPU_PCT) != 0u16 {
+        out.push_byte(if sample.cpu_pct > 100u8 { 100u8 } else { sample.cpu_pct })
+    }
+    if (mask & BIT_CPU_TEMP_C) != 0u16 {
+        out.push_byte(encode_temp_byte(sample.cpu_temp_c))
+    }
+    if (mask & BIT_GPU_UTIL_PCT) != 0u16 {
+        out.push_byte(if sample.gpu_util_pct > 100u8 { 100u8 } else { sample.gpu_util_pct })
+    }
+    if (mask & BIT_GPU_TEMP_C) != 0u16 {
+        out.push_byte(encode_temp_byte(sample.gpu_temp_c))
+    }
+    if (mask & BIT_VRAM_USED_MB) != 0u16 { encode_varint(sample.vram_used_mb, mut out) }
+    if (mask & BIT_RAM_FREE_MB) != 0u16 { encode_varint(sample.ram_free_mb, mut out) }
+    if (mask & BIT_DISK_FREE_GB) != 0u16 { encode_varint(sample.disk_free_gb, mut out) }
+    if (mask & BIT_FRAME_DROPS) != 0u16 { encode_varint(sample.frame_drops, mut out) }
+    if (mask & BIT_WAKE_P99_TENTHS_MS) != 0u16 { encode_varint(sample.wake_p99_tenths_ms, mut out) }
+    if (mask & BIT_ACTIVE_GAME) != 0u16 {
+        let code: u8 = encode_game_code(sample.active_game)
+        out.push_byte(code)
+        if code == GAME_CUSTOM_CODE {
+            if sample.active_game is .Some(g) {
+                let nb: Vec<u8> = truncate_utf8_clean(g, 24u64)
+                out.push_byte(nb.len().to_u8())
+                out.push_bytes(nb.view_of())
+            }
+        }
+    }
+    if (mask & BIT_WORKSPACE_USED_MB) != 0u16 { encode_varint(sample.workspace_used_mb, mut out) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_telemetry_keepalive(node_slot: u64) -> Vec<u8> {
+    let empty: WireTelemetrySample = WireTelemetrySample {
+        cpu_pct: 0u8,
+        cpu_temp_c: .None,
+        gpu_util_pct: 0u8,
+        gpu_temp_c: .None,
+        vram_used_mb: 0u64,
+        ram_free_mb: 0u64,
+        disk_free_gb: 0u64,
+        frame_drops: 0u64,
+        wake_p99_tenths_ms: 0u64,
+        active_game: .None,
+        workspace_used_mb: 0u64,
+    }
+    encode_telemetry_delta(node_slot, 0u16, empty)
+}
+
+pub struct DecodedTelemetryDelta {
+    pub node_slot: u64,
+    pub mask: u16,
+    pub sample: WireTelemetrySample,
+}
+
+priv fn decode_telemetry_delta(bytes: [u8]) -> Option<DecodedTelemetryDelta> {
+    if bytes.len() < 4u64 || bytes[0u64] != FRAME_TELEMETRY_DELTA { return .None }
+    let .Some((node_slot, pos0)) = decode_varint(bytes, 1u64) else { return .None }
+    if pos0 + 2u64 > bytes.len() { return .None }
+    let mask: u16 = (bytes[pos0].to_u16() << 8u16) | bytes[pos0 + 1u64].to_u16()
+    let pos: u64 = pos0 + 2u64
+    let sample: WireTelemetrySample = WireTelemetrySample {
+        cpu_pct: 0u8,
+        cpu_temp_c: .None,
+        gpu_util_pct: 0u8,
+        gpu_temp_c: .None,
+        vram_used_mb: 0u64,
+        ram_free_mb: 0u64,
+        disk_free_gb: 0u64,
+        frame_drops: 0u64,
+        wake_p99_tenths_ms: 0u64,
+        active_game: .None,
+        workspace_used_mb: 0u64,
+    }
+    if (mask & BIT_CPU_PCT) != 0u16 {
+        if pos >= bytes.len() { return .None }
+        sample.cpu_pct = bytes[pos]
+        pos += 1u64
+    }
+    if (mask & BIT_CPU_TEMP_C) != 0u16 {
+        if pos >= bytes.len() { return .None }
+        sample.cpu_temp_c = decode_temp_byte(bytes[pos])
+        pos += 1u64
+    }
+    if (mask & BIT_GPU_UTIL_PCT) != 0u16 {
+        if pos >= bytes.len() { return .None }
+        sample.gpu_util_pct = bytes[pos]
+        pos += 1u64
+    }
+    if (mask & BIT_GPU_TEMP_C) != 0u16 {
+        if pos >= bytes.len() { return .None }
+        sample.gpu_temp_c = decode_temp_byte(bytes[pos])
+        pos += 1u64
+    }
+    if (mask & BIT_VRAM_USED_MB) != 0u16 {
+        let .Some((v, next)) = decode_varint(bytes, pos) else { return .None }
+        sample.vram_used_mb = v
+        pos = next
+    }
+    if (mask & BIT_RAM_FREE_MB) != 0u16 {
+        let .Some((v, next)) = decode_varint(bytes, pos) else { return .None }
+        sample.ram_free_mb = v
+        pos = next
+    }
+    if (mask & BIT_DISK_FREE_GB) != 0u16 {
+        let .Some((v, next)) = decode_varint(bytes, pos) else { return .None }
+        sample.disk_free_gb = v
+        pos = next
+    }
+    if (mask & BIT_FRAME_DROPS) != 0u16 {
+        let .Some((v, next)) = decode_varint(bytes, pos) else { return .None }
+        sample.frame_drops = v
+        pos = next
+    }
+    if (mask & BIT_WAKE_P99_TENTHS_MS) != 0u16 {
+        let .Some((v, next)) = decode_varint(bytes, pos) else { return .None }
+        sample.wake_p99_tenths_ms = v
+        pos = next
+    }
+    if (mask & BIT_ACTIVE_GAME) != 0u16 {
+        if pos >= bytes.len() { return .None }
+        let code: u8 = bytes[pos]
+        pos += 1u64
+        if code == GAME_CUSTOM_CODE {
+            if pos >= bytes.len() { return .None }
+            let nlen: u64 = bytes[pos].to_u64()
+            pos += 1u64
+            if pos + nlen > bytes.len() { return .None }
+            let nm: str = bytes_to_str_lossy(bytes[pos..(pos + nlen)])
+            sample.active_game = if nm.is_empty() { .None } else { .Some(nm) }
+            pos += nlen
+        } else {
+            sample.active_game = decode_game_code(code)
+        }
+    }
+    if (mask & BIT_WORKSPACE_USED_MB) != 0u16 {
+        let .Some((v, next)) = decode_varint(bytes, pos) else { return .None }
+        sample.workspace_used_mb = v
+        let _ = next
+    }
+    .Some(DecodedTelemetryDelta { node_slot, mask, sample })
+}
+
+pub struct TelemetryDeltaEncoder {
+    pub last_sent: Option<WireTelemetrySample>,
+    pub thresholds: TelemetryThresholds,
+}
+
+pub fn TelemetryDeltaEncoder.new() -> TelemetryDeltaEncoder {
+    TelemetryDeltaEncoder { last_sent: .None, thresholds: default_telemetry_thresholds() }
+}
+
+pub fn TelemetryDeltaEncoder.reset(mut enc: TelemetryDeltaEncoder) {
+    enc.last_sent = .None
+}
+
+pub fn TelemetryDeltaEncoder.encode(
+    mut enc: TelemetryDeltaEncoder,
+    node_slot: u64,
+    raw: WireTelemetrySample,
+    force_full: bool,
+) -> Option<Vec<u8>> {
+    let next: WireTelemetrySample = normalize_wire_sample(raw)
+    if force_full || enc.last_sent.is_none() {
+        let mask: u16 = BIT_CPU_PCT | BIT_RAM_FREE_MB | BIT_DISK_FREE_GB | BIT_WAKE_P99_TENTHS_MS
+        if next.cpu_temp_c.is_some() { mask = mask | BIT_CPU_TEMP_C }
+        if next.gpu_util_pct > 0u8 || next.gpu_temp_c.is_some() || next.vram_used_mb > 0u64 {
+            mask = mask | BIT_GPU_UTIL_PCT | BIT_VRAM_USED_MB
+            if next.gpu_temp_c.is_some() { mask = mask | BIT_GPU_TEMP_C }
+        }
+        if next.frame_drops > 0u64 { mask = mask | BIT_FRAME_DROPS }
+        if next.active_game.is_some() { mask = mask | BIT_ACTIVE_GAME }
+        if next.workspace_used_mb > 0u64 { mask = mask | BIT_WORKSPACE_USED_MB }
+        let out: Vec<u8> = encode_telemetry_delta(node_slot, mask, next.clone_sample())
+        enc.last_sent = .Some(next)
+        return .Some(out)
+    }
+    let .Some(prev) = enc.last_sent else { return .None }
+    let mask: u16 = 0u16
+    let updated: WireTelemetrySample = prev.clone_sample()
+    if changed_num(prev.cpu_pct.to_u64(), next.cpu_pct.to_u64(), enc.thresholds.cpu_pct, 65u64, 0u64) {
+        mask = mask | BIT_CPU_PCT
+        updated.cpu_pct = next.cpu_pct
+    }
+    if changed_opt_temp(prev.cpu_temp_c, next.cpu_temp_c, enc.thresholds.cpu_temp_c) {
+        mask = mask | BIT_CPU_TEMP_C
+        updated.cpu_temp_c = next.cpu_temp_c
+    }
+    if changed_num(prev.gpu_util_pct.to_u64(), next.gpu_util_pct.to_u64(), enc.thresholds.gpu_util_pct, 35u64, 0u64) {
+        mask = mask | BIT_GPU_UTIL_PCT
+        updated.gpu_util_pct = next.gpu_util_pct
+    }
+    if changed_opt_temp(prev.gpu_temp_c, next.gpu_temp_c, enc.thresholds.gpu_temp_c) {
+        mask = mask | BIT_GPU_TEMP_C
+        updated.gpu_temp_c = next.gpu_temp_c
+    }
+    if changed_num(prev.vram_used_mb, next.vram_used_mb, enc.thresholds.vram_used_mb, 0u64, 0u64) {
+        mask = mask | BIT_VRAM_USED_MB
+        updated.vram_used_mb = next.vram_used_mb
+    }
+    if changed_num(prev.ram_free_mb, next.ram_free_mb, enc.thresholds.ram_free_mb, 0u64, 0u64) {
+        mask = mask | BIT_RAM_FREE_MB
+        updated.ram_free_mb = next.ram_free_mb
+    }
+    if changed_num(prev.disk_free_gb, next.disk_free_gb, enc.thresholds.disk_free_gb, 50u64, 0u64) {
+        mask = mask | BIT_DISK_FREE_GB
+        updated.disk_free_gb = next.disk_free_gb
+    }
+    if prev.frame_drops != next.frame_drops
+        && (abs_diff_u64(prev.frame_drops, next.frame_drops) >= enc.thresholds.frame_drops || next.frame_drops == 0u64 || prev.frame_drops == 0u64)
+    {
+        mask = mask | BIT_FRAME_DROPS
+        updated.frame_drops = next.frame_drops
+    }
+    if changed_num(prev.wake_p99_tenths_ms, next.wake_p99_tenths_ms, enc.thresholds.wake_p99_tenths_ms, 50u64, 100u64) {
+        mask = mask | BIT_WAKE_P99_TENTHS_MS
+        updated.wake_p99_tenths_ms = next.wake_p99_tenths_ms
+    }
+    if !opt_str_eq(prev.active_game, next.active_game) {
+        mask = mask | BIT_ACTIVE_GAME
+        updated.active_game = next.active_game.clone()
+    }
+    if changed_num(prev.workspace_used_mb, next.workspace_used_mb, enc.thresholds.workspace_used_mb, 0u64, 0u64) {
+        mask = mask | BIT_WORKSPACE_USED_MB
+        updated.workspace_used_mb = next.workspace_used_mb
+    }
+    if mask == 0u16 { return .None }
+    let out: Vec<u8> = encode_telemetry_delta(node_slot, mask, updated.clone_sample())
+    enc.last_sent = .Some(updated)
+    .Some(out)
+}
+
+// ---------- Binary Process Event (FRAME_PROCESS_EVENT = 0x02) ----------
+
+@derive(Copy, Eq)
+pub enum ProcessPhase {
+    Start,
+    Stop,
+    Exit,
+}
+
+@derive(Copy, Eq)
+pub enum ProcessKind {
+    Cpu,
+    Gpu,
+    LeaseCpu,
+    LeaseGpu,
+}
+
+pub struct ProcessEventInput {
+    pub node_slot: u64,
+    pub phase: ProcessPhase,
+    pub kind: ProcessKind,
+    pub job_num: u64,
+    pub ts_delta_ms: u64,
+    pub exit_code: Option<u8>,
+    pub duration_ms: Option<u64>,
+    pub cores: Option<u8>,
+    pub repo: Option<str>,
+    pub cmd: Option<str>,
+}
+
+pub fn encode_process_event(ev: ProcessEventInput) -> Vec<u8> {
+    let phase_code: u8 = match ev.phase {
+        .Start => 0u8,
+        .Stop => 1u8,
+        .Exit => 2u8,
+    }
+    let kind_code: u8 = match ev.kind {
+        .Cpu => 0u8,
+        .Gpu => 1u8,
+        .LeaseCpu => 2u8,
+        .LeaseGpu => 3u8,
+    }
+    let has_exit: bool = !(ev.phase is .Start) && ev.exit_code.is_some()
+    let has_repo: bool = match ev.repo { .Some(s) => !s.is_empty(), .None => false }
+    let has_cmd: bool = match ev.cmd { .Some(s) => !s.is_empty(), .None => false }
+    let has_labels: bool = (ev.phase is .Start) && (has_repo || has_cmd)
+    let has_cores: bool = (ev.phase is .Start) && match ev.cores { .Some(c) => c > 0u8, .None => false }
+    let has_duration: bool = !(ev.phase is .Start) && ev.duration_ms.is_some()
+
+    let flags: u8 = (phase_code & 0x03u8)
+        | ((kind_code & 0x03u8) << 2u8)
+        | (if has_exit { PROC_FLAG_HAS_EXIT } else { 0u8 })
+        | (if has_labels { PROC_FLAG_HAS_LABELS } else { 0u8 })
+        | (if has_cores { PROC_FLAG_HAS_CORES } else { 0u8 })
+        | (if has_duration { PROC_FLAG_HAS_DURATION } else { 0u8 })
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(FRAME_PROCESS_EVENT)
+    encode_varint(ev.node_slot, mut out)
+    out.push_byte(flags)
+    encode_varint(ev.job_num, mut out)
+    encode_varint(ev.ts_delta_ms, mut out)
+
+    if has_exit {
+        out.push_byte(ev.exit_code ?? 0u8)
+    }
+    if has_duration {
+        encode_varint(ev.duration_ms ?? 0u64, mut out)
+    }
+    if has_cores {
+        out.push_byte(ev.cores ?? 0u8)
+    }
+    if has_labels {
+        let rb: Vec<u8> = match ev.repo {
+            .Some(r) => truncate_utf8_clean(r, MAX_WIRE_REPO_BYTES),
+            .None => [],
+        }
+        let cb: Vec<u8> = match ev.cmd {
+            .Some(c) => truncate_utf8_clean(c, MAX_WIRE_CMD_BYTES),
+            .None => [],
+        }
+        out.push_byte(rb.len().to_u8())
+        out.push_bytes(rb.view_of())
+        out.push_byte(cb.len().to_u8())
+        out.push_bytes(cb.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_process_event(bytes: [u8]) -> Option<ProcessEventInput> {
+    if bytes.len() < 5u64 || bytes[0u64] != FRAME_PROCESS_EVENT { return .None }
+    let .Some((node_slot, p0)) = decode_varint(bytes, 1u64) else { return .None }
+    if p0 >= bytes.len() { return .None }
+    let flags: u8 = bytes[p0]
+    let pos: u64 = p0 + 1u64
+    let phase: ProcessPhase = match flags & 0x03u8 {
+        0u8 => .Start,
+        1u8 => .Stop,
+        2u8 => .Exit,
+        _ => return .None,
+    }
+    let kind: ProcessKind = match (flags >> 2u8) & 0x03u8 {
+        0u8 => .Cpu,
+        1u8 => .Gpu,
+        2u8 => .LeaseCpu,
+        3u8 => .LeaseGpu,
+        _ => return .None,
+    }
+    let .Some((job_num, p1)) = decode_varint(bytes, pos) else { return .None }
+    let .Some((ts_delta_ms, p2)) = decode_varint(bytes, p1) else { return .None }
+    pos = p2
+    let exit_code: Option<u8> = if (flags & PROC_FLAG_HAS_EXIT) != 0u8 {
+        if pos >= bytes.len() { return .None }
+        let v: u8 = bytes[pos]
+        pos += 1u64
+        .Some(v)
+    } else {
+        .None
+    }
+    let duration_ms: Option<u64> = if (flags & PROC_FLAG_HAS_DURATION) != 0u8 {
+        let .Some((v, nx)) = decode_varint(bytes, pos) else { return .None }
+        pos = nx
+        .Some(v)
+    } else {
+        .None
+    }
+    let cores: Option<u8> = if (flags & PROC_FLAG_HAS_CORES) != 0u8 {
+        if pos >= bytes.len() { return .None }
+        let v: u8 = bytes[pos]
+        pos += 1u64
+        .Some(v)
+    } else {
+        .None
+    }
+    let repo: Option<str> = .None
+    let cmd: Option<str> = .None
+    if (flags & PROC_FLAG_HAS_LABELS) != 0u8 {
+        if pos >= bytes.len() { return .None }
+        let rl: u64 = bytes[pos].to_u64()
+        pos += 1u64
+        if pos + rl > bytes.len() { return .None }
+        if rl > 0u64 {
+            let rs: str = bytes_to_str_lossy(bytes[pos..(pos + rl)])
+            if !rs.is_empty() { repo = .Some(rs) }
+        }
+        pos += rl
+        if pos >= bytes.len() { return .None }
+        let cl: u64 = bytes[pos].to_u64()
+        pos += 1u64
+        if pos + cl > bytes.len() { return .None }
+        if cl > 0u64 {
+            let cs: str = bytes_to_str_lossy(bytes[pos..(pos + cl)])
+            if !cs.is_empty() { cmd = .Some(cs) }
+        }
+    }
+    .Some(ProcessEventInput { node_slot, phase, kind, job_num, ts_delta_ms, exit_code, duration_ms, cores, repo, cmd })
+}
+
+// ---------- Per-Core Utilization Delta Encoder (FRAME_CORE_UTIL = 0x04) ----------
+
+pub fn encode_core_util_full(node_slot: u64, pcts: [u8]) -> Vec<u8> {
+    let total: u64 = if pcts.len() > MAX_WIRE_CORES { MAX_WIRE_CORES } else { pcts.len() }
+    if total == 0u64 { return [] }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + total)
+    out.push_byte(FRAME_CORE_UTIL)
+    encode_varint(node_slot, mut out)
+    out.push_byte(CORE_UTIL_FLAG_FULL)
+    out.push_byte(total.to_u8())
+    for i in 0..total {
+        let v: u8 = pcts[i]
+        out.push_byte(if v > 100u8 { 100u8 } else { v })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_core_util_sparse(node_slot: u64, total: u64, changes: Vec<(u8, u8)>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + changes.len() * 2u64)
+    out.push_byte(FRAME_CORE_UTIL)
+    encode_varint(node_slot, mut out)
+    out.push_byte(0u8)
+    out.push_byte(total.to_u8())
+    out.push_byte(changes.len().to_u8())
+    for pair in changes {
+        let (idx, pct): (u8, u8) = pair
+        out.push_byte(idx)
+        out.push_byte(if pct > 100u8 { 100u8 } else { pct })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct CoreUtilDeltaEncoder {
+    pub last_sent: Option<Vec<u8>>,
+    pub threshold: u8,
+}
+
+pub fn CoreUtilDeltaEncoder.new(threshold: u8 = 2u8) -> CoreUtilDeltaEncoder {
+    CoreUtilDeltaEncoder { last_sent: .None, threshold }
+}
+
+pub fn CoreUtilDeltaEncoder.reset(mut enc: CoreUtilDeltaEncoder) {
+    enc.last_sent = .None
+}
+
+pub fn CoreUtilDeltaEncoder.seed(mut enc: CoreUtilDeltaEncoder, pcts: [u8]) {
+    let n: u64 = if pcts.len() > MAX_WIRE_CORES { MAX_WIRE_CORES } else { pcts.len() }
+    if n == 0u64 {
+        enc.last_sent = .None
+        return
+    }
+    let norm: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let v: u8 = pcts[i]
+        norm.push(if v > 100u8 { 100u8 } else { v })
+    }
+    enc.last_sent = .Some(norm)
+}
+
+pub fn CoreUtilDeltaEncoder.encode(
+    mut enc: CoreUtilDeltaEncoder,
+    node_slot: u64,
+    pcts: [u8],
+    force_full: bool,
+) -> Option<Vec<u8>> {
+    let n: u64 = if pcts.len() > MAX_WIRE_CORES { MAX_WIRE_CORES } else { pcts.len() }
+    if n == 0u64 { return .None }
+    let next: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let v: u8 = pcts[i]
+        next.push(if v > 100u8 { 100u8 } else { v })
+    }
+    let need_full: bool = force_full || match enc.last_sent {
+        .None => true,
+        .Some(prev) => prev.len() != n,
+    }
+    if need_full {
+        let frame: Vec<u8> = encode_core_util_full(node_slot, next.view_of())
+        enc.last_sent = .Some(next)
+        return .Some(frame)
+    }
+    let .Some(prev) = enc.last_sent else { return .None }
+    let changes: Vec<(u8, u8)> = []
+    for i in 0..n {
+        let p: u8 = prev[i]
+        let cur: u8 = next[i]
+        let diff: u8 = if cur >= p { cur - p } else { p - cur }
+        let hit: bool = if enc.threshold == 0u8 { diff > 0u8 } else { diff >= enc.threshold }
+        if hit {
+            changes.push((i.to_u8(), cur))
+        }
+    }
+    if changes.is_empty() { return .None }
+    if 1u64 + changes.len() * 2u64 < n {
+        let updated: Vec<u8> = prev.clone()
+        for pair in changes {
+            let (idx, val): (u8, u8) = pair
+            updated[idx.to_u64()] = val
+        }
+        enc.last_sent = .Some(updated)
+        return .Some(encode_core_util_sparse(node_slot, n, changes))
+    }
+    let frame: Vec<u8> = encode_core_util_full(node_slot, next.view_of())
+    enc.last_sent = .Some(next)
+    .Some(frame)
+}

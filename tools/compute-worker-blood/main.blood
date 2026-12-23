@@ -1,0 +1,434 @@
+/// Native Blood entry point for `compute-worker` (portable Linux & Windows FleetHub worker).
+///
+/// Usage:
+///   compute-worker --hub https://<hub> (--token <join-token> | --invite-token <give-token> | COMPUTE_DEVICE_TOKEN=cg_... --device-id friend-<hex>) [--name <label>] [--dedicated] [--ephemeral] [--no-wall] [--version]
+namespace compute_worker
+
+pub const WORKER_VERSION: str = "0.1.0-blood"
+
+priv fn find_flag(args: Vec<str>, name: str) -> Option<str> {
+    let want: str = "--${name}"
+    for i in 0..args.len() {
+        if args[i] == want && i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    let want: str = "--${name}"
+    for a in args {
+        if a == want { return true }
+    }
+    false
+}
+
+priv fn is_valid_device_id(s: str) -> bool {
+    if !s.starts_with("friend-") || s.len() != 15u64 { return false }
+    for i in 7..15u64 {
+        let c: u8 = s.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn slugify_label(s: str) -> str {
+    let lo: str = to_lower_ascii(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lo.len())
+    let prev_dash: bool = false
+    for i in 0..lo.len() {
+        let c: u8 = lo.byte(i)
+        if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 {
+            out.push_byte(c)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "worker" }
+}
+
+priv fn stdout_line(s: str) needs { std.sys.Stdio } {
+    let _r: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of())? }
+}
+
+priv fn run_gpu_monitor_task(ctx: WorkerContext) needs { std.sys.Clock, std.sys.Env, SysShim } {
+    if gpu_probes_disabled() { return }
+    let restarts: u64 = 0u64
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { scratch.push(0u8) }
+    while !ctx.is_stopped() && !os_stop_requested() {
+        let h: i64 = os_proc_spawn(
+            "nvidia-smi",
+            [
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+                "--id=0",
+                "--loop-ms=1000",
+            ],
+            "",
+            [],
+            "",
+            SpawnFlags { detached: false, verbatim_cmdline: false },
+        )
+        if h <= 0i64 { return }
+        let acc: str = ""
+        let saw_any: bool = false
+        loop {
+            if ctx.is_stopped() || os_stop_requested() {
+                let _ = os_proc_kill(h, false)
+                break
+            }
+            let n: i64 = os_proc_read_chunk(h, 1i32, mut scratch)
+            if n > 0i64 {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+                b.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                acc.push(b.into_str_lossy())
+                loop {
+                    let nl: Option<u64> = try { .Some(acc.find("\n")?) } catch { NotFound {} => .None }
+                    let .Some(pos) = nl else { break }
+                    let line: str = acc[0u64..pos].trim()
+                    acc = acc[(pos + 1u64)..acc.len()].clone()
+                    if parse_gpu_sample(line) is .Some(sample) {
+                        saw_any = true
+                        restarts = 0u64
+                        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                            st.latest_gpu = .Some(sample)
+                        })
+                    }
+                }
+            } else if n == 0i64 {
+                break
+            } else {
+                if os_proc_try_wait(h).is_some() { break }
+                std.sys.Clock.sleep(std.time.millis(100i64))
+            }
+        }
+        os_proc_close(h)
+        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.latest_gpu = .None })
+        if ctx.is_stopped() || os_stop_requested() { return }
+        if !saw_any && restarts == 0u64 { return }
+        restarts += 1u64
+        if restarts > 3u64 { return }
+        let wait_ms: u64 = 5_000u64 * restarts
+        let rem: u64 = wait_ms
+        while rem > 0u64 && !ctx.is_stopped() && !os_stop_requested() {
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            rem = if rem > 100u64 { rem - 100u64 } else { 0u64 }
+        }
+    }
+}
+
+priv fn run_jitter_and_timers_task(ctx: WorkerContext) needs { std.sys.Fs, std.sys.Clock, http.Client, SysShim } {
+    let expected_ms: u64 = os_mono_ms() + 250u64
+    let last_win_game_ms: u64 = 0u64
+    while !ctx.is_stopped() {
+        if os_stop_requested() {
+            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.stopped = true })
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(250i64))
+        let now_m: u64 = os_mono_ms()
+        let overshoot: f64 = if now_m > expected_ms { (now_m - expected_ms).to_f64() } else { 0.0 }
+        expected_ms = now_m + 250u64
+        let expired_ha: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { mut st =>
+            st.jitter.record(overshoot)
+            st.host_access.enabled && !is_host_access_active(st.host_access, os_unix_ms(), now_m)
+        })
+        if expired_ha {
+            enforce_host_access_end(ctx, "full PC access timer expired", HostAccessEndOpts { from_expiry: true, push_to_hub: true })
+        }
+        if os_is_windows() && now_m >= last_win_game_ms + 3_000u64 {
+            last_win_game_ms = now_m
+            let g: Option<str> = detect_visible_game_win()
+            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.last_win_game = g })
+        }
+    }
+}
+
+priv fn ensure_win_exec_exe(hub_url: str, state_dir: str) -> Option<str> needs { std.sys.Fs, http.Client, SysShim } {
+    if !os_is_windows() { return .None }
+    let exe_path: str = std.path.join(state_dir, "worker-exec.exe")
+    let cs_path: str = std.path.join(state_dir, "worker-exec.cs")
+    let req: http.ClientRequest = http.ClientRequest.get("${hub_url}/worker-exec.cs")
+        .with_timeout(http.ClientTimeout { connect_ms: 4_000u64, headers_ms: 4_000u64, total_ms: 5_000u64, idle_ms: 4_000u64 })
+    let resp_r: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    if resp_r is .Ok(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let txt: str = bytes_to_str_lossy(resp.body.view_of())
+            if !txt.is_empty() {
+                let _ = write_text_ok(cs_path, txt)
+            }
+        }
+    }
+    if fs_exists(exe_path) { return .Some(exe_path) }
+    .None
+}
+
+priv fn probe_wall_win(win_exec_exe: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, SysShim } {
+    if !os_is_windows() { return false }
+    let .Some(exe) = win_exec_exe else { return false }
+    let dir: str = std.path.join(tmp_dir(), "compute-wall-probe-${random_hex(4u64)}")
+    let mk_r: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)? }
+    if mk_r.is_err() { return false }
+    let args: Vec<str> = win_exec_args(true, .None, 10u64, 256u64, 1u64, dir, "exit 0")
+    let r: RunCapture = run_capture(exe, args, dir, "", 10_000u64)
+    let _ = os_remove_tree(dir)
+    r.ok
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        SysShim,
+    } {
+        let args: Vec<str> = std.os.args()
+        if has_flag(args, "version") {
+            stdout_line("compute-worker ${WORKER_VERSION}")
+            return 0u8
+        }
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            let env_snap: std.sys.EnvMap = std.sys.Env.snapshot()
+            provide { std.sys.Env.Fixed(move env_snap) } {
+                run_main(args)
+            }
+        }
+    }
+}
+
+priv fn run_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, SysShim } {
+
+    let ephemeral: bool = has_flag(args, "ephemeral") || match std.sys.Env.var("COMPUTE_EPHEMERAL") { .Some(v) => v == "1", .None => false }
+    let state_dir: str = match std.sys.Env.var("COMPUTE_WORKER_DIR") {
+        .Some(d) if !d.is_empty() => d,
+        _ => if ephemeral {
+            std.path.join(tmp_dir(), "compute-worker-eph-${random_hex(4u64)}")
+        } else {
+            std.path.join(user_home(), ".compute-worker")
+        },
+    }
+    let workspace_dir: str = std.path.join(state_dir, "work")
+    let store_dir: str = std.path.join(state_dir, "store")
+    let config_file: str = std.path.join(state_dir, "config.json")
+    let saved: SavedConfig = load_saved_config(config_file)
+
+    let hub_raw: str = find_flag(args, "hub") ?? (std.sys.Env.var("COMPUTE_HUB") ?? (saved.hub_url ?? ""))
+    let hub_url: str = strip_trailing_slash(hub_raw)
+
+    let token_arg: str = find_flag(args, "token") ?? ""
+    let device_token: str = find_flag(args, "device-token") ?? (std.sys.Env.var("COMPUTE_DEVICE_TOKEN") ?? (if token_arg.starts_with(DEVICE_TOKEN_PREFIX) { token_arg.clone() } else { "" }))
+    let invite_token: str = if !device_token.is_empty() {
+        ""
+    } else {
+        find_flag(args, "invite-token") ?? (std.sys.Env.var("COMPUTE_INVITE_TOKEN") ?? (if token_arg.is_empty() { saved.invite_token ?? "" } else { "" }))
+    }
+    let join_token: str = if !device_token.is_empty() || !invite_token.is_empty() {
+        ""
+    } else {
+        if !token_arg.is_empty() { token_arg } else { std.sys.Env.var("COMPUTE_TOKEN") ?? (saved.join_token ?? "") }
+    }
+    let ws_token: str = if !device_token.is_empty() { device_token.clone() } else if !invite_token.is_empty() { invite_token.clone() } else { join_token.clone() }
+    let guest: bool = !device_token.is_empty() || !invite_token.is_empty()
+    let friend: bool = is_friend_mode(ws_token, std.sys.Env.var("COMPUTE_FRIEND_WALL"))
+    let device_id: str = if !device_token.is_empty() {
+        find_flag(args, "device-id") ?? (std.sys.Env.var("COMPUTE_DEVICE_ID") ?? (saved.device_id ?? ""))
+    } else {
+        ""
+    }
+    let label: str = find_flag(args, "name") ?? (std.sys.Env.var("COMPUTE_NODE_NAME") ?? (saved.label ?? os_hostname()))
+    let node_id: str = if !device_id.is_empty() {
+        device_id.clone()
+    } else {
+        saved.node_id ?? "${slugify_label(label)}-${random_hex(3u64)}"
+    }
+    let dedicated: bool = !guest && (has_flag(args, "dedicated") || match std.sys.Env.var("COMPUTE_DEDICATED") { .Some(v) => v == "1", .None => false } || saved.dedicated)
+    let no_wall: bool = has_flag(args, "no-wall")
+    let owner_token: str = saved.owner_token ?? random_hex(24u64)
+
+    if hub_url.is_empty() || ws_token.is_empty() || (!device_token.is_empty() && !is_valid_device_id(device_id)) {
+        std.sys.Stdio.eprintln("Usage: compute-worker --hub https://<hub> (--token <join-token> | --invite-token <give-token> | COMPUTE_DEVICE_TOKEN=cg_... --device-id friend-<hex>) [--name <label>]")
+        return 1u8
+    }
+
+    make_dir_quiet(workspace_dir)
+    let control_token: str = match saved.control_token {
+        .Some(t) if t.len() >= 32u64 => t,
+        _ => random_hex(24u64),
+    }
+
+    let win_exec_exe: Option<str> = ensure_win_exec_exe(hub_url, state_dir)
+    let cfg: WorkerConfig = WorkerConfig {
+        hub_url,
+        ws_token,
+        join_token,
+        invite_token,
+        device_id,
+        node_id,
+        label,
+        owner_token,
+        control_token,
+        state_dir: state_dir.clone(),
+        workspace_dir: workspace_dir.clone(),
+        store_dir,
+        config_file: config_file.clone(),
+        guest,
+        friend,
+        dedicated,
+        ephemeral,
+        no_wall,
+        win_exec_exe: win_exec_exe.clone(),
+    }
+    save_worker_config(cfg, .None, true)
+    let _ = os_install_stop_handler()
+
+    // One-shot initial GPU probe before detect_hardware
+    let init_gpu: Option<GpuSample> = if !gpu_probes_disabled() {
+        let g: RunCapture = run_capture(
+            "nvidia-smi",
+            ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits", "--id=0"],
+            "",
+            "",
+            3500u64,
+        )
+        if g.ok { parse_gpu_sample(g.stdout.trim()) } else { .None }
+    } else {
+        .None
+    }
+
+    let hw: HardwareInfo = detect_hardware(workspace_dir, match init_gpu { .Some(g) => .Some(g.clone_gpu()), .None => .None })
+    let capabilities: WorkerCapabilities = detect_worker_capabilities(init_gpu.is_some())
+    let sb: SandboxInfo = init_sandbox_live(state_dir)
+    let caps: Vec<str> = ["workspace", "outs", "binary-telemetry", "gpu-service"]
+    if sb.overlay_kind.is_some() { caps.push("overlayfs") }
+
+    let wall_ready: Option<bool> = .None
+    let host_access: HostAccessState = HostAccessState.disabled()
+    let boot_expired_revoke: bool = false
+    if friend {
+        let wr: bool = probe_wall_win(win_exec_exe)
+        wall_ready = .Some(wr)
+        if wr { caps.push("wall") }
+        let boot_ha: HostAccessState = parse_host_access_env(
+            std.sys.Env.var("COMPUTE_HOST_ACCESS_UNTIL_MS"),
+            std.sys.Env.var("COMPUTE_HOST_ACCESS_DURATION_MS"),
+            std.sys.Env.var("COMPUTE_HOST_ACCESS_AUTO_REVOKE"),
+            os_unix_ms(),
+            os_mono_ms(),
+        )
+        host_access = boot_ha
+        if is_host_access_active(boot_ha, os_unix_ms(), os_mono_ms()) {
+            caps.push("host-access")
+        } else if boot_ha.expired_on_boot && boot_ha.auto_revoke {
+            boot_expired_revoke = true
+        }
+    }
+
+    let env_verify: Option<EnvVerifyResult> = probe_env_verify()
+    if env_verify is .Some(ev) {
+        if ev.ok { caps.push("env-verified") }
+    }
+
+    stdout_line("compute-worker starting: ${cfg.label} (${cfg.node_id})")
+    let gpu_desc: str = match hw.gpu_name { .Some(gn) => ", GPU: ${gn} (${hw.vram_total_gb} GB)", .None => "" }
+    stdout_line("Hardware: ${hw.cores} cores, ${hw.ram_total_gb} GB RAM, ${hw.disk_total_gb} GB disk${gpu_desc}")
+
+    if boot_expired_revoke {
+        delete_node_from_hub(cfg)
+        save_worker_config(cfg, .None, false)
+        return 0u8
+    }
+
+    let shared: WorkerShared = WorkerShared {
+        stopped: false,
+        leave_requested: false,
+        leave_reason: "",
+        ws_connected: false,
+        connected_at_ms: 0u64,
+        limits: .None,
+        pending_patch: .None,
+        host_access,
+        wall_ready,
+        caps,
+        hardware: hw,
+        capabilities,
+        env_verify,
+        sandbox: sb,
+        latest_gpu: init_gpu,
+        last_win_temp_c: .None,
+        last_win_game: detect_visible_game_win(),
+        prev_cpu_times: os_cpu_times(),
+        jitter: JitterState.new(),
+        last_telemetry: .None,
+        running_jobs: Map.new<str, RunningJob>(),
+        pending_inputs: Map.new<str, PendingInput>(),
+        next_job_num: 1u64,
+        out_queue: [],
+        launch_queue: [],
+        last_cache_check_ms: 0u64,
+        kache_present: true,
+    }
+    let ctx: WorkerContext = WorkerContext {
+        cfg: cfg.clone_cfg(),
+        shared: std.sync.Shared.new_mutex<WorkerShared>(shared),
+    }
+    defer ctx.release()
+
+    sweep_stale_live(ctx)
+
+    let preferred_port: u16 = saved.control_port ?? 0u16
+    let bind_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_control_listener(preferred_port)? }
+    let .Ok((listener, actual_port)) = move bind_res else {
+        std.sys.Stdio.eprintln("compute-worker: failed to bind local control API")
+        return 1u8
+    }
+    save_worker_config(cfg, .Some(actual_port), true)
+    stdout_line("Local control API on 127.0.0.1:${actual_port} (token in ${config_file})")
+
+    scope {
+        let t_gpu: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let c_w: WorkerContext = ctx.share()
+            defer c_w.release()
+            run_gpu_monitor_task(c_w)
+        }
+        let t_jit: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let c_w: WorkerContext = ctx.share()
+            defer c_w.release()
+            run_jitter_and_timers_task(c_w)
+        }
+        let t_ws: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let c_w: WorkerContext = ctx.share()
+            defer c_w.release()
+            run_ws_client_loop(c_w)
+        }
+
+        serve_control_listener(ctx, move listener, true)
+        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.stopped = true })
+
+        std.tasks.Task.join_ok(move t_ws)
+        std.tasks.Task.join_ok(move t_gpu)
+        std.tasks.Task.join_ok(move t_jit)
+    }
+
+    let _ = stop_all_jobs_live(ctx)
+    let (wants_leave, leave_why): (bool, str) = std.sync.Shared.with_mutex<WorkerShared, (bool, str)>(ctx.shared, { st =>
+        (st.leave_requested, st.leave_reason.clone())
+    })
+    if wants_leave {
+        stdout_line("compute-worker: ${leave_why}; leaving the fleet")
+        delete_node_from_hub(cfg)
+        save_worker_config(cfg, .None, false)
+    } else if ephemeral {
+        stdout_line("compute-worker: ${os_stop_signal_name()}; cleaning up ephemeral folder ${state_dir}")
+        delete_node_from_hub(cfg)
+        let _ = os_remove_tree(state_dir)
+    } else {
+        stdout_line("compute-worker: ${os_stop_signal_name()}; stopped cleanly")
+    }
+    0u8
+}

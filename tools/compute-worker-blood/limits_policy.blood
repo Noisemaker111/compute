@@ -1,0 +1,932 @@
+/// Sliders, profile presets, host-access dual-clock timer, friend-PC wall plan, Linux sandbox argv,
+/// door-runner seat guard, and `--out` glob matching.
+namespace compute_worker
+
+pub const GPU_TEMP_DEFAULT_C: u64 = 75u64
+pub const CPU_PCT_DEFAULT: u64 = 50u64
+pub const EXIT_HOT: i32 = 75i32
+pub const EXIT_PREEMPTED: i32 = 75i32
+pub const EXIT_NO_WALL: i32 = 126i32
+pub const DEVICE_TOKEN_PREFIX: str = "cg_"
+pub const DOOR_RUNNER_CAP: str = "door-runner"
+pub const HOST_ACCESS_MIN_SEC: u64 = 60u64
+pub const HOST_ACCESS_MAX_SEC: u64 = 28_800u64 // 8 * 3600
+pub const TELEMETRY_INTERVAL_MS: u64 = 1_000u64
+pub const KEEPALIVE_INTERVAL_MS: u64 = 15_000u64
+pub const RELAY_CHUNK: u64 = 524_288u64 // 512 * 1024
+
+pub struct WorkerLimits {
+    pub enabled: bool,
+    pub max_cores: u64,
+    pub max_ram_gb: u64,
+    pub gpu_mode: str,
+    pub max_vram_gb: u64,
+    pub max_disk_gb: u64,
+    pub min_free_disk_gb: u64,
+    pub max_cpu_pct: u64,
+    pub max_ram_pct: Option<u64>,
+    pub max_gpu_pct: Option<u64>,
+    pub max_gpu_temp_c: u64,
+    pub profile: Option<str>,
+    pub auto_pause_on_game: bool,
+}
+
+pub fn default_limits(total_cores: u64) -> WorkerLimits {
+    let half: u64 = total_cores / 2u64
+    WorkerLimits {
+        enabled: true,
+        max_cores: if half < 1u64 { 1u64 } else { half },
+        max_ram_gb: 4u64,
+        gpu_mode: "off",
+        max_vram_gb: 0u64,
+        max_disk_gb: 20u64,
+        min_free_disk_gb: 20u64,
+        max_cpu_pct: CPU_PCT_DEFAULT,
+        max_ram_pct: .None,
+        max_gpu_pct: .None,
+        max_gpu_temp_c: GPU_TEMP_DEFAULT_C,
+        profile: .None,
+        auto_pause_on_game: false,
+    }
+}
+
+pub fn WorkerLimits.clone_limits(l: WorkerLimits) -> WorkerLimits {
+    WorkerLimits {
+        enabled: l.enabled,
+        max_cores: l.max_cores,
+        max_ram_gb: l.max_ram_gb,
+        gpu_mode: l.gpu_mode.clone(),
+        max_vram_gb: l.max_vram_gb,
+        max_disk_gb: l.max_disk_gb,
+        min_free_disk_gb: l.min_free_disk_gb,
+        max_cpu_pct: l.max_cpu_pct,
+        max_ram_pct: l.max_ram_pct,
+        max_gpu_pct: l.max_gpu_pct,
+        max_gpu_temp_c: l.max_gpu_temp_c,
+        profile: l.profile.clone(),
+        auto_pause_on_game: l.auto_pause_on_game,
+    }
+}
+
+pub fn parse_limits_cursor(c: std.json.Cursor, fallback_cores: u64) -> WorkerLimits {
+    let d: WorkerLimits = default_limits(fallback_cores)
+    try {
+        let enabled: bool = c.bool_or("enabled", d.enabled)?
+        let max_cores: u64 = c.opt_u64("maxCores")? ?? d.max_cores
+        let max_ram_gb: u64 = c.opt_u64("maxRamGb")? ?? d.max_ram_gb
+        let gpu_mode: str = c.opt_str("gpuMode")? ?? d.gpu_mode
+        let max_vram_gb: u64 = c.opt_u64("maxVramGb")? ?? d.max_vram_gb
+        let max_disk_gb: u64 = c.opt_u64("maxDiskGb")? ?? d.max_disk_gb
+        let min_free_disk_gb: u64 = c.opt_u64("minFreeDiskGb")? ?? d.min_free_disk_gb
+        let max_cpu_pct: u64 = c.opt_u64("maxCpuPct")? ?? d.max_cpu_pct
+        let max_ram_pct: Option<u64> = c.opt_u64("maxRamPct")?
+        let max_gpu_pct: Option<u64> = c.opt_u64("maxGpuPct")?
+        let max_gpu_temp_c: u64 = c.opt_u64("maxGpuTempC")? ?? d.max_gpu_temp_c
+        let profile: Option<str> = c.opt_str("profile")?
+        let auto_pause_on_game: bool = c.bool_or("autoPauseOnGame", false)?
+        WorkerLimits {
+            enabled,
+            max_cores,
+            max_ram_gb,
+            gpu_mode,
+            max_vram_gb,
+            max_disk_gb,
+            min_free_disk_gb,
+            max_cpu_pct,
+            max_ram_pct,
+            max_gpu_pct,
+            max_gpu_temp_c,
+            profile,
+            auto_pause_on_game,
+        }
+    } catch {
+        std.json.Bad { .. } => d,
+    }
+}
+
+pub fn write_limits_json(mut out: std.bytes.Bytes, l: WorkerLimits) {
+    out.push_str("{\"enabled\":")
+    push_bool(mut out, l.enabled)
+    out.push_str(",\"maxCores\":")
+    out.push_u64(l.max_cores)
+    out.push_str(",\"maxRamGb\":")
+    out.push_u64(l.max_ram_gb)
+    out.push_str(",\"gpuMode\":")
+    push_json_str(mut out, l.gpu_mode)
+    out.push_str(",\"maxVramGb\":")
+    out.push_u64(l.max_vram_gb)
+    out.push_str(",\"maxDiskGb\":")
+    out.push_u64(l.max_disk_gb)
+    out.push_str(",\"minFreeDiskGb\":")
+    out.push_u64(l.min_free_disk_gb)
+    out.push_str(",\"maxCpuPct\":")
+    out.push_u64(l.max_cpu_pct)
+    if l.max_ram_pct is .Some(v) {
+        out.push_str(",\"maxRamPct\":")
+        out.push_u64(v)
+    }
+    if l.max_gpu_pct is .Some(v) {
+        out.push_str(",\"maxGpuPct\":")
+        out.push_u64(v)
+    }
+    out.push_str(",\"maxGpuTempC\":")
+    out.push_u64(l.max_gpu_temp_c)
+    if l.profile is .Some(p) {
+        out.push_str(",\"profile\":")
+        push_json_str(mut out, p)
+    }
+    out.push_str(",\"autoPauseOnGame\":")
+    push_bool(mut out, l.auto_pause_on_game)
+    out.push_byte(125u8)
+}
+
+pub struct LimitPatch {
+    pub enabled: Option<bool>,
+    pub max_cpu_pct: Option<f64>,
+    pub max_ram_pct: Option<f64>,
+    pub max_gpu_pct: Option<f64>,
+    pub max_gpu_temp_c: Option<f64>,
+    pub profile: Option<str>,
+    pub auto_pause_on_game: Option<bool>,
+}
+
+pub fn LimitPatch.empty() -> LimitPatch {
+    LimitPatch {
+        enabled: .None,
+        max_cpu_pct: .None,
+        max_ram_pct: .None,
+        max_gpu_pct: .None,
+        max_gpu_temp_c: .None,
+        profile: .None,
+        auto_pause_on_game: .None,
+    }
+}
+
+pub fn LimitPatch.clone_patch(p: LimitPatch) -> LimitPatch {
+    LimitPatch {
+        enabled: p.enabled,
+        max_cpu_pct: p.max_cpu_pct,
+        max_ram_pct: p.max_ram_pct,
+        max_gpu_pct: p.max_gpu_pct,
+        max_gpu_temp_c: p.max_gpu_temp_c,
+        profile: p.profile.clone(),
+        auto_pause_on_game: p.auto_pause_on_game,
+    }
+}
+
+pub fn merge_limit_patch(a: LimitPatch, b: LimitPatch) -> LimitPatch {
+    LimitPatch {
+        enabled: if b.enabled.is_some() { b.enabled } else { a.enabled },
+        max_cpu_pct: if b.max_cpu_pct.is_some() { b.max_cpu_pct } else { a.max_cpu_pct },
+        max_ram_pct: if b.max_ram_pct.is_some() { b.max_ram_pct } else { a.max_ram_pct },
+        max_gpu_pct: if b.max_gpu_pct.is_some() { b.max_gpu_pct } else { a.max_gpu_pct },
+        max_gpu_temp_c: if b.max_gpu_temp_c.is_some() { b.max_gpu_temp_c } else { a.max_gpu_temp_c },
+        profile: if b.profile.is_some() { b.profile.clone() } else { a.profile.clone() },
+        auto_pause_on_game: if b.auto_pause_on_game.is_some() { b.auto_pause_on_game } else { a.auto_pause_on_game },
+    }
+}
+
+pub fn limit_patch_to_json(p: LimitPatch) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first: bool = true
+    if p.enabled is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"enabled\":")
+        push_bool(mut out, v)
+    }
+    if p.max_cpu_pct is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"maxCpuPct\":")
+        push_js_fixed(mut out, v, 2u64)
+    }
+    if p.max_ram_pct is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"maxRamPct\":")
+        push_js_fixed(mut out, v, 2u64)
+    }
+    if p.max_gpu_pct is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"maxGpuPct\":")
+        push_js_fixed(mut out, v, 2u64)
+    }
+    if p.max_gpu_temp_c is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"maxGpuTempC\":")
+        push_js_fixed(mut out, v, 2u64)
+    }
+    if p.profile is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"profile\":")
+        push_json_str(mut out, v)
+    }
+    if p.auto_pause_on_game is .Some(v) {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"autoPauseOnGame\":")
+        push_bool(mut out, v)
+    }
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Validates and parses the control API's limit patch (`parseLimitPatch`). Rejects unknown keys and wrong types.
+pub fn parse_limit_patch_json(raw: str) -> Result<LimitPatch, str> {
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let kind_r: Result<std.json.Kind, std.json.Bad> = try { c.kind()? }
+    let .Ok(kind) = kind_r else { return .Err("Invalid JSON") }
+    if !(kind is std.json.Kind.Object) {
+        return .Err("Send a JSON object")
+    }
+    let patch: LimitPatch = LimitPatch.empty()
+    let count: u64 = 0u64
+    let iter_err: Option<str> = .None
+    let parse_r: Result<(), std.json.Bad> = try {
+        loop {
+            let f_opt: Option<std.json.Field> = c.next_field()?
+            let .Some(f) = f_opt else { break }
+            let k: str = bytes_to_str_lossy(f.key_raw)
+            let v: std.json.Cursor = f.value
+            count += 1u64
+            if k == "enabled" {
+                let br: Result<bool, std.json.Bad> = try { v.as_bool()? }
+                match br {
+                    .Ok(b) => { patch.enabled = .Some(b) },
+                    .Err(_) => { iter_err = .Some("enabled must be true or false"); break },
+                }
+            } else if k == "autoPauseOnGame" {
+                let br: Result<bool, std.json.Bad> = try { v.as_bool()? }
+                match br {
+                    .Ok(b) => { patch.auto_pause_on_game = .Some(b) },
+                    .Err(_) => { iter_err = .Some("autoPauseOnGame must be true or false"); break },
+                }
+            } else if k == "profile" {
+                let sr: Result<str, std.json.Bad> = try { v.as_str()? }
+                match sr {
+                    .Ok(ps) => {
+                        if ps == "away" || ps == "work" || ps == "gaming" || ps == "custom" {
+                            patch.profile = .Some(ps)
+                        } else {
+                            iter_err = .Some("profile must be away, work, gaming or custom")
+                            break
+                        }
+                    },
+                    .Err(_) => { iter_err = .Some("profile must be away, work, gaming or custom"); break },
+                }
+            } else if k == "maxCpuPct" || k == "maxRamPct" || k == "maxGpuPct" || k == "maxGpuTempC" {
+                let nr: Result<f64, std.json.Bad> = try { v.as_f64()? }
+                match nr {
+                    .Ok(num) => {
+                        if k == "maxCpuPct" { patch.max_cpu_pct = .Some(num) }
+                        else if k == "maxRamPct" { patch.max_ram_pct = .Some(num) }
+                        else if k == "maxGpuPct" { patch.max_gpu_pct = .Some(num) }
+                        else { patch.max_gpu_temp_c = .Some(num) }
+                    },
+                    .Err(_) => { iter_err = .Some("${k} must be a number"); break },
+                }
+            } else {
+                iter_err = .Some("Unknown field ${k}")
+                break
+            }
+        }
+    }
+    if parse_r.is_err() { return .Err("Invalid JSON") }
+    if iter_err is .Some(e) { return .Err(e) }
+    if count == 0u64 { return .Err("Nothing to change") }
+    .Ok(patch)
+}
+
+priv fn clamp_round_range(x: f64, lo: u64, hi: u64) -> u64 {
+    if x <= 0.0 { return lo }
+    clamp_u64(round_u64(x), lo, hi)
+}
+
+pub fn apply_limit_patch(cur: WorkerLimits, patch: LimitPatch) -> WorkerLimits {
+    let next: WorkerLimits = cur.clone_limits()
+    if patch.profile is .Some(prof) {
+        if prof == "away" {
+            next.max_cpu_pct = 90u64
+            next.max_ram_pct = .Some(75u64)
+            next.max_gpu_pct = .Some(100u64)
+            next.auto_pause_on_game = true
+        } else if prof == "work" {
+            next.max_cpu_pct = 40u64
+            next.max_ram_pct = .Some(40u64)
+            next.max_gpu_pct = .Some(0u64)
+            next.auto_pause_on_game = true
+        } else if prof == "gaming" {
+            next.max_cpu_pct = 10u64
+            next.max_ram_pct = .Some(15u64)
+            next.max_gpu_pct = .Some(0u64)
+            next.auto_pause_on_game = true
+        }
+        next.profile = .Some(prof.clone())
+    }
+    if patch.enabled is .Some(v) { next.enabled = v }
+    if patch.auto_pause_on_game is .Some(v) { next.auto_pause_on_game = v }
+    if patch.max_cpu_pct is .Some(v) { next.max_cpu_pct = clamp_round_range(v, 0u64, 100u64) }
+    if patch.max_ram_pct is .Some(v) { next.max_ram_pct = .Some(clamp_round_range(v, 5u64, 100u64)) }
+    if patch.max_gpu_pct is .Some(v) { next.max_gpu_pct = .Some(clamp_round_range(v, 0u64, 100u64)) }
+    if patch.max_gpu_temp_c is .Some(v) { next.max_gpu_temp_c = clamp_round_range(v, 55u64, 85u64) }
+    let moved_slider: bool = patch.max_cpu_pct.is_some() || patch.max_ram_pct.is_some() || patch.max_gpu_pct.is_some()
+    if patch.profile.is_none() && moved_slider && cur.profile.is_some() {
+        next.profile = .Some("custom")
+    }
+    next.max_cpu_pct = clamp_u64(next.max_cpu_pct, 0u64, 100u64)
+    if next.max_ram_pct is .Some(v) { next.max_ram_pct = .Some(clamp_u64(v, 5u64, 100u64)) }
+    if next.max_gpu_pct is .Some(v) { next.max_gpu_pct = .Some(clamp_u64(v, 0u64, 100u64)) }
+    next.max_gpu_temp_c = clamp_u64(next.max_gpu_temp_c, 55u64, 85u64)
+    next
+}
+
+pub fn effective_cpu_pct(lim: WorkerLimits, total_cores: u64) -> u64 {
+    let denom: f64 = (if total_cores < 1u64 { 1u64 } else { total_cores }).to_f64()
+    let by_cores: f64 = (lim.max_cores.to_f64() / denom) * 100.0
+    let cap: f64 = lim.max_cpu_pct.to_f64()
+    let m: f64 = if by_cores < cap { by_cores } else { cap }
+    clamp_u64(round_u64(m), 1u64, 100u64)
+}
+
+pub fn effective_ram_gb(lim: WorkerLimits, ram_total_gb: f64) -> u64 {
+    let .Some(pct) = lim.max_ram_pct else { return lim.max_ram_gb }
+    let safe_total: f64 = if ram_total_gb < 0.0 { 0.0 } else { ram_total_gb }
+    let by_pct: u64 = ((safe_total * pct.to_f64()) / 100.0).to_u64()
+    if by_pct < lim.max_ram_gb { by_pct } else { lim.max_ram_gb }
+}
+
+pub fn effective_vram_gb(lim: WorkerLimits, vram_total_gb: f64) -> u64 {
+    let .Some(pct) = lim.max_gpu_pct else { return lim.max_vram_gb }
+    let safe_total: f64 = if vram_total_gb < 0.0 { 0.0 } else { vram_total_gb }
+    let by_pct: u64 = ((safe_total * pct.to_f64()) / 100.0).to_u64()
+    if by_pct < lim.max_vram_gb { by_pct } else { lim.max_vram_gb }
+}
+
+pub fn over_temp(lim: WorkerLimits, temp_c: Option<u64>) -> Option<str> {
+    let .Some(t) = temp_c else { return .None }
+    if t >= lim.max_gpu_temp_c {
+        .Some("GPU at ${t} C, at or over the owner's ${lim.max_gpu_temp_c} C limit")
+    } else {
+        .None
+    }
+}
+
+pub fn check_local_allowance(
+    lim_opt: Option<WorkerLimits>,
+    kind: str,
+    ram_total_gb: f64,
+    vram_total_gb: f64,
+    disk_free_gb: u64,
+    gpu_util_pct: u64,
+    gpu_temp_c: Option<u64>,
+    active_game: Option<str>,
+) -> Option<str> {
+    let .Some(lim) = lim_opt else { return .None }
+    if !lim.enabled { return .Some("paused by owner") }
+    if lim.max_cores < 1u64 { return .Some("CPU slider is 0 cores") }
+    if kind != "gpu" && lim.max_cpu_pct == 0u64 { return .Some("CPU slider is at 0%") }
+    if effective_ram_gb(lim.clone_limits(), ram_total_gb) < 1u64 { return .Some("RAM slider is 0 GB") }
+    if lim.auto_pause_on_game {
+        if active_game is .Some(g) { return .Some("paused while ${g} is running") }
+    }
+    if disk_free_gb < lim.min_free_disk_gb {
+        return .Some("disk free (${disk_free_gb} GB) below floor (${lim.min_free_disk_gb} GB)")
+    }
+    if kind == "gpu" {
+        if lim.gpu_mode == "off" || effective_vram_gb(lim.clone_limits(), vram_total_gb) < 1u64 {
+            return .Some("GPU slider is Off")
+        }
+        if lim.gpu_mode == "idle" {
+            if active_game is .Some(g) { return .Some("GPU paused while ${g} is running") }
+            if gpu_util_pct >= 35u64 { return .Some("GPU busy (${gpu_util_pct}%)") }
+        }
+        if over_temp(lim, gpu_temp_c) is .Some(hot) { return .Some(hot) }
+    }
+    .None
+}
+
+// ---------- Dual-clock timed Host Access (Friend PC) ----------
+
+@derive(Copy)
+pub struct HostAccessState {
+    pub enabled: bool,
+    pub expires_at_ms: u64,
+    pub deadline_mono_ms: u64,
+    pub auto_revoke: bool,
+    pub expired_on_boot: bool,
+}
+
+pub fn HostAccessState.disabled() -> HostAccessState {
+    HostAccessState {
+        enabled: false,
+        expires_at_ms: 0u64,
+        deadline_mono_ms: 0u64,
+        auto_revoke: false,
+        expired_on_boot: false,
+    }
+}
+
+pub fn is_host_access_active(st: HostAccessState, now_ms: u64, mono_ms: u64) -> bool {
+    st.enabled && now_ms < st.expires_at_ms && mono_ms < st.deadline_mono_ms
+}
+
+pub fn parse_host_access_env(
+    until_str: Option<str>,
+    dur_str: Option<str>,
+    auto_revoke_str: Option<str>,
+    now_ms: u64,
+    mono_ms: u64,
+) -> HostAccessState {
+    let auto_revoke: bool = match auto_revoke_str {
+        .Some(v) => v != "0",
+        .None => true,
+    }
+    let until_ms: u64 = match until_str {
+        .Some(s) => parse_u64_opt(s.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+    if until_ms == 0u64 {
+        return HostAccessState.disabled()
+    }
+    if until_ms <= now_ms {
+        return HostAccessState {
+            enabled: false,
+            expires_at_ms: 0u64,
+            deadline_mono_ms: 0u64,
+            auto_revoke,
+            expired_on_boot: true,
+        }
+    }
+    let rem_wall: u64 = until_ms - now_ms
+    let rem_dur: u64 = match dur_str {
+        .Some(s) => {
+            let parsed: u64 = parse_u64_opt(s.trim()) ?? 0u64
+            if parsed > 0u64 { parsed } else { rem_wall }
+        },
+        .None => rem_wall,
+    }
+    let max_ms: u64 = HOST_ACCESS_MAX_SEC * 1000u64
+    let m1: u64 = if rem_wall < rem_dur { rem_wall } else { rem_dur }
+    let rem_ms: u64 = if m1 < max_ms { m1 } else { max_ms }
+    if rem_ms == 0u64 {
+        return HostAccessState {
+            enabled: false,
+            expires_at_ms: 0u64,
+            deadline_mono_ms: 0u64,
+            auto_revoke,
+            expired_on_boot: true,
+        }
+    }
+    HostAccessState {
+        enabled: true,
+        expires_at_ms: now_ms + rem_ms,
+        deadline_mono_ms: mono_ms + rem_ms,
+        auto_revoke,
+        expired_on_boot: false,
+    }
+}
+
+pub fn write_host_access_snapshot_json(mut out: std.bytes.Bytes, st: HostAccessState, now_ms: u64, mono_ms: u64) needs { SysShim } {
+    if !is_host_access_active(st, now_ms, mono_ms) {
+        out.push_str("{\"enabled\":false,\"expiresAt\":null,\"remainingSec\":0,\"autoRevoke\":false}")
+        return
+    }
+    let r_wall: u64 = st.expires_at_ms - now_ms
+    let r_mono: u64 = st.deadline_mono_ms - mono_ms
+    let rem_ms: u64 = if r_wall < r_mono { r_wall } else { r_mono }
+    let rem_sec: u64 = (rem_ms + 999u64) / 1000u64
+    out.push_str("{\"enabled\":true,\"expiresAt\":")
+    push_json_str(mut out, os_iso_utc(st.expires_at_ms))
+    out.push_str(",\"remainingSec\":")
+    out.push_u64(rem_sec)
+    out.push_str(",\"autoRevoke\":")
+    push_bool(mut out, st.auto_revoke)
+    out.push_byte(125u8)
+}
+
+// ---------- Friend mode & sandbox plan ----------
+
+pub fn is_friend_mode(token: str, force_wall_env: Option<str>) -> bool {
+    if token.starts_with(DEVICE_TOKEN_PREFIX) { return true }
+    match force_wall_env {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+pub struct SandboxPlan {
+    pub ok: bool,
+    pub wall: bool,
+    pub reason: str,
+}
+
+@derive(Copy)
+pub struct SandboxPlanInput {
+    pub require_wall: bool,
+    pub want_wall: bool,
+    pub host_access_allowed: bool,
+    pub request_host_access: bool,
+    pub is_win: bool,
+    pub has_win_exec: bool,
+    pub wall_ok: Option<bool>,
+}
+
+pub fn job_sandbox_plan(inp: SandboxPlanInput) -> SandboxPlan {
+    if inp.request_host_access {
+        if inp.require_wall && !inp.host_access_allowed {
+            return SandboxPlan { ok: false, wall: false, reason: "full PC host access is not enabled or its timer has expired on this PC" }
+        }
+        return SandboxPlan { ok: true, wall: false, reason: "" }
+    }
+    if inp.require_wall {
+        if !inp.is_win {
+            return SandboxPlan { ok: false, wall: false, reason: "this friend PC only runs jobs inside the Windows AppContainer wall, which this OS does not have" }
+        }
+        if !inp.has_win_exec {
+            return SandboxPlan { ok: false, wall: false, reason: "worker-exec.exe (the sandbox wall) is missing" }
+        }
+        if inp.wall_ok is .Some(false) {
+            return SandboxPlan { ok: false, wall: false, reason: "the sandbox wall failed its self-test on this PC" }
+        }
+        return SandboxPlan { ok: true, wall: true, reason: "" }
+    }
+    SandboxPlan { ok: true, wall: inp.want_wall && inp.is_win && inp.has_win_exec, reason: "" }
+}
+
+pub fn win_exec_args(
+    wall: bool,
+    node_dir: Option<str>,
+    cpu_pct: u64,
+    ram_mb: u64,
+    cores: u64,
+    cwd: str,
+    cmd: str,
+) -> Vec<str> {
+    let a: Vec<str> = []
+    if wall {
+        a.push("--wall")
+        if node_dir is .Some(nd) {
+            if !nd.is_empty() {
+                a.push("--ro")
+                a.push(nd.clone())
+            }
+        }
+    }
+    let c: u64 = if cores < 1u64 { 1u64 } else { cores }
+    a.push("--cpu-pct")
+    a.push("${cpu_pct}")
+    a.push("--ram-mb")
+    a.push("${ram_mb}")
+    a.push("--cores")
+    a.push("${c}")
+    a.push("--cwd")
+    a.push(cwd.clone())
+    a.push("--")
+    a.push(cmd.clone())
+    a
+}
+
+// ---------- Linux systemd scope & overlayfs ----------
+
+pub fn scope_prefix_for_dir(state_dir: str) -> str {
+    let h: str = sha256_hex_str(state_dir)
+    "cw-${h[0u64..8u64]}-job-"
+}
+
+pub fn sanitize_id_chars(s: str, max_len: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let limit: u64 = if s.len() < max_len { s.len() } else { max_len }
+    for i in 0..limit {
+        let c: u8 = s.byte(i)
+        if is_ascii_alnum(c) || c == 95u8 || c == 45u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "job" }
+}
+
+pub fn scope_unit(prefix: str, job_id: str) -> str {
+    "${prefix}${sanitize_id_chars(job_id, 80u64)}.scope"
+}
+
+pub fn linux_cpu_quota_for(cpu_pct: u64, total_cores: u64) -> Option<u64> {
+    if cpu_pct >= 100u64 { return .None }
+    let p: u64 = if cpu_pct < 1u64 { 1u64 } else { cpu_pct }
+    let c: u64 = if total_cores < 1u64 { 1u64 } else { total_cores }
+    .Some(p * c)
+}
+
+pub struct LinuxJobSpec {
+    pub unit: str,
+    pub cmd: str,
+    pub cpu_quota_pct: Option<u64>,
+    pub mem_max_mb: u64,
+    pub mem_high_pct: u64,
+    pub io_weight: u64,
+    pub has_systemd: bool,
+    pub bind_to: Option<str>,
+    pub cwd: Option<str>,
+    pub has_cpu_ctl: bool,
+    pub has_mem_ctl: bool,
+    pub has_io_ctl: bool,
+}
+
+pub fn linux_job_argv(spec: LinuxJobSpec) -> (str, Vec<str>) {
+    if !spec.has_systemd {
+        let args: Vec<str> = ["-o", "pipefail", "-lc", spec.cmd.clone()]
+        return ("bash", args)
+    }
+    let args: Vec<str> = [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--unit=${spec.unit}",
+    ]
+    if spec.cwd is .Some(d) {
+        if !d.is_empty() { args.push("--working-directory=${d}") }
+    }
+    args.push("-p")
+    args.push("KillMode=control-group")
+    args.push("-p")
+    args.push("TimeoutStopSec=5s")
+    if spec.bind_to is .Some(b) {
+        if !b.is_empty() {
+            args.push("-p")
+            args.push("BindsTo=${b}")
+            args.push("-p")
+            args.push("After=${b}")
+        }
+    }
+    if spec.has_cpu_ctl {
+        if spec.cpu_quota_pct is .Some(q) {
+            if q > 0u64 {
+                args.push("-p")
+                args.push("CPUQuota=${q}%")
+            }
+        }
+    }
+    if spec.has_mem_ctl {
+        let mh: u64 = clamp_u64(spec.mem_high_pct, 30u64, 95u64)
+        let mm: u64 = if spec.mem_max_mb < 64u64 { 64u64 } else { spec.mem_max_mb }
+        args.push("-p")
+        args.push("MemoryHigh=${mh}%")
+        args.push("-p")
+        args.push("MemoryMax=${mm}M")
+    }
+    if spec.has_io_ctl {
+        let iw: u64 = clamp_u64(spec.io_weight, 1u64, 10000u64)
+        args.push("-p")
+        args.push("IOWeight=${iw}")
+    }
+    args.push("--")
+    args.push("bash")
+    args.push("-o")
+    args.push("pipefail")
+    args.push("-lc")
+    args.push(spec.cmd.clone())
+    ("systemd-run", args)
+}
+
+pub struct OverlayPaths {
+    pub lower: str,
+    pub upper: str,
+    pub work: str,
+    pub merged: str,
+}
+
+@derive(Copy)
+pub struct UnmountOpts {
+    pub lazy: bool,
+    pub has_fusermount3: bool,
+    pub has_fusermount: bool,
+}
+
+pub fn overlay_path_safe(p: str) -> bool {
+    if p.is_empty() { return false }
+    for i in 0..p.len() {
+        let c: u8 = p.byte(i)
+        if c == 44u8 || c == 58u8 || c == 92u8 { return false }
+    }
+    true
+}
+
+pub fn overlay_mount_argv(kind: str, p: OverlayPaths) -> Result<(str, Vec<str>), str> {
+    if !overlay_path_safe(p.lower) || !overlay_path_safe(p.upper) || !overlay_path_safe(p.work) || !overlay_path_safe(p.merged) {
+        return .Err("overlayfs: unsafe path")
+    }
+    let opts: str = "lowerdir=${p.lower},upperdir=${p.upper},workdir=${p.work}"
+    if kind == "kernel" {
+        return .Ok(("mount", ["-t", "overlay", "overlay", "-o", opts, p.merged.clone()]))
+    }
+    .Ok(("fuse-overlayfs", ["-o", opts, p.merged.clone()]))
+}
+
+pub fn overlay_unmount_argv(kind: str, merged: str, opts: UnmountOpts) -> (str, Vec<str>) {
+    if kind == "kernel" {
+        if opts.lazy { return ("umount", ["-l", merged.clone()]) }
+        return ("umount", [merged.clone()])
+    }
+    let bin: str = if opts.has_fusermount3 || !opts.has_fusermount { "fusermount3" } else { "fusermount" }
+    if opts.lazy { (bin, ["-u", "-z", merged.clone()]) } else { (bin, ["-u", merged.clone()]) }
+}
+
+// ---------- Door runner seat guard ----------
+
+pub fn door_runner_job_block(
+    override_dir: Option<str>,
+    check_live_pids: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, SysShim } {
+    if std.sys.Env.var("COMPUTE_JOBS_ON_DOOR_RUNNER") is .Some(v) {
+        if v == "1" { return .None }
+    }
+    let env_dir: Option<str> = std.sys.Env.var("DOOR_RUNNER_DIR")
+    if override_dir.is_none() && env_dir.is_none() {
+        if std.sys.Env.var("COMPUTE_ALLOW_REAL_CLOUD") is .Some(v) {
+            if v == "0" { return .None }
+        }
+    }
+    let dir: str = match override_dir {
+        .Some(d) if !d.is_empty() => d,
+        _ => match env_dir {
+            .Some(d) if !d.is_empty() => d,
+            _ => std.path.join(std.path.join(user_home(), "door"), ".runner"),
+        },
+    }
+    let seats_file: str = std.path.join(dir, "seats")
+    if !fs_exists(seats_file) { return .None }
+    let .Some(raw) = read_text_opt(seats_file) else { return .None }
+    let toks: Vec<str> = split_ws(raw)
+    let first: str = if toks.is_empty() { "0" } else { toks[0u64].clone() }
+    let offered: i64 = parse_i64_opt(first) ?? 0i64
+    if offered <= 0i64 {
+        return .Some("door runner: doors only (${first} job seats offered in seats), so compute places this job on another box")
+    }
+    if !check_live_pids { return .None }
+    let entries: Vec<std.sys.DirEntry> = list_dir_opt(dir)
+    let doors: u64 = 0u64
+    for ent in entries {
+        if !ent.name.ends_with(".lock") { continue }
+        let stem: str = ent.name[0u64..(ent.name.len() - 5u64)].clone()
+        if !is_all_digits(stem) { continue }
+        let pid_file: str = std.path.join(std.path.join(dir, ent.name), "pid")
+        let pid_txt: str = read_text_opt(pid_file) ?? ""
+        let pid: u64 = parse_u64_opt(pid_txt.trim()) ?? 0u64
+        if pid == 0u64 || os_pid_alive(pid) {
+            doors += 1u64
+        }
+    }
+    if doors > 0u64 {
+        return .Some("door runner: ${doors} door seat(s) active, so compute places this job on another box")
+    }
+    .None
+}
+
+// ---------- `--out` glob matching (`**`, `*`, `?`) ----------
+
+pub fn normalize_rel_path(p: str) -> str {
+    let s: str = p.replace("\\", "/")
+    if s.starts_with("./") { s = s[2u64..s.len()].clone() }
+    while s.len() > 1u64 && s.ends_with("/") {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+/// Matches a forward-slash relative path against a `--out` glob (`**` spans `/`, `*` and `?` do not).
+pub fn glob_matches(glob_raw: str, path_raw: str) -> bool {
+    let pat: str = normalize_rel_path(glob_raw)
+    let txt: str = normalize_rel_path(path_raw)
+    glob_match_at(pat, 0u64, txt, 0u64)
+}
+
+priv fn glob_match_at(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    let plen: u64 = pat.len()
+    let tlen: u64 = txt.len()
+    let p: u64 = pi
+    let t: u64 = ti
+    while p < plen {
+        let c: u8 = pat.byte(p)
+        if c == 42u8 && p + 1u64 < plen && pat.byte(p + 1u64) == 42u8 {
+            // `**/` matches zero or more directories; `**` matches anything
+            if p + 2u64 < plen && pat.byte(p + 2u64) == 47u8 {
+                let next_p: u64 = p + 3u64
+                if glob_match_at(pat, next_p, txt, t) { return true }
+                let k: u64 = t
+                while k < tlen {
+                    if txt.byte(k) == 47u8 {
+                        if glob_match_at(pat, next_p, txt, k + 1u64) { return true }
+                    }
+                    k += 1u64
+                }
+                return false
+            }
+            let next_p: u64 = p + 2u64
+            if next_p == plen { return true }
+            let k: u64 = t
+            while k <= tlen {
+                if glob_match_at(pat, next_p, txt, k) { return true }
+                k += 1u64
+            }
+            return false
+        } else if c == 42u8 {
+            let next_p: u64 = p + 1u64
+            let k: u64 = t
+            loop {
+                if glob_match_at(pat, next_p, txt, k) { return true }
+                if k >= tlen || txt.byte(k) == 47u8 { break }
+                k += 1u64
+            }
+            return false
+        } else if c == 63u8 {
+            if t >= tlen || txt.byte(t) == 47u8 { return false }
+            p += 1u64
+            t += 1u64
+        } else {
+            if t >= tlen || txt.byte(t) != c { return false }
+            p += 1u64
+            t += 1u64
+        }
+    }
+    t == tlen
+}
+
+priv fn walk_files_rec(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs, SysShim } {
+    let dir: str = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = list_dir_opt(dir)
+    for ent in entries {
+        let next_rel: str = if rel.is_empty() { ent.name.clone() } else { "${rel}/${ent.name}" }
+        let full: str = std.path.join(dir, ent.name)
+        if os_is_dir(full) {
+            walk_files_rec(root, next_rel, mut out)
+        } else if os_is_file(full) {
+            out.push(next_rel)
+        }
+    }
+}
+
+priv fn has_glob_meta(g: str) -> bool {
+    g.contains("*") || g.contains("?") || g.contains("[")
+}
+
+/// Returns `(matched_relative_files, unmatched_globs)` matching `compute-worker.mjs matchOuts`.
+pub fn match_outs(cwd: str, outs: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, SysShim } {
+    let seen: Set<str> = Set.new<str>()
+    let matched: Vec<str> = []
+    let missed: Vec<str> = []
+    let all_opt: Option<Vec<str>> = .None
+    for g in outs {
+        let hit: bool = false
+        if !has_glob_meta(g) {
+            let p: str = std.path.join(cwd, g)
+            if fs_exists(p) {
+                hit = true
+                let rel: str = normalize_rel_path(g)
+                if os_is_dir(p) {
+                    let sub: Vec<str> = []
+                    walk_files_rec(cwd, rel, mut sub)
+                    for x in sub {
+                        if seen.insert(x.clone()) { matched.push(x.clone()) }
+                    }
+                } else {
+                    if seen.insert(rel.clone()) { matched.push(rel) }
+                }
+            }
+        } else {
+            if all_opt.is_none() {
+                let walked: Vec<str> = []
+                walk_files_rec(cwd, "", mut walked)
+                all_opt = .Some(walked)
+            }
+            if all_opt is .Some(all) {
+                for x in all {
+                    if glob_matches(g, x) {
+                        if seen.insert(x.clone()) { matched.push(x.clone()) }
+                        hit = true
+                    } else {
+                        // A glob naming folders (e.g. `out/*`) brings everything inside them.
+                        let parts: Vec<str> = x.split("/")
+                        let prefix: str = ""
+                        for k in 0..(if parts.len() > 0u64 { parts.len() - 1u64 } else { 0u64 }) {
+                            if k > 0u64 { prefix.push("/") }
+                            prefix.push(parts[k])
+                            if glob_matches(g, prefix) {
+                                if seen.insert(x.clone()) { matched.push(x.clone()) }
+                                hit = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !hit { missed.push(g.clone()) }
+    }
+    (matched, missed)
+}

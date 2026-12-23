@@ -1,0 +1,157 @@
+/// Self-contained local gpu-broker client (`127.0.0.1:3778` or `COMPUTE_GPU_BROKER_URL`).
+namespace compute_worker
+
+pub const DEFAULT_GPU_BROKER_PORT: u64 = 3778u64
+pub const GPU_BROKER_CONNECT_MS: u64 = 1_500u64
+pub const GPU_BROKER_RELEASE_MS: u64 = 5_000u64
+
+pub fn resolve_gpu_broker_url(override_url: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if override_url is .Some(u) {
+        let t: str = u.trim()
+        if t.is_empty() || t == "0" || t == "off" || t == "false" { return .None }
+        return .Some(strip_trailing_slash(t))
+    }
+    if std.sys.Env.var("COMPUTE_GPU_BROKER_URL") is .Some(ev) {
+        let t: str = ev.trim()
+        if t == "0" || t == "off" || t == "false" { return .None }
+        if !t.is_empty() { return .Some(strip_trailing_slash(t)) }
+    }
+    if std.sys.Env.var("COMPUTE_ALLOW_REAL_CLOUD") is .Some(v) {
+        if v == "0" { return .None }
+    }
+    let port: u64 = match std.sys.Env.var("COMPUTE_GPU_BROKER_PORT") {
+        .Some(p) => {
+            let n: u64 = parse_u64_opt(p.trim()) ?? DEFAULT_GPU_BROKER_PORT
+            if n > 0u64 && n <= 65535u64 { n } else { DEFAULT_GPU_BROKER_PORT }
+        },
+        .None => DEFAULT_GPU_BROKER_PORT,
+    }
+    .Some("http://127.0.0.1:${port}")
+}
+
+pub enum BrokerAcquireResult {
+    Granted,
+    Refused { status: u16, reason: str, detail: str },
+    Absent { error: str },
+}
+
+pub struct BrokerReleaseResult {
+    pub revoked: Option<str>,
+    pub cut: bool,
+}
+
+pub fn gpu_broker_up(url: str) -> bool needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.get("${url}/status")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: GPU_BROKER_CONNECT_MS,
+            headers_ms: GPU_BROKER_CONNECT_MS,
+            total_ms: GPU_BROKER_CONNECT_MS,
+            idle_ms: GPU_BROKER_CONNECT_MS,
+        })
+    let res: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    match res {
+        .Ok(resp) => resp.status >= 200u16 && resp.status < 300u16,
+        .Err(_) => false,
+    }
+}
+
+pub fn acquire_gpu_broker(
+    url: str,
+    job_id: str,
+    label: str,
+    pid: u64,
+    summary: str,
+    grace_ms: u64,
+) -> BrokerAcquireResult needs { http.Client } {
+    if !gpu_broker_up(url) {
+        return .Absent { error: "no gpu-broker reachable at ${url}" }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"jobId\":")
+    push_json_str(mut body, job_id)
+    body.push_str(",\"label\":")
+    push_json_str(mut body, if label.is_empty() { job_id.clone() } else { label })
+    body.push_str(",\"pid\":")
+    body.push_u64(pid)
+    body.push_str(",\"summary\":")
+    push_json_str(mut body, summary)
+    body.push_str(",\"resource\":\"pc:gpu\",\"graceMs\":")
+    body.push_u64(grace_ms)
+    body.push_byte(125u8)
+    let body_s: str = try { body.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let req: http.ClientRequest = http.ClientRequest.post("${url}/acquire")
+        .with_json_body(body_s)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: GPU_BROKER_CONNECT_MS,
+            headers_ms: grace_ms + 10_000u64,
+            total_ms: grace_ms + 15_000u64,
+            idle_ms: grace_ms + 10_000u64,
+        })
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Absent { error: err.describe() },
+    }
+    let text: str = bytes_to_str_lossy(resp.body.view_of())
+    let ok_flag: bool = false
+    let reason: str = "busy"
+    let detail: str = "broker answered ${resp.status}"
+    let _p: Result<(), std.json.Bad> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        ok_flag = c.bool_or("ok", false)?
+        if c.opt_str("reason")? is .Some(r) { reason = r }
+        if reason == "owner-game" {
+            let gname_r: Result<Option<str>, std.json.Bad> = try { c.field("game")?.opt_str("name")? }
+            let gname: str = (gname_r.ok() ?? .None) ?? ""
+            let err_s: str = c.opt_str("error")? ?? "game"
+            detail = "owner game is active (${if gname.is_empty() { err_s } else { gname }})"
+        } else if reason == "held" {
+            let hlabel_r: Result<Option<str>, std.json.Bad> = try { c.field("holder")?.opt_str("label")? }
+            let hlabel: str = (hlabel_r.ok() ?? .None) ?? "another job"
+            detail = "${hlabel} holds the local GPU"
+        } else if c.opt_str("error")? is .Some(e) {
+            detail = e
+        }
+    }
+    if resp.status == 200u16 && ok_flag {
+        return .Granted
+    }
+    .Refused { status: resp.status, reason, detail }
+}
+
+pub fn repoint_gpu_broker(url: str, job_id: str, pid: u64) needs { http.Client } {
+    if pid == 0u64 { return }
+    let body: str = "{\"jobId\":${json_str(job_id)},\"pid\":${pid},\"resource\":\"pc:gpu\"}"
+    let req: http.ClientRequest = http.ClientRequest.post("${url}/acquire")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: GPU_BROKER_CONNECT_MS,
+            headers_ms: GPU_BROKER_CONNECT_MS,
+            total_ms: GPU_BROKER_CONNECT_MS,
+            idle_ms: GPU_BROKER_CONNECT_MS,
+        })
+    let _r: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+}
+
+pub fn release_gpu_broker(url: str, job_id: str) -> Option<BrokerReleaseResult> needs { http.Client } {
+    let body: str = "{\"jobId\":${json_str(job_id)}}"
+    let req: http.ClientRequest = http.ClientRequest.post("${url}/release")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: GPU_BROKER_RELEASE_MS,
+            headers_ms: GPU_BROKER_RELEASE_MS,
+            total_ms: GPU_BROKER_RELEASE_MS,
+            idle_ms: GPU_BROKER_RELEASE_MS,
+        })
+    let resp_r: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    let .Ok(resp) = resp_r else { return .None }
+    let text: str = bytes_to_str_lossy(resp.body.view_of())
+    let parsed: Result<BrokerReleaseResult, std.json.Bad> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        let revoked: Option<str> = c.opt_str("revoked")?
+        let cut: bool = c.bool_or("cut", false)?
+        BrokerReleaseResult { revoked, cut }
+    }
+    parsed.ok()
+}

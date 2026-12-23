@@ -1,0 +1,1243 @@
+/// Hardware detection, CPU/RAM/Disk/GPU/Thermal telemetry probes, jitter tracker, env-verify, and machine facts probe.
+namespace compute_worker
+
+pub struct GpuSample {
+    pub name: str,
+    pub util_pct: u64,
+    pub vram_used_mb: u64,
+    pub vram_used_gb: f64,
+    pub vram_total_gb: f64,
+    pub temp_c: Option<u64>,
+}
+
+pub fn GpuSample.clone_gpu(g: GpuSample) -> GpuSample {
+    GpuSample {
+        name: g.name.clone(),
+        util_pct: g.util_pct,
+        vram_used_mb: g.vram_used_mb,
+        vram_used_gb: g.vram_used_gb,
+        vram_total_gb: g.vram_total_gb,
+        temp_c: g.temp_c,
+    }
+}
+
+pub struct HardwareInfo {
+    pub hostname: str,
+    pub platform: str,
+    pub arch: str,
+    pub cores: u64,
+    pub cpu_model: Option<str>,
+    pub physical_cores: Option<u64>,
+    pub ram_total_gb: f64,
+    pub ram_model: Option<str>,
+    pub disk_total_gb: u64,
+    pub disk_model: Option<str>,
+    pub gpu_name: Option<str>,
+    pub vram_total_gb: f64,
+}
+
+pub fn HardwareInfo.clone_hw(h: HardwareInfo) -> HardwareInfo {
+    HardwareInfo {
+        hostname: h.hostname.clone(),
+        platform: h.platform.clone(),
+        arch: h.arch.clone(),
+        cores: h.cores,
+        cpu_model: h.cpu_model.clone(),
+        physical_cores: h.physical_cores,
+        ram_total_gb: h.ram_total_gb,
+        ram_model: h.ram_model.clone(),
+        disk_total_gb: h.disk_total_gb,
+        disk_model: h.disk_model.clone(),
+        gpu_name: h.gpu_name.clone(),
+        vram_total_gb: h.vram_total_gb,
+    }
+}
+
+pub fn write_hardware_json(mut out: std.bytes.Bytes, h: HardwareInfo) {
+    out.push_str("{\"hostname\":")
+    push_json_str(mut out, h.hostname)
+    out.push_str(",\"platform\":")
+    push_json_str(mut out, h.platform)
+    out.push_str(",\"arch\":")
+    push_json_str(mut out, h.arch)
+    out.push_str(",\"cores\":")
+    out.push_u64(h.cores)
+    out.push_str(",\"cpuModel\":")
+    push_opt_str(mut out, h.cpu_model)
+    out.push_str(",\"physicalCores\":")
+    push_opt_u64(mut out, h.physical_cores)
+    out.push_str(",\"ramTotalGb\":")
+    push_js_fixed(mut out, h.ram_total_gb, 1u64)
+    out.push_str(",\"ramModel\":")
+    push_opt_str(mut out, h.ram_model)
+    out.push_str(",\"diskTotalGb\":")
+    out.push_u64(h.disk_total_gb)
+    out.push_str(",\"diskModel\":")
+    push_opt_str(mut out, h.disk_model)
+    out.push_str(",\"gpuName\":")
+    push_opt_str(mut out, h.gpu_name)
+    out.push_str(",\"vramTotalGb\":")
+    push_js_fixed(mut out, h.vram_total_gb, 1u64)
+    out.push_byte(125u8)
+}
+
+pub struct WorkerCapabilities {
+    pub os_name: Option<str>,
+    pub gpu_apis: Vec<str>,
+    pub gpu_software: bool,
+    pub cross_targets: Vec<str>,
+}
+
+pub fn write_capabilities_json(mut out: std.bytes.Bytes, caps: WorkerCapabilities) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if caps.os_name is .Some(o) {
+        out.push_str("\"os\":")
+        push_json_str(mut out, o)
+        first = false
+    }
+    if !first { out.push_byte(44u8) }
+    out.push_str("\"gpuApis\":[")
+    for i in 0..caps.gpu_apis.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, caps.gpu_apis[i])
+    }
+    out.push_str("],\"gpuSoftware\":")
+    push_bool(mut out, caps.gpu_software)
+    out.push_str(",\"crossTargets\":[")
+    for i in 0..caps.cross_targets.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, caps.cross_targets[i])
+    }
+    out.push_str("]}")
+}
+
+pub struct ActiveJobSummary {
+    pub job_id: str,
+    pub name: str,
+    pub kind: str,
+    pub cmd: str,
+    pub started_at: str,
+}
+
+pub fn ActiveJobSummary.clone_summary(j: ActiveJobSummary) -> ActiveJobSummary {
+    ActiveJobSummary {
+        job_id: j.job_id.clone(),
+        name: j.name.clone(),
+        kind: j.kind.clone(),
+        cmd: j.cmd.clone(),
+        started_at: j.started_at.clone(),
+    }
+}
+
+pub struct TelemetrySnapshot {
+    pub cpu_pct: u64,
+    pub core_util_pct: Vec<u8>,
+    pub cpu_temp_c: Option<u64>,
+    pub ram_free_gb: f64,
+    pub ram_free_mb: u64,
+    pub disk_free_gb: u64,
+    pub workspace_used_gb: u64,
+    pub gpu_util_pct: u64,
+    pub vram_used_gb: f64,
+    pub vram_used_mb: u64,
+    pub gpu_temp_c: Option<u64>,
+    pub frame_drops: u64,
+    pub wake_p99_ms: f64,
+    pub wake_p99_tenths_ms: u64,
+    pub active_game: Option<str>,
+    pub active_jobs: Vec<ActiveJobSummary>,
+    pub updated_at: str,
+    pub updated_at_ms: u64,
+}
+
+pub fn TelemetrySnapshot.clone_snap(t: TelemetrySnapshot) -> TelemetrySnapshot {
+    let jobs: Vec<ActiveJobSummary> = []
+    for j in t.active_jobs { jobs.push(j.clone_summary()) }
+    TelemetrySnapshot {
+        cpu_pct: t.cpu_pct,
+        core_util_pct: t.core_util_pct.clone(),
+        cpu_temp_c: t.cpu_temp_c,
+        ram_free_gb: t.ram_free_gb,
+        ram_free_mb: t.ram_free_mb,
+        disk_free_gb: t.disk_free_gb,
+        workspace_used_gb: t.workspace_used_gb,
+        gpu_util_pct: t.gpu_util_pct,
+        vram_used_gb: t.vram_used_gb,
+        vram_used_mb: t.vram_used_mb,
+        gpu_temp_c: t.gpu_temp_c,
+        frame_drops: t.frame_drops,
+        wake_p99_ms: t.wake_p99_ms,
+        wake_p99_tenths_ms: t.wake_p99_tenths_ms,
+        active_game: t.active_game.clone(),
+        active_jobs: jobs,
+        updated_at: t.updated_at.clone(),
+        updated_at_ms: t.updated_at_ms,
+    }
+}
+
+pub fn telemetry_to_wire_sample(t: TelemetrySnapshot) -> WireTelemetrySample {
+    WireTelemetrySample {
+        cpu_pct: if t.cpu_pct > 100u64 { 100u8 } else { t.cpu_pct.to_u8() },
+        cpu_temp_c: match t.cpu_temp_c { .Some(v) => .Some(if v > 254u64 { 254u8 } else { v.to_u8() }), .None => .None },
+        gpu_util_pct: if t.gpu_util_pct > 100u64 { 100u8 } else { t.gpu_util_pct.to_u8() },
+        gpu_temp_c: match t.gpu_temp_c { .Some(v) => .Some(if v > 254u64 { 254u8 } else { v.to_u8() }), .None => .None },
+        vram_used_mb: t.vram_used_mb,
+        ram_free_mb: t.ram_free_mb,
+        disk_free_gb: t.disk_free_gb,
+        frame_drops: t.frame_drops,
+        wake_p99_tenths_ms: t.wake_p99_tenths_ms,
+        active_game: t.active_game.clone(),
+        workspace_used_mb: t.workspace_used_gb * 1024u64,
+    }
+}
+
+pub fn write_active_jobs_json(mut out: std.bytes.Bytes, jobs: Vec<ActiveJobSummary>) {
+    out.push_byte(91u8)
+    for i in 0..jobs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let j: ActiveJobSummary = jobs[i].clone_summary()
+        out.push_str("{\"jobId\":")
+        push_json_str(mut out, j.job_id)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, j.name)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, j.kind)
+        out.push_str(",\"cmd\":")
+        push_json_str(mut out, j.cmd)
+        out.push_str(",\"startedAt\":")
+        push_json_str(mut out, j.started_at)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+}
+
+pub fn write_telemetry_json(mut out: std.bytes.Bytes, t: TelemetrySnapshot) {
+    out.push_str("{\"cpuPct\":")
+    out.push_u64(t.cpu_pct)
+    out.push_str(",\"coreUtilPct\":[")
+    for i in 0..t.core_util_pct.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_u64(t.core_util_pct[i].to_u64())
+    }
+    out.push_str("],\"cpuTempC\":")
+    push_opt_u64(mut out, t.cpu_temp_c)
+    out.push_str(",\"ramFreeGb\":")
+    push_js_fixed(mut out, t.ram_free_gb, 1u64)
+    out.push_str(",\"ramFreeMb\":")
+    out.push_u64(t.ram_free_mb)
+    out.push_str(",\"diskFreeGb\":")
+    out.push_u64(t.disk_free_gb)
+    out.push_str(",\"workspaceUsedGb\":")
+    out.push_u64(t.workspace_used_gb)
+    out.push_str(",\"gpuUtilPct\":")
+    out.push_u64(t.gpu_util_pct)
+    out.push_str(",\"vramUsedGb\":")
+    push_js_fixed(mut out, t.vram_used_gb, 2u64)
+    out.push_str(",\"vramUsedMb\":")
+    out.push_u64(t.vram_used_mb)
+    out.push_str(",\"gpuTempC\":")
+    push_opt_u64(mut out, t.gpu_temp_c)
+    out.push_str(",\"frameDrops\":")
+    out.push_u64(t.frame_drops)
+    out.push_str(",\"wakeP99Ms\":")
+    push_js_fixed(mut out, t.wake_p99_ms, 1u64)
+    out.push_str(",\"wakeP99TenthsMs\":")
+    out.push_u64(t.wake_p99_tenths_ms)
+    out.push_str(",\"activeGame\":")
+    push_opt_str(mut out, t.active_game)
+    out.push_str(",\"activeJobs\":")
+    write_active_jobs_json(mut out, t.active_jobs)
+    out.push_str(",\"updatedAt\":")
+    push_json_str(mut out, t.updated_at)
+    out.push_byte(125u8)
+}
+
+// ---------- CPU model / RAM / Physical cores parsers (exact parity with compute-worker.mjs) ----------
+
+pub fn clean_cpu_model(raw: str) -> str {
+    let s: str = raw
+        .replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace("(C)", "")
+        .replace("(c)", "")
+        .replace("®", "")
+        .replace("™", "")
+        .replace("©", "")
+    // Strip trailing "@ 3.80GHz" / "CPU @ 3.80GHz" and "12-Core Processor"
+    let toks: Vec<str> = split_ws(s)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let t: str = toks[i].clone()
+        let tl: str = to_lower_ascii(t)
+        if tl == "cpu" && i + 1u64 < toks.len() && toks[i + 1u64] == "@" {
+            // skip "CPU @ X.XXGHz"
+            i += 2u64
+            if i < toks.len() { i += 1u64 }
+            continue
+        }
+        if t == "@" {
+            i += 1u64
+            if i < toks.len() { i += 1u64 }
+            continue
+        }
+        if tl == "cpu" && i + 1u64 == toks.len() {
+            i += 1u64
+            continue
+        }
+        if tl == "cpu" && i + 1u64 < toks.len() {
+            let nx: str = toks[i + 1u64].clone()
+            if nx.len() >= 2u64 && nx.byte(0u64) >= 65u8 && nx.byte(0u64) <= 90u8 && is_digit(nx.byte(1u64)) {
+                i += 1u64
+                continue
+            }
+        }
+        if tl.ends_with("-core") && i + 1u64 < toks.len() && to_lower_ascii(toks[i + 1u64]) == "processor" {
+            i += 2u64
+            continue
+        }
+        if tl == "processor" && i + 1u64 == toks.len() {
+            i += 1u64
+            continue
+        }
+        out.push(t)
+        i += 1u64
+    }
+    std.text.join(out, " ").trim()
+}
+
+pub fn format_smbios_ram(mem_type: u64, mem_speed: u64, ecc: bool) -> Option<str> {
+    let kind: str = if mem_type == 20u64 { "DDR" }
+        else if mem_type == 21u64 { "DDR2" }
+        else if mem_type == 24u64 { "DDR3" }
+        else if mem_type == 26u64 { "DDR4" }
+        else if mem_type == 27u64 { "LPDDR" }
+        else if mem_type == 28u64 { "LPDDR2" }
+        else if mem_type == 29u64 { "LPDDR3" }
+        else if mem_type == 30u64 { "LPDDR4" }
+        else if mem_type == 34u64 { "DDR5" }
+        else if mem_type == 35u64 { "LPDDR5" }
+        else { return .None }
+    let base: str = if mem_speed >= 400u64 && mem_speed <= 20000u64 {
+        "${kind}-${mem_speed}"
+    } else {
+        kind
+    }
+    if ecc { .Some("${base} ECC") } else { .Some(base) }
+}
+
+pub fn parse_linux_physical_cores(cpuinfo: str) -> Option<u64> {
+    if cpuinfo.is_empty() { return .None }
+    let pairs: Set<str> = Set.new<str>()
+    let phys_ids: Set<str> = Set.new<str>()
+    let cpu_cores: Option<u64> = .None
+    let cur_phys: Option<str> = .None
+    let cur_core: Option<str> = .None
+    for raw in cpuinfo.lines() {
+        let line: str = raw.trim()
+        if line.is_empty() {
+            if cur_phys is .Some(p) {
+                let _ = phys_ids.insert(p.clone())
+                if cur_core is .Some(c) {
+                    let _ = pairs.insert("${p}:${c}")
+                }
+            }
+            cur_phys = .None
+            cur_core = .None
+            continue
+        }
+        let col_opt: Option<u64> = find_opt(line, ":")
+        let .Some(col) = col_opt else { continue }
+        let k: str = to_lower_ascii(line[0u64..col].trim())
+        let v: str = line[(col + 1u64)..line.len()].trim()
+        if k == "physical id" {
+            cur_phys = .Some(v)
+        } else if k == "core id" {
+            cur_core = .Some(v)
+        } else if k == "cpu cores" && cpu_cores.is_none() {
+            let n: u64 = parse_u64_opt(v) ?? 0u64
+            if n > 0u64 { cpu_cores = .Some(n) }
+        }
+    }
+    if cur_phys is .Some(p) {
+        let _ = phys_ids.insert(p.clone())
+        if cur_core is .Some(c) {
+            let _ = pairs.insert("${p}:${c}")
+        }
+    }
+    if pairs.len() > 0u64 { return .Some(pairs.len()) }
+    if cpu_cores is .Some(cc) {
+        let mult: u64 = if phys_ids.len() > 0u64 { phys_ids.len() } else { 1u64 }
+        return .Some(cc * mult)
+    }
+    .None
+}
+
+priv fn parse_leading_u64(s: str) -> u64 {
+    let t: str = s.trim()
+    let end: u64 = 0u64
+    while end < t.len() && is_digit(t.byte(end)) { end += 1u64 }
+    if end == 0u64 { return 0u64 }
+    parse_u64_opt(t[0u64..end]) ?? 0u64
+}
+
+priv fn is_ddr_token(tok: str) -> bool {
+    let u: str = to_upper_ascii(tok)
+    u.starts_with("DDR") || u.starts_with("LPDDR")
+}
+
+pub fn parse_linux_dmi_memory(out: str) -> Option<str> {
+    if out.trim().is_empty() { return .None }
+    let global_ecc: bool = false
+    let lower_all: str = to_lower_ascii(out)
+    if lower_all.contains("single-bit ecc") || lower_all.contains("multi-bit ecc") || lower_all.contains("crc ecc") {
+        global_ecc = true
+    }
+    let in_device: bool = false
+    let installed: bool = true
+    let mem_type: Option<str> = .None
+    let cfg_speed: u64 = 0u64
+    let speed: u64 = 0u64
+    let total_w: u64 = 0u64
+    let data_w: u64 = 0u64
+    for raw in out.lines() {
+        let line: str = raw.trim()
+        if line.is_empty() {
+            if in_device && installed {
+                if mem_type is .Some(mt) {
+                    let sp: u64 = if cfg_speed > 0u64 { cfg_speed } else { speed }
+                    let ecc: bool = global_ecc || (total_w > 0u64 && data_w > 0u64 && total_w > data_w)
+                    let base: str = if sp >= 400u64 && sp <= 20000u64 { "${mt}-${sp}" } else { mt }
+                    return if ecc { .Some("${base} ECC") } else { .Some(base) }
+                }
+            }
+            in_device = false
+            installed = true
+            mem_type = .None
+            cfg_speed = 0u64
+            speed = 0u64
+            total_w = 0u64
+            data_w = 0u64
+            continue
+        }
+        let lo: str = to_lower_ascii(line)
+        if lo.contains("memory device") && !lo.contains("mapped") {
+            in_device = true
+            continue
+        }
+        if !in_device { continue }
+        if lo.starts_with("size:") {
+            let val: str = lo[5u64..lo.len()].trim()
+            if val.starts_with("no module") || val.starts_with("not installed") || val.starts_with("0 ") || val == "0" {
+                installed = false
+            }
+        } else if lo.starts_with("type:") && !lo.starts_with("type detail:") {
+            let toks: Vec<str> = split_ws(line[5u64..line.len()].trim())
+            if !toks.is_empty() && is_ddr_token(toks[0u64]) {
+                mem_type = .Some(to_upper_ascii(toks[0u64]))
+            }
+        } else if lo.starts_with("configured memory speed:") {
+            cfg_speed = parse_leading_u64(line[24u64..line.len()])
+        } else if lo.starts_with("speed:") {
+            speed = parse_leading_u64(line[6u64..line.len()])
+        } else if lo.starts_with("total width:") {
+            total_w = parse_leading_u64(line[12u64..line.len()])
+        } else if lo.starts_with("data width:") {
+            data_w = parse_leading_u64(line[11u64..line.len()])
+        }
+    }
+    if in_device && installed {
+        if mem_type is .Some(mt) {
+            let sp: u64 = if cfg_speed > 0u64 { cfg_speed } else { speed }
+            let ecc: bool = global_ecc || (total_w > 0u64 && data_w > 0u64 && total_w > data_w)
+            let base: str = if sp >= 400u64 && sp <= 20000u64 { "${mt}-${sp}" } else { mt }
+            return if ecc { .Some("${base} ECC") } else { .Some(base) }
+        }
+    }
+    .None
+}
+
+pub fn parse_gpu_sample(line: str) -> Option<GpuSample> {
+    let parts: Vec<str> = line.split(",")
+    if parts.len() < 5u64 { return .None }
+    let name: str = parts[0u64].trim()
+    if name.is_empty() { return .None }
+    let util_f: f64 = parse_f64_opt(parts[1u64].trim()) ?? 0.0
+    let used_f: f64 = parse_f64_opt(parts[2u64].trim()) ?? 0.0
+    let .Some(total_f) = parse_f64_opt(parts[3u64].trim()) else { return .None }
+    let temp_opt: Option<u64> = match parse_f64_opt(parts[4u64].trim()) {
+        .Some(tf) => {
+            let tu: u64 = round_u64(tf)
+            if tu > 0u64 { .Some(tu) } else { .None }
+        },
+        .None => .None,
+    }
+    let vram_used_mb: u64 = round_u64(used_f)
+    let vram_used_gb: f64 = round_u64((vram_used_mb.to_f64() / 1024.0) * 100.0).to_f64() / 100.0
+    let vram_total_gb: f64 = round_u64((total_f / 1024.0) * 10.0).to_f64() / 10.0
+    .Some(GpuSample {
+        name,
+        util_pct: clamp_u64(round_u64(util_f), 0u64, 100u64),
+        vram_used_mb,
+        vram_used_gb,
+        vram_total_gb,
+        temp_c: temp_opt,
+    })
+}
+
+pub fn compute_cpu_sample(prev: Vec<CoreTime>, next: Vec<CoreTime>) -> (u64, Vec<u8>) {
+    let n: u64 = if prev.len() < next.len() { prev.len() } else { next.len() }
+    let per_core: Vec<u8> = Vec.with_capacity<u8>(n)
+    let sum_idle: u64 = 0u64
+    let sum_total: u64 = 0u64
+    for i in 0..n {
+        let a: CoreTime = prev[i]
+        let b: CoreTime = next[i]
+        let di: u64 = if b.idle >= a.idle { b.idle - a.idle } else { 0u64 }
+        let dt: u64 = if b.total >= a.total { b.total - a.total } else { 0u64 }
+        let safe_di: u64 = if di > dt { dt } else { di }
+        sum_idle += safe_di
+        sum_total += dt
+        let pct: u64 = if dt > 0u64 {
+            clamp_u64(round_u64((1.0 - safe_di.to_f64() / dt.to_f64()) * 100.0), 0u64, 100u64)
+        } else {
+            0u64
+        }
+        per_core.push(pct.to_u8())
+    }
+    let overall: u64 = if sum_total > 0u64 {
+        clamp_u64(round_u64((1.0 - sum_idle.to_f64() / sum_total.to_f64()) * 100.0), 0u64, 100u64)
+    } else {
+        0u64
+    }
+    (overall, per_core)
+}
+
+pub fn get_ram_info() -> (f64, f64, u64) needs { std.sys.Fs, SysShim } {
+    let total_b: u64 = 0u64
+    let avail_b: u64 = 0u64
+    if os_mem_bytes() is .Some((t, a)) {
+        total_b = t
+        avail_b = a
+    }
+    let ram_total_gb: f64 = round_u64((total_b.to_f64() / 1_073_741_824.0) * 10.0).to_f64() / 10.0
+    let ram_free_mb: u64 = round_u64(avail_b.to_f64() / 1_048_576.0)
+    if !os_is_windows() && fs_exists("/proc/meminfo") {
+        let txt: str = read_text_opt("/proc/meminfo") ?? ""
+        for line in txt.lines() {
+            if line.starts_with("MemAvailable:") {
+                let kb: u64 = parse_leading_u64(line[13u64..line.len()])
+                if kb > 0u64 {
+                    ram_free_mb = round_u64(kb.to_f64() / 1024.0)
+                }
+                break
+            }
+        }
+    }
+    let ram_free_gb: f64 = round_u64((ram_free_mb.to_f64() / 1024.0) * 10.0).to_f64() / 10.0
+    (ram_total_gb, ram_free_gb, ram_free_mb)
+}
+
+pub fn get_disk_info(workspace_dir: str) -> (u64, u64) needs { SysShim } {
+    let target: str = if os_is_windows() {
+        if workspace_dir.len() >= 2u64 && workspace_dir.byte(1u64) == 58u8 {
+            "${workspace_dir[0u64..2u64]}\\"
+        } else {
+            "C:\\"
+        }
+    } else {
+        "/"
+    }
+    if os_disk_bytes(target) is .Some((total, avail)) {
+        let total_gb: u64 = round_u64(total.to_f64() / 1_073_741_824.0)
+        let free_gb: u64 = round_u64(avail.to_f64() / 1_073_741_824.0)
+        return (total_gb, free_gb)
+    }
+    (0u64, 0u64)
+}
+
+pub fn read_linux_cpu_temp_c() -> Option<u64> needs { std.sys.Fs } {
+    let best_prio: u64 = 99u64
+    let best_c: Option<u64> = .None
+    if fs_exists("/sys/class/thermal") {
+        let ents: Vec<std.sys.DirEntry> = list_dir_opt("/sys/class/thermal")
+        for ent in ents {
+            if !ent.name.starts_with("thermal_zone") { continue }
+            let dir: str = std.path.join("/sys/class/thermal", ent.name)
+            let .Some(raw_s) = read_text_opt(std.path.join(dir, "temp")) else { continue }
+            let .Some(raw) = parse_i64_opt(raw_s.trim()) else { continue }
+            if raw <= 0i64 { continue }
+            let c: u64 = if raw > 1000i64 { round_u64(raw.to_f64() / 1000.0) } else { raw.to_u64() }
+            if c < 10u64 || c > 130u64 { continue }
+            let ty: str = to_lower_ascii(read_text_opt(std.path.join(dir, "type")) ?? "").trim()
+            let prio: u64 = if ty.contains("x86_pkg_temp") || ty.contains("k10temp") || ty.contains("coretemp") || ty.contains("zenpower") || ty.contains("cpu") {
+                0u64
+            } else if ty.contains("acpitz") || ty.contains("soc") {
+                1u64
+            } else {
+                2u64
+            }
+            if prio < best_prio {
+                best_prio = prio
+                best_c = .Some(c)
+            }
+        }
+    }
+    if best_c.is_some() { return best_c }
+    if fs_exists("/sys/class/hwmon") {
+        let ents: Vec<std.sys.DirEntry> = list_dir_opt("/sys/class/hwmon")
+        for ent in ents {
+            let tfile: str = std.path.join(std.path.join("/sys/class/hwmon", ent.name), "temp1_input")
+            if !fs_exists(tfile) { continue }
+            let .Some(raw_s) = read_text_opt(tfile) else { continue }
+            let .Some(raw) = parse_i64_opt(raw_s.trim()) else { continue }
+            if raw <= 0i64 { continue }
+            let c: u64 = if raw > 1000i64 { round_u64(raw.to_f64() / 1000.0) } else { raw.to_u64() }
+            if c >= 10u64 && c <= 130u64 { return .Some(c) }
+        }
+    }
+    .None
+}
+
+priv fn detect_linux_physical_cores() -> Option<u64> needs { std.sys.Fs } {
+    if fs_exists("/proc/cpuinfo") {
+        let txt: str = read_text_opt("/proc/cpuinfo") ?? ""
+        if parse_linux_physical_cores(txt) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn detect_linux_disk_model() -> Option<str> needs { std.sys.Fs } {
+    let root_base: Option<str> = .None
+    if fs_exists("/proc/mounts") {
+        let mtxt: str = read_text_opt("/proc/mounts") ?? ""
+        for line in mtxt.lines() {
+            let parts: Vec<str> = split_ws(line)
+            if parts.len() >= 2u64 && parts[1u64] == "/" && parts[0u64].starts_with("/dev/") {
+                let dev: str = parts[0u64][5u64..parts[0u64].len()].clone()
+                if dev.starts_with("nvme") {
+                    let p_idx: Option<u64> = find_opt(dev, "p")
+                    root_base = match p_idx { .Some(idx) => .Some(dev[0u64..idx].clone()), .None => .Some(dev) }
+                } else {
+                    let end: u64 = 0u64
+                    while end < dev.len() && is_ascii_alpha(dev.byte(end)) { end += 1u64 }
+                    if end > 0u64 { root_base = .Some(dev[0u64..end].clone()) }
+                }
+                break
+            }
+        }
+    }
+    if root_base is .Some(rb) {
+        let p: str = "/sys/block/${rb}/device/model"
+        if fs_exists(p) {
+            let m: str = collapse_ws((read_text_opt(p) ?? "").replace("_", " "))
+            if !m.is_empty() { return .Some(m) }
+        }
+    }
+    if fs_exists("/sys/block") {
+        let ents: Vec<std.sys.DirEntry> = list_dir_opt("/sys/block")
+        for ent in ents {
+            let nm: str = ent.name.clone()
+            if nm.starts_with("loop") || nm.starts_with("ram") || nm.starts_with("dm-") || nm.starts_with("sr") || nm.starts_with("zram") || nm.starts_with("fd") {
+                continue
+            }
+            let p: str = "/sys/block/${nm}/device/model"
+            if fs_exists(p) {
+                let m: str = collapse_ws((read_text_opt(p) ?? "").replace("_", " "))
+                if !m.is_empty() { return .Some(m) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_linux_edac_ram_model() -> Option<str> needs { std.sys.Fs } {
+    if !fs_exists("/sys/devices/system/edac/mc") { return .None }
+    let mcs: Vec<std.sys.DirEntry> = list_dir_opt("/sys/devices/system/edac/mc")
+    for mc in mcs {
+        if !mc.name.starts_with("mc") { continue }
+        let mc_dir: str = std.path.join("/sys/devices/system/edac/mc", mc.name)
+        let dimms: Vec<std.sys.DirEntry> = list_dir_opt(mc_dir)
+        for dimm in dimms {
+            if !dimm.name.starts_with("dimm") && !dimm.name.starts_with("rank") { continue }
+            let tfile: str = std.path.join(std.path.join(mc_dir, dimm.name), "dimm_mem_type")
+            if !fs_exists(tfile) { continue }
+            let raw: str = read_text_opt(tfile) ?? ""
+            let toks: Vec<str> = split_ws(raw)
+            for tok in toks {
+                let cleaned: str = tok.replace("-", "")
+                if is_ddr_token(cleaned) {
+                    let mt: str = to_upper_ascii(cleaned)
+                    let efile: str = std.path.join(std.path.join(mc_dir, dimm.name), "dimm_edac_mode")
+                    let mode: str = to_lower_ascii(read_text_opt(efile) ?? "").trim()
+                    let ecc: bool = !mode.is_empty() && mode != "none" && mode != "unknown"
+                    return if ecc { .Some("${mt} ECC") } else { .Some(mt) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn detect_hardware(workspace_dir: str, gpu: Option<GpuSample>) -> HardwareInfo needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    let cores: u64 = os_cores()
+    let (ram_total_gb, _, _): (f64, f64, u64) = get_ram_info()
+    let (disk_total_gb, _): (u64, u64) = get_disk_info(workspace_dir)
+    let raw_cpu: str = os_cpu_model_raw()
+    let cleaned_cpu: str = clean_cpu_model(raw_cpu)
+    let cpu_model: Option<str> = if cleaned_cpu.is_empty() { .None } else { .Some(cleaned_cpu) }
+
+    let physical_cores: Option<u64> = .None
+    let ram_model: Option<str> = .None
+    let disk_model: Option<str> = .None
+
+    if !os_is_windows() {
+        physical_cores = detect_linux_physical_cores()
+        let dmi: RunCapture = run_capture("dmidecode", ["-t", "memory"], "", "", 1000u64)
+        ram_model = if dmi.ok && !dmi.stdout.is_empty() {
+            match parse_linux_dmi_memory(dmi.stdout) {
+                .Some(m) => .Some(m),
+                .None => detect_linux_edac_ram_model(),
+            }
+        } else {
+            detect_linux_edac_ram_model()
+        }
+        disk_model = detect_linux_disk_model()
+    } else {
+        let drive: str = if workspace_dir.len() >= 1u64 && is_ascii_alpha(workspace_dir.byte(0u64)) {
+            to_upper_ascii(workspace_dir[0u64..1u64].clone())
+        } else {
+            "C"
+        }
+        let ps: str = "$$cpu = (Get-CimInstance -ErrorAction SilentlyContinue Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum; $$mem = Get-CimInstance -ErrorAction SilentlyContinue Win32_PhysicalMemory | Select-Object -First 1 SMBIOSMemoryType,MemoryType,ConfiguredClockSpeed,Speed,DataWidth,TotalWidth; $$disk = Get-Partition -DriveLetter ${drive} -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FriendlyName; if (-not $$disk) { $$disk = Get-CimInstance -ErrorAction SilentlyContinue Win32_DiskDrive | Where-Object { $$_.InterfaceType -ne 'USB' } | Sort-Object Index | Select-Object -First 1 -ExpandProperty Model }; $$mtype = if ($$mem.SMBIOSMemoryType -and $$mem.SMBIOSMemoryType -gt 0) { $$mem.SMBIOSMemoryType } else { $$mem.MemoryType }; $$mecc = ($$mem.TotalWidth -and $$mem.DataWidth -and ($$mem.TotalWidth -gt $$mem.DataWidth)); [PSCustomObject]@{ physicalCores = $$cpu; memType = $$mtype; memSpeed = if ($$mem.ConfiguredClockSpeed) { $$mem.ConfiguredClockSpeed } else { $$mem.Speed }; memEcc = [bool]$$mecc; diskModel = $$disk } | ConvertTo-Json -Compress"
+        let r: RunCapture = run_capture("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], "", "", 4500u64)
+        if r.ok && !r.stdout.trim().is_empty() {
+            let _p: Result<(), std.json.Bad> = try {
+                let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(r.stdout.trim()).view_of())
+                if c.opt_u64("physicalCores")? is .Some(pc) {
+                    if pc > 0u64 { physical_cores = .Some(pc) }
+                }
+                let mtype: u64 = c.opt_u64("memType")? ?? 0u64
+                let mspeed: u64 = c.opt_u64("memSpeed")? ?? 0u64
+                let mecc: bool = c.bool_or("memEcc", false)?
+                ram_model = format_smbios_ram(mtype, mspeed, mecc)
+                if c.opt_str("diskModel")? is .Some(dm) {
+                    let cdm: str = collapse_ws(dm)
+                    if !cdm.is_empty() { disk_model = .Some(cdm) }
+                }
+            }
+        }
+    }
+
+    let gpu_name: Option<str> = match gpu { .Some(g) => .Some(g.name.clone()), .None => .None }
+    let vram_total_gb: f64 = match gpu { .Some(g) => g.vram_total_gb, .None => 0.0 }
+
+    HardwareInfo {
+        hostname: os_hostname(),
+        platform: os_platform(),
+        arch: os_arch(),
+        cores,
+        cpu_model,
+        physical_cores,
+        ram_total_gb,
+        ram_model,
+        disk_total_gb,
+        disk_model,
+        gpu_name,
+        vram_total_gb,
+    }
+}
+
+pub fn gpu_probes_disabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("PC_SANDBOX_NO_GPU_PROBE") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+priv fn linux_has_render_gpu() -> bool needs { std.sys.Fs } {
+    if !fs_exists("/sys/class/drm") { return false }
+    let ents: Vec<std.sys.DirEntry> = list_dir_opt("/sys/class/drm")
+    for ent in ents {
+        if ent.name.starts_with("renderD") && is_all_digits(ent.name[7u64..ent.name.len()].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn linux_has_lavapipe() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let xdg: str = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => std.path.join(user_home(), ".config"),
+    }
+    let dirs: Vec<str> = [xdg, "/etc", "/usr/local/share", "/usr/share"]
+    for base in dirs {
+        let icd_dir: str = std.path.join(std.path.join(base, "vulkan"), "icd.d")
+        let ents: Vec<std.sys.DirEntry> = list_dir_opt(icd_dir)
+        for ent in ents {
+            if ent.name.starts_with("lvp_icd") && ent.name.ends_with(".json") { return true }
+        }
+    }
+    false
+}
+
+pub fn detect_worker_capabilities(has_nvidia: bool) -> WorkerCapabilities needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SysShim } {
+    let is_win: bool = os_is_windows()
+    let skip_gpu: bool = gpu_probes_disabled()
+    let targets_r: RunCapture = run_capture("rustup", ["target", "list", "--installed"], "", "", 3500u64)
+    let rust_r: RunCapture = run_capture("rustc", ["-vV"], "", "", 3500u64)
+    let host: str = ""
+    if rust_r.ok {
+        for line in rust_r.stdout.lines() {
+            if line.starts_with("host:") {
+                host = line[5u64..line.len()].trim()
+                break
+            }
+        }
+    }
+    let cross_set: Set<str> = Set.new<str>()
+    if !host.is_empty() && targets_r.ok {
+        for tok in split_ws(targets_r.stdout) {
+            if !tok.is_empty() && tok != host {
+                let _ = cross_set.insert(tok.clone())
+            }
+        }
+    }
+    if !is_win {
+        let mingw: RunCapture = run_capture("x86_64-w64-mingw32-gcc", ["-dumpmachine"], "", "", 2000u64)
+        if mingw.ok && mingw.stdout.trim() == "x86_64-w64-mingw32" {
+            let _ = cross_set.insert("x86_64-pc-windows-gnu")
+        }
+    }
+    let cross_targets: Vec<str> = []
+    let cv: [str] = cross_set.items_view()
+    for i in 0..cv.len() { cross_targets.push(cv[i].clone()) }
+    cross_targets.sort()
+
+    let sw_vk: bool = false
+    let hw_vk: bool = false
+    if !skip_gpu {
+        let vk: RunCapture = run_capture("vulkaninfo", ["--summary"], "", "", 3500u64)
+        if vk.ok {
+            let saw_any: bool = false
+            for line in vk.stdout.lines() {
+                if line.contains("PHYSICAL_DEVICE_TYPE_") {
+                    saw_any = true
+                    if line.contains("PHYSICAL_DEVICE_TYPE_CPU") {
+                        sw_vk = true
+                    } else {
+                        hw_vk = true
+                    }
+                }
+            }
+            if !saw_any && !is_win && linux_has_lavapipe() { sw_vk = true }
+        } else if !is_win && linux_has_lavapipe() {
+            sw_vk = true
+        }
+    }
+    let cuda: bool = !skip_gpu && has_nvidia
+    let physical_gpu: bool = cuda || hw_vk || (!skip_gpu && !is_win && linux_has_render_gpu())
+    let gpu_apis: Vec<str> = []
+    if cuda { gpu_apis.push("cuda") }
+    if hw_vk || sw_vk { gpu_apis.push("vulkan") }
+    WorkerCapabilities {
+        os_name: .Some(if is_win { "windows" } else { os_platform() }),
+        gpu_apis,
+        gpu_software: sw_vk && !physical_gpu,
+        cross_targets,
+    }
+}
+
+// ---------- Env Verify (manifestDigest + parseVerifyJson + probeEnvVerify) ----------
+
+pub struct EnvVerifyResult {
+    pub ok: bool,
+    pub digest: Option<str>,
+    pub passed: u64,
+    pub total: u64,
+    pub failed: Vec<str>,
+    pub checked_at: str,
+    pub reason: Option<str>,
+}
+
+pub fn EnvVerifyResult.clone_ev(e: EnvVerifyResult) -> EnvVerifyResult {
+    EnvVerifyResult {
+        ok: e.ok,
+        digest: e.digest.clone(),
+        passed: e.passed,
+        total: e.total,
+        failed: e.failed.clone(),
+        checked_at: e.checked_at.clone(),
+        reason: e.reason.clone(),
+    }
+}
+
+pub fn write_env_verify_json(mut out: std.bytes.Bytes, e: EnvVerifyResult) {
+    out.push_str("{\"ok\":")
+    push_bool(mut out, e.ok)
+    out.push_str(",\"digest\":")
+    push_opt_str(mut out, e.digest)
+    out.push_str(",\"passed\":")
+    out.push_u64(e.passed)
+    out.push_str(",\"total\":")
+    out.push_u64(e.total)
+    out.push_str(",\"failed\":[")
+    for i in 0..e.failed.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, e.failed[i])
+    }
+    out.push_str("],\"checkedAt\":")
+    push_json_str(mut out, e.checked_at)
+    if e.reason is .Some(r) {
+        out.push_str(",\"reason\":")
+        push_json_str(mut out, r)
+    }
+    out.push_byte(125u8)
+}
+
+pub fn manifest_digest_text(content: str) -> str {
+    let norm: str = content.replace("\r\n", "\n").replace("\r", "\n").trim()
+    let hex: str = sha256_hex_str(norm)
+    "sha256:${hex[0u64..16u64]}"
+}
+
+pub fn parse_verify_json(stdout: str, exit_code: i32, checked_at: str, digest: Option<str>) -> EnvVerifyResult {
+    let fail_closed: EnvVerifyResult = EnvVerifyResult {
+        ok: false,
+        digest: digest.clone(),
+        passed: 0u64,
+        total: 0u64,
+        failed: [],
+        checked_at: checked_at.clone(),
+        reason: .Some("invalid verify.ts JSON output (exit ${exit_code})"),
+    }
+    let trimmed: str = stdout.trim()
+    if trimmed.is_empty() { return fail_closed }
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    try {
+        let kind: std.json.Kind = c.kind()?
+        if !(kind is std.json.Kind.Object) { return fail_closed }
+        let ok_field: bool = c.field("ok")?.as_bool()?
+        let passed: u64 = c.field("passed")?.as_u64()?
+        let total: u64 = c.field("total")?.as_u64()?
+        if passed > total { return fail_closed }
+        let failed: Vec<str> = []
+        let has_results: bool = false
+        let has_failed: bool = false
+        if c.get_field("results")? is .Some(rc) {
+            if rc.kind()? is std.json.Kind.Array {
+                has_results = true
+                loop {
+                    let elem_opt: Option<std.json.Cursor> = rc.next_elem()?
+                    let .Some(elem) = elem_opt else { break }
+                    let ok_r: Result<bool, std.json.Bad> = try { elem.field("ok")?.as_bool()? }
+                    let is_ok: bool = ok_r.ok() ?? false
+                    if !is_ok {
+                        let nm_r: Result<Option<str>, std.json.Bad> = try { elem.opt_str("name")? }
+                        let nm: str = (nm_r.ok() ?? .None) ?? "unknown"
+                        let nt: str = nm.trim()
+                        failed.push(if nt.is_empty() { "unknown" } else { nt })
+                    }
+                }
+            }
+        } else if c.get_field("failed")? is .Some(fc) {
+            if fc.kind()? is std.json.Kind.Array {
+                has_failed = true
+                loop {
+                    let elem_opt: Option<std.json.Cursor> = fc.next_elem()?
+                    let .Some(elem) = elem_opt else { break }
+                    let s_r: Result<str, std.json.Bad> = try { elem.as_str()? }
+                    let s: str = (s_r.ok() ?? "").trim()
+                    if !s.is_empty() { failed.push(s) }
+                }
+            }
+        }
+        if !has_results && !has_failed { return fail_closed }
+        let ok: bool = exit_code == 0i32 && ok_field && total > 0u64 && passed == total && failed.is_empty()
+        let reason: Option<str> = if ok {
+            .None
+        } else if !failed.is_empty() {
+            .Some("failed tools: ${std.text.join(failed, ", ")}")
+        } else {
+            .Some("${passed}/${total} tools passed")
+        }
+        EnvVerifyResult { ok, digest: digest.clone(), passed, total, failed, checked_at: checked_at.clone(), reason }
+    } catch {
+        std.json.Bad { .. } => fail_closed,
+    }
+}
+
+pub fn probe_env_verify() -> Option<EnvVerifyResult> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SysShim } {
+    if std.sys.Env.var("COMPUTE_SKIP_ENV_VERIFY") is .Some(v) {
+        if v == "1" { return .None }
+    }
+    let checked_at: str = os_iso_utc(os_unix_ms())
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("COMPUTE_ENV_DIR") is .Some(d) {
+        if !d.trim().is_empty() { dirs.push(d.trim()) }
+    }
+    dirs.push(std.path.join(std.path.join(user_home(), ".compute-fleet"), "env"))
+    dirs.push("/opt/compute-env")
+    let found_mise: Option<str> = .None
+    let found_verify: Option<str> = .None
+    for d in dirs {
+        let m: str = std.path.join(d, "mise.toml")
+        let v: str = std.path.join(d, "verify.ts")
+        if fs_exists(m) && fs_exists(v) {
+            found_mise = .Some(m)
+            found_verify = .Some(v)
+            break
+        }
+        if fs_exists(m) && found_mise.is_none() {
+            found_mise = .Some(m)
+        }
+    }
+    let .Some(mise_path) = found_mise else {
+        return .Some(EnvVerifyResult {
+            ok: false, digest: .None, passed: 0u64, total: 0u64, failed: [], checked_at, reason: .Some("mise.toml not found"),
+        })
+    }
+    let .Some(content) = read_text_opt(mise_path) else {
+        return .Some(EnvVerifyResult {
+            ok: false, digest: .None, passed: 0u64, total: 0u64, failed: [], checked_at, reason: .Some("could not read mise.toml"),
+        })
+    }
+    let digest: str = manifest_digest_text(content)
+    let .Some(verify_path) = found_verify else {
+        return .Some(EnvVerifyResult {
+            ok: false, digest: .Some(digest), passed: 0u64, total: 0u64, failed: [], checked_at, reason: .Some("env/verify.ts not found"),
+        })
+    }
+    let bun_bin: str = match std.sys.Env.var("BUN_BIN") {
+        .Some(b) if !b.is_empty() => b,
+        _ => "bun",
+    }
+    let res: RunCapture = run_capture(bun_bin, [verify_path, "--manifest", mise_path, "--json"], "", "", 15_000u64)
+    .Some(parse_verify_json(res.stdout, res.code, checked_at, .Some(digest)))
+}
+
+// ---------- Jitter Tracker (0-subprocess 250ms wakeup overshoot ring) ----------
+
+pub struct JitterState {
+    pub samples_ms: Vec<f64>,
+    pub drops_since_drain: u64,
+}
+
+pub fn JitterState.new() -> JitterState {
+    JitterState { samples_ms: [], drops_since_drain: 0u64 }
+}
+
+pub fn JitterState.record(mut j: JitterState, overshoot_ms: f64) {
+    let clamped: f64 = if overshoot_ms < 0.0 { 0.0 } else { overshoot_ms }
+    j.samples_ms.push(clamped)
+    if j.samples_ms.len() > 24u64 {
+        let trimmed: Vec<f64> = j.samples_ms.slice(j.samples_ms.len() - 24u64, j.samples_ms.len())
+        j.samples_ms = trimmed
+    }
+    if clamped > 16.67 {
+        j.drops_since_drain += 1u64
+    }
+}
+
+pub fn JitterState.drain(mut j: JitterState) -> (u64, u64) {
+    let drops: u64 = j.drops_since_drain
+    j.drops_since_drain = 0u64
+    if j.samples_ms.is_empty() { return (drops, 0u64) }
+    let sorted: Vec<f64> = j.samples_ms.clone()
+    // Insertion sort on <=24 elements
+    for i in 1..sorted.len() {
+        let key: f64 = sorted[i]
+        let k: u64 = i
+        while k > 0u64 && sorted[k - 1u64] > key {
+            sorted[k] = sorted[k - 1u64]
+            k -= 1u64
+        }
+        sorted[k] = key
+    }
+    let idx: u64 = ((0.99 * sorted.len().to_f64()).to_u64())
+    let safe_idx: u64 = if idx >= sorted.len() { sorted.len() - 1u64 } else { idx }
+    let p99: f64 = sorted[safe_idx]
+    (drops, round_u64(p99 * 10.0))
+}
+
+// ---------- Machine facts parser (`parseProbe` schema from tools/compute-pool/facts.mjs) ----------
+
+pub struct ProbeJdk {
+    pub major: u64,
+    pub path: str,
+}
+
+pub fn parse_probe_facts_json(text: str, persists: bool, source: str, as_of: str) -> Option<str> {
+    let os_name: Option<str> = .None
+    let host: Option<str> = .None
+    let threads: Option<u64> = .None
+    let ram_gb: Option<f64> = .None
+    let disk_free_gb: Option<u64> = .None
+    let rootfs: Option<str> = .None
+    let systemd_user: Option<bool> = .None
+    let jdks: Vec<ProbeJdk> = []
+    let jdk_paths: Set<str> = Set.new<str>()
+    let rust_tcs: Vec<str> = []
+    let rust_set: Set<str> = Set.new<str>()
+    let tools: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let gpu_name: Option<str> = .None
+    let gpu_vram: Option<u64> = .None
+
+    for raw in text.lines() {
+        let line: str = raw.trim()
+        let sp_opt: Option<u64> = find_opt(line, " ")
+        let .Some(sp) = sp_opt else { continue }
+        let k: str = line[0u64..sp].clone()
+        let v: str = line[(sp + 1u64)..line.len()].trim()
+        if k == "os" {
+            let vl: str = to_lower_ascii(v)
+            os_name = if vl.starts_with("mingw") || vl.starts_with("msys") || vl.starts_with("cygwin") { .Some("windows") } else { .Some(v) }
+        } else if k == "host" {
+            host = .Some(v)
+        } else if k == "threads" {
+            if parse_u64_opt(v) is .Some(n) { threads = .Some(n) }
+        } else if k == "ramGb" {
+            if parse_f64_opt(v) is .Some(f) { ram_gb = .Some(f) }
+        } else if k == "diskFreeGb" {
+            if parse_u64_opt(v) is .Some(n) { disk_free_gb = .Some(n) }
+        } else if k == "rootfs" {
+            rootfs = .Some(v)
+        } else if k == "systemdUser" {
+            systemd_user = .Some(v == "1")
+        } else if k == "jdk" {
+            if find_opt(v, " ") is .Some(idx) {
+                let m: u64 = parse_u64_opt(v[0u64..idx].trim()) ?? 0u64
+                let jp: str = v[(idx + 1u64)..v.len()].trim()
+                if m > 0u64 && !jp.is_empty() && jdk_paths.insert(jp.clone()) {
+                    jdks.push(ProbeJdk { major: m, path: jp })
+                }
+            }
+        } else if k == "rustToolchain" {
+            if !v.is_empty() && rust_set.insert(v.clone()) { rust_tcs.push(v) }
+        } else if k == "tool" {
+            let toks: Vec<str> = split_ws(v)
+            if !toks.is_empty() {
+                let tname: str = toks[0u64].clone()
+                let tver: str = if toks.len() >= 2u64 { toks[1u64].clone() } else { "-" }
+                tools.insert(tname, if tver == "-" { .None } else { .Some(tver) })
+            }
+        } else if k == "gpu" {
+            let parts: Vec<str> = v.split(",")
+            if parts.len() >= 1u64 {
+                let gn: str = parts[0u64].trim()
+                if !gn.is_empty() {
+                    gpu_name = .Some(gn)
+                    if parts.len() >= 2u64 {
+                        let mb: f64 = parse_f64_opt(parts[1u64].trim()) ?? 0.0
+                        if mb > 0.0 { gpu_vram = .Some(round_u64(mb / 1024.0)) }
+                    }
+                }
+            }
+        }
+    }
+    if os_name.is_none() { return .None }
+    rust_tcs.sort()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":1,\"key\":null,\"asOf\":")
+    push_json_str(mut out, as_of)
+    out.push_str(",\"source\":")
+    push_json_str(mut out, source)
+    out.push_str(",\"os\":")
+    push_opt_str(mut out, os_name)
+    out.push_str(",\"host\":")
+    push_opt_str(mut out, host)
+    out.push_str(",\"threads\":")
+    push_opt_u64(mut out, threads)
+    out.push_str(",\"ramGb\":")
+    match ram_gb { .Some(f) => push_js_fixed(mut out, f, 1u64), .None => out.push_str("null") }
+    out.push_str(",\"diskFreeGb\":")
+    push_opt_u64(mut out, disk_free_gb)
+    out.push_str(",\"diskPersists\":")
+    push_bool(mut out, persists)
+    out.push_str(",\"rootfs\":")
+    push_opt_str(mut out, rootfs)
+    out.push_str(",\"systemdUser\":")
+    match systemd_user { .Some(b) => push_bool(mut out, b), .None => out.push_str("null") }
+    out.push_str(",\"jdks\":[")
+    for i in 0..jdks.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"major\":")
+        out.push_u64(jdks[i].major)
+        out.push_str(",\"path\":")
+        push_json_str(mut out, jdks[i].path)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"rustToolchains\":[")
+    for i in 0..rust_tcs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, rust_tcs[i])
+    }
+    out.push_str("],\"tools\":{")
+    let tkeys: [str] = tools.keys_view()
+    for i in 0..tkeys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let tk: str = tkeys[i].clone()
+        push_json_str(mut out, tk)
+        out.push_byte(58u8)
+        let tv: Option<str> = tools.lookup(tk) ?? .None
+        push_opt_str(mut out, tv)
+    }
+    out.push_str("},\"gpu\":")
+    if gpu_name is .Some(gn) {
+        out.push_str("{\"name\":")
+        push_json_str(mut out, gn)
+        out.push_str(",\"vramGb\":")
+        push_opt_u64(mut out, gpu_vram)
+        out.push_byte(125u8)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(125u8)
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn probe_worker_facts_json(persists: bool) -> Option<str> needs { std.sys.Env, std.sys.Clock, SysShim } {
+    if std.sys.Env.var("COMPUTE_SKIP_FACTS_PROBE") is .Some(v) {
+        if v == "1" { return .None }
+    }
+    let as_of: str = os_iso_utc(os_unix_ms())
+    let src: str = "worker hello (${to_lower_ascii(os_hostname())})"
+    if os_is_windows() {
+        let ps: str = "\"os windows\"; \"host $$env:COMPUTERNAME\"; \"threads $$([Environment]::ProcessorCount)\"; $$ram = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory; if ($$ram) { \"ramGb $$([math]::Round($$ram / 1GB, 1))\" }; $$drv = Get-PSDrive ($$env:USERPROFILE.Substring(0,1)) -ErrorAction SilentlyContinue; if ($$drv) { \"diskFreeGb $$([math]::Floor($$drv.Free / 1GB))\" }; \"rootfs ntfs\"; \"systemdUser 0\""
+        let enc: str = encode_utf16le_base64(ps)
+        let r: RunCapture = run_capture("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc], "", "", 10_000u64)
+        return parse_probe_facts_json(r.stdout, persists, src, as_of)
+    }
+    let sh: str = "echo \"os $$(uname -s | tr A-Z a-z)\"\necho \"host $$(hostname 2>/dev/null || uname -n)\"\necho \"threads $$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)\"\nawk '/^MemTotal:/ { printf \"ramGb %.1f\\n\", $$2 / 1048576 }' /proc/meminfo 2>/dev/null\ndf -Pk \"$$HOME\" 2>/dev/null | awk 'NR==2 { printf \"diskFreeGb %.0f\\n\", $$4 / 1048576 }'\necho \"rootfs $$(stat -f -c %T / 2>/dev/null || echo unknown)\"\nif systemctl --user is-system-running >/dev/null 2>&1; then echo \"systemdUser 1\"; else echo \"systemdUser 0\"; fi\ncommand -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | awk 'NF { print \"rustToolchain \" $$1 }'\nfor t in bun node npm cargo rustc go python3 java javac git rg jq docker kache cc gcc zstd rsync tar curl unzip mise systemd-run nvidia-smi pnpm; do if command -v \"$$t\" >/dev/null 2>&1; then echo \"tool $$t present\"; else echo \"tool $$t -\"; fi; done\ncommand -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | sed 's/^/gpu /'\ntrue\n"
+    let r: RunCapture = run_capture("bash", ["-s"], "", sh, 10_000u64)
+    parse_probe_facts_json(r.stdout, persists, src, as_of)
+}
+
+pub fn is_known_game_proc_name(name: str) -> bool {
+    let lo: str = to_lower_ascii(name.trim())
+    lo == "marathon" || lo == "shootergame" || lo == "factorio" || lo == "subnautica" || lo == "subnautica2"
+        || lo == "borderlands2" || lo == "rob run" || lo == "simulator" || lo == "cs2"
+        || lo == "valorant-win64-shipping" || lo == "eldenring" || lo == "helldivers2"
+}
+
+pub fn detect_visible_game_win() -> Option<str> needs { std.sys.Clock, SysShim } {
+    if !os_is_windows() { return .None }
+    let r: RunCapture = run_capture(
+        "powershell",
+        ["-NoProfile", "-Command", "Get-Process | Where-Object { $$_.MainWindowHandle -ne 0 -and $$_.MainWindowTitle } | Select-Object -ExpandProperty ProcessName"],
+        "",
+        "",
+        2500u64,
+    )
+    if !r.ok { return .None }
+    for raw in r.stdout.lines() {
+        let clean: str = raw.trim()
+        if is_known_game_proc_name(clean) { return .Some(clean) }
+    }
+    .None
+}

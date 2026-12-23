@@ -1,0 +1,964 @@
+/// Shared worker runtime state, config.json persistence, FleetHub owner REST helpers,
+/// and the loopback HTTP local control server (`127.0.0.1:<controlPort>`).
+namespace compute_worker
+
+pub enum WsOutMsg {
+    Text(str),
+    Binary(Vec<u8>),
+    Close(u16, str),
+}
+
+pub struct SandboxInfo {
+    pub has_user_systemd: bool,
+    pub has_cpu_ctl: bool,
+    pub has_mem_ctl: bool,
+    pub has_io_ctl: bool,
+    pub overlay_kind: Option<str>,
+    pub own_unit: Option<str>,
+    pub scope_prefix: str,
+}
+
+pub fn SandboxInfo.default_for(state_dir: str) -> SandboxInfo {
+    SandboxInfo {
+        has_user_systemd: false,
+        has_cpu_ctl: true,
+        has_mem_ctl: true,
+        has_io_ctl: true,
+        overlay_kind: .None,
+        own_unit: .None,
+        scope_prefix: scope_prefix_for_dir(state_dir),
+    }
+}
+
+pub fn SandboxInfo.clone_info(s: SandboxInfo) -> SandboxInfo {
+    SandboxInfo {
+        has_user_systemd: s.has_user_systemd,
+        has_cpu_ctl: s.has_cpu_ctl,
+        has_mem_ctl: s.has_mem_ctl,
+        has_io_ctl: s.has_io_ctl,
+        overlay_kind: s.overlay_kind.clone(),
+        own_unit: s.own_unit.clone(),
+        scope_prefix: s.scope_prefix.clone(),
+    }
+}
+
+pub struct RunningJob {
+    pub job_id: str,
+    pub job_num: u64,
+    pub name: str,
+    pub kind: str,
+    pub cmd: str,
+    pub walled: bool,
+    pub started_at: str,
+    pub started_at_ms: u64,
+    pub unit: str,
+    pub in_scope: bool,
+    pub proc_handle: i64,
+    pub cancelled: bool,
+    pub hot: Option<str>,
+}
+
+pub struct PendingInput {
+    pub msg_json: str,
+    pub ws_chunks: u64,
+    pub parts: Map<u64, str>,
+}
+
+pub struct WorkerConfig {
+    pub hub_url: str,
+    pub ws_token: str,
+    pub join_token: str,
+    pub invite_token: str,
+    pub device_id: str,
+    pub node_id: str,
+    pub label: str,
+    pub owner_token: str,
+    pub control_token: str,
+    pub state_dir: str,
+    pub workspace_dir: str,
+    pub store_dir: str,
+    pub config_file: str,
+    pub guest: bool,
+    pub friend: bool,
+    pub dedicated: bool,
+    pub ephemeral: bool,
+    pub no_wall: bool,
+    pub win_exec_exe: Option<str>,
+}
+
+pub fn WorkerConfig.clone_cfg(c: WorkerConfig) -> WorkerConfig {
+    WorkerConfig {
+        hub_url: c.hub_url.clone(),
+        ws_token: c.ws_token.clone(),
+        join_token: c.join_token.clone(),
+        invite_token: c.invite_token.clone(),
+        device_id: c.device_id.clone(),
+        node_id: c.node_id.clone(),
+        label: c.label.clone(),
+        owner_token: c.owner_token.clone(),
+        control_token: c.control_token.clone(),
+        state_dir: c.state_dir.clone(),
+        workspace_dir: c.workspace_dir.clone(),
+        store_dir: c.store_dir.clone(),
+        config_file: c.config_file.clone(),
+        guest: c.guest,
+        friend: c.friend,
+        dedicated: c.dedicated,
+        ephemeral: c.ephemeral,
+        no_wall: c.no_wall,
+        win_exec_exe: c.win_exec_exe.clone(),
+    }
+}
+
+pub struct WorkerShared {
+    pub stopped: bool,
+    pub leave_requested: bool,
+    pub leave_reason: str,
+    pub ws_connected: bool,
+    pub connected_at_ms: u64,
+    pub limits: Option<WorkerLimits>,
+    pub pending_patch: Option<LimitPatch>,
+    pub host_access: HostAccessState,
+    pub wall_ready: Option<bool>,
+    pub caps: Vec<str>,
+    pub hardware: HardwareInfo,
+    pub capabilities: WorkerCapabilities,
+    pub env_verify: Option<EnvVerifyResult>,
+    pub sandbox: SandboxInfo,
+    pub latest_gpu: Option<GpuSample>,
+    pub last_win_temp_c: Option<u64>,
+    pub last_win_game: Option<str>,
+    pub prev_cpu_times: Vec<CoreTime>,
+    pub jitter: JitterState,
+    pub last_telemetry: Option<TelemetrySnapshot>,
+    pub running_jobs: Map<str, RunningJob>,
+    pub pending_inputs: Map<str, PendingInput>,
+    pub next_job_num: u64,
+    pub out_queue: Vec<WsOutMsg>,
+    pub launch_queue: Vec<(JobRequest, Option<Vec<u8>>)>,
+    pub last_cache_check_ms: u64,
+    pub kache_present: bool,
+}
+
+pub struct WorkerContext {
+    pub cfg: WorkerConfig,
+    pub shared: std.sync.Shared<std.sync.Mutex<WorkerShared>>,
+}
+
+pub fn WorkerContext.share(ctx: WorkerContext) -> WorkerContext {
+    WorkerContext {
+        cfg: ctx.cfg.clone_cfg(),
+        shared: std.sync.Shared.share<std.sync.Mutex<WorkerShared>>(ctx.shared),
+    }
+}
+
+pub fn WorkerContext.release(move ctx: WorkerContext) {
+    let WorkerContext { shared, .. } = move ctx
+    std.sync.Shared.release_mutex<WorkerShared>(move shared)
+}
+
+pub fn WorkerContext.is_stopped(ctx: WorkerContext) -> bool {
+    std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { st => st.stopped })
+}
+
+pub fn WorkerContext.enqueue_text(ctx: WorkerContext, txt: str) {
+    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+        if st.ws_connected {
+            st.out_queue.push(.Text(txt.clone()))
+        }
+    })
+}
+
+pub fn WorkerContext.enqueue_binary(ctx: WorkerContext, data: Vec<u8>) {
+    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+        if st.ws_connected {
+            st.out_queue.push(.Binary(data.clone()))
+        }
+    })
+}
+
+pub fn WorkerContext.sync_cap(ctx: WorkerContext, cap_name: str, present: bool) {
+    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+        let found: bool = false
+        let next: Vec<str> = []
+        for c in st.caps {
+            if c == cap_name {
+                found = true
+                if present { next.push(c.clone()) }
+            } else {
+                next.push(c.clone())
+            }
+        }
+        if present && !found { next.push(cap_name.clone()) }
+        st.caps = next
+    })
+}
+
+pub fn collect_telemetry_live(ctx: WorkerContext) -> TelemetrySnapshot needs { std.sys.Fs, SysShim } {
+    let (_, ram_free_gb, ram_free_mb): (f64, f64, u64) = get_ram_info()
+    let (_, disk_free_gb): (u64, u64) = get_disk_info(ctx.cfg.workspace_dir)
+    let cur_cpu: Vec<CoreTime> = os_cpu_times()
+    let linux_temp: Option<u64> = if os_is_windows() { .None } else { read_linux_cpu_temp_c() }
+    let now_ms: u64 = os_unix_ms()
+    let updated_at: str = os_iso_utc(now_ms)
+
+    std.sync.Shared.with_mutex<WorkerShared, TelemetrySnapshot>(ctx.shared, { mut st =>
+        let (cpu_pct, core_util_pct): (u64, Vec<u8>) = compute_cpu_sample(st.prev_cpu_times, cur_cpu)
+        st.prev_cpu_times = cur_cpu
+        let (frame_drops, wake_p99_tenths_ms): (u64, u64) = st.jitter.drain()
+        let wake_p99_ms: f64 = round_u64(wake_p99_tenths_ms.to_f64()).to_f64() / 10.0
+        let gpu_util_pct: u64 = 0u64
+        let vram_used_gb: f64 = 0.0
+        let vram_used_mb: u64 = 0u64
+        let gpu_temp_c: Option<u64> = .None
+        if st.latest_gpu is .Some(g) {
+            gpu_util_pct = g.util_pct
+            vram_used_gb = g.vram_used_gb
+            vram_used_mb = g.vram_used_mb
+            gpu_temp_c = g.temp_c
+        }
+        let cpu_temp_c: Option<u64> = if os_is_windows() { st.last_win_temp_c } else { linux_temp }
+        let active_game: Option<str> = st.last_win_game.clone()
+        let active_jobs: Vec<ActiveJobSummary> = []
+        let keys: [str] = st.running_jobs.keys_view()
+        for i in 0..keys.len() {
+            let k: str = keys[i].clone()
+            if st.running_jobs.get_view(k) is .Some(j) {
+                active_jobs.push(ActiveJobSummary {
+                    job_id: j.job_id.clone(),
+                    name: j.name.clone(),
+                    kind: j.kind.clone(),
+                    cmd: j.cmd.clone(),
+                    started_at: j.started_at.clone(),
+                })
+            }
+        }
+        let snap: TelemetrySnapshot = TelemetrySnapshot {
+            cpu_pct,
+            core_util_pct,
+            cpu_temp_c,
+            ram_free_gb,
+            ram_free_mb,
+            disk_free_gb,
+            workspace_used_gb: 0u64,
+            gpu_util_pct,
+            vram_used_gb,
+            vram_used_mb,
+            gpu_temp_c,
+            frame_drops,
+            wake_p99_ms,
+            wake_p99_tenths_ms,
+            active_game,
+            active_jobs,
+            updated_at,
+            updated_at_ms: now_ms,
+        }
+        st.last_telemetry = .Some(snap.clone_snap())
+        snap
+    })
+}
+
+// ---------- config.json persistence ----------
+
+pub struct SavedConfig {
+    pub hub_url: Option<str>,
+    pub join_token: Option<str>,
+    pub invite_token: Option<str>,
+    pub device_id: Option<str>,
+    pub node_id: Option<str>,
+    pub label: Option<str>,
+    pub owner_token: Option<str>,
+    pub control_port: Option<u16>,
+    pub control_token: Option<str>,
+    pub dedicated: bool,
+}
+
+pub fn load_saved_config(file: str) -> SavedConfig needs { std.sys.Fs } {
+    let empty: SavedConfig = SavedConfig {
+        hub_url: .None,
+        join_token: .None,
+        invite_token: .None,
+        device_id: .None,
+        node_id: .None,
+        label: .None,
+        owner_token: .None,
+        control_port: .None,
+        control_token: .None,
+        dedicated: false,
+    }
+    let .Some(txt) = read_text_opt(file) else { return empty }
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let port_opt: Option<u16> = match c.opt_u64("controlPort")? {
+            .Some(p) if p > 0u64 && p <= 65535u64 => .Some(p.to_u16()),
+            _ => .None,
+        }
+        SavedConfig {
+            hub_url: c.opt_str("hubUrl")?,
+            join_token: c.opt_str("joinToken")?,
+            invite_token: c.opt_str("inviteToken")?,
+            device_id: c.opt_str("deviceId")?,
+            node_id: c.opt_str("nodeId")?,
+            label: c.opt_str("label")?,
+            owner_token: c.opt_str("ownerToken")?,
+            control_port: port_opt,
+            control_token: c.opt_str("controlToken")?,
+            dedicated: c.bool_or("dedicated", false)?,
+        }
+    } catch {
+        std.json.Bad { .. } => empty,
+    }
+}
+
+pub fn save_worker_config(cfg: WorkerConfig, control_port: Option<u16>, keep_tokens: bool) needs { std.sys.Fs, SysShim } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\n  \"hubUrl\": ")
+    push_json_str(mut out, cfg.hub_url)
+    if keep_tokens {
+        if !cfg.device_id.is_empty() {
+            out.push_str(",\n  \"deviceId\": ")
+            push_json_str(mut out, cfg.device_id)
+        } else if !cfg.invite_token.is_empty() {
+            out.push_str(",\n  \"inviteToken\": ")
+            push_json_str(mut out, cfg.invite_token)
+        } else if !cfg.join_token.is_empty() {
+            out.push_str(",\n  \"joinToken\": ")
+            push_json_str(mut out, cfg.join_token)
+        }
+    }
+    out.push_str(",\n  \"nodeId\": ")
+    push_json_str(mut out, cfg.node_id)
+    out.push_str(",\n  \"label\": ")
+    push_json_str(mut out, cfg.label)
+    out.push_str(",\n  \"ownerToken\": ")
+    push_json_str(mut out, cfg.owner_token)
+    out.push_str(",\n  \"controlPort\": ")
+    match control_port { .Some(p) => out.push_u64(p.to_u64()), .None => out.push_str("null") }
+    out.push_str(",\n  \"controlToken\": ")
+    push_json_str(mut out, cfg.control_token)
+    if cfg.dedicated {
+        out.push_str(",\n  \"dedicated\": true")
+    }
+    out.push_str("\n}\n")
+    let txt: str = out.into_str_lossy()
+    if write_text_ok(cfg.config_file, txt) {
+        let _ = os_chmod_600(cfg.config_file)
+    }
+}
+
+// ---------- FleetHub Owner REST helpers ----------
+
+pub fn owner_api_base(cfg: WorkerConfig) -> str {
+    "${cfg.hub_url}/api/owner/${url_encode_component(cfg.node_id)}"
+}
+
+pub fn push_limits_to_hub(ctx: WorkerContext, patch: LimitPatch) -> bool needs { http.Client } {
+    let url: str = "${owner_api_base(ctx.cfg)}/limits"
+    let body: str = limit_patch_to_json(patch.clone_patch())
+    let req: http.ClientRequest = http.ClientRequest.patch(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000u64, headers_ms: 8_000u64, total_ms: 8_000u64, idle_ms: 8_000u64 })
+    let req_r: Result<http.ClientRequest, http.InvalidHeader> = try { req.with_bearer(ctx.cfg.owner_token)? }
+    let .Ok(auth_req) = req_r else { return false }
+    let resp_r: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(auth_req)? }
+    let .Ok(resp) = resp_r else {
+        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+            st.pending_patch = match st.pending_patch {
+                .Some(prev) => .Some(merge_limit_patch(prev, patch.clone_patch())),
+                .None => .Some(patch.clone_patch()),
+            }
+        })
+        return false
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+            st.pending_patch = match st.pending_patch {
+                .Some(prev) => .Some(merge_limit_patch(prev, patch.clone_patch())),
+                .None => .Some(patch.clone_patch()),
+            }
+        })
+        return false
+    }
+    let txt: str = bytes_to_str_lossy(resp.body.view_of())
+    let cores: u64 = std.sync.Shared.with_mutex<WorkerShared, u64>(ctx.shared, { st => st.hardware.cores })
+    let parsed_r: Result<WorkerLimits, std.json.Bad> = try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        let lim_c: std.json.Cursor = c.field("node")?.field("limits")?
+        parse_limits_cursor(lim_c, cores)
+    }
+    match parsed_r {
+        .Ok(parsed) => {
+            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                st.limits = .Some(parsed)
+                st.pending_patch = .None
+            })
+        },
+        .Err(_) => {
+            std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.pending_patch = .None })
+        },
+    }
+    true
+}
+
+pub fn push_host_access_to_hub(cfg: WorkerConfig, enabled: bool, duration_sec: Option<u64>, auto_revoke: Option<bool>) -> bool needs { http.Client } {
+    let url: str = "${owner_api_base(cfg)}/host-access"
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"enabled\":")
+    push_bool(mut b, enabled)
+    if duration_sec is .Some(d) {
+        b.push_str(",\"durationSec\":")
+        b.push_u64(d)
+    }
+    if auto_revoke is .Some(ar) {
+        b.push_str(",\"autoRevoke\":")
+        push_bool(mut b, ar)
+    }
+    b.push_byte(125u8)
+    let body: str = b.into_str_lossy()
+    let req: http.ClientRequest = http.ClientRequest.patch(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000u64, headers_ms: 8_000u64, total_ms: 8_000u64, idle_ms: 8_000u64 })
+    let auth_r: Result<http.ClientRequest, http.InvalidHeader> = try { req.with_bearer(cfg.owner_token)? }
+    let .Ok(auth_req) = auth_r else { return false }
+    let res: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(auth_req)? }
+    match res {
+        .Ok(resp) => resp.status >= 200u16 && resp.status < 300u16,
+        .Err(_) => false,
+    }
+}
+
+pub fn delete_node_from_hub(cfg: WorkerConfig) needs { http.Client } {
+    let url: str = owner_api_base(cfg)
+    let req: http.ClientRequest = http.ClientRequest.delete(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64 })
+    let auth_r: Result<http.ClientRequest, http.InvalidHeader> = try { req.with_bearer(cfg.owner_token)? }
+    if auth_r is .Ok(auth_req) {
+        let _r: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(auth_req)? }
+    }
+}
+
+// ---------- Loopback HTTP Control Server ----------
+
+pub struct ControlReply {
+    pub status: u16,
+    pub body: str,
+}
+
+pub fn is_loopback_host(host_opt: Option<str>) -> bool {
+    let .Some(raw) = host_opt else { return false }
+    let trimmed: str = to_lower_ascii(raw.trim())
+    let col_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { NotFound {} => .None }
+    let host: str = match col_opt {
+        .Some(idx) => trimmed[0u64..idx].clone(),
+        .None => trimmed,
+    }
+    host == "127.0.0.1" || host == "localhost"
+}
+
+pub fn strip_query(path: str) -> str {
+    try {
+        let idx: u64 = path.find("?")?
+        path[0u64..idx].clone()
+    } catch {
+        NotFound {} => path.clone(),
+    }
+}
+
+pub struct ParsedHttpHead {
+    pub method: str,
+    pub path: str,
+    pub host: Option<str>,
+    pub origin: Option<str>,
+    pub auth: Option<str>,
+    pub content_length: u64,
+    pub body_start: u64,
+    pub close: bool,
+}
+
+pub enum HeadParse {
+    Incomplete,
+    Bad(u16, str),
+    Ready(ParsedHttpHead),
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn parse_control_http_head(buf: [u8]) -> HeadParse {
+    let .Some(end_idx) = find_crlfcrlf(buf) else {
+        if buf.len() > 16_384u64 { return .Bad(431u16, "headers too large") }
+        return .Incomplete
+    }
+    let head_str: str = try { std.text.from_utf8_slice(buf[0u64..end_idx])? } catch { std.Malformed { .. } => return .Bad(400u16, "bad request") }
+    let lines: Vec<str> = head_str.split("\r\n")
+    if lines.is_empty() { return .Bad(400u16, "empty request") }
+    let req_parts: Vec<str> = split_ws(lines[0u64])
+    if req_parts.len() < 2u64 { return .Bad(400u16, "bad request line") }
+    let method: str = req_parts[0u64].clone()
+    let path: str = req_parts[1u64].clone()
+    let close: bool = req_parts.len() >= 3u64 && req_parts[2u64] == "HTTP/1.0"
+    let host: Option<str> = .None
+    let origin: Option<str> = .None
+    let auth: Option<str> = .None
+    let content_length: u64 = 0u64
+    for i in 1..lines.len() {
+        let l: str = lines[i].clone()
+        let col_opt: Option<u64> = try { .Some(l.find(":")?) } catch { NotFound {} => .None }
+        let .Some(col) = col_opt else { continue }
+        let k: str = to_lower_ascii(l[0u64..col].trim())
+        let v: str = l[(col + 1u64)..l.len()].trim()
+        if k == "host" { host = .Some(v) }
+        else if k == "origin" { origin = .Some(v) }
+        else if k == "authorization" { auth = .Some(v) }
+        else if k == "content-length" {
+            content_length = parse_u64_opt(v) ?? 0u64
+        } else if k == "connection" {
+            let lv: str = to_lower_ascii(v)
+            if lv.contains("close") { close = true }
+            else if lv.contains("keep-alive") { close = false }
+        }
+    }
+    .Ready(ParsedHttpHead {
+        method,
+        path,
+        host,
+        origin,
+        auth,
+        content_length,
+        body_start: end_idx + 4u64,
+        close,
+    })
+}
+
+pub fn format_control_reply(reply: ControlReply, close: bool) -> std.bytes.Bytes {
+    let reason: str = if reply.status == 200u16 { "OK" }
+        else if reply.status == 400u16 { "Bad Request" }
+        else if reply.status == 401u16 { "Unauthorized" }
+        else if reply.status == 403u16 { "Forbidden" }
+        else if reply.status == 404u16 { "Not Found" }
+        else if reply.status == 413u16 { "Payload Too Large" }
+        else { "Error" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reply.body.len() + 192u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(reply.status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: ")
+    out.push_u64(reply.body.len())
+    out.push_str("\r\nConnection: ")
+    out.push_str(if close { "close" } else { "keep-alive" })
+    out.push_str("\r\n\r\n")
+    out.push_str(reply.body)
+    out
+}
+
+pub fn build_status_json(ctx: WorkerContext) -> str needs { std.sys.Fs, SysShim } {
+    let now_ms: u64 = os_unix_ms()
+    let mono_ms: u64 = os_mono_ms()
+    let need_fresh: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { st =>
+        match st.last_telemetry {
+            .None => true,
+            .Some(t) => now_ms >= t.updated_at_ms && (now_ms - t.updated_at_ms) > TELEMETRY_INTERVAL_MS * 2u64,
+        }
+    })
+    let tel: TelemetrySnapshot = if need_fresh {
+        collect_telemetry_live(ctx)
+    } else {
+        std.sync.Shared.with_mutex<WorkerShared, TelemetrySnapshot>(ctx.shared, { st =>
+            match st.last_telemetry {
+                .Some(t) => t.clone_snap(),
+                .None => TelemetrySnapshot {
+                    cpu_pct: 0u64, core_util_pct: [], cpu_temp_c: .None, ram_free_gb: 0.0, ram_free_mb: 0u64,
+                    disk_free_gb: 0u64, workspace_used_gb: 0u64, gpu_util_pct: 0u64, vram_used_gb: 0.0,
+                    vram_used_mb: 0u64, gpu_temp_c: .None, frame_drops: 0u64, wake_p99_ms: 0.0,
+                    wake_p99_tenths_ms: 0u64, active_game: .None, active_jobs: [], updated_at: os_iso_utc(now_ms),
+                    updated_at_ms: now_ms,
+                },
+            }
+        })
+    }
+
+    let (connected, paused, wall, ha, hw, lim_opt): (bool, bool, bool, HostAccessState, HardwareInfo, Option<WorkerLimits>) =
+        std.sync.Shared.with_mutex<WorkerShared, (bool, bool, bool, HostAccessState, HardwareInfo, Option<WorkerLimits>)>(ctx.shared, { st =>
+            let p: bool = match st.limits { .Some(l) => !l.enabled, .None => false }
+            let w: bool = match st.wall_ready { .Some(b) => b, .None => false }
+            let lo: Option<WorkerLimits> = match st.limits { .Some(l) => .Some(l.clone_limits()), .None => .None }
+            (st.ws_connected, p, w, st.host_access, st.hardware.clone_hw(), lo)
+        })
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"connected\":")
+    push_bool(mut out, connected)
+    out.push_str(",\"paused\":")
+    push_bool(mut out, paused)
+    out.push_str(",\"wall\":")
+    push_bool(mut out, wall)
+    out.push_str(",\"hostAccess\":")
+    write_host_access_snapshot_json(mut out, ha, now_ms, mono_ms)
+    out.push_str(",\"hubUrl\":")
+    push_json_str(mut out, ctx.cfg.hub_url)
+    out.push_str(",\"nodeId\":")
+    push_json_str(mut out, ctx.cfg.node_id)
+    out.push_str(",\"label\":")
+    push_json_str(mut out, ctx.cfg.label)
+    out.push_str(",\"hardware\":")
+    write_hardware_json(mut out, hw)
+    out.push_str(",\"telemetry\":")
+    write_telemetry_json(mut out, tel.clone_snap())
+    out.push_str(",\"limits\":")
+    match lim_opt {
+        .Some(l) => write_limits_json(mut out, l),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"activeJobs\":")
+    write_active_jobs_json(mut out, tel.active_jobs)
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn dispatch_control_request(
+    ctx: WorkerContext,
+    method: str,
+    raw_path: str,
+    host: Option<str>,
+    origin: Option<str>,
+    auth: Option<str>,
+    body_raw: str,
+    push_to_hub: bool,
+) -> (ControlReply, bool) needs { std.sys.Fs, std.sys.Clock, http.Client, SysShim } {
+    if origin.is_some() || !is_loopback_host(host) {
+        return (ControlReply { status: 403u16, body: "{\"error\":\"Local apps only\"}" }, false)
+    }
+    let authed: bool = match auth {
+        .Some(a) if a.starts_with("Bearer ") => safe_equal(a[7u64..a.len()].clone(), ctx.cfg.control_token),
+        _ => false,
+    }
+    if !authed {
+        return (ControlReply { status: 401u16, body: "{\"error\":\"Unauthorized\"}" }, false)
+    }
+    let path: str = strip_query(raw_path)
+    let route: str = "${method} ${path}"
+    let body_trim: str = body_raw.trim()
+    let body_json: str = if body_trim.is_empty() { "{}" } else { body_trim }
+
+    if route == "GET /status" {
+        return (ControlReply { status: 200u16, body: build_status_json(ctx) }, false)
+    }
+    if route == "POST /limits" {
+        let patch: LimitPatch = match parse_limit_patch_json(body_json) {
+            .Ok(p) => p,
+            .Err(err) => return (ControlReply { status: 400u16, body: "{\"error\":${json_str(err)}}" }, false),
+        }
+        return (apply_and_reply_limits(ctx, patch, push_to_hub), false)
+    }
+    if route == "POST /pause" {
+        let p: LimitPatch = LimitPatch.empty()
+        p.enabled = .Some(false)
+        return (apply_and_reply_limits(ctx, p, push_to_hub), false)
+    }
+    if route == "POST /resume" {
+        let p: LimitPatch = LimitPatch.empty()
+        p.enabled = .Some(true)
+        return (apply_and_reply_limits(ctx, p, push_to_hub), false)
+    }
+    if route == "POST /host-access" {
+        return (handle_control_host_access(ctx, body_json, push_to_hub), false)
+    }
+    if route == "POST /stop-job" {
+        let job_id_opt: Option<str> = try {
+            let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(body_json).view_of())
+            c.opt_str("jobId")?
+        } catch {
+            std.json.Bad { .. } => return (ControlReply { status: 400u16, body: "{\"error\":\"Invalid JSON\"}" }, false),
+        }
+        let stopped_n: u64 = match job_id_opt {
+            .Some(jid) if !jid.is_empty() => if cancel_job_live(ctx, jid) { 1u64 } else { 0u64 },
+            _ => stop_all_jobs_live(ctx),
+        }
+        return (ControlReply { status: 200u16, body: "{\"ok\":true,\"stopped\":${stopped_n}}" }, false)
+    }
+    if route == "POST /disconnect" {
+        return (ControlReply { status: 200u16, body: "{\"ok\":true}" }, true)
+    }
+    (ControlReply { status: 404u16, body: "{\"error\":\"Not found\"}" }, false)
+}
+
+priv fn apply_and_reply_limits(ctx: WorkerContext, patch: LimitPatch, push_to_hub: bool) -> ControlReply needs { http.Client } {
+    let next_lim: WorkerLimits = std.sync.Shared.with_mutex<WorkerShared, WorkerLimits>(ctx.shared, { mut st =>
+        let cur: WorkerLimits = match st.limits {
+            .Some(l) => l.clone_limits(),
+            .None => default_limits(st.hardware.cores),
+        }
+        let applied: WorkerLimits = apply_limit_patch(cur, patch.clone_patch())
+        st.limits = .Some(applied.clone_limits())
+        applied
+    })
+    let pushed: bool = if push_to_hub { push_limits_to_hub(ctx, patch) } else { true }
+    let final_lim: WorkerLimits = std.sync.Shared.with_mutex<WorkerShared, WorkerLimits>(ctx.shared, { st =>
+        match st.limits { .Some(l) => l.clone_limits(), .None => next_lim }
+    })
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"pushed\":")
+    push_bool(mut out, pushed)
+    out.push_str(",\"limits\":")
+    write_limits_json(mut out, final_lim)
+    out.push_byte(125u8)
+    let body: str = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+    ControlReply { status: 200u16, body }
+}
+
+priv fn handle_control_host_access(ctx: WorkerContext, body_json: str, push_to_hub: bool) -> ControlReply needs { std.sys.Fs, std.sys.Clock, http.Client, SysShim } {
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(body_json).view_of())
+    let kind_r: Result<std.json.Kind, std.json.Bad> = try { c.kind()? }
+    let .Ok(kind) = kind_r else { return ControlReply { status: 400u16, body: "{\"error\":\"Invalid JSON\"}" } }
+    if !(kind is std.json.Kind.Object) {
+        return ControlReply { status: 400u16, body: "{\"error\":\"Send a JSON object\"}" }
+    }
+    let en_r: Result<bool, std.json.Bad> = try { c.bool_or("enabled", false)? }
+    let enabled: bool = en_r.ok() ?? false
+    let now_ms: u64 = os_unix_ms()
+    let mono_ms: u64 = os_mono_ms()
+    if !enabled {
+        enforce_host_access_end(ctx, "disabled from the Give app", HostAccessEndOpts { from_expiry: false, push_to_hub })
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"hostAccess\":")
+        write_host_access_snapshot_json(mut b, HostAccessState.disabled(), now_ms, mono_ms)
+        b.push_byte(125u8)
+        return ControlReply { status: 200u16, body: b.into_str_lossy() }
+    }
+    let dur_r: Result<Option<u64>, std.json.Bad> = try { c.opt_u64("durationSec")? }
+    let dur_opt: Option<u64> = dur_r.ok() ?? .None
+    let .Some(dur) = dur_opt else {
+        return ControlReply { status: 400u16, body: "{\"error\":\"durationSec must be an integer between ${HOST_ACCESS_MIN_SEC} and ${HOST_ACCESS_MAX_SEC}\"}" }
+    }
+    if dur < HOST_ACCESS_MIN_SEC || dur > HOST_ACCESS_MAX_SEC {
+        return ControlReply { status: 400u16, body: "{\"error\":\"durationSec must be an integer between ${HOST_ACCESS_MIN_SEC} and ${HOST_ACCESS_MAX_SEC}\"}" }
+    }
+    let ar_r: Result<bool, std.json.Bad> = try { c.bool_or("autoRevoke", true)? }
+    let auto_revoke: bool = ar_r.ok() ?? true
+    let next_ha: HostAccessState = HostAccessState {
+        enabled: true,
+        expires_at_ms: now_ms + dur * 1000u64,
+        deadline_mono_ms: mono_ms + dur * 1000u64,
+        auto_revoke,
+        expired_on_boot: false,
+    }
+    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+        st.host_access = next_ha
+    })
+    ctx.sync_cap("host-access", true)
+    let pushed: bool = if push_to_hub { push_host_access_to_hub(ctx.cfg, true, .Some(dur), .Some(auto_revoke)) } else { true }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"pushed\":")
+    push_bool(mut b, pushed)
+    b.push_str(",\"hostAccess\":")
+    write_host_access_snapshot_json(mut b, next_ha, now_ms, mono_ms)
+    b.push_byte(125u8)
+    ControlReply { status: 200u16, body: b.into_str_lossy() }
+}
+
+@derive(Copy)
+pub struct HostAccessEndOpts {
+    pub from_expiry: bool,
+    pub push_to_hub: bool,
+}
+
+pub fn enforce_host_access_end(ctx: WorkerContext, reason: str, opts: HostAccessEndOpts) needs { std.sys.Fs, std.sys.Clock, http.Client, SysShim } {
+    let was_auto_revoke: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { mut st =>
+        let ar: bool = opts.from_expiry && st.host_access.auto_revoke
+        st.host_access = HostAccessState.disabled()
+        ar
+    })
+    ctx.sync_cap("host-access", false)
+    let killed: u64 = stop_unsandboxed_jobs_live(ctx)
+    ctx.enqueue_text("{\"type\":\"host_access\",\"enabled\":false,\"reason\":${json_str(reason)}}")
+    let _ = killed
+    if was_auto_revoke {
+        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+            st.leave_requested = true
+            st.leave_reason = reason.clone()
+            st.stopped = true
+        })
+        return
+    }
+    if opts.push_to_hub {
+        let _ = push_host_access_to_hub(ctx.cfg, false, .None, .None)
+        if opts.from_expiry {
+            let p: LimitPatch = LimitPatch.empty()
+            p.enabled = .Some(false)
+            let _ = apply_and_reply_limits(ctx, p, true)
+        }
+    }
+}
+
+pub fn bind_control_listener(preferred_port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    if preferred_port != 0u16 {
+        let first: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_exact_loopback(preferred_port)? }
+        if move first is .Ok(pair) { return move pair }
+    }
+    bind_exact_loopback(0u16)?
+}
+
+priv fn bind_exact_loopback(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 64i32,
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let actual: u16 = std.sys.Net.local_port(listener)?
+    (move listener, actual)
+}
+
+priv fn handle_control_conn(ctx: WorkerContext, move fd: std.os.Fd, push_to_hub: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, http.Client, SysShim } {
+    defer std.sys.Net.close_quiet(move fd)
+    // On Windows Winsock2, accepted sockets inherit non-blocking mode from a non-blocking listener.
+    let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, false)? }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if ctx.is_stopped() { break }
+        match parse_control_http_head(rx.view_of()) {
+            .Incomplete => {
+                let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+                if n == 0u64 { break }
+                if rx.len() > 24_576u64 { break }
+                continue
+            },
+            .Bad(code, msg) => {
+                let tx: std.bytes.Bytes = format_control_reply(ControlReply { status: code, body: "{\"error\":${json_str(msg)}}" }, true)
+                let _s: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, tx.view_of())? }
+                break
+            },
+            .Ready(head) => {
+                if head.content_length > 16_384u64 {
+                    let tx: std.bytes.Bytes = format_control_reply(ControlReply { status: 413u16, body: "{\"error\":\"Body too large\"}" }, true)
+                    let _s: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, tx.view_of())? }
+                    break
+                }
+                let total_need: u64 = head.body_start + head.content_length
+                if rx.len() < total_need {
+                    let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+                    if n == 0u64 { break }
+                    continue
+                }
+                let rx_v: [u8] = rx.view_of()
+                let body_s: str = if head.content_length > 0u64 {
+                    bytes_to_str_lossy(rx_v[head.body_start..total_need])
+                } else {
+                    ""
+                }
+                let tail: Vec<u8> = []
+                for i in total_need..rx_v.len() { tail.push(rx_v[i]) }
+                rx.clear()
+                rx.push_bytes(tail.view_of())
+
+                let (reply, wants_leave): (ControlReply, bool) = dispatch_control_request(
+                    ctx,
+                    head.method,
+                    head.path,
+                    head.host,
+                    head.origin,
+                    head.auth,
+                    body_s,
+                    push_to_hub,
+                )
+                let tx: std.bytes.Bytes = format_control_reply(reply, head.close || wants_leave)
+                let send_r: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, tx.view_of())? }
+                if wants_leave {
+                    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                        st.leave_requested = true
+                        st.leave_reason = "disconnect asked from the Give app"
+                        st.stopped = true
+                    })
+                    break
+                }
+                if send_r.is_err() || head.close { break }
+            },
+        }
+    }
+}
+
+pub fn serve_control_listener(
+    ctx: WorkerContext,
+    move listener: std.os.Fd,
+    push_to_hub: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks, SysShim } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(listener, true)? }
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(16u64)
+    defer std.sync.Channel.close_drain(move conn_ch, { move fd => std.sys.Net.close_quiet(move fd) })
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        p
+    }
+    let has_poller: bool = poller_res.is_ok()
+    let poller_opt: Option<std.sys.Poller> = poller_res.ok()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4u64 {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let c_w: WorkerContext = ctx.share()
+                defer c_w.release()
+                loop {
+                    let fd_opt: Option<std.os.Fd> = try { .Some(conn_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                    let .Some(fd) = move fd_opt else { break }
+                    handle_control_conn(c_w, move fd, push_to_hub)
+                }
+            }
+            handles.push_linear(move h)
+        }
+        loop {
+            if ctx.is_stopped() { break }
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { kind, .. } => match kind {
+                    std.sys.IoKind.WouldBlock => {
+                        if has_poller {
+                            if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+                                let _w: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut p, mut events, .Some(150_000_000u64))? }
+                                poller_opt = .Some(p)
+                            }
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(5i64))
+                        }
+                        continue
+                    },
+                    _ => {
+                        if ctx.is_stopped() { break }
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        continue
+                    },
+                },
+            }
+            if move accepted is .Some(conn_fd) {
+                match conn_ch.send(move conn_fd) {
+                    .Ok(()) => (),
+                    .Err(err) => match move err {
+                        std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                        std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+                    },
+                }
+            }
+        }
+        if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+            let _cl: Result<(), std.sys.IoError> = try { std.sys.Poll.close(mut p)? }
+        }
+        std.sync.Channel.close(conn_ch)
+        handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+}

@@ -1,0 +1,526 @@
+/// JSON encoding/decoding utilities, SHA-256, Base64, URL encoding, constant-time compare, and ASCII helpers.
+namespace compute_worker
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Constant-time string comparison for Bearer tokens (`safeEqual`).
+pub fn safe_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+pub fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+pub fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha(c) || is_digit(c)
+}
+
+pub fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn hex_digit(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn hex_upper(v: u8) -> u8 {
+    let d: u8 = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 55u8 + d }
+}
+
+pub fn bytes_to_str_lossy(data: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b: u8 = data[i]
+        out.push_byte(hex_digit(b >> 4u8))
+        out.push_byte(hex_digit(b & 15u8))
+    }
+    out.into_str_lossy()
+}
+
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Random } {
+    let res: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(num_bytes)? }
+    if res is .Ok(raw) {
+        if raw.len() == num_bytes {
+            return bytes_to_hex(raw.view_of())
+        }
+    }
+    let fallback: Vec<u8> = Vec.with_capacity<u8>(num_bytes)
+    for i in 0..num_bytes { fallback.push(((i * 37u64 + 13u64) & 255u64).to_u8()) }
+    bytes_to_hex(fallback.view_of())
+}
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path)? }
+    res.ok() ?? false
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn list_dir_opt(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(path)? }
+    match res {
+        .Ok(xs) => xs,
+        .Err(_) => [],
+    }
+}
+
+pub fn make_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _r: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(path)? }
+}
+
+pub fn write_text_ok(path: str, txt: str) -> bool needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try { std.sys.write_text(path, txt)? }
+    res.is_ok()
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    let res: Result<u64, NotFound> = try { haystack.find(needle)? }
+    res.ok()
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4u8))
+            out.push_byte(hex_digit(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_str(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_json_str(mut b, s)
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let unreserved: bool =
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(c >> 4u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn round_u64(x: f64) -> u64 {
+    if x <= 0.0 { return 0u64 }
+    (x + 0.5).to_u64()
+}
+
+pub fn push_js_fixed(mut out: std.bytes.Bytes, x: f64, decimals: u64) {
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { -x } else { x }
+    let scale: u64 = if decimals == 1u64 { 10u64 } else if decimals == 2u64 { 100u64 } else { 1000u64 }
+    let scaled: u64 = round_u64(ax * scale.to_f64())
+    if scaled == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    if neg { out.push_byte(45u8) }
+    let whole: u64 = scaled / scale
+    let frac: u64 = scaled % scale
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(46u8)
+    if decimals == 1u64 {
+        out.push_u64(frac)
+    } else if decimals == 2u64 {
+        if frac % 10u64 == 0u64 {
+            out.push_u64(frac / 10u64)
+        } else {
+            if frac < 10u64 { out.push_byte(48u8) }
+            out.push_u64(frac)
+        }
+    } else {
+        if frac % 100u64 == 0u64 {
+            out.push_u64(frac / 100u64)
+        } else if frac % 10u64 == 0u64 {
+            let f2: u64 = frac / 10u64
+            if f2 < 10u64 { out.push_byte(48u8) }
+            out.push_u64(f2)
+        } else {
+            if frac < 10u64 {
+                out.push_str("00")
+            } else if frac < 100u64 {
+                out.push_byte(48u8)
+            }
+            out.push_u64(frac)
+        }
+    }
+}
+
+pub fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && is_ws_byte(s.byte(i)) { i += 1u64 }
+        let start: u64 = i
+        while i < n && !is_ws_byte(s.byte(i)) { i += 1u64 }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_ws_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let parts: Vec<str> = split_ws(s)
+    std.text.join(parts, " ")
+}
+
+pub fn strip_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ---------- Standard Base64 encode & decode (for workspace tar.gz chunks & PowerShell -EncodedCommand) ----------
+
+priv fn b64_enc_char(v: u8) -> u8 {
+    let x: u8 = v & 63u8
+    if x < 26u8 { 65u8 + x }
+    else if x < 52u8 { 97u8 + (x - 26u8) }
+    else if x < 62u8 { 48u8 + (x - 52u8) }
+    else if x == 62u8 { 43u8 }
+    else { 47u8 }
+}
+
+priv fn b64_dec_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { (c - 65u8).to_i32() }
+    else if c >= 97u8 && c <= 122u8 { (c - 97u8 + 26u8).to_i32() }
+    else if c >= 48u8 && c <= 57u8 { (c - 48u8 + 52u8).to_i32() }
+    else if c == 43u8 || c == 45u8 { 62i32 }
+    else if c == 47u8 || c == 95u8 { 63i32 }
+    else { -1i32 }
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let n: u64 = data.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u8 = data[i]
+        let b1: u8 = data[i + 1u64]
+        let b2: u8 = data[i + 2u64]
+        out.push_byte(b64_enc_char(b0 >> 2u8))
+        out.push_byte(b64_enc_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64_enc_char(((b1 & 15u8) << 2u8) | (b2 >> 6u8)))
+        out.push_byte(b64_enc_char(b2 & 63u8))
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let b0: u8 = data[i]
+        out.push_byte(b64_enc_char(b0 >> 2u8))
+        out.push_byte(b64_enc_char((b0 & 3u8) << 4u8))
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let b0: u8 = data[i]
+        let b1: u8 = data[i + 1u64]
+        out.push_byte(b64_enc_char(b0 >> 2u8))
+        out.push_byte(b64_enc_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64_enc_char((b1 & 15u8) << 2u8))
+        out.push_byte(61u8)
+    }
+    out.into_str_lossy()
+}
+
+pub fn base64_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>((s.len() * 3u64) / 4u64 + 4u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 61u8 { break }
+        let v: i32 = b64_dec_val(c)
+        if v < 0i32 { continue }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 255u32).to_u8())
+        }
+    }
+    out
+}
+
+/// Encodes ASCII/UTF-8 string to UTF-16LE Base64 for `powershell.exe -EncodedCommand`.
+pub fn encode_utf16le_base64(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+    for ch in s.chars() {
+        if ch <= 0xFFFFu32 {
+            buf.push_u16_le(ch.to_u16())
+        } else {
+            let adj: u32 = ch - 0x10000u32
+            let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            buf.push_u16_le(hi)
+            buf.push_u16_le(lo)
+        }
+    }
+    base64_encode(buf.view_of())
+}
+
+// ---------- FIPS 180-4 SHA-256 (deterministic SCOPE_PREFIX & manifestDigest) ----------
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+pub fn sha256_bytes(msg: [u8]) -> [u8; 32] {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let bit_len: u64 = msg.len() * 8u64
+    let padded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len() + 72u64)
+    padded.push_bytes(msg)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(bit_len)
+
+    let pv: [u8] = padded.view_of()
+    let blocks: u64 = pv.len() / 64u64
+    let w: [u32; 64] = [0u32; 64]
+    for blk in 0..blocks {
+        let base: u64 = blk * 64u64
+        for i in 0..16u64 {
+            let p: u64 = base + i * 4u64
+            w[i] = (pv[p].to_u32() << 24u32)
+                | (pv[p + 1u64].to_u32() << 16u32)
+                | (pv[p + 2u64].to_u32() << 8u32)
+                | pv[p + 3u64].to_u32()
+        }
+        for i in 16..64u64 {
+            let s0: u32 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+            let s1: u32 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+            w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        }
+        let a: u32 = h0
+        let b: u32 = h1
+        let c: u32 = h2
+        let d: u32 = h3
+        let e: u32 = h4
+        let f: u32 = h5
+        let g: u32 = h6
+        let hh: u32 = h7
+        for i in 0..64u64 {
+            let s1: u32 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch: u32 = (e & f) ^ ((e ^ 0xffff_ffffu32) & g)
+            let t1: u32 = hh + s1 + ch + k[i] + w[i]
+            let s0: u32 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+            let t2: u32 = s0 + maj
+            hh = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b
+            b = a
+            a = t1 + t2
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        h5 = h5 + f
+        h6 = h6 + g
+        h7 = h7 + hh
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let hs: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    for i in 0..8u64 {
+        let v: u32 = hs[i]
+        out[i * 4u64] = ((v >> 24u32) & 255u32).to_u8()
+        out[i * 4u64 + 1u64] = ((v >> 16u32) & 255u32).to_u8()
+        out[i * 4u64 + 2u64] = ((v >> 8u32) & 255u32).to_u8()
+        out[i * 4u64 + 3u64] = (v & 255u32).to_u8()
+    }
+    out
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    let digest: [u8; 32] = sha256_bytes(std.bytes.of_str(s).view_of())
+    let v: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0..32u64 { v.push(digest[i]) }
+    bytes_to_hex(v.view_of())
+}

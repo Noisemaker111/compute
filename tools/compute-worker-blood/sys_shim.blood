@@ -1,0 +1,409 @@
+/// Cross-platform OS, per-core CPU time, signal, file, and dual-pipe process primitives backed by `sys_shim.c`.
+namespace compute_worker
+
+pub shareable extern service SysShim {
+    fn cw_is_windows() -> i32 = "cw_is_windows";
+    fn cw_platform(mut buf: [u8]) -> i64 = "cw_platform";
+    fn cw_arch(mut buf: [u8]) -> i64 = "cw_arch";
+    fn cw_hostname(mut buf: [u8]) -> i64 = "cw_hostname";
+    fn cw_cores() -> u32 = "cw_cores";
+    fn cw_mem_bytes(mut total_out: u64, mut avail_out: u64) -> i32 = "cw_mem_bytes";
+    fn cw_disk_bytes(path: std.ffi.CStr, mut total_out: u64, mut avail_out: u64) -> i32 = "cw_disk_bytes";
+    fn cw_uid() -> u32 = "cw_uid";
+    fn cw_pid() -> u32 = "cw_pid";
+    fn cw_unix_ms() -> u64 = "cw_unix_ms";
+    fn cw_mono_ns() -> u64 = "cw_mono_ns";
+    fn cw_iso_utc(ms: u64, mut buf: [u8]) -> i64 = "cw_iso_utc";
+    fn cw_cpu_model(mut buf: [u8]) -> i64 = "cw_cpu_model";
+    fn cw_cpu_times(mut out_buf: [u8]) -> i32 = "cw_cpu_times";
+    fn cw_install_stop_handler() -> i32 = "cw_install_stop_handler";
+    fn cw_stop_requested() -> i32 = "cw_stop_requested";
+    fn cw_stop_signal_code() -> i32 = "cw_stop_signal_code";
+    fn cw_chmod_600(path: std.ffi.CStr) -> i32 = "cw_chmod_600";
+    fn cw_path_kind(path: std.ffi.CStr) -> i32 = "cw_path_kind";
+    fn cw_rename(old_p: std.ffi.CStr, new_p: std.ffi.CStr) -> i32 = "cw_rename";
+    fn cw_remove_tree(path: std.ffi.CStr) -> i32 = "cw_remove_tree";
+    fn cw_pid_alive(pid: u32) -> i32 = "cw_pid_alive";
+    fn cw_proc_spawn(
+        exe: std.ffi.CStr,
+        argv_packed: [u8],
+        cwd: std.ffi.CStr,
+        env_packed: [u8],
+        stdin_data: [u8],
+        detached: i32,
+        verbatim_cmdline: i32,
+    ) -> i64 = "cw_proc_spawn";
+    fn cw_proc_pid(handle: i64) -> u32 = "cw_proc_pid";
+    fn cw_proc_read(handle: i64, stream: i32, mut buf: [u8]) -> i64 = "cw_proc_read";
+    fn cw_proc_try_wait(handle: i64, mut exit_code_out: i32, mut sig_out: i32) -> i32 = "cw_proc_try_wait";
+    fn cw_proc_kill(handle: i64, kill_group: i32) -> i32 = "cw_proc_kill";
+    fn cw_proc_close(handle: i64) = "cw_proc_close";
+}
+
+@derive(Copy)
+pub struct CoreTime {
+    pub idle: u64,
+    pub total: u64,
+}
+
+@derive(Copy)
+pub struct ProcExit {
+    pub code: i32,
+    pub signal: i32,
+}
+
+pub struct RunCapture {
+    pub ok: bool,
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub fn os_is_windows() -> bool needs { SysShim } {
+    SysShim.cw_is_windows() != 0i32
+}
+
+pub fn os_platform() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cw_platform(mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "linux" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "linux" }
+}
+
+pub fn os_arch() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cw_arch(mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "x64" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "x64" }
+}
+
+pub fn os_hostname() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cw_hostname(mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i64 { return "unknown" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "unknown" }
+}
+
+pub fn os_cores() -> u64 needs { SysShim } {
+    let n: u32 = SysShim.cw_cores()
+    if n == 0u32 { 1u64 } else { n.to_u64() }
+}
+
+pub fn os_mem_bytes() -> Option<(u64, u64)> needs { SysShim } {
+    let total: u64 = 0u64
+    let avail: u64 = 0u64
+    if SysShim.cw_mem_bytes(mut total, mut avail) == 1i32 { .Some((total, avail)) } else { .None }
+}
+
+pub fn os_disk_bytes(path: str) -> Option<(u64, u64)> needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let total: u64 = 0u64
+        let avail: u64 = 0u64
+        if SysShim.cw_disk_bytes(c_p, mut total, mut avail) == 1i32 { .Some((total, avail)) } else { .None }
+    }
+}
+
+pub fn os_uid() -> u64 needs { SysShim } {
+    SysShim.cw_uid().to_u64()
+}
+
+pub fn os_pid() -> u64 needs { SysShim } {
+    SysShim.cw_pid().to_u64()
+}
+
+pub fn os_unix_ms() -> u64 needs { SysShim } {
+    SysShim.cw_unix_ms()
+}
+
+pub fn os_mono_ns() -> u64 needs { SysShim } {
+    SysShim.cw_mono_ns()
+}
+
+pub fn os_mono_ms() -> u64 needs { SysShim } {
+    SysShim.cw_mono_ns() / 1_000_000u64
+}
+
+pub fn os_iso_utc(ms: u64) -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cw_iso_utc(ms, mut buf.items.slice_mut(0u64, 32u64))
+    if n <= 0i64 { return "1970-01-01T00:00:00.000Z" }
+    let len: u64 = n.to_u64()
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..len])? } catch { std.Malformed { .. } => "1970-01-01T00:00:00.000Z" }
+}
+
+pub fn os_cpu_model_raw() -> str needs { SysShim } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for _ in 0..256u64 { buf.push(0u8) }
+    let n: i64 = SysShim.cw_cpu_model(mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i64 { return "" }
+    let len: u64 = n.to_u64()
+    bytes_to_str_lossy(buf.view_of()[0u64..len])
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn os_cpu_times() -> Vec<CoreTime> needs { SysShim } {
+    let cap: u64 = 4096u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i32 = SysShim.cw_cpu_times(mut buf.items.slice_mut(0u64, cap))
+    let out: Vec<CoreTime> = []
+    if n <= 0i32 { return out }
+    let count: u64 = n.to_u64()
+    let v: [u8] = buf.view_of()
+    for i in 0..count {
+        let base: u64 = i * 16u64
+        out.push(CoreTime {
+            idle: read_u64_le(v, base),
+            total: read_u64_le(v, base + 8u64),
+        })
+    }
+    out
+}
+
+pub fn os_install_stop_handler() -> bool needs { SysShim } {
+    SysShim.cw_install_stop_handler() != 0i32
+}
+
+pub fn os_stop_requested() -> bool needs { SysShim } {
+    SysShim.cw_stop_requested() != 0i32
+}
+
+pub fn os_stop_signal_name() -> str needs { SysShim } {
+    let code: i32 = SysShim.cw_stop_signal_code()
+    if code == 2i32 { "SIGINT" } else if code == 1i32 { "SIGHUP" } else if code == 21i32 { "SIGBREAK" } else { "SIGTERM" }
+}
+
+pub fn os_chmod_600(path: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SysShim.cw_chmod_600(c_p) != 0i32
+    }
+}
+
+pub fn os_is_dir(path: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SysShim.cw_path_kind(c_p) == 2i32
+    }
+}
+
+pub fn os_is_file(path: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SysShim.cw_path_kind(c_p) == 1i32
+    }
+}
+
+pub fn os_rename(old_p: str, new_p: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_old: std.ffi.CStr = try { std.ffi.CStr.from_str(old_p)? } catch { std.Malformed { .. } => return false }
+        let c_new: std.ffi.CStr = try { std.ffi.CStr.from_str(new_p)? } catch { std.Malformed { .. } => return false }
+        SysShim.cw_rename(c_old, c_new) != 0i32
+    }
+}
+
+pub fn os_remove_tree(path: str) -> bool needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        SysShim.cw_remove_tree(c_p) != 0i32
+    }
+}
+
+pub fn os_pid_alive(pid: u64) -> bool needs { SysShim } {
+    if pid == 0u64 || pid > 4_294_967_295u64 { return false }
+    SysShim.cw_pid_alive(pid.to_u32()) != 0i32
+}
+
+pub fn pack_nul_strings(items: Vec<str>) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for s in items {
+        b.push_str(s)
+        b.push_byte(0u8)
+    }
+    b
+}
+
+@derive(Copy)
+pub struct SpawnFlags {
+    pub detached: bool,
+    pub verbatim_cmdline: bool,
+}
+
+pub fn os_proc_spawn(
+    exe: str,
+    args: Vec<str>,
+    cwd: str,
+    env_entries: Vec<str>,
+    stdin_text: str,
+    flags: SpawnFlags,
+) -> i64 needs { SysShim } {
+    provide { std.mem.Arena } {
+        let c_exe: std.ffi.CStr = try { std.ffi.CStr.from_str(exe)? } catch { std.Malformed { .. } => return 0i64 }
+        let c_cwd: std.ffi.CStr = try { std.ffi.CStr.from_str(cwd)? } catch { std.Malformed { .. } => return 0i64 }
+        let argv_b: std.bytes.Bytes = if flags.verbatim_cmdline && !args.is_empty() {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(args[0u64].len())
+            b.push_str(args[0u64])
+            b
+        } else {
+            pack_nul_strings(args)
+        }
+        let env_b: std.bytes.Bytes = pack_nul_strings(env_entries)
+        let in_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stdin_text.len())
+        if !stdin_text.is_empty() { in_b.push_str(stdin_text) }
+        SysShim.cw_proc_spawn(
+            c_exe,
+            argv_b.view_of(),
+            c_cwd,
+            env_b.view_of(),
+            in_b.view_of(),
+            if flags.detached { 1i32 } else { 0i32 },
+            if flags.verbatim_cmdline { 1i32 } else { 0i32 },
+        )
+    }
+}
+
+pub fn os_proc_pid(handle: i64) -> u64 needs { SysShim } {
+    SysShim.cw_proc_pid(handle).to_u64()
+}
+
+/// Reads available non-blocking bytes from stream (1 = stdout, 2 = stderr).
+/// Returns `.Some(bytes)` (>0 bytes), `.Some(empty)` on EOF, or `.None` on would-block.
+pub fn os_proc_read_chunk(handle: i64, stream: i32, mut scratch: Vec<u8>) -> i64 needs { SysShim } {
+    let cap: u64 = scratch.len()
+    SysShim.cw_proc_read(handle, stream, mut scratch.items.slice_mut(0u64, cap))
+}
+
+pub fn os_proc_try_wait(handle: i64) -> Option<ProcExit> needs { SysShim } {
+    let code: i32 = 0i32
+    let sig: i32 = 0i32
+    if SysShim.cw_proc_try_wait(handle, mut code, mut sig) != 0i32 {
+        .Some(ProcExit { code, signal: sig })
+    } else {
+        .None
+    }
+}
+
+pub fn os_proc_kill(handle: i64, kill_group: bool) -> bool needs { SysShim } {
+    SysShim.cw_proc_kill(handle, if kill_group { 1i32 } else { 0i32 }) != 0i32
+}
+
+pub fn os_proc_close(handle: i64) needs { SysShim } {
+    SysShim.cw_proc_close(handle)
+}
+
+/// Runs a short helper command to completion with timeout, capturing stdout & stderr.
+pub fn run_capture(
+    exe: str,
+    args: Vec<str>,
+    cwd: str,
+    stdin_text: str,
+    timeout_ms: u64,
+) -> RunCapture needs { SysShim, std.sys.Clock } {
+    let h: i64 = os_proc_spawn(exe, args, cwd, [], stdin_text, SpawnFlags { detached: false, verbatim_cmdline: false })
+    if h <= 0i64 {
+        return RunCapture { ok: false, code: 1i32, stdout: "", stderr: "", timed_out: false }
+    }
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { scratch.push(0u8) }
+    let out_eof: bool = false
+    let err_eof: bool = false
+    let exited: Option<ProcExit> = .None
+    let timed_out: bool = false
+    let deadline_ms: u64 = os_mono_ms() + timeout_ms
+    loop {
+        let progressed: bool = false
+        if !out_eof {
+            let n: i64 = os_proc_read_chunk(h, 1i32, mut scratch)
+            if n > 0i64 {
+                if out_b.len() < 4_194_304u64 {
+                    out_b.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                }
+                progressed = true
+            } else if n == 0i64 {
+                out_eof = true
+            }
+        }
+        if !err_eof {
+            let n: i64 = os_proc_read_chunk(h, 2i32, mut scratch)
+            if n > 0i64 {
+                if err_b.len() < 1_048_576u64 {
+                    err_b.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                }
+                progressed = true
+            } else if n == 0i64 {
+                err_eof = true
+            }
+        }
+        if exited.is_none() {
+            exited = os_proc_try_wait(h)
+        }
+        if exited.is_some() && out_eof && err_eof {
+            break
+        }
+        if !timed_out && timeout_ms > 0u64 && os_mono_ms() >= deadline_ms {
+            timed_out = true
+            let _ = os_proc_kill(h, true)
+            std.sys.Clock.sleep(std.time.millis(20i64))
+            exited = os_proc_try_wait(h)
+            break
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    os_proc_close(h)
+    let code: i32 = match exited {
+        .Some(e) => e.code,
+        .None => 1i32,
+    }
+    let out_s: str = out_b.into_str_lossy()
+    let err_s: str = err_b.into_str_lossy()
+    RunCapture {
+        ok: !timed_out && code == 0i32,
+        code,
+        stdout: out_s,
+        stderr: err_s,
+        timed_out,
+    }
+}
+
+pub fn user_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if std.sys.Env.var("HOME") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    "."
+}
+
+pub fn tmp_dir() -> str needs { std.sys.Env, SysShim } {
+    if os_is_windows() {
+        if std.sys.Env.var("TEMP") is .Some(p) { if !p.is_empty() { return p } }
+        if std.sys.Env.var("TMP") is .Some(p) { if !p.is_empty() { return p } }
+        return "C:\\Windows\\Temp"
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(p) { if !p.is_empty() { return p } }
+    "/tmp"
+}

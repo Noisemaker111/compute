@@ -1,0 +1,9 @@
+.blood/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.o
+*.ll
+*.log
+compute-worker

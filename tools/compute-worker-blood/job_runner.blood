@@ -1,0 +1,936 @@
+/// Sandbox initialization (systemd user scopes + overlayfs), stale sweep, job execution,
+/// stdout/stderr streaming, workspace/outs tar relay, gpu-broker lifecycle, and clean teardown.
+namespace compute_worker
+
+pub struct JobRequest {
+    pub job_id: str,
+    pub name: str,
+    pub kind: str,
+    pub cmd: str,
+    pub rel: str,
+    pub store: Option<str>,
+    pub outs: Vec<str>,
+    pub wall: bool,
+    pub host_access: bool,
+    pub service_lease: bool,
+    pub local_port: Option<u64>,
+    pub remote_port: Option<u64>,
+}
+
+pub fn parse_job_request(msg_json: str, service_lease: bool) -> Option<JobRequest> {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(msg_json).view_of())
+        let job_id: str = if service_lease {
+            c.opt_str("leaseId")? ?? (c.opt_str("id")? ?? (c.opt_str("jobId")? ?? ""))
+        } else {
+            c.opt_str("jobId")? ?? ""
+        }
+        let cmd: str = if service_lease {
+            c.opt_str("serviceCmd")? ?? (c.opt_str("cmd")? ?? "")
+        } else {
+            c.opt_str("cmd")? ?? ""
+        }
+        if job_id.is_empty() { return .None }
+        let default_name: str = if service_lease {
+            match c.opt_str("lesseeHost")? {
+                .Some(h) if !h.is_empty() => "gpu-lease:${h}",
+                _ => "gpu-service",
+            }
+        } else {
+            "job"
+        }
+        let name: str = c.opt_str("name")? ?? default_name
+        let kind: str = if service_lease { "gpu" } else { c.opt_str("kind")? ?? "cpu" }
+        let rel: str = c.opt_str("rel")? ?? ""
+        let store: Option<str> = c.opt_str("store")?
+        let wall: bool = c.bool_or("wall", false)?
+        let host_access: bool = c.bool_or("hostAccess", false)?
+        let local_port: Option<u64> = c.opt_u64("localPort")?
+        let remote_port: Option<u64> = match c.opt_u64("remotePort")? {
+            .Some(p) => .Some(p),
+            .None => local_port,
+        }
+        let outs: Vec<str> = []
+        if !service_lease {
+            if c.get_field("outs")? is .Some(oc) {
+                if oc.kind()? is std.json.Kind.Array {
+                    loop {
+                        let elem_opt: Option<std.json.Cursor> = oc.next_elem()?
+                        let .Some(elem) = elem_opt else { break }
+                        let s_r: Result<str, std.json.Bad> = try { elem.as_str()? }
+                        if s_r is .Ok(s) {
+                            outs.push(s)
+                        }
+                    }
+                }
+            }
+        }
+        .Some(JobRequest {
+            job_id,
+            name,
+            kind,
+            cmd,
+            rel,
+            store,
+            outs,
+            wall,
+            host_access,
+            service_lease,
+            local_port,
+            remote_port,
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn tar_exe() -> str needs { std.sys.Env, SysShim } {
+    if os_is_windows() {
+        let sys_root: str = match std.sys.Env.var("SystemRoot") {
+            .Some(s) if !s.is_empty() => s,
+            _ => "C:\\Windows",
+        }
+        return std.path.join(std.path.join(sys_root, "System32"), "tar.exe")
+    }
+    "tar"
+}
+
+priv fn mounts_under(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let .Some(txt) = read_text_opt("/proc/self/mountinfo") else { return out }
+    let prefix: str = if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+    for line in txt.lines() {
+        let parts: Vec<str> = line.split(" ")
+        if parts.len() < 5u64 { continue }
+        let mnt: str = parts[4u64].replace("\\040", " ")
+        if !mnt.starts_with(prefix) { continue }
+        let fstype: str = ""
+        if find_opt(line, " - ") is .Some(sep) {
+            let rhs: str = line[(sep + 3u64)..line.len()].trim()
+            let rtoks: Vec<str> = split_ws(rhs)
+            if !rtoks.is_empty() { fstype = rtoks[0u64].clone() }
+        }
+        out.push((mnt, fstype))
+    }
+    out
+}
+
+priv fn unmount_overlay(kind: str, merged: str) needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    let has_fm3: bool = fs_exists("/usr/bin/fusermount3")
+    let has_fm: bool = fs_exists("/usr/bin/fusermount")
+    let (b1, a1): (str, Vec<str>) = overlay_unmount_argv(kind, merged, UnmountOpts { lazy: false, has_fusermount3: has_fm3, has_fusermount: has_fm })
+    let r1: RunCapture = run_capture(b1, a1, "", "", 10_000u64)
+    if !r1.ok {
+        let (b2, a2): (str, Vec<str>) = overlay_unmount_argv(kind, merged, UnmountOpts { lazy: true, has_fusermount3: has_fm3, has_fusermount: has_fm })
+        let _ = run_capture(b2, a2, "", "", 10_000u64)
+    }
+}
+
+priv fn probe_overlay(state_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SysShim } {
+    if os_is_windows() { return .None }
+    let kinds: Vec<str> = []
+    if os_uid() == 0u64 { kinds.push("kernel") }
+    if fs_exists("/dev/fuse") {
+        let fr: RunCapture = run_capture("fuse-overlayfs", ["--version"], "", "", 3000u64)
+        if fr.ok { kinds.push("fuse") }
+    }
+    for kind in kinds {
+        let d: str = std.path.join(state_dir, ".overlay-probe-${random_hex(4u64)}")
+        let lower: str = "${d}/l"
+        let upper: str = "${d}/u"
+        let work: str = "${d}/w"
+        let merged: str = "${d}/m"
+        make_dir_quiet(lower)
+        make_dir_quiet(upper)
+        make_dir_quiet(work)
+        make_dir_quiet(merged)
+        if !write_text_ok("${lower}/probe", "lower\n") { continue }
+        let mounted_ok: bool = false
+        let verified: bool = false
+        let paths: OverlayPaths = OverlayPaths { lower: lower.clone(), upper: upper.clone(), work: work.clone(), merged: merged.clone() }
+        if overlay_mount_argv(kind, paths) is .Ok((bin, args)) {
+            let m: RunCapture = run_capture(bin, args, "", "", 10_000u64)
+            mounted_ok = m.ok
+            if mounted_ok {
+                let got: str = read_text_opt("${merged}/probe") ?? ""
+                if got == "lower\n" {
+                    let _ = write_text_ok("${merged}/probe", "upper\n")
+                    let lower_kept: str = read_text_opt("${lower}/probe") ?? ""
+                    if lower_kept == "lower\n" { verified = true }
+                }
+                unmount_overlay(kind, merged)
+            }
+        }
+        if mounts_under(d).is_empty() {
+            let _ = os_remove_tree(d)
+        }
+        if verified { return .Some(kind.clone()) }
+    }
+    .None
+}
+
+pub fn kill_scope(unit: str) -> (u64, bool) needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    let show: RunCapture = run_capture("systemctl", ["--user", "show", "-p", "ControlGroup", "--value", unit.clone()], "", "", 5000u64)
+    let cg_rel: str = show.stdout.trim()
+    let left: u64 = 0u64
+    let killed: bool = false
+    let cg_path: Option<str> = if show.ok && !cg_rel.is_empty() { .Some("/sys/fs/cgroup${cg_rel}") } else { .None }
+    if cg_path is .Some(cg) {
+        let procs_txt: str = read_text_opt(std.path.join(cg, "cgroup.procs")) ?? ""
+        for line in procs_txt.lines() {
+            if !line.trim().is_empty() { left += 1u64 }
+        }
+        if left == 0u64 { return (0u64, true) }
+        killed = write_text_ok(std.path.join(cg, "cgroup.kill"), "1")
+    }
+    if !killed {
+        let _ = run_capture("systemctl", ["--user", "kill", "--signal=SIGKILL", unit.clone()], "", "", 5000u64)
+    }
+    let empty: bool = true
+    if cg_path is .Some(cg) {
+        empty = false
+        let ev_path: str = std.path.join(cg, "cgroup.events")
+        let deadline: u64 = os_mono_ms() + 15_000u64
+        while os_mono_ms() < deadline {
+            match read_text_opt(ev_path) {
+                .None => { empty = true; break },
+                .Some(ev) => {
+                    if ev.contains("populated 0") { empty = true; break }
+                },
+            }
+            std.sys.Clock.sleep(std.time.millis(20i64))
+        }
+    }
+    let _ = run_capture("systemctl", ["--user", "stop", unit.clone()], "", "", 5000u64)
+    (left, empty)
+}
+
+pub fn init_sandbox_live(state_dir: str) -> SandboxInfo needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SysShim } {
+    let info: SandboxInfo = SandboxInfo.default_for(state_dir)
+    if os_is_windows() { return info }
+    let sys: RunCapture = run_capture("systemctl", ["--user", "is-system-running"], "", "", 3000u64)
+    let st: str = sys.stdout.trim()
+    if st == "running" || st == "degraded" || st == "starting" || st == "initializing" {
+        let pr: RunCapture = run_capture("systemd-run", ["--user", "--scope", "--quiet", "--", "true"], "", "", 5000u64)
+        info.has_user_systemd = pr.ok
+        let uid: u64 = os_uid()
+        let sub_path: str = "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.subtree_control"
+        if fs_exists(sub_path) {
+            let sub: str = read_text_opt(sub_path) ?? ""
+            let toks: Vec<str> = split_ws(sub)
+            let has_cpu: bool = false
+            let has_mem: bool = false
+            let has_io: bool = false
+            for t in toks {
+                if t == "cpu" { has_cpu = true }
+                if t == "memory" { has_mem = true }
+                if t == "io" { has_io = true }
+            }
+            info.has_cpu_ctl = has_cpu
+            info.has_mem_ctl = has_mem
+            info.has_io_ctl = has_io
+        }
+    }
+    let self_cg: str = read_text_opt("/proc/self/cgroup") ?? ""
+    for line in self_cg.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.ends_with(".service") {
+            let parts: Vec<str> = trimmed.split("/")
+            if !parts.is_empty() {
+                let leaf: str = parts[parts.len() - 1u64].clone()
+                if !leaf.starts_with("user@") {
+                    info.own_unit = .Some(leaf)
+                    break
+                }
+            }
+        }
+    }
+    make_dir_quiet(state_dir)
+    info.overlay_kind = probe_overlay(state_dir)
+    info
+}
+
+pub fn sweep_stale_live(ctx: WorkerContext) needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    if os_is_windows() { return }
+    let sb: SandboxInfo = std.sync.Shared.with_mutex<WorkerShared, SandboxInfo>(ctx.shared, { st => st.sandbox.clone_info() })
+    if sb.has_user_systemd {
+        let r: RunCapture = run_capture(
+            "systemctl",
+            ["--user", "list-units", "--plain", "--no-legend", "--all", "${sb.scope_prefix}*"],
+            "",
+            "",
+            5000u64,
+        )
+        for line in r.stdout.lines() {
+            let toks: Vec<str> = split_ws(line)
+            if !toks.is_empty() && toks[0u64].starts_with(sb.scope_prefix) {
+                let _ = kill_scope(toks[0u64].clone())
+            }
+        }
+    }
+    let mnts: Vec<(str, str)> = mounts_under(ctx.cfg.workspace_dir)
+    let i: u64 = mnts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (mnt, fstype): (str, str) = mnts[i].clone()
+        let kind: str = if fstype.starts_with("fuse") { "fuse" } else { "kernel" }
+        unmount_overlay(kind, mnt)
+    }
+}
+
+priv fn ensure_cache_daemons(ctx: WorkerContext) needs { std.sys.Clock, SysShim } {
+    let now_ms: u64 = os_mono_ms()
+    let should_run: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { mut st =>
+        if !st.kache_present { return false }
+        if st.last_cache_check_ms > 0u64 && now_ms >= st.last_cache_check_ms && (now_ms - st.last_cache_check_ms) < 60_000u64 {
+            return false
+        }
+        st.last_cache_check_ms = now_ms
+        true
+    })
+    if !should_run { return }
+    let r: RunCapture = run_capture("kache", ["daemon", "start"], "", "", 20_000u64)
+    if !r.ok && r.stdout.is_empty() && r.stderr.is_empty() {
+        std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st => st.kache_present = false })
+    }
+}
+
+priv fn emit_job_exit(ctx: WorkerContext, job_id: str, service_lease: bool, code: i32, reason: Option<str>, source: str) {
+    if service_lease {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"type\":\"gpu_service_exit\",\"leaseId\":")
+        push_json_str(mut b, job_id)
+        b.push_str(",\"jobId\":")
+        push_json_str(mut b, job_id)
+        b.push_str(",\"code\":")
+        b.push_i64(code.to_i64())
+        if reason is .Some(r) {
+            b.push_str(",\"reason\":")
+            push_json_str(mut b, r)
+        }
+        b.push_byte(125u8)
+        let s: str = try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+        ctx.enqueue_text(s)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"job_exit\",\"jobId\":")
+    push_json_str(mut out, job_id)
+    out.push_str(",\"code\":")
+    out.push_i64(code.to_i64())
+    if source == "yield" {
+        out.push_str(",\"yielded\":true,\"error\":")
+        push_opt_str(mut out, reason)
+    } else if source == "pool" {
+        out.push_str(",\"poolFailure\":true")
+    }
+    out.push_byte(125u8)
+    let js: str = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    ctx.enqueue_text(js)
+}
+
+priv fn emit_job_chunk(ctx: WorkerContext, job_id: str, stream: str, data: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 96u64)
+    b.push_str("{\"type\":\"job_chunk\",\"jobId\":")
+    push_json_str(mut b, job_id)
+    b.push_str(",\"stream\":")
+    push_json_str(mut b, stream)
+    b.push_str(",\"data\":")
+    push_json_str(mut b, data)
+    b.push_byte(125u8)
+    let s: str = try { b.to_str()? } catch { std.Malformed { .. } => return }
+    ctx.enqueue_text(s)
+}
+
+priv fn emit_job_error(ctx: WorkerContext, job_id: str, message: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(message.len() + 96u64)
+    b.push_str("{\"type\":\"job_error\",\"jobId\":")
+    push_json_str(mut b, job_id)
+    b.push_str(",\"message\":")
+    push_json_str(mut b, message)
+    b.push_byte(125u8)
+    let s: str = try { b.to_str()? } catch { std.Malformed { .. } => return }
+    ctx.enqueue_text(s)
+}
+
+priv fn emit_process_event(
+    ctx: WorkerContext,
+    phase: ProcessPhase,
+    kind: str,
+    job_num: u64,
+    exit_code: Option<u8>,
+    duration_ms: Option<u64>,
+    cores: Option<u8>,
+    repo: Option<str>,
+    cmd: Option<str>,
+) needs { SysShim } {
+    let connected_at: u64 = std.sync.Shared.with_mutex<WorkerShared, u64>(ctx.shared, { st => st.connected_at_ms })
+    let now_ms: u64 = os_unix_ms()
+    let ts_delta: u64 = if now_ms >= connected_at { now_ms - connected_at } else { 0u64 }
+    let pkind: ProcessKind = if kind == "gpu" { .Gpu } else { .Cpu }
+    let frame: Vec<u8> = encode_process_event(ProcessEventInput {
+        node_slot: 0u64,
+        phase,
+        kind: pkind,
+        job_num,
+        ts_delta_ms: ts_delta,
+        exit_code,
+        duration_ms,
+        cores,
+        repo: repo.clone(),
+        cmd: cmd.clone(),
+    })
+    ctx.enqueue_binary(frame)
+}
+
+priv fn send_chunked_output(ctx: WorkerContext, job_id: str, data: [u8]) {
+    let b64: str = base64_encode(data)
+    let pos: u64 = 0u64
+    while pos < b64.len() {
+        let end: u64 = pos + RELAY_CHUNK
+        let slice_end: u64 = if end > b64.len() { b64.len() } else { end }
+        let chunk: str = b64[pos..slice_end].clone()
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len() + 96u64)
+        b.push_str("{\"type\":\"job_output\",\"jobId\":")
+        push_json_str(mut b, job_id)
+        b.push_str(",\"data\":")
+        push_json_str(mut b, chunk)
+        b.push_byte(125u8)
+        let s: str = try { b.to_str()? } catch { std.Malformed { .. } => return }
+        ctx.enqueue_text(s)
+        pos = slice_end
+    }
+}
+
+pub fn cancel_job_live(ctx: WorkerContext, job_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    let target: Option<(i64, bool, str)> = std.sync.Shared.with_mutex<WorkerShared, Option<(i64, bool, str)>>(ctx.shared, { mut st =>
+        let _ = st.pending_inputs.remove(job_id)
+        let .Some(job) = st.running_jobs.remove(job_id) else { return .None }
+        job.cancelled = true
+        let info: (i64, bool, str) = (job.proc_handle, job.in_scope, job.unit.clone())
+        st.running_jobs.insert(job_id.clone(), job)
+        .Some(info)
+    })
+    let .Some((handle, in_scope, unit)) = target else { return false }
+    if os_is_windows() {
+        if handle > 0i64 {
+            let pid: u64 = os_proc_pid(handle)
+            if pid > 0u64 {
+                let _ = run_capture("taskkill", ["/pid", "${pid}", "/t", "/f"], "", "", 5000u64)
+            }
+            let _ = os_proc_kill(handle, true)
+        }
+    } else if in_scope {
+        let _ = kill_scope(unit)
+        if handle > 0i64 { let _ = os_proc_kill(handle, true) }
+    } else if handle > 0i64 {
+        let _ = os_proc_kill(handle, true)
+    }
+    true
+}
+
+pub fn stop_all_jobs_live(ctx: WorkerContext) -> u64 needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    let ids: Vec<str> = std.sync.Shared.with_mutex<WorkerShared, Vec<str>>(ctx.shared, { st =>
+        let ks: [str] = st.running_jobs.keys_view()
+        let out: Vec<str> = []
+        for i in 0..ks.len() { out.push(ks[i].clone()) }
+        out
+    })
+    let n: u64 = 0u64
+    for id in ids {
+        if cancel_job_live(ctx, id) { n += 1u64 }
+    }
+    n
+}
+
+pub fn stop_unsandboxed_jobs_live(ctx: WorkerContext) -> u64 needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    let ids: Vec<str> = std.sync.Shared.with_mutex<WorkerShared, Vec<str>>(ctx.shared, { st =>
+        let ks: [str] = st.running_jobs.keys_view()
+        let out: Vec<str> = []
+        for i in 0..ks.len() {
+            let k: str = ks[i].clone()
+            if st.running_jobs.get_view(k) is .Some(j) {
+                if !j.walled { out.push(k) }
+            }
+        }
+        out
+    })
+    let n: u64 = 0u64
+    for id in ids {
+        if cancel_job_live(ctx, id) { n += 1u64 }
+    }
+    n
+}
+
+priv fn cleanup_job_dir(job_dir: str, overlay_kind: Option<str>, merged: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SysShim } {
+    let _ = os_remove_tree("${job_dir}.tgz")
+    let _ = os_remove_tree("${job_dir}.out.tgz")
+    let _ = os_remove_tree("${job_dir}.out.list")
+    if overlay_kind is .Some(okind) {
+        if merged is .Some(m) {
+            unmount_overlay(okind, m)
+            if !mounts_under(job_dir).is_empty() { return }
+        }
+    }
+    let gone: str = "${job_dir}.gone-${random_hex(4u64)}"
+    if os_rename(job_dir, gone) {
+        let _ = os_remove_tree(gone)
+    } else {
+        let _ = os_remove_tree(job_dir)
+    }
+}
+
+pub fn run_job_live(
+    ctx: WorkerContext,
+    req: JobRequest,
+    tgz_opt: Option<Vec<u8>>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client, SysShim } {
+    let job_id: str = req.job_id.clone()
+    let is_win: bool = os_is_windows()
+    let now_ms: u64 = os_unix_ms()
+    let mono_ms: u64 = os_mono_ms()
+
+    let (host_ok, wall_ok, lim_opt, hw, sb, job_num): (bool, Option<bool>, Option<WorkerLimits>, HardwareInfo, SandboxInfo, u64) =
+        std.sync.Shared.with_mutex<WorkerShared, (bool, Option<bool>, Option<WorkerLimits>, HardwareInfo, SandboxInfo, u64)>(ctx.shared, { mut st =>
+            let ha: bool = is_host_access_active(st.host_access, now_ms, mono_ms)
+            let lo: Option<WorkerLimits> = match st.limits { .Some(l) => .Some(l.clone_limits()), .None => .None }
+            let jn: u64 = st.next_job_num
+            st.next_job_num += 1u64
+            (ha, st.wall_ready, lo, st.hardware.clone_hw(), st.sandbox.clone_info(), jn)
+        })
+
+    let plan: SandboxPlan = job_sandbox_plan(SandboxPlanInput {
+        require_wall: ctx.cfg.friend || req.wall,
+        want_wall: ctx.cfg.friend || (!ctx.cfg.invite_token.is_empty() && !ctx.cfg.no_wall),
+        host_access_allowed: host_ok,
+        request_host_access: req.host_access,
+        is_win,
+        has_win_exec: ctx.cfg.win_exec_exe.is_some(),
+        wall_ok,
+    })
+    if !plan.ok {
+        let reason: str = "Refused: ${plan.reason}; nothing ran (jobs here only run inside the sandbox wall)"
+        emit_job_error(ctx, job_id, reason)
+        emit_job_exit(ctx, job_id, req.service_lease, EXIT_NO_WALL, .Some(reason), "pool")
+        return
+    }
+
+    let tel: TelemetrySnapshot = collect_telemetry_live(ctx)
+    let broker_url: Option<str> = if req.kind == "gpu" { resolve_gpu_broker_url(.None) } else { .None }
+    let deny_opt: Option<str> = check_local_allowance(
+        match lim_opt { .Some(l) => .Some(l.clone_limits()), .None => .None },
+        req.kind,
+        hw.ram_total_gb,
+        hw.vram_total_gb,
+        tel.disk_free_gb,
+        tel.gpu_util_pct,
+        tel.gpu_temp_c,
+        tel.active_game,
+    )
+    if deny_opt is .Some(allow_reason) {
+        let game_paused: bool = req.kind == "gpu" && tel.active_game.is_some()
+            && match lim_opt { .Some(l) => l.enabled && l.gpu_mode != "off", .None => true }
+        if game_paused {
+            if broker_url is .Some(burl) {
+                match acquire_gpu_broker(burl, job_id, req.name, os_pid(), req.cmd, 15_000u64) {
+                    .Refused { detail, .. } => {
+                        let reason: str = "gpu-broker refused: ${detail}"
+                        emit_job_chunk(ctx, job_id, "stderr", "compute: ${reason}; requeueing (exit ${EXIT_PREEMPTED})\n")
+                        emit_job_error(ctx, job_id, reason)
+                        emit_job_exit(ctx, job_id, req.service_lease, EXIT_PREEMPTED, .Some(reason), "yield")
+                        return
+                    },
+                    .Granted => { let _ = release_gpu_broker(burl, job_id) },
+                    .Absent { .. } => (),
+                }
+            }
+        }
+        let reason: str = "Refused by node limits: ${allow_reason}"
+        emit_job_error(ctx, job_id, reason)
+        emit_job_exit(ctx, job_id, req.service_lease, 125i32, .Some(reason), "pool")
+        return
+    }
+
+    if door_runner_job_block(.None, true) is .Some(door_reason) {
+        emit_job_chunk(ctx, job_id, "stderr", "compute: ${door_reason}; requeueing (exit ${EXIT_PREEMPTED})\n")
+        emit_job_error(ctx, job_id, door_reason)
+        emit_job_exit(ctx, job_id, req.service_lease, EXIT_PREEMPTED, .Some(door_reason), "yield")
+        return
+    }
+
+    let broker_granted: bool = false
+    if req.kind == "gpu" {
+        if broker_url is .Some(burl) {
+            match acquire_gpu_broker(burl, job_id, req.name, os_pid(), req.cmd, 15_000u64) {
+                .Granted => { broker_granted = true },
+                .Refused { detail, .. } => {
+                    let reason: str = "gpu-broker refused: ${detail}"
+                    emit_job_chunk(ctx, job_id, "stderr", "compute: ${reason}; requeueing (exit ${EXIT_PREEMPTED})\n")
+                    emit_job_error(ctx, job_id, reason)
+                    emit_job_exit(ctx, job_id, req.service_lease, EXIT_PREEMPTED, .Some(reason), "yield")
+                    return
+                },
+                .Absent { .. } => (),
+            }
+        }
+    }
+
+    let lim: WorkerLimits = match lim_opt {
+        .Some(l) => l,
+        .None => default_limits(hw.cores),
+    }
+    let total_cores: u64 = if hw.cores < 1u64 { 1u64 } else { hw.cores }
+    let cpu_pct: u64 = effective_cpu_pct(lim.clone_limits(), total_cores)
+    let ram_gb: u64 = effective_ram_gb(lim.clone_limits(), hw.ram_total_gb)
+    let vram_gb: u64 = effective_vram_gb(lim.clone_limits(), hw.vram_total_gb)
+    let ram_mb: u64 = if ram_gb * 1024u64 < 256u64 { 256u64 } else { ram_gb * 1024u64 }
+
+    let safe_id: str = sanitize_id_chars(job_id, 80u64)
+    let job_dir: str = std.path.join(ctx.cfg.workspace_dir, safe_id)
+    make_dir_quiet(job_dir)
+
+    // Optional Linux overlayfs copy-on-write store
+    let store_raw: str = match req.store { .Some(s) if !s.is_empty() => s, _ => req.name.clone() }
+    let store_key: str = sanitize_id_chars(store_raw, 80u64)
+    let lower_dir: str = std.path.join(ctx.cfg.store_dir, store_key)
+    let use_overlay: bool = sb.overlay_kind.is_some() && !store_key.is_empty() && os_is_dir(lower_dir)
+    let ov_upper: str = std.path.join(job_dir, "upper")
+    let ov_work: str = std.path.join(job_dir, "work")
+    let ov_merged: str = std.path.join(job_dir, "merged")
+    let mounted: bool = false
+
+    if use_overlay {
+        make_dir_quiet(ov_upper)
+        make_dir_quiet(ov_work)
+        make_dir_quiet(ov_merged)
+    }
+
+    if tgz_opt is .Some(tgz_bytes) {
+        let into: str = if use_overlay { ov_upper.clone() } else { job_dir.clone() }
+        let tgz_file: str = "${job_dir}.tgz"
+        let write_r: Result<(), std.sys.IoError> = try { std.sys.Fs.write(tgz_file, tgz_bytes)? }
+        let x: RunCapture = if write_r.is_ok() {
+            run_capture(tar_exe(), ["-xzf", tgz_file.clone(), "-C", into.clone()], into, "", 120_000u64)
+        } else {
+            RunCapture { ok: false, code: 1i32, stdout: "", stderr: "failed writing workspace archive", timed_out: false }
+        }
+        let _ = os_remove_tree(tgz_file)
+        if !x.ok {
+            let reason: str = "workspace unpack failed: ${x.stderr.trim()}"
+            emit_job_error(ctx, job_id, reason)
+            emit_job_exit(ctx, job_id, req.service_lease, 70i32, .Some(reason), "pool")
+            if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+            cleanup_job_dir(job_dir, .None, .None)
+            return
+        }
+        ctx.enqueue_text("{\"type\":\"job_synced\",\"jobId\":${json_str(job_id)}}")
+    }
+
+    if use_overlay {
+        if sb.overlay_kind is .Some(okind) {
+            let ov_p: OverlayPaths = OverlayPaths { lower: lower_dir, upper: ov_upper, work: ov_work, merged: ov_merged.clone() }
+            match overlay_mount_argv(okind, ov_p) {
+                .Ok((bin, args)) => {
+                    let m: RunCapture = run_capture(bin, args, "", "", 10_000u64)
+                    if !m.ok {
+                        let reason: str = "copy-on-write store mount failed: ${m.stderr.trim()}"
+                        emit_job_error(ctx, job_id, reason)
+                        emit_job_exit(ctx, job_id, req.service_lease, 70i32, .Some(reason), "pool")
+                        if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+                        cleanup_job_dir(job_dir, .None, .None)
+                        return
+                    }
+                    mounted = true
+                },
+                .Err(err) => {
+                    emit_job_error(ctx, job_id, err)
+                    emit_job_exit(ctx, job_id, req.service_lease, 70i32, .Some(err), "pool")
+                    if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+                    cleanup_job_dir(job_dir, .None, .None)
+                    return
+                },
+            }
+        }
+    }
+
+    let root_dir: str = if mounted { ov_merged.clone() } else { job_dir.clone() }
+    let cwd: str = root_dir.clone()
+    for seg in req.rel.split("/") {
+        let s: str = seg.trim()
+        if !s.is_empty() && s != ".." {
+            cwd = std.path.join(cwd, s)
+        }
+    }
+    make_dir_quiet(cwd)
+    if !fs_exists(cwd) {
+        let reason: str = "working directory does not exist: ${cwd}"
+        emit_job_chunk(ctx, job_id, "stderr", "compute: ${reason}\n")
+        emit_job_error(ctx, job_id, reason)
+        emit_job_exit(ctx, job_id, req.service_lease, 1i32, .Some(reason), "pool")
+        if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+        cleanup_job_dir(job_dir, if mounted { sb.overlay_kind.clone() } else { .None }, if mounted { .Some(ov_merged) } else { .None })
+        return
+    }
+
+    ensure_cache_daemons(ctx)
+
+    let job_env: Vec<str> = [
+        "PYTHONIOENCODING=utf-8",
+        "OMP_NUM_THREADS=${lim.max_cores}",
+        "OPENBLAS_NUM_THREADS=${lim.max_cores}",
+        "COMPUTE_MAX_CORES=${lim.max_cores}",
+        "COMPUTE_MAX_RAM_GB=${ram_gb}",
+        "COMPUTE_MAX_VRAM_GB=${if req.kind == "gpu" { vram_gb } else { 0u64 }}",
+    ]
+    if req.kind != "gpu" || lim.gpu_mode == "off" || vram_gb < 1u64 {
+        job_env.push("CUDA_VISIBLE_DEVICES=")
+    }
+    if req.service_lease {
+        job_env.push("COMPUTE_GPU_LEASE_ID=${job_id}")
+        if req.remote_port is .Some(rp) {
+            job_env.push("COMPUTE_GPU_LEASE_PORT=${rp}")
+        }
+    }
+
+    let unit: str = scope_unit(sb.scope_prefix, job_id)
+    let in_scope: bool = !is_win && sb.has_user_systemd
+    let handle: i64 = if is_win {
+        if ctx.cfg.win_exec_exe is .Some(wexe) {
+            let wargs: Vec<str> = win_exec_args(plan.wall, .None, cpu_pct, ram_mb, lim.max_cores, cwd, req.cmd)
+            os_proc_spawn(wexe, wargs, cwd, job_env, "", SpawnFlags { detached: false, verbatim_cmdline: false })
+        } else {
+            let full_cmd: str = "cmd.exe /d /s /c \"${req.cmd}\""
+            os_proc_spawn("cmd.exe", [full_cmd], cwd, job_env, "", SpawnFlags { detached: false, verbatim_cmdline: true })
+        }
+    } else {
+        let (file, argv): (str, Vec<str>) = linux_job_argv(LinuxJobSpec {
+            unit: unit.clone(),
+            cmd: req.cmd.clone(),
+            cpu_quota_pct: linux_cpu_quota_for(cpu_pct, total_cores),
+            mem_max_mb: ram_mb,
+            mem_high_pct: 75u64,
+            io_weight: 50u64,
+            has_systemd: sb.has_user_systemd,
+            bind_to: sb.own_unit.clone(),
+            cwd: .Some(cwd.clone()),
+            has_cpu_ctl: sb.has_cpu_ctl,
+            has_mem_ctl: sb.has_mem_ctl,
+            has_io_ctl: sb.has_io_ctl,
+        })
+        os_proc_spawn(file, argv, cwd, job_env, "", SpawnFlags { detached: !sb.has_user_systemd, verbatim_cmdline: false })
+    }
+
+    if handle <= 0i64 {
+        let reason: str = "failed to spawn job process"
+        emit_job_error(ctx, job_id, reason)
+        emit_job_exit(ctx, job_id, req.service_lease, 1i32, .Some(reason), "pool")
+        if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+        cleanup_job_dir(job_dir, if mounted { sb.overlay_kind.clone() } else { .None }, if mounted { .Some(ov_merged) } else { .None })
+        return
+    }
+
+    let child_pid: u64 = os_proc_pid(handle)
+    if broker_granted && child_pid > 0u64 {
+        if broker_url is .Some(burl) {
+            repoint_gpu_broker(burl, job_id, child_pid)
+        }
+    }
+    if req.service_lease {
+        let port_str: str = match req.remote_port { .Some(p) => "${p}", .None => "null" }
+        ctx.enqueue_text("{\"type\":\"gpu_service_started\",\"leaseId\":${json_str(job_id)},\"jobId\":${json_str(job_id)},\"port\":${port_str}}")
+    }
+
+    let started_ms: u64 = os_unix_ms()
+    let started_iso: str = os_iso_utc(started_ms)
+    std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+        st.running_jobs.insert(job_id.clone(), RunningJob {
+            job_id: job_id.clone(),
+            job_num,
+            name: req.name.clone(),
+            kind: req.kind.clone(),
+            cmd: req.cmd.clone(),
+            walled: plan.wall,
+            started_at: started_iso,
+            started_at_ms: started_ms,
+            unit: unit.clone(),
+            in_scope,
+            proc_handle: handle,
+            cancelled: false,
+            hot: .None,
+        })
+    })
+    emit_process_event(
+        ctx,
+        .Start,
+        req.kind,
+        job_num,
+        .None,
+        .None,
+        .Some(if lim.max_cores > 255u64 { 255u8 } else { lim.max_cores.to_u8() }),
+        .Some(req.name.clone()),
+        .Some(req.cmd.clone()),
+    )
+
+    // Pump stdout & stderr live while monitoring GPU temperature and waiting for exit.
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(8192u64)
+    for _ in 0..8192u64 { scratch.push(0u8) }
+    let out_eof: bool = false
+    let err_eof: bool = false
+    let saw_output: bool = false
+    let exited: Option<ProcExit> = .None
+    let last_temp_check: u64 = os_mono_ms()
+    let temp_poll_ms: u64 = match std.sys.Env.var("COMPUTE_TEMP_POLL_MS") {
+        .Some(v) => parse_u64_opt(v.trim()) ?? 3000u64,
+        .None => 3000u64,
+    }
+    let hot_reason: Option<str> = .None
+
+    loop {
+        let progressed: bool = false
+        if !out_eof {
+            let n: i64 = os_proc_read_chunk(handle, 1i32, mut scratch)
+            if n > 0i64 {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+                b.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                let chunk: str = b.into_str_lossy()
+                if !chunk.is_empty() { saw_output = true; emit_job_chunk(ctx, job_id, "stdout", chunk) }
+                progressed = true
+            } else if n == 0i64 {
+                out_eof = true
+            }
+        }
+        if !err_eof {
+            let n: i64 = os_proc_read_chunk(handle, 2i32, mut scratch)
+            if n > 0i64 {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+                b.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                let chunk: str = b.into_str_lossy()
+                if !chunk.is_empty() { saw_output = true; emit_job_chunk(ctx, job_id, "stderr", chunk) }
+                progressed = true
+            } else if n == 0i64 {
+                err_eof = true
+            }
+        }
+        if exited.is_none() {
+            exited = os_proc_try_wait(handle)
+            if exited.is_some() && !is_win {
+                // Reap any escaped children in the scope / process group right away so pipes close.
+                if in_scope {
+                    let (left, _): (u64, bool) = kill_scope(unit)
+                    let is_canc: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { st =>
+                        match st.running_jobs.get_view(job_id) { .Some(j) => j.cancelled, .None => false }
+                    })
+                    if left > 0u64 && !is_canc && hot_reason.is_none() {
+                        emit_job_chunk(ctx, job_id, "stderr", "compute: stopped ${left} process(es) the job left running\n")
+                    }
+                } else {
+                    let _ = os_proc_kill(handle, true)
+                }
+            }
+        }
+        if req.kind == "gpu" && exited.is_none() && hot_reason.is_none() {
+            let now_m: u64 = os_mono_ms()
+            if now_m >= last_temp_check + temp_poll_ms {
+                last_temp_check = now_m
+                let (cur_lim, gpu_t): (WorkerLimits, Option<u64>) = std.sync.Shared.with_mutex<WorkerShared, (WorkerLimits, Option<u64>)>(ctx.shared, { st =>
+                    let l: WorkerLimits = match st.limits { .Some(x) => x.clone_limits(), .None => lim.clone_limits() }
+                    let t: Option<u64> = match st.latest_gpu { .Some(g) => g.temp_c, .None => .None }
+                    (l, t)
+                })
+                if over_temp(cur_lim, gpu_t) is .Some(why) {
+                    hot_reason = .Some(why.clone())
+                    emit_job_chunk(ctx, job_id, "stderr", "compute: stopped: ${why}; the machine's owner comes first (exit ${EXIT_HOT}, rerun later)\n")
+                    let _ = cancel_job_live(ctx, job_id)
+                }
+            }
+        }
+        if exited.is_some() && out_eof && err_eof {
+            break
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+    }
+
+    os_proc_close(handle)
+    let cancelled: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { mut st =>
+        match st.running_jobs.remove(job_id) {
+            .Some(j) => j.cancelled,
+            .None => false,
+        }
+    })
+
+    let revoked_reason: Option<str> = .None
+    if broker_granted {
+        if broker_url is .Some(burl) {
+            if release_gpu_broker(burl, job_id) is .Some(rel) {
+                let raw_code: i32 = match exited { .Some(e) => e.code, .None => 1i32 }
+                let raw_sig: i32 = match exited { .Some(e) => e.signal, .None => 0i32 }
+                let killed_match: bool = if is_win { raw_code == 1i32 } else { raw_sig == 9i32 }
+                if !cancelled && rel.cut && killed_match {
+                    if rel.revoked is .Some(rv) {
+                        revoked_reason = .Some(rv.clone())
+                        emit_job_chunk(ctx, job_id, "stderr", "compute: gpu-broker revoked lease (${rv}); requeueing (exit ${EXIT_PREEMPTED})\n")
+                    }
+                }
+            }
+        }
+    }
+
+    if !req.outs.is_empty() && !cancelled && revoked_reason.is_none() {
+        let (files, missed): (Vec<str>, Vec<str>) = match_outs(cwd, req.outs)
+        for m in missed {
+            emit_job_chunk(ctx, job_id, "stderr", "compute: --out '${m}' matched nothing\n")
+        }
+        if !files.is_empty() {
+            let list_file: str = "${job_dir}.out.list"
+            let out_tgz: str = "${job_dir}.out.tgz"
+            let list_txt: str = "${std.text.join(files, "\n")}\n"
+            let _ = write_text_ok(list_file, list_txt)
+            let t: RunCapture = run_capture(tar_exe(), ["-czf", out_tgz.clone(), "-T", list_file.clone()], cwd, "", 120_000u64)
+            if t.ok {
+                let raw_r: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(out_tgz)? }
+                if raw_r is .Ok(raw_bytes) {
+                    send_chunked_output(ctx, job_id, raw_bytes.view_of())
+                }
+            } else {
+                emit_job_error(ctx, job_id, "packing --out files failed: ${t.stderr.trim()}")
+            }
+        }
+    }
+
+    let raw_exit: i32 = match exited { .Some(e) => e.code, .None => 1i32 }
+    let exit_code: i32 = if revoked_reason.is_some() {
+        EXIT_PREEMPTED
+    } else if hot_reason.is_some() {
+        EXIT_HOT
+    } else if cancelled {
+        130i32
+    } else {
+        raw_exit
+    }
+
+    if exit_code != 0i32 && !saw_output && !cancelled && hot_reason.is_none() && revoked_reason.is_none() {
+        let detail: str = ""
+        if !is_win && in_scope {
+            let j: RunCapture = run_capture("journalctl", ["--user", "-p", "warning", "-u", unit.clone(), "--lines=8", "--no-pager", "--output=cat"], "", "", 2000u64)
+            let cleaned: str = collapse_ws(j.stdout)
+            if !cleaned.is_empty() {
+                let lim_len: u64 = if cleaned.len() > 400u64 { 400u64 } else { cleaned.len() }
+                detail = ": ${cleaned[0u64..lim_len]}"
+            }
+        }
+        let unit_part: str = if in_scope { ", unit=${unit}" } else { "" }
+        emit_job_chunk(ctx, job_id, "stderr", "compute: job exited ${exit_code} with no output (cwd=${cwd}${unit_part})${detail}\n")
+    }
+
+    let end_ms: u64 = os_unix_ms()
+    let dur_ms: u64 = if end_ms >= started_ms { end_ms - started_ms } else { 0u64 }
+    let ev_phase: ProcessPhase = if revoked_reason.is_some() || hot_reason.is_some() || cancelled { .Stop } else { .Exit }
+    let ev_code: u8 = if exit_code < 0i32 { 1u8 } else if exit_code > 255i32 { 255u8 } else { exit_code.to_u8() }
+    emit_process_event(ctx, ev_phase, req.kind, job_num, .Some(ev_code), .Some(dur_ms), .None, .None, .None)
+
+    let exit_reason: Option<str> = if revoked_reason.is_some() { revoked_reason } else { hot_reason.clone() }
+    let exit_src: str = if exit_reason.is_some() && hot_reason.is_none() { "yield" } else if hot_reason.is_some() { "pool" } else { "command" }
+    emit_job_exit(ctx, job_id, req.service_lease, exit_code, exit_reason, exit_src)
+    cleanup_job_dir(job_dir, if mounted { sb.overlay_kind.clone() } else { .None }, if mounted { .Some(ov_merged) } else { .None })
+}
