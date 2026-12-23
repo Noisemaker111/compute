@@ -1,0 +1,5 @@
+.blood/
+browse-gateway
+browse-gateway.exe
+*.pdb
+*.ilk

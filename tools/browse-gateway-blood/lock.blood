@@ -1,0 +1,61 @@
+/// Atomic directory mutex (`~/.browse-lock`) matching `gateway.mjs`:
+/// - `mkdir(LOCK)` exclusively; write `owner` = `"executor-gateway <ISO>"`
+/// - If already held, check mtime; if older than `stale_ms` (default 10 min), remove recursively
+/// - Retry every `retry_ms` (default 2 s) until acquired or server stops
+namespace browse_gateway
+
+pub const DEFAULT_LOCK_STALE_MS: u64 = 600_000u64
+pub const DEFAULT_LOCK_RETRY_MS: u64 = 2_000u64
+
+pub fn join_path(dir: str, child: str) -> str needs { SysShim } {
+    if dir.is_empty() { return child.clone() }
+    let last: u8 = dir.byte(dir.len() - 1u64)
+    let sep: str = if os_is_windows() { "\\" } else { "/" }
+    if last == 47u8 || last == 92u8 {
+        "${dir}${child}"
+    } else {
+        "${dir}${sep}${child}"
+    }
+}
+
+pub fn acquire_browse_lock(
+    lock_dir: str,
+    stale_ms: u64,
+    retry_ms: u64,
+    stopped: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, SysShim } {
+    loop {
+        let is_stop: bool = std.sync.Shared.with_mutex<bool, bool>(stopped, { s => s })
+        if is_stop || os_stop_requested() { return false }
+
+        let rc: i32 = os_mkdir_exclusive(lock_dir)
+        if rc == 1i32 {
+            let now: u64 = os_unix_ms()
+            let iso: str = os_iso_utc(now)
+            let owner_path: str = join_path(lock_dir, "owner")
+            let _wr: Result<(), std.sys.IoError> = try { std.sys.write_text(owner_path, "executor-gateway ${iso}")? }
+            return true
+        }
+        // Check stale mtime
+        if os_dir_mtime_ms(lock_dir) is .Some(mtime) {
+            let now: u64 = os_unix_ms()
+            if now > mtime && (now - mtime) > stale_ms {
+                let _ = os_rm_recursive(lock_dir)
+                continue
+            }
+        }
+        // Interruptible sleep in 100ms slices so shutdown never stalls for 2s.
+        let waited: u64 = 0u64
+        while waited < retry_ms {
+            let stop_now: bool = std.sync.Shared.with_mutex<bool, bool>(stopped, { s => s })
+            if stop_now || os_stop_requested() { return false }
+            let step: u64 = if (retry_ms - waited) < 100u64 { retry_ms - waited } else { 100u64 }
+            std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+            waited += step
+        }
+    }
+}
+
+pub fn release_browse_lock(lock_dir: str) needs { SysShim } {
+    let _ = os_rm_recursive(lock_dir)
+}

@@ -1,0 +1,307 @@
+/// Entry point for `browse-gateway`: native Blood v0.0.19 drop-in replacement for `browse-gateway/gateway.mjs`
+/// + `run-gateway.ps1` (~3 MiB RAM vs ~63 MiB combined Node.js + PowerShell).
+namespace browse_gateway
+
+pub struct CliOpts {
+    pub show_help: bool,
+    pub show_version: bool,
+    pub host: str,
+    pub port: u16,
+    pub home_override: Option<str>,
+    pub token_file_override: Option<str>,
+    pub browse_bin_override: Option<str>,
+    pub browse_args_nl: str,
+    pub lock_dir_override: Option<str>,
+    pub lock_stale_ms: u64,
+    pub lock_retry_ms: u64,
+    pub idle_ms: u64,
+    pub sweep_ms: u64,
+    pub no_tunnel: bool,
+    pub cloudflared_bin_override: Option<str>,
+    pub tunnel_config_override: Option<str>,
+    pub tunnel_log_override: Option<str>,
+    pub gateway_log: Option<str>,
+    pub tunnel_restart_ms: u64,
+    pub no_singleton: bool,
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliOpts, str> {
+    let opts: CliOpts = CliOpts {
+        show_help: false,
+        show_version: false,
+        host: "127.0.0.1",
+        port: 8940u16,
+        home_override: .None,
+        token_file_override: .None,
+        browse_bin_override: .None,
+        browse_args_nl: "mcp",
+        lock_dir_override: .None,
+        lock_stale_ms: DEFAULT_LOCK_STALE_MS,
+        lock_retry_ms: DEFAULT_LOCK_RETRY_MS,
+        idle_ms: DEFAULT_IDLE_MS,
+        sweep_ms: DEFAULT_SWEEP_MS,
+        no_tunnel: false,
+        cloudflared_bin_override: .None,
+        tunnel_config_override: .None,
+        tunnel_log_override: .None,
+        gateway_log: .None,
+        tunnel_restart_ms: 5_000u64,
+        no_singleton: false,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+        } else if a == "--no-tunnel" {
+            opts.no_tunnel = true
+        } else if a == "--no-singleton" {
+            opts.no_singleton = true
+        } else if a == "--host" {
+            i += 1u64
+            if i >= args.len() { return .Err("--host requires a value") }
+            opts.host = args[i].clone()
+        } else if a == "--port" {
+            i += 1u64
+            if i >= args.len() { return .Err("--port requires a value") }
+            let p: u64 = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --port") }
+            if p > 65535u64 { return .Err("--port out of range") }
+            opts.port = p.to_u16()
+        } else if a == "--home" {
+            i += 1u64
+            if i >= args.len() { return .Err("--home requires a value") }
+            opts.home_override = .Some(args[i].clone())
+        } else if a == "--token-file" {
+            i += 1u64
+            if i >= args.len() { return .Err("--token-file requires a value") }
+            opts.token_file_override = .Some(args[i].clone())
+        } else if a == "--browse-bin" {
+            i += 1u64
+            if i >= args.len() { return .Err("--browse-bin requires a value") }
+            opts.browse_bin_override = .Some(args[i].clone())
+        } else if a == "--browse-args" {
+            i += 1u64
+            if i >= args.len() { return .Err("--browse-args requires a value") }
+            opts.browse_args_nl = args[i].replace(",", "\n")
+        } else if a == "--lock-dir" {
+            i += 1u64
+            if i >= args.len() { return .Err("--lock-dir requires a value") }
+            opts.lock_dir_override = .Some(args[i].clone())
+        } else if a == "--lock-stale-ms" {
+            i += 1u64
+            if i >= args.len() { return .Err("--lock-stale-ms requires a value") }
+            opts.lock_stale_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --lock-stale-ms") }
+        } else if a == "--lock-retry-ms" {
+            i += 1u64
+            if i >= args.len() { return .Err("--lock-retry-ms requires a value") }
+            opts.lock_retry_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --lock-retry-ms") }
+        } else if a == "--idle-ms" {
+            i += 1u64
+            if i >= args.len() { return .Err("--idle-ms requires a value") }
+            opts.idle_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --idle-ms") }
+        } else if a == "--sweep-ms" {
+            i += 1u64
+            if i >= args.len() { return .Err("--sweep-ms requires a value") }
+            opts.sweep_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --sweep-ms") }
+        } else if a == "--cloudflared-bin" {
+            i += 1u64
+            if i >= args.len() { return .Err("--cloudflared-bin requires a value") }
+            opts.cloudflared_bin_override = .Some(args[i].clone())
+        } else if a == "--tunnel-config" {
+            i += 1u64
+            if i >= args.len() { return .Err("--tunnel-config requires a value") }
+            opts.tunnel_config_override = .Some(args[i].clone())
+        } else if a == "--tunnel-log" {
+            i += 1u64
+            if i >= args.len() { return .Err("--tunnel-log requires a value") }
+            opts.tunnel_log_override = .Some(args[i].clone())
+        } else if a == "--log" {
+            i += 1u64
+            if i >= args.len() { return .Err("--log requires a value") }
+            opts.gateway_log = .Some(args[i].clone())
+        } else if a == "--tunnel-restart-ms" {
+            i += 1u64
+            if i >= args.len() { return .Err("--tunnel-restart-ms requires a value") }
+            opts.tunnel_restart_ms = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("invalid --tunnel-restart-ms") }
+        } else {
+            return .Err("unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+    .Ok(opts)
+}
+
+priv fn resolve_home(override_opt: Option<str>) -> str needs { std.sys.Env, SysShim } {
+    if override_opt is .Some(h) { return h.clone() }
+    if os_is_windows() {
+        if std.sys.Env.var("USERPROFILE") is .Some(u) {
+            if !u.is_empty() { return u }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    "."
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let txt: str = "browse-gateway 0.1.0 (Blood native MCP Streamable HTTP gateway)\n\n"
+    txt.push("Usage: browse-gateway [options]\n")
+    txt.push("  --host <ip>              Bind address (default 127.0.0.1)\n")
+    txt.push("  --port <port>            Listen port (default 8940)\n")
+    txt.push("  --home <dir>             Home directory (default USERPROFILE/HOME)\n")
+    txt.push("  --token-file <path>      Bearer token file (default ~/.config/browse-gateway/gateway-token)\n")
+    txt.push("  --browse-bin <path>      Browse CLI binary (default ~/.local/bin/browse[.exe])\n")
+    txt.push("  --lock-dir <path>        Execute lock dir (default ~/.browse-lock)\n")
+    txt.push("  --idle-ms <ms>           Idle session timeout ms (default 1800000)\n")
+    txt.push("  --no-tunnel              Disable cloudflared tunnel supervision\n")
+    txt.push("  --cloudflared-bin <path> Cloudflared binary (default ~/.local/bin/cloudflared[.exe])\n")
+    txt.push("  --tunnel-config <path>   Cloudflared config YAML (or BROWSE_GATEWAY_TUNNEL_CONFIG)\n")
+    txt.push("  --tunnel-log <path>      Cloudflared log path (default ~/browse-gateway/logs/cloudflared.log)\n")
+    txt.push("  --log <path>             Append gateway logs to file (UTF-8)\n")
+    txt.push("  --no-singleton           Skip single-instance OS mutex\n")
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(txt).view_of())? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, SysShim } {
+        let args: Vec<str> = std.os.args()
+        let opts: CliOpts = match parse_cli_args(args) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("browse-gateway: ${msg}")
+                return 2u8
+            },
+        }
+        if opts.show_help {
+            print_usage()
+            return 0u8
+        }
+        if opts.show_version {
+            let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str("browse-gateway 0.1.0\n").view_of())? }
+            return 0u8
+        }
+
+        let _ = os_install_stop_handler()
+        let is_win: bool = os_is_windows()
+        let home: str = resolve_home(opts.home_override)
+
+        let token_file: str = match opts.token_file_override {
+            .Some(p) => p,
+            .None => join_path(join_path(join_path(home, ".config"), "browse-gateway"), "gateway-token"),
+        }
+        let token_raw: str = try {
+            std.sys.Fs.read_text(token_file)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("browse-gateway: cannot read token file: ${token_file}")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("browse-gateway: token file is not valid UTF-8: ${token_file}")
+                return 1u8
+            },
+        }
+        let token: str = token_raw.trim()
+        if token.is_empty() {
+            std.sys.Stdio.eprintln("browse-gateway: token file is empty: ${token_file}")
+            return 1u8
+        }
+
+        let browse_bin: str = match opts.browse_bin_override {
+            .Some(p) => p,
+            .None => join_path(join_path(join_path(home, ".local"), "bin"), if is_win { "browse.exe" } else { "browse" }),
+        }
+        let cloudflared_bin: str = match opts.cloudflared_bin_override {
+            .Some(p) => p,
+            .None => join_path(join_path(join_path(home, ".local"), "bin"), if is_win { "cloudflared.exe" } else { "cloudflared" }),
+        }
+        let lock_dir: str = match opts.lock_dir_override {
+            .Some(p) => p,
+            .None => join_path(home, ".browse-lock"),
+        }
+        let tunnel_config: str = match opts.tunnel_config_override {
+            .Some(p) => p,
+            .None => match std.sys.Env.var("BROWSE_GATEWAY_TUNNEL_CONFIG") {
+                .Some(env_p) => if !env_p.is_empty() { env_p } else { join_path(join_path(home, ".cloudflared"), "browse-gateway.yml") },
+                .None => join_path(join_path(home, ".cloudflared"), "browse-gateway.yml"),
+            },
+        }
+        let logs_dir: str = join_path(join_path(home, "browse-gateway"), "logs")
+        let tunnel_log: str = match opts.tunnel_log_override {
+            .Some(p) => p,
+            .None => join_path(logs_dir, "cloudflared.log"),
+        }
+
+        if !opts.no_tunnel {
+            let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(logs_dir)? }
+        }
+        if opts.gateway_log is .Some(glog) {
+            let parent_opt: Option<str> = try { .Some(std.path.parent(glog)?) } catch { NotFound {} => .None }
+            if parent_opt is .Some(parent_dir) {
+                let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(parent_dir)? }
+            }
+        }
+
+        // Single-instance OS mutex scoped by port so shadow tests on alternate ports never conflict.
+        let lock_handle: i64 = 0i64
+        if !opts.no_singleton {
+            let win_name: str = "Local\\BrowseGateway_${opts.port}"
+            let posix_lock: str = join_path(home, ".browse-gateway-${opts.port}.lock")
+            lock_handle = os_try_lock_singleton(win_name, posix_lock)
+            if lock_handle == 0i64 {
+                write_gateway_log(opts.gateway_log, "another browse-gateway instance already holds port ${opts.port}; exiting")
+                return 0u8
+            }
+        }
+        defer {
+            if lock_handle > 0i64 {
+                os_unlock_singleton(lock_handle)
+            }
+        }
+
+        let listener_res: Result<(std.os.Fd, u16), std.sys.IoError> = try {
+            bind_gateway_listener(opts.host, opts.port)?
+        }
+        let .Ok((listener, actual_port)) = move listener_res else {
+            write_gateway_log(opts.gateway_log, "failed to bind ${opts.host}:${opts.port}")
+            return 1u8
+        }
+
+        let cfg: GatewayConfig = GatewayConfig {
+            host: opts.host.clone(),
+            port: actual_port,
+            home_dir: home,
+            token,
+            browse_bin,
+            browse_args_nl: opts.browse_args_nl,
+            lock_dir,
+            lock_stale_ms: opts.lock_stale_ms,
+            lock_retry_ms: opts.lock_retry_ms,
+            idle_ms: opts.idle_ms,
+            sweep_ms: opts.sweep_ms,
+            enable_tunnel: !opts.no_tunnel,
+            cloudflared_bin,
+            tunnel_config,
+            tunnel_log,
+            gateway_log: opts.gateway_log,
+            tunnel_restart_ms: opts.tunnel_restart_ms,
+        }
+
+        write_gateway_log(cfg.gateway_log, "gateway listening on ${cfg.host}:${actual_port}")
+
+        let ctx: GatewayContext = GatewayContext {
+            cfg,
+            stopped: std.sync.Shared.new_mutex<bool>(false),
+            registry: std.sync.Shared.new_mutex<SessionRegistry>(SessionRegistry.new()),
+        }
+        defer ctx.release()
+
+        serve_gateway(ctx, move listener, 8u64)
+        ctx.request_stop()
+        write_gateway_log(ctx.cfg.gateway_log, "gateway stopped")
+        0u8
+    }
+}

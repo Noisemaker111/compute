@@ -1,0 +1,78 @@
+/// Cloudflared tunnel supervisor matching `gateway.mjs`:
+/// Spawns `cloudflared tunnel --no-autoupdate --config <cfg> run`, appends stdout+stderr
+/// to `<tunnel_log>`, logs `cloudflared started <pid>` / `cloudflared exited <code>`,
+/// restarts after 5s on exit, and terminates cleanly on gateway stop.
+namespace browse_gateway
+
+pub fn write_gateway_log(log_path: Option<str>, msg: str) needs { std.sys.Stdio, SysShim } {
+    let iso: str = os_iso_utc(os_unix_ms())
+    let line: str = "${iso} ${msg}\n"
+    if log_path is .Some(p) {
+        if !p.is_empty() {
+            let _ = os_append_text(p, line)
+            return
+        }
+    }
+    let _res: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? }
+}
+
+pub struct TunnelSpec {
+    pub cloudflared_bin: str,
+    pub tunnel_config: str,
+    pub tunnel_log: str,
+    pub home_dir: str,
+    pub gateway_log: Option<str>,
+    pub restart_delay_ms: u64,
+}
+
+pub fn build_cloudflared_args(tunnel_config: str) -> str {
+    "tunnel\n--no-autoupdate\n--config\n${tunnel_config}\nrun"
+}
+
+pub fn run_tunnel_supervisor(
+    spec: TunnelSpec,
+    stopped: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Clock, std.sys.Stdio, SysShim } {
+    let args_nl: str = build_cloudflared_args(spec.tunnel_config)
+    loop {
+        let is_stop: bool = std.sync.Shared.with_mutex<bool, bool>(stopped, { s => s })
+        if is_stop || os_stop_requested() { break }
+
+        let handle: i64 = os_proc_spawn_logged(LoggedSpawnSpec {
+            exe: spec.cloudflared_bin.clone(),
+            args_nl: args_nl.clone(),
+            cwd: spec.home_dir.clone(),
+            log_path: spec.tunnel_log.clone(),
+        })
+        if handle <= 0i64 {
+            write_gateway_log(spec.gateway_log, "cloudflared spawn failed (${spec.cloudflared_bin})")
+        } else {
+            let pid: u64 = os_proc_pid(handle)
+            write_gateway_log(spec.gateway_log, "cloudflared started ${pid}")
+            loop {
+                let stop_now: bool = std.sync.Shared.with_mutex<bool, bool>(stopped, { s => s })
+                if stop_now || os_stop_requested() {
+                    os_proc_kill(handle)
+                    os_proc_free(handle)
+                    return
+                }
+                if os_proc_poll_exit(handle) is .Some(code) {
+                    write_gateway_log(spec.gateway_log, "cloudflared exited ${code}")
+                    os_proc_free(handle)
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(250i64))
+            }
+        }
+
+        // Interruptible restart backoff (default 5000ms).
+        let waited: u64 = 0u64
+        while waited < spec.restart_delay_ms {
+            let stop_now: bool = std.sync.Shared.with_mutex<bool, bool>(stopped, { s => s })
+            if stop_now || os_stop_requested() { return }
+            let step: u64 = if (spec.restart_delay_ms - waited) < 200u64 { spec.restart_delay_ms - waited } else { 200u64 }
+            std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+            waited += step
+        }
+    }
+}

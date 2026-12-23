@@ -1,0 +1,307 @@
+/// Comprehensive unit and real loopback integration tests for `browse-gateway-blood`.
+namespace browse_gateway
+
+// ---------- Auth, UUID & Header Validation ----------
+
+test "auth bearer constant-time check matches gateway.mjs" {
+    provide { std.sys.Host, SysShim } {
+        assert(is_authorized(.Some("Bearer secret-tok-123"), "secret-tok-123"))
+        assert(!is_authorized(.Some("Bearer secret-tok-124"), "secret-tok-123"))
+        assert(!is_authorized(.Some("bearer secret-tok-123"), "secret-tok-123"))
+        assert(!is_authorized(.Some("secret-tok-123"), "secret-tok-123"))
+        assert(!is_authorized(.None, "secret-tok-123"))
+        assert(!is_authorized(.Some("Bearer "), ""))
+    }
+}
+
+test "uuid v4 format sets RFC 4122 version and variant bits" {
+    let raw: [u8; 16] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xffu8, 0xefu8, 0xffu8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8]
+    let u: str = format_uuid_v4(raw)
+    assert(u.len() == 36u64)
+    assert(u.byte(8u64) == 45u8)
+    assert(u.byte(13u64) == 45u8)
+    assert(u.byte(14u64) == 52u8) // '4'
+    assert(u.byte(18u64) == 45u8)
+    // variant nibble must be 8, 9, a, or b
+    let v: u8 = u.byte(19u64)
+    assert(v == 56u8 || v == 57u8 || v == 97u8 || v == 98u8)
+    assert(u.byte(23u64) == 45u8)
+}
+
+test "media type, accept, and protocol version validation" {
+    assert(is_json_content_type(.Some("application/json")))
+    assert(is_json_content_type(.Some("Application/JSON; charset=utf-8")))
+    assert(!is_json_content_type(.Some("text/plain")))
+    assert(!is_json_content_type(.None))
+
+    assert(accept_includes(.Some("application/json, text/event-stream"), "application/json"))
+    assert(accept_includes(.Some("application/json, text/event-stream"), "text/event-stream"))
+    assert(!accept_includes(.Some("application/json"), "text/event-stream"))
+
+    assert(is_supported_protocol_version(.None))
+    assert(is_supported_protocol_version(.Some("2025-11-25")))
+    assert(is_supported_protocol_version(.Some("2025-03-26")))
+    assert(!is_supported_protocol_version(.Some("1999-01-01")))
+}
+
+// ---------- JSON-RPC 2.0 Parsing & Classification ----------
+
+test "jsonrpc detects initialize, execute tool call, notifications, and batches" {
+    let init_res: Result<ParsedRpcBatch, (u16, i64, str)> = parse_rpc_body(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+    )
+    assert(init_res.is_ok())
+    let .Ok(init_b) = init_res else { return }
+    assert(batch_has_initialize(init_b))
+    assert(!batch_has_execute_call(init_b))
+    let ids: Vec<str> = batch_request_ids(init_b)
+    assert(ids.len() == 1u64 && ids[0u64] == "n:1")
+
+    let exec_res: Result<ParsedRpcBatch, (u16, i64, str)> = parse_rpc_body(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-42\",\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"code\":\"1+1\"}}}"
+    )
+    assert(exec_res.is_ok())
+    let .Ok(exec_b) = exec_res else { return }
+    assert(!batch_has_initialize(exec_b))
+    assert(batch_has_execute_call(exec_b))
+    let eids: Vec<str> = batch_request_ids(exec_b)
+    assert(eids.len() == 1u64 && eids[0u64] == "s:req-42")
+
+    let notif_res: Result<ParsedRpcBatch, (u16, i64, str)> = parse_rpc_body(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    )
+    assert(notif_res.is_ok())
+    let .Ok(notif_b) = notif_res else { return }
+    assert(batch_request_ids(notif_b).is_empty())
+
+    let resp_id: Option<str> = extract_response_id_key("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[]}}")
+    assert(resp_id is .Some(k) && k == "n:7")
+    let resp_sid: Option<str> = extract_response_id_key("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"error\":{\"code\":-32601,\"message\":\"nope\"}}")
+    assert(resp_sid is .Some(k) && k == "s:abc")
+}
+
+test "chunked HTTP body decoder handles multi-chunk payloads" {
+    let raw: Vec<u8> = std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let dec: Option<Result<Vec<u8>, str>> = try_decode_chunked(raw.view_of())
+    assert(dec is .Some(.Ok(b)) && ((try { std.text.from_utf8(b)? }).ok() ?? "") == "hello world")
+}
+
+// ---------- Directory Lock Mutex ----------
+
+test "browse-lock acquires exclusively, writes owner, and clears stale lock" {
+    provide { std.sys.Host, SysShim } {
+        let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("bg-lock-")? }
+        let .Ok(tmp) = move tmp_res else { return }
+        defer { let _cl: Result<(), std.sys.IoError> = try { std.r#test.TempDir.close(move tmp)? } }
+
+        let lock_path: str = join_path(tmp.path(), ".browse-lock")
+        let stopped: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex<bool>(move stopped)
+
+        assert(acquire_browse_lock(lock_path, 60_000u64, 50u64, stopped))
+        let owner_txt: str = (try { std.sys.Fs.read_text(join_path(lock_path, "owner"))? }).ok() ?? ""
+        assert(owner_txt.starts_with("executor-gateway "))
+
+        // With stale_ms = 0, a subsequent acquire after >1ms steals the stale lock cleanly.
+        std.sys.Clock.sleep(std.time.millis(20i64))
+        assert(acquire_browse_lock(lock_path, 0u64, 20u64, stopped))
+        release_browse_lock(lock_path)
+        assert(os_dir_mtime_ms(lock_path).is_none())
+    }
+}
+
+// ---------- Real Loopback HTTP + Live Stdio Child Integration Test ----------
+
+priv fn http_roundtrip(port: u16, req_text: str) -> str needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(addr, .None)? }
+    let .Ok(fd) = move fd_res else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let send_res: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, std.bytes.of_str(req_text).view_of())? }
+    if send_res.is_err() { return "" }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(fd, mut rx)? }
+        let .Ok(n) = n_res else { break }
+        if n == 0u64 { break }
+    }
+    (try { rx.to_str()? }).ok() ?? ""
+}
+
+priv fn extract_header_value(resp: str, header_lower: str) -> Option<str> {
+    let lines: Vec<str> = resp.split("\r\n")
+    for ln in lines {
+        if ln.is_empty() { break }
+        let col_opt: Option<u64> = try { .Some(ln.find(":")?) } catch { NotFound {} => .None }
+        if col_opt is .Some(col) {
+            if to_lower_ascii(ln[0u64..col].trim()) == header_lower {
+                return .Some(ln[(col + 1u64)..ln.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+test "loopback gateway serves healthz, auth, MCP initialize, tools/list, notifications, and DELETE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SysShim } {
+        let tmp_res: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("bg-http-")? }
+        let .Ok(tmp) = move tmp_res else { return }
+        defer { let _cl: Result<(), std.sys.IoError> = try { std.r#test.TempDir.close(move tmp)? } }
+
+        // Build a tiny real stdio MCP responder script using `node` (present on dev PC & CI runners)
+        // or fallback skip if neither node nor python3 is installed.
+        let script_path: str = join_path(tmp.path(), "mock_mcp.mjs")
+        let script_src: str = "import readline from 'node:readline';\n"
+        script_src.push("const rl = readline.createInterface({ input: process.stdin });\n")
+        script_src.push("rl.on('line', (line) => {\n")
+        script_src.push("  const m = JSON.parse(line);\n")
+        script_src.push("  if (m.id === undefined) return;\n")
+        script_src.push("  if (m.method === 'initialize') {\n")
+        script_src.push("    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'test-browse', version: '0.1' } } }) + '\\n');\n")
+        script_src.push("  } else if (m.method === 'tools/list') {\n")
+        script_src.push("    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'execute' }] } }) + '\\n');\n")
+        script_src.push("  } else if (m.method === 'tools/call') {\n")
+        script_src.push("    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'ran:' + m.params.name }] } }) + '\\n');\n")
+        script_src.push("  }\n")
+        script_src.push("});\n")
+        let wr_res: Result<(), std.sys.IoError> = try { std.sys.write_text(script_path, script_src)? }
+        if wr_res.is_err() { return }
+
+        let listener_res: Result<(std.os.Fd, u16), std.sys.IoError> = try { bind_gateway_listener("127.0.0.1", 0u16)? }
+        let .Ok((listener, port)) = move listener_res else { return }
+        let token: str = "test-bearer-xyz"
+        let lock_dir: str = join_path(tmp.path(), ".browse-lock")
+        let log_file: str = join_path(tmp.path(), "gw.log")
+
+        let cfg: GatewayConfig = GatewayConfig {
+            host: "127.0.0.1",
+            port,
+            home_dir: tmp.path().clone(),
+            token: token.clone(),
+            browse_bin: if os_is_windows() { "node.exe" } else { "node" },
+            browse_args_nl: script_path.clone(),
+            lock_dir: lock_dir.clone(),
+            lock_stale_ms: 60_000u64,
+            lock_retry_ms: 50u64,
+            idle_ms: 60_000u64,
+            sweep_ms: 500u64,
+            enable_tunnel: false,
+            cloudflared_bin: "",
+            tunnel_config: "",
+            tunnel_log: "",
+            gateway_log: .Some(log_file.clone()),
+            tunnel_restart_ms: 500u64,
+        }
+        let ctx: GatewayContext = GatewayContext {
+            cfg,
+            stopped: std.sync.Shared.new_mutex<bool>(false),
+            registry: std.sync.Shared.new_mutex<SessionRegistry>(SessionRegistry.new()),
+        }
+        defer ctx.release()
+
+        let listener_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move listener_ch, { move f => std.sys.Net.close_quiet(move f) })
+        match listener_ch.send(move listener) {
+            .Ok(()) => (),
+            .Err(err) => match move err {
+                std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+            },
+        }
+
+        scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let cs: GatewayContext = ctx.share()
+                defer cs.release()
+                let l_opt: Option<std.os.Fd> = try { .Some(listener_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                if move l_opt is .Some(l_fd) {
+                    serve_gateway(cs, move l_fd, 4u64)
+                }
+            }
+
+            // 1. GET /healthz -> 200 ok
+            let r_hz: str = http_roundtrip(port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert(r_hz.starts_with("HTTP/1.1 200 OK"))
+            assert(r_hz.ends_with("\r\n\r\nok"))
+
+            // 2. GET /unknown -> 404
+            let r_404: str = http_roundtrip(port, "GET /other HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert(r_404.starts_with("HTTP/1.1 404 Not Found"))
+
+            // 3. POST /mcp without auth -> 401 + WWW-Authenticate: Bearer
+            let r_401: str = http_roundtrip(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            assert(r_401.starts_with("HTTP/1.1 401 Unauthorized"))
+            assert(r_401.contains("WWW-Authenticate: Bearer"))
+
+            // 4. POST /mcp non-init without session -> 400 No valid session
+            let list_body: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+            let r_400: str = http_roundtrip(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${list_body.len()}\r\nConnection: close\r\n\r\n${list_body}",
+            )
+            assert(r_400.starts_with("HTTP/1.1 400 Bad Request"))
+            assert(r_400.contains("No valid session"))
+
+            // 5. POST /mcp initialize -> 200 SSE + mcp-session-id + serverInfo
+            let init_body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+            let r_init: str = http_roundtrip(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${init_body.len()}\r\nConnection: close\r\n\r\n${init_body}",
+            )
+            assert(r_init.starts_with("HTTP/1.1 200 OK"))
+            assert(r_init.contains("text/event-stream"))
+            assert(r_init.contains("test-browse"))
+            let sid_opt: Option<str> = extract_header_value(r_init, "mcp-session-id")
+            assert(sid_opt.is_some())
+            let .Some(sid) = sid_opt else {
+                ctx.request_stop()
+                std.tasks.Task.join_ok(move srv)
+                return
+            }
+
+            // 6. POST /mcp notifications/initialized -> 202 Accepted
+            let notif_body: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            let r_202: str = http_roundtrip(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nMcp-Session-Id: ${sid}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${notif_body.len()}\r\nConnection: close\r\n\r\n${notif_body}",
+            )
+            assert(r_202.starts_with("HTTP/1.1 202 Accepted"))
+
+            // 7. POST /mcp tools/list -> 200 SSE with execute tool
+            let r_list: str = http_roundtrip(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nMcp-Session-Id: ${sid}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${list_body.len()}\r\nConnection: close\r\n\r\n${list_body}",
+            )
+            assert(r_list.starts_with("HTTP/1.1 200 OK"))
+            assert(r_list.contains("\"execute\""))
+
+            // 8. POST /mcp tools/call execute -> acquires & releases lock, returns ran:execute
+            let exec_body: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{}}}"
+            let r_exec: str = http_roundtrip(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nMcp-Session-Id: ${sid}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${exec_body.len()}\r\nConnection: close\r\n\r\n${exec_body}",
+            )
+            assert(r_exec.starts_with("HTTP/1.1 200 OK"))
+            assert(r_exec.contains("ran:execute"))
+            assert(os_dir_mtime_ms(lock_dir).is_none())
+
+            // 9. DELETE /mcp -> 200 OK, subsequent call -> 404 No valid session
+            let r_del: str = http_roundtrip(
+                port,
+                "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nMcp-Session-Id: ${sid}\r\nConnection: close\r\n\r\n",
+            )
+            assert(r_del.starts_with("HTTP/1.1 200 OK"))
+            let r_after: str = http_roundtrip(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nMcp-Session-Id: ${sid}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${list_body.len()}\r\nConnection: close\r\n\r\n${list_body}",
+            )
+            assert(r_after.starts_with("HTTP/1.1 404 Not Found"))
+
+            ctx.request_stop()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

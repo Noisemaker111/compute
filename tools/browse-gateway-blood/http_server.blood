@@ -1,0 +1,897 @@
+/// Concurrent loopback HTTP/1.1 server implementing the MCP Streamable HTTP gateway.
+/// Exact parity with `browse-gateway/gateway.mjs` + `@modelcontextprotocol/sdk` StreamableHTTPServerTransport:
+/// - `GET /healthz` -> `200 ok` (no auth)
+/// - `POST/GET/DELETE /mcp` -> Bearer constant-time auth -> MCP Streamable HTTP over SSE
+/// - Chunked and Content-Length request bodies up to 4 MiB
+/// - Chunked SSE streaming responses with `: keepalive\n\n` frames and `mcp-session-id` header
+/// - Atomic `~/.browse-lock` directory mutex around `tools/call` (`execute`), always released on close
+namespace browse_gateway
+
+pub const MAX_HEADER_BYTES: u64 = 65_536u64
+pub const MAX_BODY_BYTES: u64 = 4_194_304u64 // 4 MiB
+pub const SSE_KEEPALIVE_MS: u64 = 25_000u64
+
+pub struct GatewayConfig {
+    pub host: str,
+    pub port: u16,
+    pub home_dir: str,
+    pub token: str,
+    pub browse_bin: str,
+    pub browse_args_nl: str,
+    pub lock_dir: str,
+    pub lock_stale_ms: u64,
+    pub lock_retry_ms: u64,
+    pub idle_ms: u64,
+    pub sweep_ms: u64,
+    pub enable_tunnel: bool,
+    pub cloudflared_bin: str,
+    pub tunnel_config: str,
+    pub tunnel_log: str,
+    pub gateway_log: Option<str>,
+    pub tunnel_restart_ms: u64,
+}
+
+pub struct GatewayContext {
+    pub cfg: GatewayConfig,
+    pub stopped: std.sync.Shared<std.sync.Mutex<bool>>,
+    pub registry: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+}
+
+pub fn GatewayConfig.clone_cfg(c: GatewayConfig) -> GatewayConfig {
+    GatewayConfig {
+        host: c.host.clone(),
+        port: c.port,
+        home_dir: c.home_dir.clone(),
+        token: c.token.clone(),
+        browse_bin: c.browse_bin.clone(),
+        browse_args_nl: c.browse_args_nl.clone(),
+        lock_dir: c.lock_dir.clone(),
+        lock_stale_ms: c.lock_stale_ms,
+        lock_retry_ms: c.lock_retry_ms,
+        idle_ms: c.idle_ms,
+        sweep_ms: c.sweep_ms,
+        enable_tunnel: c.enable_tunnel,
+        cloudflared_bin: c.cloudflared_bin.clone(),
+        tunnel_config: c.tunnel_config.clone(),
+        tunnel_log: c.tunnel_log.clone(),
+        gateway_log: match c.gateway_log {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        tunnel_restart_ms: c.tunnel_restart_ms,
+    }
+}
+
+pub fn GatewayContext.share(ctx: GatewayContext) -> GatewayContext {
+    GatewayContext {
+        cfg: ctx.cfg.clone_cfg(),
+        stopped: std.sync.Shared.share<std.sync.Mutex<bool>>(ctx.stopped),
+        registry: std.sync.Shared.share<std.sync.Mutex<SessionRegistry>>(ctx.registry),
+    }
+}
+
+pub fn GatewayContext.release(move ctx: GatewayContext) {
+    let GatewayContext { stopped, registry, .. } = move ctx
+    std.sync.Shared.release_mutex<bool>(move stopped)
+    std.sync.Shared.release_mutex<SessionRegistry>(move registry)
+}
+
+pub fn GatewayContext.is_stopped(ctx: GatewayContext) -> bool needs { SysShim } {
+    let s: bool = std.sync.Shared.with_mutex<bool, bool>(ctx.stopped, { v => v })
+    s || os_stop_requested()
+}
+
+pub fn GatewayContext.request_stop(ctx: GatewayContext) {
+    std.sync.Shared.with_mutex<bool, ()>(ctx.stopped, { mut v => v = true })
+}
+
+// ---------- HTTP Request Parsing ----------
+
+pub struct HttpHead {
+    pub method: str,
+    pub raw_url: str,
+    pub path: str,
+    pub auth: Option<str>,
+    pub accept: Option<str>,
+    pub content_type: Option<str>,
+    pub session_id: Option<str>,
+    pub protocol_version: Option<str>,
+    pub content_length: u64,
+    pub is_chunked: bool,
+    pub body_start: u64,
+}
+
+pub enum HeadParse {
+    Incomplete,
+    Bad { code: u16, msg: str },
+    Ready { head: HttpHead },
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let lim: u64 = buf.len() - 3u64
+    for i in 0..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn strip_query(url: str) -> str {
+    try {
+        let idx: u64 = url.find("?")?
+        url[0u64..idx].clone()
+    } catch {
+        NotFound {} => url.clone(),
+    }
+}
+
+pub fn parse_http_head(buf: [u8]) -> HeadParse {
+    let hdr_end_opt: Option<u64> = find_crlfcrlf(buf)
+    let .Some(hdr_end) = hdr_end_opt else {
+        if buf.len() > MAX_HEADER_BYTES {
+            return HeadParse.Bad { code: 431u16, msg: "Request headers too large" }
+        }
+        return HeadParse.Incomplete
+    }
+    let head_txt: str = try {
+        std.text.from_utf8_slice(buf[0u64..hdr_end])?
+    } catch {
+        std.Malformed { .. } => return HeadParse.Bad { code: 400u16, msg: "Malformed request headers" },
+    }
+    let lines: Vec<str> = head_txt.split("\r\n")
+    if lines.is_empty() {
+        return HeadParse.Bad { code: 400u16, msg: "Empty request" }
+    }
+    let req_parts: Vec<str> = lines[0u64].split(" ")
+    if req_parts.len() < 2u64 {
+        return HeadParse.Bad { code: 400u16, msg: "Malformed request line" }
+    }
+    let method: str = req_parts[0u64].clone()
+    let raw_url: str = req_parts[1u64].clone()
+    let path: str = strip_query(raw_url)
+
+    let auth: Option<str> = .None
+    let accept: Option<str> = .None
+    let content_type: Option<str> = .None
+    let session_id: Option<str> = .None
+    let protocol_version: Option<str> = .None
+    let content_length: u64 = 0u64
+    let is_chunked: bool = false
+
+    for i in 1..lines.len() {
+        let ln: str = lines[i]
+        let col_opt: Option<u64> = try { .Some(ln.find(":")?) } catch { NotFound {} => .None }
+        let .Some(col) = col_opt else { continue }
+        let k: str = to_lower_ascii(ln[0u64..col].trim())
+        let v: str = ln[(col + 1u64)..ln.len()].trim()
+        if k == "authorization" {
+            auth = .Some(v)
+        } else if k == "accept" {
+            accept = .Some(v)
+        } else if k == "content-type" {
+            content_type = .Some(v)
+        } else if k == "mcp-session-id" {
+            session_id = .Some(v)
+        } else if k == "mcp-protocol-version" {
+            protocol_version = .Some(v)
+        } else if k == "content-length" {
+            let parsed_cl: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            let .Some(cl) = parsed_cl else {
+                return HeadParse.Bad { code: 400u16, msg: "Invalid Content-Length" }
+            }
+            content_length = cl
+        } else if k == "transfer-encoding" {
+            if to_lower_ascii(v).contains("chunked") {
+                is_chunked = true
+            }
+        }
+    }
+
+    HeadParse.Ready {
+        head: HttpHead {
+            method,
+            raw_url,
+            path,
+            auth,
+            accept,
+            content_type,
+            session_id,
+            protocol_version,
+            content_length,
+            is_chunked,
+            body_start: hdr_end + 4u64,
+        },
+    }
+}
+
+/// Decodes an HTTP/1.1 chunked body buffer. Returns `.Some(Ok(decoded))` when complete,
+/// `.Some(Err(msg))` when malformed/too large, or `.None` when more bytes are needed.
+pub fn try_decode_chunked(raw: [u8]) -> Option<Result<Vec<u8>, str>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    loop {
+        // Find CRLF terminating chunk size line
+        let line_end_opt: Option<u64> = .None
+        if pos + 1u64 < raw.len() {
+            let lim: u64 = raw.len() - 1u64
+            for i in pos..lim {
+                if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+                    line_end_opt = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(line_end) = line_end_opt else { return .None }
+        let sz_txt: str = try {
+            std.text.from_utf8_slice(raw[pos..line_end])?
+        } catch {
+            std.Malformed { .. } => return .Some(.Err("malformed chunk size")),
+        }
+        let semi: u64 = try { sz_txt.find(";")? } catch { NotFound {} => sz_txt.len() }
+        let hex_s: str = sz_txt[0u64..semi].trim()
+        if hex_s.is_empty() { return .Some(.Err("empty chunk size")) }
+        let chunk_len: u64 = 0u64
+        for j in 0..hex_s.len() {
+            let c: u8 = hex_s.byte(j)
+            let d: u64 = if c >= 48u8 && c <= 57u8 {
+                (c - 48u8).to_u64()
+            } else if c >= 65u8 && c <= 70u8 {
+                (c - 55u8).to_u64()
+            } else if c >= 97u8 && c <= 102u8 {
+                (c - 87u8).to_u64()
+            } else {
+                return .Some(.Err("invalid hex chunk size"))
+            }
+            if chunk_len > MAX_BODY_BYTES {
+                return .Some(.Err("chunked body too large"))
+            }
+            chunk_len = (chunk_len << 4u64) | d
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            // Require trailing CRLF after zero chunk (or trailers ending in CRLFCRLF)
+            if pos + 2u64 > raw.len() { return .None }
+            return .Some(.Ok(out))
+        }
+        if out.len() + chunk_len > MAX_BODY_BYTES {
+            return .Some(.Err("Request body too large"))
+        }
+        if pos + chunk_len + 2u64 > raw.len() {
+            return .None
+        }
+        for k in 0..chunk_len {
+            out.push(raw[pos + k])
+        }
+        if raw[pos + chunk_len] != 13u8 || raw[pos + chunk_len + 1u64] != 10u8 {
+            return .Some(.Err("missing chunk terminator"))
+        }
+        pos = pos + chunk_len + 2u64
+    }
+}
+
+// ---------- HTTP Response Helpers ----------
+
+priv fn status_text(code: u16) -> str {
+    match code {
+        200u16 => "OK",
+        202u16 => "Accepted",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        406u16 => "Not Acceptable",
+        409u16 => "Conflict",
+        413u16 => "Payload Too Large",
+        415u16 => "Unsupported Media Type",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        503u16 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn send_simple_response(
+    fd: std.os.Fd,
+    code: u16,
+    content_type: str,
+    extra_headers: str,
+    body: str,
+) -> bool needs { std.sys.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    b.push_str("HTTP/1.1 ")
+    b.push_u64(code.to_u64())
+    b.push_str(" ")
+    b.push_str(status_text(code))
+    b.push_str("\r\n")
+    if !content_type.is_empty() {
+        b.push_str("Content-Type: ")
+        b.push_str(content_type)
+        b.push_str("\r\n")
+    }
+    if !extra_headers.is_empty() {
+        b.push_str(extra_headers)
+    }
+    b.push_str("Content-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    send_all(fd, b.view_of())
+}
+
+priv fn send_json_rpc_error(
+    fd: std.os.Fd,
+    status: u16,
+    rpc_code: i64,
+    message: str,
+    extra_headers: str = "",
+) -> bool needs { std.sys.Net } {
+    let body: str = json_rpc_error_body(rpc_code, message)
+    send_simple_response(fd, status, "application/json", extra_headers, body)
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let tmp: Vec<u8> = []
+    let x: u64 = v
+    while x > 0u64 {
+        tmp.push(hex_nibble((x & 15u64).to_u8()))
+        x = x >> 4u64
+    }
+    let i: u64 = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+priv fn send_sse_headers(fd: std.os.Fd, sid: str) -> bool needs { std.sys.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("HTTP/1.1 200 OK\r\n")
+    b.push_str("Content-Type: text/event-stream\r\n")
+    b.push_str("Cache-Control: no-cache, no-transform\r\n")
+    b.push_str("Connection: close\r\n")
+    b.push_str("X-Accel-Buffering: no\r\n")
+    b.push_str("mcp-session-id: ")
+    b.push_str(sid)
+    b.push_str("\r\nTransfer-Encoding: chunked\r\n\r\n")
+    send_all(fd, b.view_of())
+}
+
+priv fn send_chunk(fd: std.os.Fd, payload: str) -> bool needs { std.sys.Net } {
+    if payload.is_empty() { return true }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 32u64)
+    push_hex_u64(mut b, payload.len())
+    b.push_str("\r\n")
+    b.push_str(payload)
+    b.push_str("\r\n")
+    send_all(fd, b.view_of())
+}
+
+priv fn send_sse_event(fd: std.os.Fd, data_json: str) -> bool needs { std.sys.Net } {
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data_json.len() + 32u64)
+    frame.push_str("event: message\ndata: ")
+    frame.push_str(data_json)
+    frame.push_str("\n\n")
+    let s: str = try { frame.to_str()? } catch { std.Malformed { .. } => return false }
+    send_chunk(fd, s)
+}
+
+priv fn send_sse_end(fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = send_all(fd, std.bytes.of_str("0\r\n\r\n").view_of())
+}
+
+// ---------- MCP Endpoint Handlers ----------
+
+priv fn handle_mcp_get(
+    ctx: GatewayContext,
+    fd: std.os.Fd,
+    head: HttpHead,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, SysShim } {
+    if !accept_includes(head.accept, "text/event-stream") {
+        let _ = send_json_rpc_error(fd, 406u16, -32000i64, "Not Acceptable: Client must accept text/event-stream")
+        return
+    }
+    let .Some(sid) = head.session_id else {
+        let _ = send_json_rpc_error(fd, 400u16, -32000i64, "No valid session")
+        return
+    }
+    if !is_supported_protocol_version(head.protocol_version) {
+        let _ = send_json_rpc_error(fd, 400u16, -32000i64, "Bad Request: Unsupported protocol version")
+        return
+    }
+    let (found, claimed) = claim_get_sse(ctx.registry, sid)
+    if !found {
+        let _ = send_json_rpc_error(fd, 404u16, -32000i64, "No valid session")
+        return
+    }
+    if !claimed {
+        let _ = send_json_rpc_error(fd, 409u16, -32000i64, "Conflict: Only one SSE stream is allowed per session")
+        return
+    }
+    defer release_get_sse(ctx.registry, sid)
+
+    let _ = session_exists_and_touch(ctx.registry, sid)
+    if !send_sse_headers(fd, sid) { return }
+
+    let last_keepalive: u64 = os_unix_ms()
+    loop {
+        if ctx.is_stopped() { break }
+        if !pump_session_stdout(ctx.registry, sid, 50u32, ctx.cfg.gateway_log) { break }
+        let notes: Vec<str> = drain_session_notifications(ctx.registry, sid)
+        let write_ok: bool = for msg in notes {
+            if !send_sse_event(fd, msg) {
+                break false
+            }
+            last_keepalive = os_unix_ms()
+        } else {
+            true
+        }
+        if !write_ok { break }
+        let now: u64 = os_unix_ms()
+        if now > last_keepalive && (now - last_keepalive) >= SSE_KEEPALIVE_MS {
+            if !send_chunk(fd, ": keepalive\n\n") { break }
+            last_keepalive = now
+        }
+    }
+    send_sse_end(fd)
+}
+
+priv fn handle_mcp_delete(
+    ctx: GatewayContext,
+    fd: std.os.Fd,
+    head: HttpHead,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, SysShim } {
+    let .Some(sid) = head.session_id else {
+        let _ = send_json_rpc_error(fd, 400u16, -32000i64, "No valid session")
+        return
+    }
+    if !session_exists_and_touch(ctx.registry, sid) {
+        let _ = send_json_rpc_error(fd, 404u16, -32000i64, "No valid session")
+        return
+    }
+    if !is_supported_protocol_version(head.protocol_version) {
+        let _ = send_json_rpc_error(fd, 400u16, -32000i64, "Bad Request: Unsupported protocol version")
+        return
+    }
+    close_session(ctx.registry, sid, ctx.cfg.gateway_log)
+    let _ = send_simple_response(fd, 200u16, "", "", "")
+}
+
+priv fn handle_mcp_post(
+    ctx: GatewayContext,
+    fd: std.os.Fd,
+    head: HttpHead,
+    body_str: str,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, SysShim } {
+    if !accept_includes(head.accept, "application/json") || !accept_includes(head.accept, "text/event-stream") {
+        let _ = send_json_rpc_error(fd, 406u16, -32000i64, "Not Acceptable: Client must accept both application/json and text/event-stream")
+        return
+    }
+    if !is_json_content_type(head.content_type) {
+        let _ = send_json_rpc_error(fd, 415u16, -32000i64, "Unsupported Media Type: Content-Type must be application/json")
+        return
+    }
+
+    let batch: ParsedRpcBatch = match parse_rpc_body(body_str) {
+        .Ok(b) => b,
+        .Err((st, code, msg)) => {
+            let _ = send_json_rpc_error(fd, st, code, msg)
+            return
+        },
+    }
+
+    let is_init: bool = batch_has_initialize(batch)
+    let sid: str = ""
+    let existing_session: bool = match head.session_id {
+        .Some(s) => session_exists_and_touch(ctx.registry, s),
+        .None => false,
+    }
+
+    if existing_session {
+        if is_init {
+            let _ = send_json_rpc_error(fd, 400u16, -32600i64, "Invalid Request: Server already initialized")
+            return
+        }
+        if !is_supported_protocol_version(head.protocol_version) {
+            let _ = send_json_rpc_error(fd, 400u16, -32000i64, "Bad Request: Unsupported protocol version")
+            return
+        }
+        if head.session_id is .Some(s) {
+            sid = s.clone()
+        }
+    } else {
+        if !is_init {
+            let err_status: u16 = if head.session_id.is_some() { 404u16 } else { 400u16 }
+            let _ = send_json_rpc_error(fd, err_status, -32000i64, "No valid session")
+            return
+        }
+        if batch.messages.len() > 1u64 {
+            let _ = send_json_rpc_error(fd, 400u16, -32600i64, "Invalid Request: Only one initialization request is allowed")
+            return
+        }
+        let opened: Option<str> = open_session(
+            ctx.registry,
+            ctx.cfg.browse_bin,
+            ctx.cfg.browse_args_nl,
+            ctx.cfg.home_dir,
+            ctx.cfg.gateway_log,
+        )
+        let .Some(new_sid) = opened else {
+            let _ = send_simple_response(fd, 500u16, "", "", "")
+            return
+        }
+        sid = new_sid
+    }
+
+    let needs_lock: bool = batch_has_execute_call(batch)
+    let holding_lock: bool = false
+    if needs_lock {
+        if !acquire_browse_lock(ctx.cfg.lock_dir, ctx.cfg.lock_stale_ms, ctx.cfg.lock_retry_ms, ctx.stopped) {
+            let _ = send_simple_response(fd, 503u16, "", "", "")
+            return
+        }
+        holding_lock = true
+    }
+    defer {
+        if holding_lock {
+            release_browse_lock(ctx.cfg.lock_dir)
+        }
+    }
+
+    let lines: Vec<str> = []
+    for m in batch.messages {
+        lines.push(m.raw_line.clone())
+    }
+    if !session_send_messages(ctx.registry, sid, lines) {
+        close_session(ctx.registry, sid, ctx.cfg.gateway_log)
+        let _ = send_simple_response(fd, 500u16, "", "", "")
+        return
+    }
+
+    let pending_ids: Vec<str> = batch_request_ids(batch)
+    if pending_ids.is_empty() {
+        let _ = send_simple_response(fd, 202u16, "", "mcp-session-id: ${sid}\r\n", "")
+        return
+    }
+
+    if !send_sse_headers(fd, sid) { return }
+
+    let last_keepalive: u64 = os_unix_ms()
+    let remaining: Vec<str> = pending_ids
+    loop {
+        let next_rem: Vec<str> = []
+        let write_failed: bool = for id_key in remaining {
+            match take_session_response(ctx.registry, sid, id_key) {
+                .Some(resp_json) => {
+                    if !send_sse_event(fd, resp_json) {
+                        break true
+                    }
+                    last_keepalive = os_unix_ms()
+                },
+                .None => next_rem.push(id_key.clone()),
+            }
+        } else {
+            false
+        }
+        if write_failed { break }
+        remaining = next_rem
+        if remaining.is_empty() { break }
+        if ctx.is_stopped() { break }
+
+        if !pump_session_stdout(ctx.registry, sid, 25u32, ctx.cfg.gateway_log) {
+            // Drain one final time in case response arrived right before EOF.
+            for id_key in remaining {
+                if take_session_response(ctx.registry, sid, id_key) is .Some(resp_json) {
+                    let _ = send_sse_event(fd, resp_json)
+                }
+            }
+            break
+        }
+        let now: u64 = os_unix_ms()
+        if now > last_keepalive && (now - last_keepalive) >= SSE_KEEPALIVE_MS {
+            if !send_chunk(fd, ": keepalive\n\n") { break }
+            last_keepalive = now
+        }
+    }
+    send_sse_end(fd)
+}
+
+// ---------- Connection Worker ----------
+
+priv fn handle_connection(
+    ctx: GatewayContext,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, SysShim } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, false)? }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let head_opt: Option<HttpHead> = .None
+    loop {
+        if ctx.is_stopped() { return }
+        match parse_http_head(rx.view_of()) {
+            .Incomplete => {
+                let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => return }
+                if n == 0u64 { return }
+            },
+            .Bad { code, msg } => {
+                let _ = send_json_rpc_error(fd, code, -32700i64, msg)
+                return
+            },
+            .Ready { head } => {
+                head_opt = .Some(head)
+                break
+            },
+        }
+    }
+    let .Some(head) = head_opt else { return }
+
+    // 1. Health check (exact match to gateway.mjs, no auth)
+    if head.raw_url == "/healthz" || head.path == "/healthz" {
+        let _ = send_simple_response(fd, 200u16, "text/plain", "", "ok")
+        return
+    }
+
+    // 2. Only /mcp* routes exist
+    if !head.raw_url.starts_with("/mcp") {
+        let _ = send_simple_response(fd, 404u16, "", "", "")
+        return
+    }
+
+    // 3. Bearer token auth (constant-time)
+    if !is_authorized(head.auth, ctx.cfg.token) {
+        let _ = send_simple_response(fd, 401u16, "", "WWW-Authenticate: Bearer\r\n", "")
+        return
+    }
+
+    // 4. Method dispatch
+    if head.method == "GET" {
+        handle_mcp_get(ctx, fd, head)
+        return
+    }
+    if head.method == "DELETE" {
+        handle_mcp_delete(ctx, fd, head)
+        return
+    }
+    if head.method != "POST" {
+        let _ = send_json_rpc_error(fd, 405u16, -32000i64, "Method not allowed.", "Allow: GET, POST, DELETE\r\n")
+        return
+    }
+
+    // 5. Read POST body (Content-Length or Transfer-Encoding: chunked)
+    if !head.is_chunked && head.content_length > MAX_BODY_BYTES {
+        let _ = send_json_rpc_error(fd, 413u16, -32000i64, "Request body exceeds maximum size")
+        return
+    }
+
+    let body_bytes: Vec<u8> = []
+    if head.is_chunked {
+        loop {
+            if ctx.is_stopped() { return }
+            let v: [u8] = rx.view_of()
+            if v.len() > head.body_start {
+                match try_decode_chunked(v[head.body_start..v.len()]) {
+                    .Some(.Ok(dec)) => {
+                        body_bytes = dec
+                        break
+                    },
+                    .Some(.Err(msg)) => {
+                        let _ = send_json_rpc_error(fd, 400u16, -32700i64, msg)
+                        return
+                    },
+                    .None => (),
+                }
+            }
+            if rx.len() > head.body_start + MAX_BODY_BYTES + 65_536u64 {
+                let _ = send_json_rpc_error(fd, 413u16, -32000i64, "Request body exceeds maximum size")
+                return
+            }
+            let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => return }
+            if n == 0u64 {
+                let _ = send_json_rpc_error(fd, 400u16, -32700i64, "Incomplete chunked body")
+                return
+            }
+        }
+    } else {
+        let total_need: u64 = head.body_start + head.content_length
+        while rx.len() < total_need {
+            if ctx.is_stopped() { return }
+            let n: u64 = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => return }
+            if n == 0u64 { break }
+        }
+        let v: [u8] = rx.view_of()
+        let end: u64 = if total_need <= v.len() { total_need } else { v.len() }
+        for i in head.body_start..end {
+            body_bytes.push(v[i])
+        }
+    }
+
+    let body_str: str = try {
+        std.text.from_utf8(body_bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let _ = send_json_rpc_error(fd, 400u16, -32700i64, "Parse error: Invalid UTF-8")
+            return
+        },
+    }
+    handle_mcp_post(ctx, fd, head, body_str)
+}
+
+// ---------- Listener & Server Loop ----------
+
+pub fn parse_ipv4(host: str) -> u32 {
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return 0x7f00_0001u32 }
+    let out: u32 = 0u32
+    for i in 0..4u64 {
+        let n: u64 = try { std.num.parse_u64(parts[i])? } catch { std.Malformed { .. } => return 0x7f00_0001u32, std.Overflow { .. } => return 0x7f00_0001u32 }
+        if n > 255u64 { return 0x7f00_0001u32 }
+        out = (out << 8u32) | n.to_u32()
+    }
+    out
+}
+
+pub fn bind_gateway_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: parse_ipv4(host) },
+        port,
+    }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128i32,
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = std.sys.Net.local_port(listener)?
+    (move listener, actual_port)
+}
+
+priv fn worker_loop(
+    ctx: GatewayContext,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, SysShim } {
+    loop {
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(conn_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(fd) = move fd_opt else { break }
+        handle_connection(ctx, move fd)
+    }
+}
+
+priv fn idle_sweeper_loop(ctx: GatewayContext) needs { std.sys.Clock, std.sys.Stdio, SysShim } {
+    let tick_ms: u64 = if ctx.cfg.sweep_ms < 50u64 { 50u64 } else { ctx.cfg.sweep_ms }
+    let elapsed: u64 = 0u64
+    loop {
+        if ctx.is_stopped() { break }
+        let step: u64 = if tick_ms < 250u64 { tick_ms } else { 250u64 }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        elapsed += step
+        if elapsed >= tick_ms {
+            elapsed = 0u64
+            let _ = sweep_idle_sessions(ctx.registry, ctx.cfg.idle_ms, ctx.cfg.gateway_log)
+            os_trim_working_set()
+        }
+    }
+}
+
+pub fn serve_gateway(
+    ctx: GatewayContext,
+    move listener: std.os.Fd,
+    workers: u64 = 8u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, SysShim } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(listener, true)? }
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(32u64)
+    defer std.sync.Channel.close_drain(move conn_ch, { move fd => std.sys.Net.close_quiet(move fd) })
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        p
+    }
+    let has_poller: bool = poller_res.is_ok()
+    let poller_opt: Option<std.sys.Poller> = poller_res.ok()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+
+    os_trim_working_set()
+
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let cw: GatewayContext = ctx.share()
+                defer cw.release()
+                worker_loop(cw, conn_ch)
+            }
+            handles.push_linear(move h)
+        }
+        let sweep_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let cs: GatewayContext = ctx.share()
+            defer cs.release()
+            idle_sweeper_loop(cs)
+        }
+        handles.push_linear(move sweep_h)
+
+        if ctx.cfg.enable_tunnel {
+            let tun_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let ct: GatewayContext = ctx.share()
+                defer ct.release()
+                run_tunnel_supervisor(
+                    TunnelSpec {
+                        cloudflared_bin: ct.cfg.cloudflared_bin.clone(),
+                        tunnel_config: ct.cfg.tunnel_config.clone(),
+                        tunnel_log: ct.cfg.tunnel_log.clone(),
+                        home_dir: ct.cfg.home_dir.clone(),
+                        gateway_log: match ct.cfg.gateway_log {
+                            .Some(p) => .Some(p.clone()),
+                            .None => .None,
+                        },
+                        restart_delay_ms: ct.cfg.tunnel_restart_ms,
+                    },
+                    ct.stopped,
+                )
+            }
+            handles.push_linear(move tun_h)
+        }
+
+        loop {
+            if ctx.is_stopped() { break }
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { kind, .. } => match kind {
+                    std.sys.IoKind.WouldBlock => {
+                        if has_poller {
+                            if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+                                let _ = try { std.sys.Poll.wait(mut p, mut events, .Some(200_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+                                poller_opt = .Some(p)
+                            }
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(5i64))
+                        }
+                        continue
+                    },
+                    _ => {
+                        if ctx.is_stopped() { break }
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        continue
+                    },
+                },
+            }
+            if move accepted is .Some(conn_fd) {
+                match conn_ch.send(move conn_fd) {
+                    .Ok(()) => (),
+                    .Err(err) => match move err {
+                        std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                        std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+                    },
+                }
+            }
+        }
+
+        if std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None) is .Some(p) {
+            let _cl: Result<(), std.sys.IoError> = try { std.sys.Poll.close(mut p)? }
+        }
+        std.sync.Channel.close(conn_ch)
+        close_all_sessions(ctx.registry, ctx.cfg.gateway_log)
+        handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+}

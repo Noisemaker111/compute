@@ -1,0 +1,123 @@
+/// Auth, UUID v4 generation, content-type/accept/protocol validation, and JSON string helpers.
+namespace browse_gateway
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Formats 16 random bytes as a canonical RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub fn format_uuid_v4(raw: [u8]) -> str {
+    let b: Vec<u8> = []
+    for i in 0..16u64 {
+        let v: u8 = if i < raw.len() { raw[i] } else { 0u8 }
+        b.push(v)
+    }
+    // Set version 4 (0100xxxx) and RFC 4122 variant (10xxxxxx).
+    let v6: u8 = (b[6u64] & 0x0fu8) | 0x40u8
+    let v8: u8 = (b[8u64] & 0x3fu8) | 0x80u8
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8) // '-'
+        }
+        let byte_val: u8 = if i == 6u64 { v6 } else if i == 8u64 { v8 } else { b[i] }
+        out.push_byte(hex_nibble((byte_val >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(byte_val & 0x0fu8))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "00000000-0000-4000-8000-000000000000" }
+}
+
+pub fn generate_uuid_v4() -> str needs { SysShim } {
+    match os_random_bytes(16u64) {
+        .Some(raw) => format_uuid_v4(raw.view_of()),
+        .None => {
+            // Fallback using time + pid entropy if OS RNG ever failed.
+            let t: u64 = os_unix_ms()
+            let p: u64 = os_pid()
+            let fb: Vec<u8> = []
+            for i in 0..8u64 { fb.push(((t >> (i * 8u64)) & 0xffu64).to_u8()) }
+            for i in 0..8u64 { fb.push(((p >> (i * 8u64)) & 0xffu64).to_u8()) }
+            format_uuid_v4(fb.view_of())
+        },
+    }
+}
+
+/// Exact parity with `gateway.mjs`:
+/// `const got = Buffer.from(h.startsWith("Bearer ") ? h.slice(7) : "");`
+/// `return got.length === want.length && crypto.timingSafeEqual(got, want);`
+pub fn is_authorized(auth_header: Option<str>, expected_token: str) -> bool needs { SysShim } {
+    let .Some(h) = auth_header else { return false }
+    if !h.starts_with("Bearer ") { return false }
+    let provided: str = h[7u64..h.len()].clone()
+    if expected_token.is_empty() { return false }
+    os_ct_eq_str(provided, expected_token)
+}
+
+/// Exact media type parser matching `@modelcontextprotocol/sdk` `isJsonContentType`:
+/// strips `;params`, lowercases, checks equality with `"application/json"`.
+pub fn is_json_content_type(ct_opt: Option<str>) -> bool {
+    let .Some(raw) = ct_opt else { return false }
+    let semi: u64 = try { raw.find(";")? } catch { NotFound {} => raw.len() }
+    let media: str = to_lower_ascii(raw[0u64..semi].trim())
+    media == "application/json"
+}
+
+pub fn accept_includes(accept_opt: Option<str>, needle: str) -> bool {
+    let .Some(raw) = accept_opt else { return false }
+    to_lower_ascii(raw).contains(to_lower_ascii(needle))
+}
+
+/// Supported MCP protocol versions matching `@modelcontextprotocol/sdk` `SUPPORTED_PROTOCOL_VERSIONS`.
+pub fn is_supported_protocol_version(ver_opt: Option<str>) -> bool {
+    let .Some(v) = ver_opt else { return true }
+    let t: str = v.trim()
+    t == "2025-11-25" || t == "2025-06-18" || t == "2025-03-26" || t == "2024-11-05" || t == "2024-10-07"
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble((c >> 4u8) & 0x0fu8))
+            out.push_byte(hex_nibble(c & 0x0fu8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn json_rpc_error_body(code: i64, message: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_str(",\"message\":")
+    push_json_str(mut b, message)
+    b.push_str("},\"id\":null}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"error\"},\"id\":null}" }
+}

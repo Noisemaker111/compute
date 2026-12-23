@@ -1,0 +1,395 @@
+/// Stateful MCP child session registry (`browse.exe mcp` over stdio JSON-RPC).
+/// - Spawns one child process per initialized MCP session
+/// - Tracks `last_used_ms` for 30-minute idle sweeping
+/// - Routes newline-delimited JSON-RPC responses by canonical request ID
+/// - Buffers server-initiated notifications for standalone `GET /mcp` SSE streams
+/// - Guarantees zero use-after-free via explicit `pumping` lock on child stdout handles
+namespace browse_gateway
+
+pub const DEFAULT_IDLE_MS: u64 = 1_800_000u64 // 30 minutes
+pub const DEFAULT_SWEEP_MS: u64 = 60_000u64   // 60 seconds
+
+pub struct SessionEntry {
+    pub id: str,
+    pub proc_handle: i64,
+    pub last_used_ms: u64,
+    pub closed: bool,
+    pub pumping: bool,
+    pub get_sse_active: bool,
+    pub read_buf: str,
+    pub responses: Map<str, str>,
+    pub notifications: Vec<str>,
+}
+
+pub struct SessionRegistry {
+    pub sessions: Map<str, SessionEntry>,
+}
+
+pub fn SessionRegistry.new() -> SessionRegistry {
+    SessionRegistry { sessions: Map.new<str, SessionEntry>() }
+}
+
+pub fn open_session(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    browse_bin: str,
+    browse_args_nl: str,
+    home_dir: str,
+    gateway_log: Option<str>,
+) -> Option<str> needs { std.sys.Stdio, SysShim } {
+    let handle: i64 = os_proc_spawn_stdio(StdioSpawnSpec {
+        exe: browse_bin.clone(),
+        args_nl: browse_args_nl.clone(),
+        cwd: home_dir.clone(),
+        env_key: "OPENCODE_BROWSER_RUNTIME",
+        env_val: "auto-update",
+    })
+    if handle <= 0i64 {
+        write_gateway_log(gateway_log, "failed to spawn browse child (${browse_bin})")
+        return .None
+    }
+    let sid: str = generate_uuid_v4()
+    let now: u64 = os_unix_ms()
+    std.sync.Shared.with_mutex<SessionRegistry, ()>(reg, { mut st =>
+        let entry: SessionEntry = SessionEntry {
+            id: sid.clone(),
+            proc_handle: handle,
+            last_used_ms: now,
+            closed: false,
+            pumping: false,
+            get_sse_active: false,
+            read_buf: "",
+            responses: Map.new<str, str>(),
+            notifications: [],
+        }
+        st.sessions.insert(sid.clone(), entry)
+    })
+    write_gateway_log(gateway_log, "session open ${sid}")
+    .Some(sid)
+}
+
+pub fn session_exists_and_touch(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+) -> bool needs { SysShim } {
+    let now: u64 = os_unix_ms()
+    std.sync.Shared.with_mutex<SessionRegistry, bool>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return false }
+        if entry.closed {
+            return false
+        }
+        let updated: SessionEntry = SessionEntry {
+            id: entry.id,
+            proc_handle: entry.proc_handle,
+            last_used_ms: now,
+            closed: entry.closed,
+            pumping: entry.pumping,
+            get_sse_active: entry.get_sse_active,
+            read_buf: entry.read_buf,
+            responses: entry.responses,
+            notifications: entry.notifications,
+        }
+        st.sessions.insert(sid.clone(), updated)
+        true
+    })
+}
+
+pub fn session_send_messages(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+    lines: Vec<str>,
+) -> bool needs { SysShim } {
+    let handle: i64 = std.sync.Shared.with_mutex<SessionRegistry, i64>(reg, { st =>
+        match st.sessions.get_view(sid) {
+            .Some(entry) => if entry.closed { 0i64 } else { entry.proc_handle },
+            .None => 0i64,
+        }
+    })
+    if handle <= 0i64 { return false }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for ln in lines {
+        payload.push_str(ln)
+        payload.push_byte(10u8)
+    }
+    let text: str = try { payload.to_str()? } catch { std.Malformed { .. } => return false }
+    os_proc_write_stdin(handle, text)
+}
+
+/// Closes a session cleanly: marks closed, kills child, waits for any in-flight pump to finish,
+/// frees OS handles, removes from map, and logs `session closed <id>`.
+pub fn close_session(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+    gateway_log: Option<str>,
+) needs { std.sys.Clock, std.sys.Stdio, SysShim } {
+    let handle_to_kill: i64 = std.sync.Shared.with_mutex<SessionRegistry, i64>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return 0i64 }
+        if entry.closed { return 0i64 }
+        let h: i64 = entry.proc_handle
+        if entry.pumping {
+            // Leave closed entry temporarily so the active pumper sees `closed` and stops before we free.
+            st.sessions.insert(sid.clone(), SessionEntry {
+                id: entry.id,
+                proc_handle: entry.proc_handle,
+                last_used_ms: entry.last_used_ms,
+                closed: true,
+                pumping: true,
+                get_sse_active: false,
+                read_buf: "",
+                responses: Map.new<str, str>(),
+                notifications: [],
+            })
+        }
+        h
+    })
+    if handle_to_kill <= 0i64 { return }
+    os_proc_kill(handle_to_kill)
+
+    // Wait up to 200ms for any active stdout pump to release `pumping`.
+    let waited: u64 = 0u64
+    while waited < 200u64 {
+        let still_pumping: bool = std.sync.Shared.with_mutex<SessionRegistry, bool>(reg, { mut st =>
+            match st.sessions.get_view(sid) {
+                .Some(e) => e.pumping,
+                .None => false,
+            }
+        })
+        if !still_pumping { break }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        waited += 5u64
+    }
+    let _ = std.sync.Shared.with_mutex<SessionRegistry, ()>(reg, { mut st =>
+        let _ = st.sessions.remove(sid)
+    })
+    os_proc_free(handle_to_kill)
+    write_gateway_log(gateway_log, "session closed ${sid}")
+}
+
+/// Pumps child stdout for up to `timeout_ms` (if no other worker is currently pumping this session),
+/// splitting complete `\n`-terminated JSON-RPC lines into `responses` or `notifications`.
+/// Returns `true` if the session is still open, `false` if closed or child exited (EOF).
+pub fn pump_session_stdout(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+    timeout_ms: u32,
+    gateway_log: Option<str>,
+) -> bool needs { std.sys.Clock, std.sys.Stdio, SysShim } {
+    // Try to claim exclusive pump right.
+    let claim: (bool, bool, i64) = std.sync.Shared.with_mutex<SessionRegistry, (bool, bool, i64)>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return (false, false, 0i64) }
+        if entry.closed {
+            st.sessions.insert(sid.clone(), entry)
+            return (false, false, 0i64)
+        }
+        if entry.pumping {
+            st.sessions.insert(sid.clone(), entry)
+            return (true, false, 0i64)
+        }
+        let h: i64 = entry.proc_handle
+        st.sessions.insert(sid.clone(), SessionEntry {
+            id: entry.id,
+            proc_handle: entry.proc_handle,
+            last_used_ms: entry.last_used_ms,
+            closed: entry.closed,
+            pumping: true,
+            get_sse_active: entry.get_sse_active,
+            read_buf: entry.read_buf,
+            responses: entry.responses,
+            notifications: entry.notifications,
+        })
+        (true, true, h)
+    })
+    let (exists, acquired, handle) = claim
+    if !exists { return false }
+    if !acquired {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        return true
+    }
+
+    let chunk: Vec<u8> = Vec.with_capacity<u8>(8192u64)
+    for _ in 0..8192u64 { chunk.push(0u8) }
+    let n: i64 = os_proc_read_stdout_timeout(handle, mut chunk, timeout_ms)
+
+    let eof: bool = n == 0i64 || n == -1i64
+    let new_text: str = if n > 0i64 {
+        let len: u64 = n.to_u64()
+        let txt_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(chunk.view_of()[0u64..len])? }
+        txt_res.ok() ?? ""
+    } else {
+        ""
+    }
+
+    let need_close: bool = std.sync.Shared.with_mutex<SessionRegistry, bool>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return false }
+        let buf: str = entry.read_buf
+        if !new_text.is_empty() {
+            buf.push(new_text)
+        }
+        let responses: Map<str, str> = entry.responses
+        let notifications: Vec<str> = entry.notifications
+
+        loop {
+            let nl_opt: Option<u64> = try { .Some(buf.find("\n")?) } catch { NotFound {} => .None }
+            let .Some(nl) = nl_opt else { break }
+            let raw_line: str = buf[0u64..nl].trim()
+            buf = buf[(nl + 1u64)..buf.len()].clone()
+            if raw_line.is_empty() { continue }
+            match extract_response_id_key(raw_line) {
+                .Some(id_key) => responses.insert(id_key, raw_line),
+                .None => {
+                    if notifications.len() < 256u64 {
+                        notifications.push(raw_line)
+                    }
+                },
+            }
+        }
+
+        let was_closed: bool = entry.closed
+        st.sessions.insert(sid.clone(), SessionEntry {
+            id: entry.id,
+            proc_handle: entry.proc_handle,
+            last_used_ms: entry.last_used_ms,
+            closed: entry.closed,
+            pumping: false,
+            get_sse_active: entry.get_sse_active,
+            read_buf: buf,
+            responses,
+            notifications,
+        })
+        !was_closed && eof
+    })
+
+    if need_close {
+        close_session(reg, sid, gateway_log)
+        return false
+    }
+    !eof
+}
+
+/// Takes any available response for `id_key` from the session.
+pub fn take_session_response(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+    id_key: str,
+) -> Option<str> {
+    std.sync.Shared.with_mutex<SessionRegistry, Option<str>>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return .None }
+        let res: Option<str> = entry.responses.remove(id_key)
+        st.sessions.insert(sid.clone(), entry)
+        res
+    })
+}
+
+/// Drains queued server-initiated notifications for a standalone GET SSE stream.
+pub fn drain_session_notifications(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex<SessionRegistry, Vec<str>>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return [] }
+        let out: Vec<str> = entry.notifications
+        st.sessions.insert(sid.clone(), SessionEntry {
+            id: entry.id,
+            proc_handle: entry.proc_handle,
+            last_used_ms: entry.last_used_ms,
+            closed: entry.closed,
+            pumping: entry.pumping,
+            get_sse_active: entry.get_sse_active,
+            read_buf: entry.read_buf,
+            responses: entry.responses,
+            notifications: [],
+        })
+        out
+    })
+}
+
+/// Claims the exclusive standalone GET SSE slot for a session. Returns `false` if already active or missing.
+pub fn claim_get_sse(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+) -> (bool, bool) {
+    // Returns (session_found, claimed)
+    std.sync.Shared.with_mutex<SessionRegistry, (bool, bool)>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return (false, false) }
+        if entry.closed {
+            st.sessions.insert(sid.clone(), entry)
+            return (false, false)
+        }
+        if entry.get_sse_active {
+            st.sessions.insert(sid.clone(), entry)
+            return (true, false)
+        }
+        st.sessions.insert(sid.clone(), SessionEntry {
+            id: entry.id,
+            proc_handle: entry.proc_handle,
+            last_used_ms: entry.last_used_ms,
+            closed: entry.closed,
+            pumping: entry.pumping,
+            get_sse_active: true,
+            read_buf: entry.read_buf,
+            responses: entry.responses,
+            notifications: entry.notifications,
+        })
+        (true, true)
+    })
+}
+
+pub fn release_get_sse(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    sid: str,
+) {
+    std.sync.Shared.with_mutex<SessionRegistry, ()>(reg, { mut st =>
+        let .Some(entry) = st.sessions.remove(sid) else { return }
+        st.sessions.insert(sid.clone(), SessionEntry {
+            id: entry.id,
+            proc_handle: entry.proc_handle,
+            last_used_ms: entry.last_used_ms,
+            closed: entry.closed,
+            pumping: entry.pumping,
+            get_sse_active: false,
+            read_buf: entry.read_buf,
+            responses: entry.responses,
+            notifications: entry.notifications,
+        })
+    })
+}
+
+pub fn sweep_idle_sessions(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    idle_ms: u64,
+    gateway_log: Option<str>,
+) -> u64 needs { std.sys.Clock, std.sys.Stdio, SysShim } {
+    let now: u64 = os_unix_ms()
+    let expired: Vec<str> = std.sync.Shared.with_mutex<SessionRegistry, Vec<str>>(reg, { st =>
+        let out: Vec<str> = []
+        let keys: [str] = st.sessions.keys_view()
+        for i in 0..keys.len() {
+            let k: str = keys[i]
+            if st.sessions.get_view(k) is .Some(e) {
+                if !e.closed && now > e.last_used_ms && (now - e.last_used_ms) > idle_ms {
+                    out.push(k.clone())
+                }
+            }
+        }
+        out
+    })
+    let count: u64 = expired.len()
+    for sid in expired {
+        close_session(reg, sid, gateway_log)
+    }
+    count
+}
+
+pub fn close_all_sessions(
+    reg: std.sync.Shared<std.sync.Mutex<SessionRegistry>>,
+    gateway_log: Option<str>,
+) needs { std.sys.Clock, std.sys.Stdio, SysShim } {
+    let all_ids: Vec<str> = std.sync.Shared.with_mutex<SessionRegistry, Vec<str>>(reg, { st =>
+        let out: Vec<str> = []
+        let keys: [str] = st.sessions.keys_view()
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+        out
+    })
+    for sid in all_ids {
+        close_session(reg, sid, gateway_log)
+    }
+}

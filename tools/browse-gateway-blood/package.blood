@@ -1,0 +1,14 @@
+Package {
+    name: "browse_gateway"
+    version: "0.1.0"
+    entry: "browse_gateway.main"
+    ffi: Ffi {
+        symbols: ["bg_*"]
+        common: Link {
+            c_sources: ["sys_shim.c"]
+        }
+        windows: Link {
+            libs: ["bcrypt", "psapi"]
+        }
+    }
+}
