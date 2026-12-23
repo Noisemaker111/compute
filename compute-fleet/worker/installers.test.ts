@@ -90,6 +90,38 @@ premise("os=linux", import.meta.url).gate(describe)("install.sh on Linux", () =>
     expect(existsSync(path.join(s.home, ".config/systemd/user/compute-worker.service"))).toBe(false);
   });
 
+  it("prefers a staged native Blood binary over Node when executable and healthy", () => {
+    const s = sandbox();
+    const bloodDir = path.join(s.home, ".cache", "blood-bins");
+    mkdirSync(bloodDir, { recursive: true });
+    const bloodBin = path.join(bloodDir, "compute-worker");
+    exe(
+      bloodDir,
+      "compute-worker",
+      `if [ "\${1:-}" = "--version" ]; then echo "compute-worker 0.1.0-blood"; exit 0; fi
+printf '{"nodeId":"blood-box-123456","label":"blood-box"}\\n' > "$COMPUTE_WORKER_DIR/config.json"
+echo "Connected to https://hub.example as blood-box (1 Hz binary delta telemetry)"
+sleep 30`,
+    );
+    const r = run(s, { COMPUTE_TOKEN: "join-secret-456", COMPUTE_NODE_NAME: "blood-box", COMPUTE_DEDICATED: "1" });
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toMatch(/^NODE_ID=blood-box-123456$/m);
+    const unit = readFileSync(path.join(s.home, ".config/systemd/user/compute-worker.service"), "utf8");
+    expect(unit).toContain(`ExecStart=${bloodBin} --hub https://hub.example '--name' 'blood-box' '--dedicated'`);
+    expect(unit).not.toContain("compute-worker.mjs");
+  });
+
+  it("falls back to Node when a staged Blood binary fails --version", () => {
+    const s = sandbox();
+    const bloodDir = path.join(s.home, ".cache", "blood-bins");
+    mkdirSync(bloodDir, { recursive: true });
+    exe(bloodDir, "compute-worker", "exit 1");
+    const r = run(s, { COMPUTE_TOKEN: "join-secret-789", COMPUTE_NODE_NAME: "fallback-box" });
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    const unit = readFileSync(path.join(s.home, ".config/systemd/user/compute-worker.service"), "utf8");
+    expect(unit).toMatch(/ExecStart=.*compute-worker\.mjs --hub https:\/\/hub\.example '--name' 'fallback-box'/);
+  });
+
   it("is valid bash", () => {
     expect(() => execFileSync("bash", ["-n", "-c", renderInstallSh("https://hub.example")])).not.toThrow();
   });

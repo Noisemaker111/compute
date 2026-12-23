@@ -153,13 +153,23 @@ else
   mkdir -p "$DIR"
 fi
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js 22+ is required. Install Node.js first (e.g. curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs)." >&2
+BLOOD_BIN=""
+for cand in "\${COMPUTE_WORKER_BIN:-}" "$HOME/.cache/blood-bins/compute-worker" "$DIR/compute-worker"; do
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" --version >/dev/null 2>&1; then
+    BLOOD_BIN="$cand"
+    break
+  fi
+done
+
+if [ -z "$BLOOD_BIN" ] && ! command -v node >/dev/null 2>&1; then
+  echo "Node.js 22+ is required (or a staged native Blood compute-worker binary in ~/.cache/blood-bins/compute-worker). Install Node.js first (e.g. curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs)." >&2
   exit 1
 fi
 
-curl -fsSL "$HUB/worker.mjs" -o "$DIR/compute-worker.mjs"
-chmod +x "$DIR/compute-worker.mjs"
+if [ -z "$BLOOD_BIN" ]; then
+  curl -fsSL "$HUB/worker.mjs" -o "$DIR/compute-worker.mjs"
+  chmod +x "$DIR/compute-worker.mjs"
+fi
 
 ARGS=()
 if [ -n "\${COMPUTE_NODE_NAME:-}" ]; then ARGS+=(--name "$COMPUTE_NODE_NAME"); fi
@@ -172,7 +182,11 @@ if [ "\${COMPUTE_EPHEMERAL:-}" = "1" ] || ! systemctl --user show-environment >/
   [ "\${COMPUTE_EPHEMERAL:-}" = "1" ] || echo "No systemd user manager here: the worker runs in this terminal and stops with it." >&2
   echo "compute-worker in $DIR"
   # Not exec: a one-session run's EXIT trap deletes $DIR when the worker stops.
-  node "$DIR/compute-worker.mjs" --hub "$HUB" --token "$TOKEN" "\${ARGS[@]}"
+  if [ -n "$BLOOD_BIN" ]; then
+    "$BLOOD_BIN" --hub "$HUB" --token "$TOKEN" "\${ARGS[@]}"
+  else
+    node "$DIR/compute-worker.mjs" --hub "$HUB" --token "$TOKEN" "\${ARGS[@]}"
+  fi
   exit $?
 fi
 
@@ -192,23 +206,30 @@ mkdir -p "$UNIT_DIR"
 for f in "$UNIT_DIR"/*.service; do
   [ -e "$f" ] || continue
   u="$(basename "$f")"
-  if [ "$u" != compute-worker.service ] && grep -q 'compute-worker\.mjs' "$f"; then
+  if [ "$u" != compute-worker.service ] && grep -qE 'compute-worker\\.mjs|blood-bins/compute-worker' "$f"; then
     systemctl --user disable --now "$u" >/dev/null 2>&1 || true
     rm -f "$f"
     echo "Replaced older unit $u"
   fi
 done
 systemctl --user stop compute-worker.service >/dev/null 2>&1 || true
-pkill -u "$(id -u)" -f 'compute-worker\.mjs' >/dev/null 2>&1 && echo "Stopped a worker running outside the service" || true
+pkill -u "$(id -u)" -f 'compute-worker\\.mjs|blood-bins/compute-worker' >/dev/null 2>&1 && echo "Stopped a worker running outside the service" || true
 umask 077
 {
   printf 'COMPUTE_TOKEN=%s\n' "$TOKEN"
   printf 'COMPUTE_WORKER_DIR=%s\n' "$DIR"
 } > "$DIR/worker.env"
 umask 022
-NODE_BIN="$(command -v node)"
+NODE_BIN="$(command -v node 2>/dev/null || true)"
 EXTRA=""
 for a in "\${ARGS[@]}"; do EXTRA="$EXTRA '$a'"; done
+if [ -n "\${BLOOD_BIN:-}" ]; then
+  EXEC_START="$BLOOD_BIN --hub $HUB$EXTRA"
+else
+  EXEC_START="$NODE_BIN $DIR/compute-worker.mjs --hub $HUB$EXTRA"
+fi
+UNIT_PATH="/usr/local/bin:/usr/bin:/bin"
+if [ -n "$NODE_BIN" ]; then UNIT_PATH="$(dirname "$NODE_BIN"):$UNIT_PATH"; fi
 cat > "$UNIT_DIR/compute-worker.service" <<UNIT
 [Unit]
 Description=compute-worker (Fleet Hub $HUB)
@@ -216,8 +237,8 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=$DIR/worker.env
-Environment=PATH=$(dirname "$NODE_BIN"):/usr/local/bin:/usr/bin:/bin
-ExecStart=$NODE_BIN $DIR/compute-worker.mjs --hub $HUB$EXTRA
+Environment=PATH=$UNIT_PATH
+ExecStart=$EXEC_START
 Restart=always
 RestartSec=5
 StandardOutput=append:$DIR/worker.log
@@ -247,7 +268,12 @@ if ! grep -q '^Connected to ' "$DIR/worker.log"; then
 fi
 grep -m1 '^Connected to ' "$DIR/worker.log"
 echo "compute-worker runs as a user service (systemctl --user status compute-worker; log $DIR/worker.log)"
-echo "NODE_ID=$(node -e 'process.stdout.write(require(process.argv[1]).nodeId)' "$DIR/config.json")"`;
+if [ -n "$NODE_BIN" ]; then
+  NODE_ID="$("$NODE_BIN" -e 'process.stdout.write(require(process.argv[1]).nodeId)' "$DIR/config.json")"
+else
+  NODE_ID="$(sed -n 's/.*"nodeId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$DIR/config.json" | head -n 1)"
+fi
+echo "NODE_ID=$NODE_ID"`;
 }
 
 export function renderUninstallSh(_origin: string): string {
@@ -261,6 +287,7 @@ for d in "\${DIRS[@]}"; do
   fi
 done
 pkill -f 'compute-worker\\.mjs' && echo "Stopped compute-worker" || true
+pkill -f 'blood-bins/compute-worker' && echo "Stopped compute-worker (blood)" || true
 for u in compute-worker compute-fleet; do
   if systemctl --user list-unit-files "$u.service" >/dev/null 2>&1 && systemctl --user cat "$u.service" >/dev/null 2>&1; then
     systemctl --user disable --now "$u.service" && rm -f "$HOME/.config/systemd/user/$u.service" && echo "Removed user service $u"
@@ -271,6 +298,7 @@ crontab -l 2>/dev/null | grep -q compute-worker && { crontab -l | grep -v comput
 for d in "\${DIRS[@]}"; do [ -e "$d" ] && rm -rf "$d" && echo "Deleted $d"; done
 LEFT=""
 pgrep -f 'compute-worker\\.mjs' >/dev/null && LEFT="$LEFT process;"
+pgrep -f 'blood-bins/compute-worker' >/dev/null && LEFT="$LEFT process;"
 for d in "\${DIRS[@]}"; do [ -e "$d" ] && LEFT="$LEFT folder $d;"; done
 if [ -n "$LEFT" ]; then echo "compute-worker is NOT fully removed:$LEFT" >&2; exit 1; fi
 echo "compute-worker removed: no process, no startup entry, no folder left."
