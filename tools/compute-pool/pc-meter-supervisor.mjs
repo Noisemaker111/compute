@@ -23,13 +23,14 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } f
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { HELPERS } from "../native.mjs";
 import { FLEET_LOAD_STATE, markPcDown } from "./fleet-load.mjs";
 import { statePath } from "./state-dir.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const METER_SUPERVISOR = path.join(HERE, "pc-meter-supervisor.mjs");
 export const METER_DAEMON = path.join(HERE, "..", "compute-daemon.mjs");
-export const METER_PROBE_EXE = path.join(HERE, "..", "compute", "pc-probe.exe");
+export const METER_PROBE_EXE = path.join(HERE, "..", "..", HELPERS["pc-probe"].exe);
 export const METER_TASK = "compute-pc-meter";
 export const METER_EXITS = "pc-meter-exits.jsonl";
 export const METER_LOG = "pc-meter.log";

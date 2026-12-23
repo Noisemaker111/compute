@@ -24,6 +24,11 @@
       "run": "for f in {files}; do node --check \"$f\" || exit 1; done"
     },
     {
+      "name": "native helper paths go through tools/native.mjs",
+      "when": ["tools/**", "scripts/**"],
+      "run": "node --test tools/native.test.mjs"
+    },
+    {
       "name": "docs/cli.md matches the command spec",
       "when": [
         "tools/compute-api/**",
