@@ -123,15 +123,11 @@ test("one checkout per origin; a repo in the exceptions file is listed apart, wi
   }
 });
 
-test("compute never hands a job on Jon's PC a CPU cap; a lower priority and low I/O only to a background job", () => {
+test("compute never hands a job on Jon's PC a CPU cap, a lower priority or background I/O", () => {
   const wl = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: { COMPUTE_WIN_CPU_CAP_PCT: "20", COMPUTE_WIN_BELOW_NORMAL: "1", COMPUTE_WIN_BG_IO: "1" }, policy: { hosts: { pc: { cpuCapPct: 35, ramCapPct: 60, threadCapPct: 25 } } } });
   assert.deepEqual(Object.keys(wl), ["ramMb"]);
-  const lines = (winLimits) => startLines({ cmdline: "x", cwd: "C:/w", env: {}, baseEnv: {}, winLimits });
-  assert.match(lines({ ...wl, cpuPct: 35 }), /^limits 0 \d+ 0 0$/m, "no CPU cap, even when a stale caller passes one");
-  const bg = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: {}, background: true });
-  assert.deepEqual([bg.belowNormal, bg.bgIo], [true, true]);
-  assert.match(lines(bg), /^limits 0 \d+ 1 1$/m);
-  assert.deepEqual(Object.keys(winJobLimits({ env: { COMPUTE_WIN_NORMAL_PRIORITY: "1" }, background: true })), ["ramMb"]);
+  const lines = startLines({ cmdline: "x", cwd: "C:/w", env: {}, baseEnv: {}, winLimits: { ...wl, cpuPct: 35, belowNormal: true, bgIo: true } });
+  assert.match(lines, /^limits 0 \d+ 0 0$/m, "RAM only, even when a stale caller passes the old fields");
 });
 
 test("a scheduled task left at Task Scheduler's default priority 7 starts BelowNormal and fails; Normal, vendor and Windows' own pass", () => {

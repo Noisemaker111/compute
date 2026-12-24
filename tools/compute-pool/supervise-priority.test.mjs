@@ -1,4 +1,4 @@
-// A background job on Windows: below-normal CPU and low I/O for the whole tree (kernel read-back), and nothing survives a cancel.
+// An agent's job on Windows: Normal CPU and I/O priority for the whole tree (kernel read-back), and nothing survives a cancel.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -20,8 +20,8 @@ $p = Get-Process -Id $PID; $v = -1; $g = 0
 Start-Sleep -Seconds 60
 `;
 
-onWindows.gate(test)("a background job's grandchildren run below-normal with low I/O, and a cancel leaves none", async (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "bg-job-"));
+onWindows.gate(test)("an agent job's grandchildren run at Normal CPU and I/O priority, and a cancel leaves none", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "agent-job-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const probe = Buffer.from(PROBE, "utf16le").toString("base64");
   const ac = new AbortController();
@@ -30,7 +30,7 @@ onWindows.gate(test)("a background job's grandchildren run below-normal with low
   const r = await supervise({
     cmdline: `cmd.exe /d /s /c "powershell -NoProfile -EncodedCommand ${probe}"`,
     cwd: dir,
-    winLimits: winJobLimits({ env: {}, background: true }),
+    winLimits: winJobLimits({ env: {} }),
     signal: ac.signal,
     onEvent: (ev) => events.push(ev),
     out: (line) => {
@@ -41,10 +41,10 @@ onWindows.gate(test)("a background job's grandchildren run below-normal with low
     },
   });
   const started = events.find((e) => e.t === "started");
-  assert.equal(started.priority, 0x4000, "root: BELOW_NORMAL_PRIORITY_CLASS");
-  assert.equal(started.ioPrio, 1, "root: IoPriorityLow");
+  assert.equal(started.priority, 0x20, "root: NORMAL_PRIORITY_CLASS");
+  assert.equal(started.ioPrio, 2, "root: IoPriorityNormal");
   assert.equal(started.cpuPct, 100, "no CPU cap");
-  assert.deepEqual([seen?.priority, seen?.io], ["BelowNormal", 1], "grandchild inherits both");
+  assert.deepEqual([seen?.priority, seen?.io], ["Normal", 2], "grandchild inherits both");
   assert.equal(r.survivors, 0);
   assert.throws(() => process.kill(seen.pid, 0), "the grandchild is gone");
 });

@@ -89,3 +89,16 @@ test("toss refuses the home folder", (t) => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /refused/);
 });
+
+// Only the garbage delete runs in the background: agent jobs stay Normal (supervise-priority.test.mjs).
+test("drain deletes at background CPU and very low I/O priority", { skip: !win && "Windows priority classes" }, (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "trash-prio-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const exe = reaper(dir);
+  const trash = path.join(dir, ".trash");
+  mkdirSync(path.join(dir, "junk"));
+  writeFileSync(path.join(dir, "junk", "f"), "x");
+  assert.equal(spawnSync(exe, ["toss", "--no-drain", "--trash", trash, path.join(dir, "junk")]).status, 0);
+  const r = spawnSync(exe, ["drain", "--trash", trash], { encoding: "utf8" });
+  assert.match(r.stdout, /background=true ioPriority=0/, r.stdout + r.stderr);
+});

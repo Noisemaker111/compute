@@ -93,7 +93,7 @@ compute toolchains bake vps --apply
 
 ## Keeping a Windows PC smooth
 
-**Background jobs yield.** A local job started by an agent (no terminal attached) runs in a Job Object at below-normal CPU priority and low I/O priority, with the RAM ceiling. Your apps and games are served first; on an idle PC the job still gets the whole machine. Jobs you start in a terminal and `quiet` benchmarks stay at Normal. Set `COMPUTE_WIN_NORMAL_PRIORITY=1` to keep a background job at Normal.
+**Jobs run at full speed.** A job that runs on the PC, an agent's included, runs at Normal CPU and I/O priority with no CPU cap. When the PC is busy, work that Linux can do goes to a remote box, and work that needs the PC waits for room under the ~70% whole-PC target. Only the trash drain below runs in the background.
 
 **Big deletes return at once.** `trash-reaper toss <path>` renames a tree into its volume's `.trash` (`~/.trash` on the home volume) and starts a drain. `trash-reaper drain` deletes what is there at background CPU and very low I/O priority, and removes junctions as links without following them. There is no resident service: each toss starts a drain, which exits when the trash is empty. Build it with `node tools/native.mjs build trash-reaper`.
 

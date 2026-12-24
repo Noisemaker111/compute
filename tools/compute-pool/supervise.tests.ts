@@ -169,8 +169,7 @@ describe("tree exit is an OS event", () => {
       expect(alive(ping.pid)).toBe(false); // alive_after_teardown = 0
       expect(r.survivors).toBe(0);
       expect(r.pipeHeld).toBe(false);
-      // Normal (32); below-normal only when this test run is itself a background job, whose outer Job Object holds it there.
-      expect(os.getPriority() > 0 ? [32, 0x4000] : [32]).toContain(r.events.find((e: any) => e.t === "started").priority);
+      expect(r.events.find((e: any) => e.t === "started").priority).toBe(32); // NORMAL_PRIORITY_CLASS, never throttled
     }
     console.log(`detached-grandchild run totals: ${totals.map((t) => t.toFixed(0)).join(", ")} ms (ping would have held the pipe ~29 s)`);
     // The event, not a budget: every run returned while ping (30 echoes, ~29 s) still held its copy of the pipe; a run

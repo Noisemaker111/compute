@@ -4,7 +4,7 @@
 // at ~70% CPU. Agent work gets what is left after his game, Defender and the desktop (everything that is not agent work,
 // measured live), and a running game is always counted at no less than its floor, so a game in a quiet scene still has
 // room to spike. Over the target, work queues or spills to the remote boxes, never onto the PC. Whatever does run here
-// runs with no CPU cap (agents' background jobs below-normal, host-guard.mjs): this admission rule is the only throttle (self-throttle.mjs keeps it so).
+// runs at Normal priority with no CPU cap: this admission rule is the only throttle (self-throttle.mjs keeps it so).
 //
 //   room = TARGET - (whole-PC CPU, with the game raised to its floor)
 //   a job needing `cores` fits when cores / pc cores * 100 <= room
