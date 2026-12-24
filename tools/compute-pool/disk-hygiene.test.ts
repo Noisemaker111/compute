@@ -8,7 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentStorageReport, applyCandidates, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, buildReport, candidateKind, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planRawCaptures, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, applyWorktreePrune, buildReport, candidateKind, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isGhostWorktreeDir, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, planWorktreePrune, poolCacheReport, protectedWhy, repoState, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
@@ -26,24 +26,35 @@ describe("parseArgs", () => {
     expect(parseArgs(["--apply", "--min-age-days", "7", "--json", "x"])).toMatchObject({ apply: true, minAgeDays: 7, json: true });
     expect(parseArgs(["--min-age-days=5", "x"]).minAgeDays).toBe(5);
     expect(parseArgs(["--sizes", "x"]).sizes).toBe(true);
-    expect(parseArgs(["--prune-releases", "--prune-unpacked", "--prune-captures", "--keep", "3", "--keep-captures", "4", "--unpack-age-hours=1.5", "--capture-age-hours=24"])).toMatchObject({
+    expect(parseArgs(["--prune-releases", "--prune-unpacked", "--prune-captures", "--prune-worktrees", "--prune-mbx", "--prune-openark-accept", "--keep", "3", "--keep-captures", "4", "--unpack-age-hours=1.5", "--capture-age-hours=24", "--worktree-age-hours=12", "--mbx-age-hours=24", "--mbx-budget-gb=8", "--accept-age-hours=24"])).toMatchObject({
       pruneReleases: true,
       pruneUnpacked: true,
       pruneCaptures: true,
+      pruneWorktrees: true,
+      pruneMbx: true,
+      pruneAccept: true,
       keepReleases: 3,
       keepCaptures: 4,
       unpackAgeHours: 1.5,
       captureAgeHours: 24,
+      worktreeAgeHours: 12,
+      mbxAgeHours: 24,
+      mbxBudgetGb: 8,
+      acceptAgeHours: 24,
       roots: [],
     });
   });
-  test("refuses ages under a day, keep under 2, capture age under 6h, unknown flags and --apply with --dry-run", () => {
+  test("refuses ages under a day, keep under 2, capture/accept age under 6h, unknown flags and --apply with --dry-run", () => {
     expect(() => parseArgs(["--min-age-days", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--min-age-days", "abc"])).toThrow();
     expect(() => parseArgs(["--keep", "1"])).toThrow(/>= 2/);
     expect(() => parseArgs(["--keep-captures", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--unpack-age-hours", "0.1"])).toThrow(/>= 0.25/);
     expect(() => parseArgs(["--capture-age-hours", "5.9"])).toThrow(/>= 6/);
+    expect(() => parseArgs(["--worktree-age-hours", "0.5"])).toThrow(/>= 1/);
+    expect(() => parseArgs(["--mbx-age-hours", "0"])).toThrow(/>= 1/);
+    expect(() => parseArgs(["--mbx-budget-gb", "0"])).toThrow(/>= 1/);
+    expect(() => parseArgs(["--accept-age-hours", "5"])).toThrow(/>= 6/);
     expect(() => parseArgs(["--force"])).toThrow(/unknown flag/);
     expect(() => parseArgs(["--apply", "--dry-run"])).toThrow(/pick one/);
   });
@@ -578,6 +589,202 @@ describe("release retention and unpacked perf-loop frames", () => {
       expect(formatReport(rep)).toMatch(/Raw perf-loop captures \(\.rdc\): 12\.00 GB.*RAW \.rdc BLOAT/);
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
+  test("worktree prune: recognizes patch-equivalent door landings, reaps settled (>24h) and ghost shells, keeps active/fresh/protected/dirty", () => {
+    const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-wt-"));
+    try {
+      const bare = path.join(base, "remote.git");
+      const mainRepo = path.join(base, "repo");
+      const wtRoot = path.join(base, "worktrees", "repo");
+      git(base, "init", "-q", "--bare", "-b", "main", bare);
+      git(base, "clone", "-q", bare, mainRepo);
+      file(path.join(mainRepo, ".gitignore"), "target/\nnode_modules/\n");
+      file(path.join(mainRepo, "a.txt"), "v1\n");
+      git(mainRepo, "add", "-A");
+      git(mainRepo, "commit", "-qm", "init");
+      git(mainRepo, "push", "-q", "origin", "main");
+
+      // Create 4 linked worktrees:
+      // 1) wt-rebased: local unpushed branch whose commit was cherry-picked onto origin/main (door rebase landing!)
+      // 2) wt-active: clean on trunk, owned by an active thread
+      // 3) wt-protected: clean on trunk, branch in protect set
+      // 4) wt-fresh-settled: clean on trunk, settled 2h ago (<24h)
+      const wRebased = path.join(wtRoot, "wt-rebased");
+      const wActive = path.join(wtRoot, "wt-active");
+      const wProt = path.join(wtRoot, "wt-protected");
+      const wFresh = path.join(wtRoot, "wt-fresh-settled");
+      for (const [br, dir] of [["t3/rebased", wRebased], ["t3/active", wActive], ["hq/parked", wProt], ["t3/fresh", wFresh]]) {
+        git(mainRepo, "worktree", "add", "-q", "-b", br, dir);
+        file(path.join(dir, "node_modules", "pkg", "index.js"), "x".repeat(2048));
+      }
+      // Make a commit on wt-rebased, then land a patch-equivalent commit on origin/main (different SHA, local branch NOT pushed!)
+      file(path.join(wRebased, "feat.txt"), "hello\n");
+      git(wRebased, "add", "-A");
+      git(wRebased, "commit", "-qm", "feat");
+      file(path.join(mainRepo, "other.txt"), "trunk moved\n");
+      git(mainRepo, "add", "-A");
+      git(mainRepo, "commit", "-qm", "trunk moved");
+      file(path.join(mainRepo, "feat.txt"), "hello\n");
+      git(mainRepo, "add", "-A");
+      git(mainRepo, "commit", "-qm", "feat (rebased by door)");
+      git(mainRepo, "push", "-q", "origin", "main");
+      git(mainRepo, "fetch", "-q", "origin");
+
+      // Patch-equivalent check must clear unpushed!
+      const stRebased = repoState(wRebased);
+      expect(stRebased.unpushed).toBe(0);
+      expect(stRebased.onTrunk).toBe(true);
+
+      // Detached ghost shell (no .git, only node_modules + target) and an aborted .removing-* dir
+      const ghost = path.join(wtRoot, "t3-ghost-shell");
+      file(path.join(ghost, "node_modules", "x", "a.js"), "g".repeat(1024));
+      file(path.join(ghost, "target", "debug", "a.rlib"), "t".repeat(1024));
+      const removing = path.join(wtRoot, "t3-dead.removing-abc123");
+      file(path.join(removing, "README.md"), "aborted");
+      // Non-ghost scratch folder must NOT be flagged
+      const scratch = path.join(wtRoot, "ettin-page-shots");
+      file(path.join(scratch, "shot.png"), "png");
+      expect(isGhostWorktreeDir(ghost)).toBe(true);
+      expect(isGhostWorktreeDir(removing)).toBe(true);
+      expect(isGhostWorktreeDir(scratch)).toBe(false);
+
+      const now = Date.now();
+      const H = 3_600_000;
+      const oldDate = new Date(now - 5 * H);
+      for (const p of [ghost, removing, wRebased]) utimesSync(p, oldDate, oldDate);
+
+      const threads = [
+        { path: wRebased, branch: "t3/rebased", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 30 * H, settledMs: 30 * H },
+        { path: wActive, branch: "t3/active", archived: false, settled: false, snoozed: false, pinned: false, quietMs: 50 * H, settledMs: null },
+        { path: wProt, branch: "hq/parked", archived: true, settled: true, snoozed: false, pinned: false, quietMs: 50 * H, settledMs: 50 * H },
+        { path: wFresh, branch: "t3/fresh", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 2 * H, settledMs: 2 * H },
+      ];
+      const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
+      const plan = planWorktreePrune(wtRoot, { now, minAgeHours: 24, snap, threads, protect: new Set(["hq/parked"]) });
+      expect(plan.candidates.map((c) => path.basename(c.path)).sort()).toEqual(["t3-dead.removing-abc123", "t3-ghost-shell", "wt-rebased"]);
+      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-active")?.reason).toMatch(/active/);
+      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-protected")?.reason).toMatch(/protected/);
+      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-fresh-settled")?.reason).toMatch(/settled under 24 h/);
+
+      const res = applyWorktreePrune(plan, { apply: true, now, snap, threads, protect: new Set(["hq/parked"]) });
+      expect(res.deleted.length).toBe(3);
+      expect(res.failed).toEqual([]);
+      for (const gone of [wRebased, ghost, removing]) expect(existsSync(gone), gone).toBe(false);
+      for (const keep of [wActive, wProt, wFresh, scratch]) expect(existsSync(keep), keep).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("mbx prune: preserves bin/shims/fresh entries, skips while cargo runs, reaps stale and over-budget cache units", () => {
+    const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-mbx-"));
+    try {
+      const now = Date.now();
+      const H = 3_600_000;
+      const setAge = (p: string, h: number) => {
+        const t = new Date(now - h * H);
+        const walk = (q: string) => {
+          const st = lstatSync(q);
+          if (st.isDirectory()) for (const n of readdirSync(q)) walk(path.join(q, n));
+          utimesSync(q, t, t);
+        };
+        walk(p);
+      };
+      file(path.join(base, "bin", "mbx.exe"), "bin");
+      file(path.join(base, "shims", "cargo.exe"), "shim");
+      file(path.join(base, "targets", "v1", "stale-ws", "debug", "a.rlib"), "a".repeat(4096));
+      file(path.join(base, "targets", "v1", "mid-ws", "debug", "b.rlib"), "b".repeat(4096));
+      file(path.join(base, "targets", "v1", "fresh-ws", "debug", "c.rlib"), "c".repeat(4096));
+      file(path.join(base, "incremental", "old-inc", "s.bin"), "d".repeat(2048));
+      setAge(path.join(base, "targets", "v1", "stale-ws"), 72);
+      setAge(path.join(base, "targets", "v1", "mid-ws"), 10);
+      setAge(path.join(base, "targets", "v1", "fresh-ws"), 0.2);
+      setAge(path.join(base, "incremental", "old-inc"), 60);
+
+      // Active cargo process blocks all pruning
+      const busySnap = { cwds: [], held: [{ pid: 99, path: "C:\\Users\\me\\.cargo\\bin\\cargo.exe", how: "exe" }], cmdlines: [], units: [], checked: 1, unreadable: 0, method: "test" };
+      const blocked = planMbxPrune(base, { now, minAgeHours: 48, budgetBytes: 5000, snap: busySnap });
+      expect(blocked.blockedBy).toMatch(/cargo\.exe/);
+      expect(blocked.remove).toEqual([]);
+
+      // Idle: stale-ws (72h) and old-inc (60h) exceed 48h TTL; mid-ws (10h) exceeds 5000B budget so evicted oldest-first; fresh-ws (<1h) stays!
+      const idleSnap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
+      const plan = planMbxPrune(base, { now, minAgeHours: 48, budgetBytes: 5000, snap: idleSnap });
+      expect(plan.remove.map((i) => path.basename(i.path)).sort()).toEqual(["mid-ws", "old-inc", "stale-ws"]);
+      expect(plan.keep.map((i) => path.basename(i.path))).toEqual(["fresh-ws"]);
+
+      const res = applyMbxPrune(plan, { apply: true, snap: idleSnap });
+      expect(res.removed.length).toBe(3);
+      expect(res.failed).toEqual([]);
+      expect(existsSync(path.join(base, "bin", "mbx.exe"))).toBe(true);
+      expect(existsSync(path.join(base, "shims", "cargo.exe"))).toBe(true);
+      expect(existsSync(path.join(base, "targets", "v1", "fresh-ws", "debug", "c.rlib"))).toBe(true);
+      expect(existsSync(path.join(base, "targets", "v1", "stale-ws"))).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("OpenARK-accept prune: keeps active lease + shared stream-cache, unlinks junction before deleting idle rig-2, cleans temp/crashes/orphans", () => {
+    const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-accept-"));
+    try {
+      const now = Date.now();
+      const H = 3_600_000;
+      const setAge = (p: string, h: number) => {
+        const t = new Date(now - h * H);
+        const walk = (q: string) => {
+          const st = lstatSync(q);
+          if (st.isSymbolicLink()) return;
+          if (st.isDirectory()) for (const n of readdirSync(q)) walk(path.join(q, n));
+          utimesSync(q, t, t);
+        };
+        walk(p);
+      };
+      const streamCache = path.join(base, "stream-cache");
+      file(path.join(streamCache, "ark-stream-l2.bin"), "shared-cache-data");
+
+      // rig-1: idle 12h (kept within 7d), holds stale lease tmp + stale Crashes/
+      const rig1 = path.join(base, "rig-1");
+      file(path.join(rig1, "rig.json"), "{}");
+      const tmpLease = path.join(rig1, "lease.json.1234.9999.tmp");
+      file(tmpLease, "tmp");
+      const crashes = path.join(rig1, "ARK (Stream)", "ShooterGame", "Saved", "Crashes", "dump.dmp");
+      file(crashes, "dump");
+      setAge(rig1, 12);
+
+      // rig-2: idle 72h (>48h), expired lease, has junction to stream-cache -> must delete rig-2 WITHOUT harming stream-cache!
+      const rig2 = path.join(base, "rig-2");
+      file(path.join(rig2, "lease.json"), JSON.stringify({ pid: 99999, expires: new Date(now - 24 * H).toISOString() }));
+      file(path.join(rig2, "ARK (Stream)", "ShooterGame", "Binaries", "Win64", "ShooterGame.exe"), "bin");
+      symlinkSync(streamCache, path.join(rig2, "ARK (Stream)", "ShooterGame", "Binaries", "Win64", "ark-stream-cache"), IS_WIN ? "junction" : "dir");
+      setAge(rig2, 72);
+
+      // orphan slot: idle 5h -> removed
+      const orphan = path.join(base, "rig-orphan-copy");
+      file(path.join(orphan, "junk.bin"), "junk");
+      setAge(orphan, 5);
+
+      const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
+      const plan = planOpenArkAcceptPrune(base, { now, minAgeHours: 48, snap });
+      const remNames = plan.remove.map((i) => path.basename(i.path)).sort();
+      expect(remNames).toEqual(["Crashes", "lease.json.1234.9999.tmp", "rig-2", "rig-orphan-copy"]);
+
+      const res = applyOpenArkAcceptPrune(plan, { apply: true, snap });
+      expect(res.removed.length).toBe(4);
+      expect(res.failed).toEqual([]);
+      expect(existsSync(rig2)).toBe(false);
+      expect(existsSync(orphan)).toBe(false);
+      expect(existsSync(tmpLease)).toBe(false);
+      expect(existsSync(path.join(rig1, "ARK (Stream)", "ShooterGame", "Saved", "Crashes"))).toBe(false);
+      // Shared stream-cache MUST survive completely untouched!
+      expect(existsSync(path.join(streamCache, "ark-stream-l2.bin"))).toBe(true);
+      expect(existsSync(path.join(rig1, "rig.json"))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });

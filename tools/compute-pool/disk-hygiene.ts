@@ -1,7 +1,7 @@
 // disk-hygiene — finds regenerable build output, settled git worktrees and stale pool job dirs that are safe to reap, dry run by default; --apply deletes only those.
 //
 //   bun tools/compute-pool/disk-hygiene.ts [--dry-run | --apply] [--min-age-days 3] [--json] [--sizes] [path ...]
-//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--prune-captures] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--dry-run | --apply] [--json]
+//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--prune-captures] [--prune-worktrees] [--prune-mbx] [--prune-openark-accept] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--worktree-age-hours 24] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--dry-run | --apply] [--json]
 //   (--sizes also walks every skipped and protected path in full for its size; without it a blocked path stops at the first blocker)
 //   compute disk [same flags]
 //
@@ -41,8 +41,16 @@ export const CAPTURE_ACTIVE_GUARD_HOURS = 6;
 export const DEFAULT_KEEP_CAPTURES = 3;
 export const DEFAULT_CAPTURE_AGE_HOURS = 48;
 export const CAPTURE_BLOAT_WARN_BYTES = 10 * GB;
+export const DEFAULT_WORKTREE_AGE_HOURS = 24;
+export const DEFAULT_MBX_AGE_HOURS = 48;
+export const DEFAULT_MBX_BUDGET_GB = 10;
+export const MBX_ACTIVE_GUARD_HOURS = 1;
+export const DEFAULT_ACCEPT_AGE_HOURS = 48;
+export const ACCEPT_ACTIVE_GUARD_HOURS = 6;
+export const ACCEPT_PRIMARY_IDLE_HOURS = 168; // 7 days before idle rig-1 is pruned
+export const ACCEPT_BLOAT_WARN_BYTES = 60 * GB;
 
-export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "wt-slot" | "rdc-unpack" | "rdc-capture" | "release";
+export type Kind = "target" | "build" | "dist" | ".turbo" | ".next/cache" | "job-dir" | "build-copy" | "worktree" | "ghost-worktree" | "wt-slot" | "rdc-unpack" | "rdc-capture" | "release" | "mbx-cache" | "accept-rig";
 export type Item = { path: string; kind: Kind; bytes: number; newestMs: number; newestPath?: string; reason?: string; repo?: string; measured?: boolean };
 export type CaptureItem = Item & { sessionDir: string };
 export type CaptureSessionInfo = { name: string; path: string; rdcCount: number; rdcBytes: number; newestMs: number; keepReasons?: string[] };
@@ -56,13 +64,43 @@ export type CapturePlan = {
   reclaimableBytes: number;
 };
 export type CaptureResult = { removed: CaptureItem[]; failed: CaptureItem[]; expectedBytes: number; freedBytes: number };
+export type MbxPlan = {
+  root: string;
+  totalCacheBytes: number;
+  budgetBytes: number;
+  minAgeHours: number;
+  keep: Item[];
+  remove: Item[];
+  reclaimableBytes: number;
+  blockedBy?: string;
+};
+export type MbxResult = { removed: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
+export type AcceptPlan = {
+  root: string;
+  minAgeHours: number;
+  keep: Item[];
+  remove: Item[];
+  reclaimableBytes: number;
+  blockedBy?: string;
+};
+export type AcceptResult = { removed: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
+export type WorktreePlan = {
+  root: string;
+  minAgeHours: number;
+  candidates: Item[];
+  skipped: Item[];
+  reclaimableBytes: number;
+};
 export type Protected = { path: string; why: string; bytes: number };
 export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?: number; gc?: string };
 export type ProcSnap = { cwds: string[]; held: { pid: number; path: string; how: string }[]; cmdlines: { pid: number; cmd: string }[]; units: string[]; checked: number; unreadable: number; method: string };
 export type Opts = {
   apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean;
   pruneReleases?: boolean; pruneUnpacked?: boolean; pruneCaptures?: boolean;
-  keepReleases: number; keepCaptures: number; unpackAgeHours: number; captureAgeHours: number; explicitRoots: boolean;
+  pruneWorktrees?: boolean; pruneMbx?: boolean; pruneAccept?: boolean;
+  keepReleases: number; keepCaptures: number; unpackAgeHours: number; captureAgeHours: number;
+  worktreeAgeHours: number; mbxAgeHours: number; mbxBudgetGb: number; acceptAgeHours: number;
+  explicitRoots: boolean;
 };
 export type ReleaseEntry = { app: "CustomT3"; path: string; bytes: number; reasons?: string[] };
 export type ReleasePlan = { keep: ReleaseEntry[]; remove: ReleaseEntry[] };
@@ -77,6 +115,9 @@ export type Report = {
   releases?: { keep: ReleaseEntry[]; remove: ReleaseEntry[]; result?: ReleaseResult };
   unpacked?: { candidates: Item[]; result?: UnpackedResult };
   captures?: CapturePlan & { result?: CaptureResult };
+  worktrees?: WorktreePlan & { result?: Applied };
+  mbx?: MbxPlan & { result?: MbxResult };
+  openarkAccept?: AcceptPlan & { result?: AcceptResult };
 };
 
 // ---------- arguments ----------
@@ -91,6 +132,10 @@ export function parseArgs(argv: string[]): Opts {
     keepCaptures: DEFAULT_KEEP_CAPTURES,
     unpackAgeHours: 2,
     captureAgeHours: DEFAULT_CAPTURE_AGE_HOURS,
+    worktreeAgeHours: DEFAULT_WORKTREE_AGE_HOURS,
+    mbxAgeHours: DEFAULT_MBX_AGE_HOURS,
+    mbxBudgetGb: DEFAULT_MBX_BUDGET_GB,
+    acceptAgeHours: DEFAULT_ACCEPT_AGE_HOURS,
     explicitRoots: false,
   };
   let dry = false;
@@ -104,6 +149,9 @@ export function parseArgs(argv: string[]): Opts {
     else if (a === "--prune-releases") o.pruneReleases = true;
     else if (a === "--prune-unpacked") o.pruneUnpacked = true;
     else if (a === "--prune-captures") o.pruneCaptures = true;
+    else if (a === "--prune-worktrees") o.pruneWorktrees = true;
+    else if (a === "--prune-mbx") o.pruneMbx = true;
+    else if (a === "--prune-openark-accept") o.pruneAccept = true;
     else if (a === "--keep" || a.startsWith("--keep=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
@@ -126,19 +174,41 @@ export function parseArgs(argv: string[]): Opts {
         throw new Error(`--capture-age-hours needs a number >= ${CAPTURE_ACTIVE_GUARD_HOURS} to protect active perf-loop runs (got ${v})`);
       }
       o.captureAgeHours = n;
+    } else if (a === "--worktree-age-hours" || a.startsWith("--worktree-age-hours=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 1) throw new Error(`--worktree-age-hours needs a number >= 1 (got ${v})`);
+      o.worktreeAgeHours = n;
+    } else if (a === "--mbx-age-hours" || a.startsWith("--mbx-age-hours=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 1) throw new Error(`--mbx-age-hours needs a number >= 1 (got ${v})`);
+      o.mbxAgeHours = n;
+    } else if (a === "--mbx-budget-gb" || a.startsWith("--mbx-budget-gb=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 1) throw new Error(`--mbx-budget-gb needs a number >= 1 (got ${v})`);
+      o.mbxBudgetGb = n;
+    } else if (a === "--accept-age-hours" || a.startsWith("--accept-age-hours=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < ACCEPT_ACTIVE_GUARD_HOURS) {
+        throw new Error(`--accept-age-hours needs a number >= ${ACCEPT_ACTIVE_GUARD_HOURS} to protect active rig runs (got ${v})`);
+      }
+      o.acceptAgeHours = n;
     } else if (a === "--min-age-days" || a.startsWith("--min-age-days=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
       if (!Number.isFinite(n) || n < 1) throw new Error(`--min-age-days needs a number of days >= 1 (got ${v})`);
       o.minAgeDays = n;
     } else if (a.startsWith("--")) {
-      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --prune-captures, --keep N, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --json, --sizes)`);
+      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --prune-captures, --prune-worktrees, --prune-mbx, --prune-openark-accept, --keep N, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --worktree-age-hours H, --mbx-age-hours H, --mbx-budget-gb G, --accept-age-hours H, --json, --sizes)`);
     } else o.roots.push(path.resolve(a));
   }
   if (o.apply && dry) throw new Error("--apply and --dry-run together; pick one");
   o.explicitRoots = o.roots.length > 0;
   // When only targeted retention flags are passed (no explicit paths), skip the broad project/worktree walk so lifecycle calls finish fast.
-  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked && !o.pruneCaptures) {
+  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked && !o.pruneCaptures && !o.pruneWorktrees && !o.pruneMbx && !o.pruneAccept) {
     const h = os.homedir();
     o.roots = [path.join(h, "Projects"), path.join(h, ".t3", "worktrees"), path.join(h, ".compute-worker", "work")].filter((p) => existsSync(p));
   }
@@ -383,13 +453,32 @@ export function inUse(it: Pick<Item, "path" | "kind">, snap: ProcSnap): string |
 
 // ---------- git ----------
 
-export type RepoState = { root: string; linked: boolean; commonDir: string; dirty: number; unpushed: number; error?: string };
+export type RepoState = { root: string; linked: boolean; commonDir: string; branch: string | null; dirty: number; unpushed: number; onTrunk?: boolean; error?: string };
+
+/** Resolves a repo's remote trunk ref (door.json's `trunk`, else origin/HEAD, else origin/main / origin/master). */
+export function resolveTrunkRef(root: string): string | null {
+  try {
+    const doorTrunk = JSON.parse(readFileSync(path.join(root, "door.json"), "utf8")).trunk;
+    if (typeof doorTrunk === "string" && doorTrunk) {
+      const ref = `origin/${doorTrunk}`;
+      if (sh(["git", "-C", root, "rev-parse", "--verify", "--quiet", `refs/remotes/${ref}`], undefined, 10_000).code === 0) return ref;
+    }
+  } catch {}
+  const sym = sh(["git", "-C", root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], undefined, 10_000);
+  if (sym.code === 0 && sym.out.trim()) return sym.out.trim().replace(/^refs\/remotes\//, "");
+  for (const r of ["origin/main", "origin/master"]) {
+    if (sh(["git", "-C", root, "rev-parse", "--verify", "--quiet", r], undefined, 10_000).code === 0) return r;
+  }
+  return null;
+}
 
 export function repoState(root: string): RepoState {
-  const st: RepoState = { root, linked: false, commonDir: "", dirty: 0, unpushed: 0 };
+  const st: RepoState = { root, linked: false, commonDir: "", branch: null, dirty: 0, unpushed: 0 };
   try {
     st.linked = lstatSync(path.join(root, ".git")).isFile();
   } catch {}
+  const b = sh(["git", "-C", root, "symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (b.code === 0 && b.out.trim()) st.branch = b.out.trim();
   const s = sh(["git", "-C", root, "status", "--porcelain", "--untracked-files=normal"]);
   if (s.code !== 0) return { ...st, error: s.err.trim().split("\n")[0] || `git status exit ${s.code}` };
   st.dirty = s.out.split("\n").filter(Boolean).length;
@@ -398,7 +487,99 @@ export function repoState(root: string): RepoState {
   st.unpushed = Number(u.out.trim());
   const c = sh(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
   st.commonDir = c.out.trim();
+  // A branch landed via door/rebase has commits patch-equivalent to trunk even when the local branch ref was never pushed.
+  if (st.linked && st.unpushed > 0) {
+    const trunk = resolveTrunkRef(root);
+    if (trunk) {
+      if (sh(["git", "-C", root, "merge-base", "--is-ancestor", "HEAD", trunk], undefined, 15_000).code === 0) {
+        st.unpushed = 0;
+        st.onTrunk = true;
+      } else {
+        const ah = sh(["git", "-C", root, "rev-list", "--count", `${trunk}..HEAD`], undefined, 15_000);
+        const ahead = ah.code === 0 ? Number(ah.out.trim()) : NaN;
+        if (Number.isFinite(ahead) && ahead <= 30) {
+          const ch = sh(["git", "-C", root, "cherry", trunk, "HEAD"], undefined, 20_000);
+          if (ch.code === 0 && !ch.out.split("\n").some((l) => l.startsWith("+ "))) {
+            st.unpushed = 0;
+            st.onTrunk = true;
+          }
+        }
+      }
+    }
+  } else if (st.unpushed === 0) {
+    st.onTrunk = true;
+  }
   return st;
+}
+
+/** Branches never reaped: one per line in ~/.compute-fleet/worktree-protect.txt (# comments). */
+export function loadProtectedBranches(file = path.join(os.homedir(), ".compute-fleet", "worktree-protect.txt")): Set<string> {
+  try {
+    return new Set(readFileSync(file, "utf8").split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+const REGENERABLE_SHELL_DIRS = new Set(["node_modules", "target", "dist", "build", ".turbo", ".next", ".cache", "out", ".vite", ".parcel-cache"]);
+
+/** True when `dir` (no `.git`) is a detached/aborted worktree shell: a `.removing-*` dir or a dir holding only
+ *  regenerable build/dep subdirs and empty wrapper dirs, with zero real files outside them. */
+export function isGhostWorktreeDir(dir: string): boolean {
+  if (existsSync(path.join(dir, ".git"))) return false;
+  if (/\.removing-[A-Za-z0-9_-]+$/.test(path.basename(dir))) return true;
+  let sawRegenerable = false;
+  const check = (cur: string, depth: number): boolean => {
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const e of ents) {
+      if (e.name === ".git") return false;
+      const isDir = e.isDirectory() && !e.isSymbolicLink();
+      if (!isDir) return false;
+      if (REGENERABLE_SHELL_DIRS.has(e.name)) {
+        sawRegenerable = true;
+        continue;
+      }
+      if (depth >= 4) return false;
+      if (!check(path.join(cur, e.name), depth + 1)) return false;
+    }
+    return true;
+  };
+  return check(dir, 0) && sawRegenerable;
+}
+
+/** Unlinks nested symlinks/junctions inside `dir` before recursive removal so deletion never follows links outside `dir`. */
+export function unlinkReparsePoints(dir: string, maxDepth = 4): void {
+  const walk = (cur: string, depth: number) => {
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      const p = path.join(cur, e.name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        try {
+          if (IS_WIN) rmdirSync(p);
+          else rmSync(p, { force: true });
+        } catch {}
+        continue;
+      }
+      if (st.isDirectory() && depth < maxDepth) walk(p, depth + 1);
+    }
+  };
+  walk(dir, 0);
 }
 
 const repoBlock = (r: RepoState | null) =>
@@ -498,11 +679,17 @@ function visit(dir: string, repo: RepoState | null, depth: number, ctx: Ctx) {
   if (names.has(".git") && norm(dir) !== norm(repo?.root ?? "")) {
     repo = repoState(dir);
     if (repo.linked && !repo.error && !repoBlock(repo) && !ctx.roots.some((r) => norm(r) === norm(dir))) {
+      const protect = loadProtectedBranches();
       const it: Item = { path: dir, kind: "worktree", bytes: 0, newestMs: 0, repo: repo.commonDir };
-      const why = assess(it, repo, ctx);
+      const why = repo.branch && protect.has(repo.branch) ? `branch ${repo.branch} is protected` : assess(it, repo, ctx);
       if (!why) return void ctx.candidates.push(it);
       ctx.skipped.push({ ...it, reason: why });
     }
+  } else if (!repo && /\/\.t3\/worktrees\/[^/]+\/[^/]+$/.test(norm(dir)) && isGhostWorktreeDir(dir)) {
+    const it: Item = { path: dir, kind: "ghost-worktree", bytes: 0, newestMs: 0 };
+    const why = assess(it, null, ctx);
+    record(ctx, it, why);
+    return;
   }
   for (const e of ents) {
     if (!e.isDirectory() || e.isSymbolicLink() || e.name === ".git" || e.name === "node_modules") continue;
@@ -650,11 +837,33 @@ export function agentStorageReport(
           }
         }
       } catch {}
+      const bloat = bytes >= ACCEPT_BLOAT_WARN_BYTES ? "OPENARK-ACCEPT BLOAT — " : "";
       out.push({
         name: "OpenARK-accept",
         path: accept,
         bytes,
-        gc: `${parts.join(", ") || "empty"}${orphans.length ? `; ORPHAN slot(s) with no lease: ${orphans.join(", ")}` : ""}${sizes ? "" : " (pass --sizes to walk rig copies)"}`,
+        gc: `${bloat}${parts.join(", ") || "empty"}${orphans.length ? `; ORPHAN slot(s) with no lease: ${orphans.join(", ")}` : ""}${sizes ? "" : " (pass --sizes to walk rig copies)"}; --prune-openark-accept reaps stale rig-2/orphans/dumps`,
+      });
+    }
+    const mbxRoot = process.env.MBX_HOME || path.join(localAppData, "mbx");
+    if (existsSync(mbxRoot)) {
+      const cacheDirs = ["targets", "actions", "incremental", "out-dirs"];
+      const parts: string[] = [];
+      let bytes = 0;
+      for (const sub of cacheDirs) {
+        const p = path.join(mbxRoot, sub);
+        if (!existsSync(p)) continue;
+        const b = measureNoJunctions(p);
+        bytes += b;
+        if (b > 0) parts.push(`${sub} ${gb(b)}`);
+      }
+      const bloat = bytes >= DEFAULT_MBX_BUDGET_GB * GB ? `MBX CACHE BLOAT (>${DEFAULT_MBX_BUDGET_GB} GB) — ` : "";
+      out.push({
+        name: "mbx cache",
+        path: mbxRoot,
+        bytes,
+        limitBytes: DEFAULT_MBX_BUDGET_GB * GB,
+        gc: `${bloat}${parts.join(", ") || "empty"} (bin/shims preserved; --prune-mbx [--mbx-budget-gb ${DEFAULT_MBX_BUDGET_GB}] [--mbx-age-hours ${DEFAULT_MBX_AGE_HOURS}] [--apply])`,
       });
     }
   }
@@ -1223,6 +1432,662 @@ export function applyRawCaptures(
   return res;
 }
 
+// ---------- targeted worktree retention (~/.t3/worktrees) ----------
+
+export type ThreadWorktreeInfo = {
+  path: string;
+  branch: string | null;
+  archived: boolean;
+  settled: boolean;
+  snoozed: boolean;
+  pinned: boolean;
+  quietMs: number;
+  settledMs: number | null;
+};
+
+/** Reads T3 thread states for worktrees (read-only); null when unreadable so callers stay fail-closed. */
+export function readT3ThreadStates(
+  db = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite"),
+  now = Date.now(),
+): ThreadWorktreeInfo[] | null {
+  if (!existsSync(db)) return null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string, o?: { readOnly?: boolean }) => { prepare(sql: string): { all(): Record<string, unknown>[] }; close(): void } };
+    const h = new DatabaseSync(db, { readOnly: true });
+    try {
+      const rows = h.prepare("select payload_json, archived_at, deleted_at from orchestration_v2_projection_threads").all();
+      const out: ThreadWorktreeInfo[] = [];
+      for (const r of rows) {
+        const t = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
+        if (typeof t.worktreePath !== "string" || !t.worktreePath) continue;
+        const updatedMs = Date.parse(String(t.updatedAt ?? "")) || 0;
+        const settledMs = Date.parse(String(t.settledAt ?? "")) || 0;
+        const snoozedUntil = Date.parse(String(t.snoozedUntil ?? "")) || 0;
+        out.push({
+          path: t.worktreePath,
+          branch: typeof t.branch === "string" ? t.branch : null,
+          archived: !!(t.archivedAt || r.archived_at || r.deleted_at || t.deletedAt),
+          settled: !!t.settledAt,
+          snoozed: snoozedUntil > now,
+          pinned: !!t.pinnedAt,
+          quietMs: now - updatedMs,
+          settledMs: settledMs ? now - settledMs : null,
+        });
+      }
+      return out;
+    } finally {
+      h.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function listLinkedAndGhostWorktrees(wtRoot: string): { linked: string[]; ghosts: string[] } {
+  const linked: string[] = [];
+  const ghosts: string[] = [];
+  if (!existsSync(wtRoot)) return { linked, ghosts };
+  const walk = (dir: string, depth: number) => {
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const dotgit = ents.find((e) => e.name === ".git");
+    if (dotgit) {
+      if (dotgit.isFile()) linked.push(dir);
+      return;
+    }
+    if (depth >= 1 && isGhostWorktreeDir(dir)) {
+      ghosts.push(dir);
+      return;
+    }
+    if (depth >= 3) return;
+    for (const e of ents) {
+      if (!e.isDirectory() || e.isSymbolicLink() || e.name === "node_modules") continue;
+      walk(path.join(dir, e.name), depth + 1);
+    }
+  };
+  walk(wtRoot, 0);
+  return { linked, ghosts };
+}
+
+/**
+ * Plans targeted worktree reaping under `wtRoot` (default `~/.t3/worktrees`):
+ * - Reaps linked worktrees that are clean, on trunk (including patch-equivalent door landings), not protected,
+ *   not in use, and whose owning T3 thread(s) are archived (>1 h) or settled (>minAgeHours, default 24 h), or
+ *   unowned orphans older than max(minAgeHours, 72 h).
+ * - Reaps detached ghost worktree shells (no `.git`, only leftover node_modules/target or `.removing-*`) older than 1 h.
+ */
+export function planWorktreePrune(
+  wtRoot = path.join(os.homedir(), ".t3", "worktrees"),
+  {
+    now = Date.now(),
+    minAgeHours = DEFAULT_WORKTREE_AGE_HOURS,
+    snap,
+    threads,
+    protect,
+    sizes = false,
+  }: {
+    now?: number;
+    minAgeHours?: number;
+    snap: ProcSnap;
+    threads?: ThreadWorktreeInfo[] | null;
+    protect?: Set<string>;
+    sizes?: boolean;
+  },
+): WorktreePlan {
+  const candidates: Item[] = [];
+  const skipped: Item[] = [];
+  if (!existsSync(wtRoot)) return { root: wtRoot, minAgeHours, candidates, skipped, reclaimableBytes: 0 };
+  const resolvedThreads = threads !== undefined ? threads : readT3ThreadStates(undefined, now);
+  const prot = protect ?? loadProtectedBranches();
+  const settledQuietMs = Math.max(1, minAgeHours) * 3_600_000;
+  const archiveQuietMs = 3_600_000;
+  const orphanQuietMs = Math.max(settledQuietMs, 72 * 3_600_000);
+  const { linked, ghosts } = listLinkedAndGhostWorktrees(wtRoot);
+
+  for (const dir of linked) {
+    const it: Item = { path: dir, kind: "worktree", bytes: 0, newestMs: 0 };
+    const st = repoState(dir);
+    it.repo = st.commonDir;
+    const useWhy = inUse(it, snap);
+    if (useWhy) {
+      skipped.push({ ...it, reason: useWhy, measured: false });
+      continue;
+    }
+    if (st.branch && prot.has(st.branch)) {
+      skipped.push({ ...it, reason: `branch ${st.branch} is protected`, measured: false });
+      continue;
+    }
+    const gitWhy = repoBlock(st);
+    if (gitWhy) {
+      skipped.push({ ...it, reason: gitWhy, measured: false });
+      continue;
+    }
+    if (!resolvedThreads) {
+      skipped.push({ ...it, reason: "T3 thread state unreadable", measured: false });
+      continue;
+    }
+    const me = norm(dir);
+    const folder = path.posix.dirname(me);
+    const mine = resolvedThreads.filter((t) => {
+      const tp = norm(t.path);
+      return tp === me || (path.posix.dirname(tp) === folder && /\/\.t3\/worktrees\/projects\//.test(me));
+    });
+    let threadWhy: string | null = null;
+    if (!mine.length) {
+      let ageMs = 0;
+      try {
+        const ds = statSync(dir);
+        ageMs = now - (ds.birthtimeMs || ds.ctimeMs || ds.mtimeMs);
+      } catch {}
+      if (ageMs < orphanQuietMs) threadWhy = `no T3 thread owns it (under ${(orphanQuietMs / 3_600_000).toFixed(0)} h old)`;
+    } else {
+      const protHit = mine.find((t) => t.branch && prot.has(t.branch));
+      if (protHit) threadWhy = `its thread's branch ${protHit.branch} is protected`;
+      else {
+        for (const t of mine) {
+          if (t.archived) {
+            if (t.quietMs < archiveQuietMs) {
+              threadWhy = "its T3 thread was archived under 1 h ago";
+              break;
+            }
+            continue;
+          }
+          if (t.settled && !t.snoozed && !t.pinned) {
+            const elapsed = Math.min(t.quietMs, t.settledMs ?? t.quietMs);
+            if (elapsed < settledQuietMs) {
+              threadWhy = `its T3 thread was settled under ${minAgeHours} h ago`;
+              break;
+            }
+            continue;
+          }
+          threadWhy = "its T3 thread is active/snoozed/pinned";
+          break;
+        }
+      }
+    }
+    if (threadWhy) {
+      skipped.push({ ...it, reason: threadWhy, measured: false });
+      continue;
+    }
+    const tracked = trackedFiles(dir);
+    if (!tracked) {
+      skipped.push({ ...it, reason: "could not list tracked files", measured: false });
+      continue;
+    }
+    const m = measure(dir, { tracked: new Set(tracked), stopAfterMs: sizes ? undefined : now - archiveQuietMs });
+    it.bytes = m.bytes;
+    it.newestMs = m.newestMs;
+    it.newestPath = m.newestPath;
+    it.measured = sizes || !m.protectedHit;
+    if (m.protectedHit) {
+      skipped.push({ ...it, reason: `contains protected ${m.protectedHit}` });
+      continue;
+    }
+    candidates.push(it);
+  }
+
+  for (const g of ghosts) {
+    const it: Item = { path: g, kind: "ghost-worktree", bytes: 0, newestMs: 0 };
+    const useWhy = inUse(it, snap);
+    if (useWhy) {
+      skipped.push({ ...it, reason: useWhy, measured: false });
+      continue;
+    }
+    let mtimeMs = now;
+    try {
+      mtimeMs = statSync(g).mtimeMs;
+    } catch {}
+    if (now - mtimeMs < archiveQuietMs) {
+      skipped.push({ ...it, reason: "ghost worktree modified under 1 h ago", newestMs: mtimeMs, measured: false });
+      continue;
+    }
+    it.bytes = measureNoJunctions(g);
+    it.newestMs = mtimeMs;
+    it.measured = true;
+    candidates.push(it);
+  }
+
+  candidates.sort((a, b) => b.bytes - a.bytes);
+  return {
+    root: wtRoot,
+    minAgeHours,
+    candidates,
+    skipped,
+    reclaimableBytes: candidates.reduce((sum, c) => sum + c.bytes, 0),
+  };
+}
+
+export function applyWorktreePrune(
+  plan: WorktreePlan,
+  {
+    apply = false,
+    now = Date.now(),
+    snap = snapshotProcs(),
+    threads,
+    protect,
+  }: { apply?: boolean; now?: number; snap?: ProcSnap; threads?: ThreadWorktreeInfo[] | null; protect?: Set<string> } = {},
+): Applied {
+  const res: Applied = { deleted: [], failed: [], expectedBytes: 0, freedBytes: 0 };
+  if (!apply || !plan.candidates.length) return res;
+  const fresh = planWorktreePrune(plan.root, { now, minAgeHours: plan.minAgeHours, snap, threads, protect });
+  const eligible = new Set(fresh.candidates.map((c) => norm(c.path)));
+  const pruneRepos = new Set<string>();
+  for (const c of plan.candidates) {
+    if (!eligible.has(norm(c.path))) {
+      res.failed.push({ ...c, reason: "no longer eligible on re-check" });
+      continue;
+    }
+    const before = freeBytes(path.dirname(c.path));
+    const aside = `${c.path}.disk-hygiene-${process.pid}`;
+    try {
+      renameSync(c.path, aside);
+    } catch (e) {
+      res.failed.push({ ...c, reason: `in use (rename refused: ${(e as NodeJS.ErrnoException).code ?? e})` });
+      continue;
+    }
+    if (c.kind === "worktree") {
+      renameSync(aside, c.path);
+      const st = repoState(c.path);
+      const mainRepo = st.commonDir ? path.dirname(st.commonDir) : "";
+      unlinkReparsePoints(c.path);
+      const r = mainRepo ? sh(["git", "-C", mainRepo, "worktree", "remove", "--force", c.path]) : { code: 1, out: "", err: "missing commonDir" };
+      if (existsSync(c.path)) {
+        try {
+          rmSync(c.path, { recursive: true, force: true, maxRetries: 3 });
+        } catch (e) {
+          res.failed.push({ ...c, reason: `${r.code !== 0 ? r.err.trim().split("\n")[0] : "leftovers remained"}: ${(e as Error).message}` });
+          continue;
+        }
+      }
+      if (mainRepo) pruneRepos.add(mainRepo);
+    } else {
+      unlinkReparsePoints(aside);
+      try {
+        rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+      } catch (e) {
+        res.failed.push({ ...c, reason: `ghost delete failed at ${aside}: ${(e as Error).message}` });
+        continue;
+      }
+    }
+    if (existsSync(c.path) || existsSync(aside)) {
+      res.failed.push({ ...c, reason: "still on disk after delete" });
+      continue;
+    }
+    res.deleted.push(c);
+    res.expectedBytes += c.bytes;
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(c.path)) - before);
+  }
+  for (const mainRepo of pruneRepos) sh(["git", "-C", mainRepo, "worktree", "prune"]);
+  return res;
+}
+
+// ---------- mbx Cargo build cache retention ----------
+
+const MBX_CACHE_SUBDIRS = ["targets", "actions", "incremental", "out-dirs"] as const;
+
+function mbxProcessActive(snap?: ProcSnap): string | null {
+  if (!snap) return null;
+  for (const h of snap.held) {
+    const base = (h.path.replace(/\\/g, "/").split("/").pop() ?? "").toLowerCase();
+    if (base === "mbx.exe" || base === "mbx" || base === "cargo.exe" || base === "cargo" || base === "rustc.exe" || base === "rustc") {
+      return `pid ${h.pid} (${base}) is running`;
+    }
+  }
+  return null;
+}
+
+function measureDirMtimeAndBytes(root: string): { bytes: number; newestMs: number } {
+  let bytes = 0;
+  let newestMs = 0;
+  const stack = [root];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    let dst;
+    try {
+      dst = lstatSync(cur);
+    } catch {
+      continue;
+    }
+    if (dst.isSymbolicLink()) continue;
+    if (dst.mtimeMs > newestMs) newestMs = dst.mtimeMs;
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      const p = path.join(cur, e.name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) stack.push(p);
+      else {
+        bytes += st.size;
+        if (st.mtimeMs > newestMs) newestMs = st.mtimeMs;
+      }
+    }
+  }
+  return { bytes, newestMs };
+}
+
+function enumerateMbxCacheUnits(mbxRoot: string): Item[] {
+  const out: Item[] = [];
+  const pushUnits = (baseDir: string) => {
+    if (!existsSync(baseDir)) return;
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(baseDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      const p = path.join(baseDir, e.name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        const m = measureDirMtimeAndBytes(p);
+        out.push({ path: p, kind: "mbx-cache", bytes: m.bytes, newestMs: m.newestMs || st.mtimeMs, measured: true });
+      } else if (st.isFile()) {
+        out.push({ path: p, kind: "mbx-cache", bytes: st.size, newestMs: st.mtimeMs, measured: true });
+      }
+    }
+  };
+  // targets/v1/<hash> (or targets/* if layout varies)
+  const targetsV1 = path.join(mbxRoot, "targets", "v1");
+  pushUnits(existsSync(targetsV1) ? targetsV1 : path.join(mbxRoot, "targets"));
+  // incremental/* and out-dirs/*
+  pushUnits(path.join(mbxRoot, "incremental"));
+  pushUnits(path.join(mbxRoot, "out-dirs"));
+  // actions/cas/v1/blake3/<shard> (or actions/*)
+  const casBlake = path.join(mbxRoot, "actions", "cas", "v1", "blake3");
+  pushUnits(existsSync(casBlake) ? casBlake : path.join(mbxRoot, "actions"));
+  return out;
+}
+
+/**
+ * Plans safe pruning of regenerable Cargo build caches under `%LOCALAPPDATA%\mbx` (`targets`, `actions`, `incremental`, `out-dirs`).
+ * Always preserves `bin/`, `shims/`, `scheduler/`, `cargo-roots/`, and config files.
+ * Evicts entries older than `minAgeHours` (default 48 h), then oldest entries above `budgetBytes` (default 10 GiB),
+ * never touching anything modified within the 1 h active guard or while cargo/rustc/mbx is running.
+ */
+export function planMbxPrune(
+  mbxRoot = process.env.MBX_HOME || (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "mbx") : ""),
+  {
+    now = Date.now(),
+    minAgeHours = DEFAULT_MBX_AGE_HOURS,
+    budgetBytes = DEFAULT_MBX_BUDGET_GB * GB,
+    snap,
+  }: { now?: number; minAgeHours?: number; budgetBytes?: number; snap?: ProcSnap } = {},
+): MbxPlan {
+  const empty: MbxPlan = { root: mbxRoot, totalCacheBytes: 0, budgetBytes, minAgeHours, keep: [], remove: [], reclaimableBytes: 0 };
+  if (!mbxRoot || !existsSync(mbxRoot)) return empty;
+  const units = enumerateMbxCacheUnits(mbxRoot);
+  const totalCacheBytes = units.reduce((s, u) => s + u.bytes, 0);
+  const activeProc = mbxProcessActive(snap);
+  if (activeProc) {
+    return { ...empty, totalCacheBytes, keep: units, blockedBy: activeProc };
+  }
+  const guardCutoff = now - MBX_ACTIVE_GUARD_HOURS * 3_600_000;
+  const ageCutoff = now - Math.max(MBX_ACTIVE_GUARD_HOURS, minAgeHours) * 3_600_000;
+  const remove: Item[] = [];
+  const keep: Item[] = [];
+  for (const u of units) {
+    if (u.newestMs > guardCutoff) {
+      keep.push({ ...u, reason: `active <${MBX_ACTIVE_GUARD_HOURS} h guard` });
+    } else if (u.newestMs <= ageCutoff) {
+      remove.push({ ...u, reason: `older than ${minAgeHours} h` });
+    } else {
+      keep.push(u);
+    }
+  }
+  // If remaining cache still exceeds the retention budget, evict oldest non-active entries until within budget.
+  let remainingBytes = keep.reduce((s, u) => s + u.bytes, 0);
+  if (remainingBytes > budgetBytes) {
+    const evictable = keep.filter((u) => u.newestMs <= guardCutoff).sort((a, b) => a.newestMs - b.newestMs);
+    const evictedSet = new Set<string>();
+    for (const u of evictable) {
+      if (remainingBytes <= budgetBytes) break;
+      evictedSet.add(norm(u.path));
+      remainingBytes -= u.bytes;
+      remove.push({ ...u, reason: `oldest over ${gb(budgetBytes)} budget` });
+    }
+    const nextKeep = keep.filter((u) => !evictedSet.has(norm(u.path)));
+    keep.length = 0;
+    keep.push(...nextKeep);
+  }
+  remove.sort((a, b) => b.bytes - a.bytes);
+  return {
+    root: mbxRoot,
+    totalCacheBytes,
+    budgetBytes,
+    minAgeHours,
+    keep,
+    remove,
+    reclaimableBytes: remove.reduce((s, u) => s + u.bytes, 0),
+  };
+}
+
+export function applyMbxPrune(plan: MbxPlan, { apply = false, snap = snapshotProcs() }: { apply?: boolean; snap?: ProcSnap } = {}): MbxResult {
+  const res: MbxResult = { removed: [], failed: [], expectedBytes: 0, freedBytes: 0 };
+  if (!apply || !plan.remove.length) return res;
+  const activeProc = mbxProcessActive(snap);
+  if (activeProc) {
+    for (const it of plan.remove) res.failed.push({ ...it, reason: activeProc });
+    return res;
+  }
+  const allowedRoots = MBX_CACHE_SUBDIRS.map((s) => path.join(plan.root, s));
+  for (const it of plan.remove) {
+    if (!allowedRoots.some((r) => isInside(it.path, r) && norm(it.path) !== norm(r))) {
+      res.failed.push({ ...it, reason: "outside regenerable mbx cache subdirs" });
+      continue;
+    }
+    const before = freeBytes(path.dirname(it.path));
+    const aside = `${it.path}.disk-hygiene-${process.pid}`;
+    try {
+      renameSync(it.path, aside);
+    } catch (e) {
+      res.failed.push({ ...it, reason: `in use (rename refused: ${(e as NodeJS.ErrnoException).code ?? e})` });
+      continue;
+    }
+    unlinkReparsePoints(aside);
+    try {
+      rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+    } catch (e) {
+      res.failed.push({ ...it, reason: `delete failed at ${aside}: ${(e as Error).message}` });
+      continue;
+    }
+    if (existsSync(it.path) || existsSync(aside)) {
+      res.failed.push({ ...it, reason: "still on disk after delete" });
+      continue;
+    }
+    res.removed.push(it);
+    res.expectedBytes += it.bytes;
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(it.path)) - before);
+  }
+  return res;
+}
+
+// ---------- OpenARK-accept retention ----------
+
+function isSlotLeaseActive(slotDir: string, now: number): string | null {
+  const leasePath = path.join(slotDir, "lease.json");
+  if (!existsSync(leasePath)) return null;
+  try {
+    const j = JSON.parse(readFileSync(leasePath, "utf8")) as { pid?: number; expires?: string; owner?: string };
+    const expMs = Date.parse(j.expires ?? "");
+    if (Number.isFinite(expMs) && expMs > now) return `active lease (${j.owner ?? "leased"} until ${j.expires})`;
+  } catch {}
+  return null;
+}
+
+/**
+ * Plans safe cleanup inside `%LOCALAPPDATA%\OpenARK-accept`:
+ * - Never touches any slot with an active unexpired lease or held by a running process.
+ * - Cleans stale `lease.json.*.tmp` files (>1 h), crash dumps (`Crashes/`, `*.dmp`, `*.crashstack`), and stale `Logs/` inside idle slots.
+ * - Removes orphan slot directories (outside rig-1/rig-2/stream-cache/testmaps/goldberg) with no active lease (>2 h).
+ * - Removes stale `bench-client/` and idle secondary slots (`rig-2`, `rig-3`, ...) older than `minAgeHours` (default 48 h).
+ * - Removes idle `rig-1` only after `ACCEPT_PRIMARY_IDLE_HOURS` (7 days) of inactivity; never touches `stream-cache` when rig-1 is kept.
+ * Unlinks `ark-stream-cache` junctions before deleting any rig slot so shared `stream-cache` is never touched.
+ */
+export function planOpenArkAcceptPrune(
+  acceptRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "OpenARK-accept") : "",
+  {
+    now = Date.now(),
+    minAgeHours = DEFAULT_ACCEPT_AGE_HOURS,
+    primaryIdleHours = ACCEPT_PRIMARY_IDLE_HOURS,
+    snap,
+  }: { now?: number; minAgeHours?: number; primaryIdleHours?: number; snap?: ProcSnap } = {},
+): AcceptPlan {
+  const effectiveHours = Math.max(ACCEPT_ACTIVE_GUARD_HOURS, minAgeHours);
+  const empty: AcceptPlan = { root: acceptRoot, minAgeHours: effectiveHours, keep: [], remove: [], reclaimableBytes: 0 };
+  if (!acceptRoot || !existsSync(acceptRoot)) return empty;
+  const ageCutoff = now - effectiveHours * 3_600_000;
+  const primaryCutoff = now - Math.max(effectiveHours, primaryIdleHours) * 3_600_000;
+  const tmpCutoff = now - 3_600_000;
+  const orphanCutoff = now - 2 * 3_600_000;
+  const known = new Set(["rig-1", "rig-2", "stream-cache", "testmaps", "goldberg"]);
+  const keep: Item[] = [];
+  const remove: Item[] = [];
+
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(acceptRoot, { withFileTypes: true });
+  } catch {
+    return empty;
+  }
+
+  for (const e of entries) {
+    if (!e.isDirectory() || e.isSymbolicLink()) continue;
+    const p = path.join(acceptRoot, e.name);
+    if (e.name === "stream-cache" || e.name === "testmaps" || e.name === "goldberg") {
+      keep.push({ path: p, kind: "accept-rig", bytes: measureNoJunctions(p), newestMs: statSync(p).mtimeMs, reason: `shared ${e.name}`, measured: true });
+      continue;
+    }
+    const useWhy = snap ? inUse({ path: p, kind: "accept-rig" }, snap) : null;
+    const leaseWhy = isSlotLeaseActive(p, now);
+    if (useWhy || leaseWhy) {
+      keep.push({ path: p, kind: "accept-rig", bytes: measureNoJunctions(p), newestMs: statSync(p).mtimeMs, reason: useWhy ?? leaseWhy ?? "active", measured: true });
+      continue;
+    }
+    // Orphan slot outside known names
+    if (!known.has(e.name) && !/^rig-\d+$/.test(e.name)) {
+      const m = measureDirMtimeAndBytes(p);
+      if (m.newestMs <= orphanCutoff) {
+        remove.push({ path: p, kind: "accept-rig", bytes: m.bytes, newestMs: m.newestMs, reason: "orphan slot with no lease", measured: true });
+      } else {
+        keep.push({ path: p, kind: "accept-rig", bytes: m.bytes, newestMs: m.newestMs, reason: "orphan modified under 2 h ago", measured: true });
+      }
+      continue;
+    }
+    // Rig slot: rig-1 (primary) vs rig-2+ (secondary)
+    if (/^rig-\d+$/.test(e.name)) {
+      const slotM = measureDirMtimeAndBytes(p);
+      const isPrimary = e.name === "rig-1";
+      const slotCutoff = isPrimary ? primaryCutoff : ageCutoff;
+      if (slotM.newestMs <= slotCutoff) {
+        remove.push({
+          path: p,
+          kind: "accept-rig",
+          bytes: slotM.bytes,
+          newestMs: slotM.newestMs,
+          reason: isPrimary ? `idle primary slot >${primaryIdleHours} h` : `idle secondary slot >${effectiveHours} h`,
+          measured: true,
+        });
+        continue;
+      }
+      // Slot is kept, but reap stale temp lease files, crash dumps, logs, and old bench-client inside it.
+      keep.push({ path: p, kind: "accept-rig", bytes: slotM.bytes, newestMs: slotM.newestMs, reason: `kept within ${isPrimary ? primaryIdleHours : effectiveHours} h`, measured: true });
+      try {
+        for (const f of readdirSync(p, { withFileTypes: true })) {
+          const fp = path.join(p, f.name);
+          if (f.isFile() && /^lease\.json\..+\.tmp$/i.test(f.name)) {
+            const st = statSync(fp);
+            if (st.mtimeMs <= tmpCutoff) remove.push({ path: fp, kind: "accept-rig", bytes: st.size, newestMs: st.mtimeMs, reason: "stale lease temp file", measured: true });
+          } else if (f.isDirectory() && !f.isSymbolicLink() && f.name === "bench-client") {
+            const bm = measureDirMtimeAndBytes(fp);
+            if (bm.newestMs <= ageCutoff) remove.push({ path: fp, kind: "accept-rig", bytes: bm.bytes, newestMs: bm.newestMs, reason: `stale bench-client >${effectiveHours} h`, measured: true });
+          }
+        }
+      } catch {}
+      const arkSaved = path.join(p, "ARK (Stream)", "ShooterGame", "Saved");
+      for (const sub of ["Crashes", "Logs"]) {
+        const sp = path.join(arkSaved, sub);
+        if (!existsSync(sp)) continue;
+        const sm = measureDirMtimeAndBytes(sp);
+        if (sm.newestMs <= tmpCutoff && sm.bytes > 0) {
+          remove.push({ path: sp, kind: "accept-rig", bytes: sm.bytes, newestMs: sm.newestMs, reason: `stale rig ${sub}`, measured: true });
+        }
+      }
+    }
+  }
+  remove.sort((a, b) => b.bytes - a.bytes);
+  return { root: acceptRoot, minAgeHours: effectiveHours, keep, remove, reclaimableBytes: remove.reduce((s, x) => s + x.bytes, 0) };
+}
+
+export function applyOpenArkAcceptPrune(plan: AcceptPlan, { apply = false, snap = snapshotProcs() }: { apply?: boolean; snap?: ProcSnap } = {}): AcceptResult {
+  const res: AcceptResult = { removed: [], failed: [], expectedBytes: 0, freedBytes: 0 };
+  if (!apply || !plan.remove.length) return res;
+  for (const it of plan.remove) {
+    if (!isInside(it.path, plan.root) || norm(it.path) === norm(plan.root)) {
+      res.failed.push({ ...it, reason: "outside OpenARK-accept root" });
+      continue;
+    }
+    const useWhy = inUse(it, snap);
+    if (useWhy) {
+      res.failed.push({ ...it, reason: useWhy });
+      continue;
+    }
+    // If deleting a rig slot itself, re-check its lease right before removing.
+    if (/^rig-\d+$/.test(path.basename(it.path))) {
+      const leaseWhy = isSlotLeaseActive(it.path, Date.now());
+      if (leaseWhy) {
+        res.failed.push({ ...it, reason: leaseWhy });
+        continue;
+      }
+    }
+    const before = freeBytes(path.dirname(it.path));
+    const aside = `${it.path}.disk-hygiene-${process.pid}`;
+    try {
+      renameSync(it.path, aside);
+    } catch (e) {
+      res.failed.push({ ...it, reason: `in use (rename refused: ${(e as NodeJS.ErrnoException).code ?? e})` });
+      continue;
+    }
+    // Always unlink junctions (especially ark-stream-cache!) BEFORE recursive removal so stream-cache is untouched.
+    try {
+      const st = lstatSync(aside);
+      if (st.isDirectory()) unlinkReparsePoints(aside, 6);
+      rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+    } catch (e) {
+      res.failed.push({ ...it, reason: `delete failed at ${aside}: ${(e as Error).message}` });
+      continue;
+    }
+    if (existsSync(it.path) || existsSync(aside)) {
+      res.failed.push({ ...it, reason: "still on disk after delete" });
+      continue;
+    }
+    res.removed.push(it);
+    res.expectedBytes += it.bytes;
+    res.freedBytes += Math.max(0, freeBytes(path.dirname(it.path)) - before);
+  }
+  return res;
+}
+
 // ---------- applying ----------
 
 const freeBytes = (p: string) => {
@@ -1263,8 +2128,9 @@ export function applyCandidates(cands: Item[], o: Opts, snap = snapshotProcs()):
     if (c.kind === "worktree") {
       renameSync(aside, c.path);
       const main = path.dirname(repo!.commonDir);
-      const r = sh(["git", "-C", main, "worktree", "remove", c.path]);
-      if (r.code !== 0) {
+      unlinkReparsePoints(c.path);
+      const r = sh(["git", "-C", main, "worktree", "remove", "--force", c.path]);
+      if (r.code !== 0 && existsSync(path.join(c.path, ".git"))) {
         res.failed.push({ ...c, reason: `git worktree remove refused: ${r.err.trim().split("\n")[0]}` });
         continue;
       }
@@ -1278,8 +2144,10 @@ export function applyCandidates(cands: Item[], o: Opts, snap = snapshotProcs()):
           continue;
         }
       }
+      sh(["git", "-C", main, "worktree", "prune"]);
     } else {
       try {
+        if (c.kind === "ghost-worktree") unlinkReparsePoints(aside);
         rmSync(aside, { recursive: true, force: true, maxRetries: 2 });
         if (c.kind === "wt-slot") {
           for (const side of [`${c.path}.state`, `${c.path}.gitconfig`]) {
@@ -1367,11 +2235,38 @@ export function formatReport(r: Report): string {
       for (const f of cp.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
     }
   }
+  if (r.worktrees) {
+    const wt = r.worktrees;
+    L.push(`Worktrees (${wt.root}, settled >${wt.minAgeHours} h + detached ghosts): ${wt.candidates.length} reclaimable (${gb(wt.reclaimableBytes)}), ${wt.skipped.length} kept`);
+    for (const c of wt.candidates) L.push(row(c.bytes, c.kind, c.path));
+    if (wt.result) {
+      L.push(`Worktrees applied: removed ${wt.result.deleted.length}, ${gb(wt.result.expectedBytes)} measured before delete, free space grew ${gb(wt.result.freedBytes)}; ${wt.result.failed.length} left alone`);
+      for (const f of wt.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
+    }
+  }
+  if (r.mbx) {
+    const mb = r.mbx;
+    L.push(`mbx build cache (${mb.root}): ${gb(mb.totalCacheBytes)} total (budget ${gb(mb.budgetBytes)}, >${mb.minAgeHours} h); reclaimable ${mb.remove.length} entry(s) (${gb(mb.reclaimableBytes)})${mb.blockedBy ? ` [blocked: ${mb.blockedBy}]` : ""}`);
+    for (const c of mb.remove) L.push(row(c.bytes, c.kind, c.path, c.reason));
+    if (mb.result) {
+      L.push(`mbx applied: removed ${mb.result.removed.length}, ${gb(mb.result.expectedBytes)} measured before delete, free space grew ${gb(mb.result.freedBytes)}; ${mb.result.failed.length} left alone`);
+      for (const f of mb.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
+    }
+  }
+  if (r.openarkAccept) {
+    const oa = r.openarkAccept;
+    L.push(`OpenARK-accept (${oa.root}, idle >${oa.minAgeHours} h): reclaimable ${oa.remove.length} item(s) (${gb(oa.reclaimableBytes)}), keeping ${oa.keep.length}`);
+    for (const c of oa.remove) L.push(row(c.bytes, c.kind, c.path, c.reason));
+    if (oa.result) {
+      L.push(`OpenARK-accept applied: removed ${oa.result.removed.length}, ${gb(oa.result.expectedBytes)} measured before delete, free space grew ${gb(oa.result.freedBytes)}; ${oa.result.failed.length} left alone`);
+      for (const f of oa.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
+    }
+  }
   if (r.applied) {
     const a = r.applied;
     L.push(`Applied: deleted ${a.deleted.length} path(s), ${gb(a.expectedBytes)} measured before delete, free space grew ${gb(a.freedBytes)}; ${a.failed.length} left alone`);
     for (const f of a.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
-  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length || r.captures?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
+  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length || r.captures?.remove.length || r.worktrees?.candidates.length || r.mbx?.remove.length || r.openarkAccept?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
   return L.join("\n");
 }
 
@@ -1398,13 +2293,59 @@ if (import.meta.main) {
       const ctx = o.roots.length
         ? await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap))
         : { cutoffMs: (o.now ?? Date.now()) - o.minAgeDays * DAY, now: o.now ?? Date.now(), sizes: !!o.sizes, snap, candidates: [], skipped: [], protected: [], roots: [] };
-      const targeted = !!(o.pruneReleases || o.pruneUnpacked || o.pruneCaptures);
+      const targeted = !!(o.pruneReleases || o.pruneUnpacked || o.pruneCaptures || o.pruneWorktrees || o.pruneMbx || o.pruneAccept);
       const caches = o.noCaches || (!o.roots.length && targeted) ? [] : await step("read kache/sccache/pool/agent storage state", () => cacheReport(undefined, !!o.sizes));
       let applied: Applied | undefined;
       if (o.apply && ctx.candidates.length) {
         applied = await step(`re-check and delete ${ctx.candidates.length} path(s)`, () => applyCandidates(ctx.candidates, o));
         await verify("every deleted path is gone", () => applied!.deleted.every((d) => !existsSync(d.path)) || "a deleted path is still on disk");
         await verify("every candidate was deleted or left alone with a reason", () => applied!.deleted.length + applied!.failed.length === ctx.candidates.length);
+      }
+      let worktrees: Report["worktrees"];
+      if (o.pruneWorktrees) {
+        const now = o.now ?? Date.now();
+        const plan = await step("plan settled/ghost worktree pruning", () =>
+          planWorktreePrune(undefined, { now, minAgeHours: o.worktreeAgeHours, snap, sizes: !!o.sizes }),
+        );
+        worktrees = { ...plan };
+        if (o.apply && plan.candidates.length) {
+          worktrees.result = await step(`remove ${plan.candidates.length} settled/ghost worktree(s)`, () =>
+            applyWorktreePrune(plan, { apply: true, now, snap }),
+          );
+          await verify("every removed worktree is gone", () => worktrees!.result!.deleted.every((d) => !existsSync(d.path)) || "a removed worktree is still on disk");
+        }
+      }
+      let mbx: Report["mbx"];
+      if (o.pruneMbx || (!o.explicitRoots && !targeted && IS_WIN)) {
+        const now = o.now ?? Date.now();
+        const plan = await step("plan mbx build cache retention", () =>
+          planMbxPrune(undefined, { now, minAgeHours: o.mbxAgeHours, budgetBytes: o.mbxBudgetGb * GB, snap }),
+        );
+        if (o.pruneMbx || plan.totalCacheBytes > 0) {
+          mbx = { ...plan };
+          if (o.apply && o.pruneMbx && plan.remove.length) {
+            mbx.result = await step(`remove ${plan.remove.length} stale mbx cache entry(s)`, () =>
+              applyMbxPrune(plan, { apply: true, snap }),
+            );
+            await verify("every removed mbx entry is gone", () => mbx!.result!.removed.every((d) => !existsSync(d.path)) || "a removed mbx entry is still on disk");
+          }
+        }
+      }
+      let openarkAccept: Report["openarkAccept"];
+      if (o.pruneAccept || (!o.explicitRoots && !targeted && IS_WIN)) {
+        const now = o.now ?? Date.now();
+        const plan = await step("plan OpenARK-accept rig retention", () =>
+          planOpenArkAcceptPrune(undefined, { now, minAgeHours: o.acceptAgeHours, snap }),
+        );
+        if (o.pruneAccept || plan.remove.length > 0 || plan.keep.length > 0) {
+          openarkAccept = { ...plan };
+          if (o.apply && o.pruneAccept && plan.remove.length) {
+            openarkAccept.result = await step(`remove ${plan.remove.length} stale OpenARK-accept item(s)`, () =>
+              applyOpenArkAcceptPrune(plan, { apply: true, snap }),
+            );
+            await verify("every removed OpenARK-accept item is gone", () => openarkAccept!.result!.removed.every((d) => !existsSync(d.path)) || "a removed OpenARK-accept item is still on disk");
+          }
+        }
       }
       let releases: Report["releases"];
       if (o.pruneReleases || (!o.explicitRoots && !targeted && IS_WIN)) {
@@ -1440,6 +2381,9 @@ if (import.meta.main) {
         }
       }
       const r = buildReport(o, ctx, caches, applied);
+      if (worktrees) r.worktrees = worktrees;
+      if (mbx) r.mbx = mbx;
+      if (openarkAccept) r.openarkAccept = openarkAccept;
       if (releases) r.releases = releases;
       if (unpacked) r.unpacked = unpacked;
       if (captures) r.captures = captures;

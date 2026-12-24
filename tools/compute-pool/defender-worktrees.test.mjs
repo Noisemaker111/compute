@@ -5,29 +5,74 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkExclusions, isWorktreeRoot, outsideWhy, strayWorktrees, worktreeRoots } from "./defender-worktrees.mjs";
-import { findWorktrees, finished, keepWhy, offTrunkCommits, summarize } from "./worktree-life.mjs";
+import { findGhostWorktrees, findWorktrees, finished, isGhostWorktreeDir, isRegenerableIgnored, keepWhy, offTrunkCommits, summarize } from "./worktree-life.mjs";
 
-test("worktree-life: --reap clears only landed, clean, file-free worktrees whose T3 threads are all archived and quiet", () => {
+test("worktree-life: --reap clears landed clean worktrees whose T3 threads are archived, settled (>24h), or stale orphans, while keeping active/fresh/non-regenerable ones", () => {
   const H = 3_600_000;
   const root = "C:\\Users\\me\\.t3\\worktrees\\Projects\\t3-abc";
-  const w = (o = {}) => ({ path: `${root}\\game`, branch: "t3/abc", error: null, onTrunk: true, offTrunk: 0, changes: 0, ignored: "", ...o });
+  const w = (o = {}) => ({ path: `${root}\\game`, branch: "t3/abc", ageDays: 0.5, error: null, onTrunk: true, offTrunk: 0, changes: 0, ignored: "", ...o });
   const done = [{ path: `${root}\\tools`, branch: "t3/abc", archived: true, quietMs: 5 * H }]; // thread bound to a sibling repo in the task folder
   assert.equal(keepWhy(w(), done), null);
+  // Regenerable build/dep ignored dirs (target/, dist/, node_modules/) do not block reaping; real ignored files do.
+  assert.equal(keepWhy(w({ ignored: "target/" }), done), null);
+  assert.equal(keepWhy(w({ ignored: "ark-render/target/" }), done), null);
+  assert.match(keepWhy(w({ ignored: ".env.local" }), done), /holds ignored \.env\.local/);
   assert.match(keepWhy(w({ onTrunk: false, offTrunk: 2 }), done), /2 commit\(s\) not on trunk/);
   assert.match(keepWhy(w({ changes: 3 }), done), /3 uncommitted/);
-  assert.match(keepWhy(w({ ignored: "target/" }), done), /holds ignored target\//);
   assert.match(keepWhy(w({ ignored: null }), done), /unknown/);
   assert.match(keepWhy(w({ changes: null }), done), /unknown/);
   assert.match(keepWhy(w({ onTrunk: null, offTrunk: null }), done), /trunk unknown/);
   assert.match(keepWhy(w(), null), /unreadable/, "no T3 state: keep everything");
-  // Settled, snoozed or parked (anything not archived) keeps it: the 2026-12-21 cleanup removed 92 settled threads' checkouts.
-  assert.match(keepWhy(w(), [{ ...done[0], archived: false }]), /not archived/);
-  assert.match(keepWhy(w(), [...done, { path: `${root}\\game`, archived: false, quietMs: 9 * H }]), /not archived/);
+  // Active (unarchived, unsettled), snoozed, pinned, or recently settled (<24h) threads keep their worktree.
+  assert.match(keepWhy(w(), [{ ...done[0], archived: false }]), /not archived or settled/);
+  assert.match(keepWhy(w(), [...done, { path: `${root}\\game`, archived: false, quietMs: 9 * H }]), /not archived or settled/);
+  assert.match(keepWhy(w(), [{ ...done[0], archived: false, settled: true, quietMs: 12 * H, settledMs: 12 * H }]), /settled under 24 h/);
+  assert.match(keepWhy(w(), [{ ...done[0], archived: false, settled: true, snoozed: true, quietMs: 48 * H, settledMs: 48 * H }]), /not archived or settled/);
+  assert.match(keepWhy(w(), [{ ...done[0], archived: false, settled: true, pinned: true, quietMs: 48 * H, settledMs: 48 * H }]), /not archived or settled/);
+  // Settled and quiet >= 24h clears!
+  assert.equal(keepWhy(w(), [{ ...done[0], archived: false, settled: true, quietMs: 30 * H, settledMs: 30 * H }]), null);
   assert.match(keepWhy(w(), [{ ...done[0], quietMs: 0.5 * H }]), /under an hour/);
-  assert.match(keepWhy(w(), []), /no T3 thread owns it/, "helpers and ad-hoc worktrees stay");
+  // Fresh unowned helper worktree stays; stale (>=3d) orphan under ~/.t3/worktrees clears.
+  assert.match(keepWhy(w({ ageDays: 0.5 }), []), /no T3 thread owns it/, "fresh helpers stay");
+  assert.equal(keepWhy(w({ ageDays: 4 }), []), null, "stale orphan under ~/.t3/worktrees clears");
   // A per-repo worktree is not a task folder: another thread's sibling worktree does not own it.
-  const solo = { ...w(), path: "C:\\Users\\me\\.t3\\worktrees\\game\\t3-1" };
+  const solo = { ...w({ ageDays: 0.5 }), path: "C:\\Users\\me\\.t3\\worktrees\\game\\t3-1" };
   assert.match(keepWhy(solo, [{ path: "C:\\Users\\me\\.t3\\worktrees\\game\\t3-2", archived: true, quietMs: 9 * H }]), /no T3 thread owns it/);
+});
+
+test("worktree-life: detects detached ghost worktree shells and regenerable ignored paths without flagging real scratch folders", () => {
+  assert.equal(isRegenerableIgnored("node_modules/"), true);
+  assert.equal(isRegenerableIgnored("ark-render/target/"), true);
+  assert.equal(isRegenerableIgnored("apps/web/dist/"), true);
+  assert.equal(isRegenerableIgnored("tsconfig.tsbuildinfo"), true);
+  assert.equal(isRegenerableIgnored(".env"), false);
+  assert.equal(isRegenerableIgnored("models/weights.gguf"), false);
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "wl-ghost-"));
+  try {
+    // Ghost 1: detached OpenARK-style shell (no .git, only node_modules + ark-render/target)
+    mkdirSync(path.join(tmp, "t3-ghost-1", "node_modules", "pkg"), { recursive: true });
+    writeFileSync(path.join(tmp, "t3-ghost-1", "node_modules", "pkg", "index.js"), "x");
+    mkdirSync(path.join(tmp, "t3-ghost-1", "ark-render", "target"), { recursive: true });
+    writeFileSync(path.join(tmp, "t3-ghost-1", "ark-render", "target", "a.rlib"), "x");
+    // Ghost 2: aborted .removing-* dir
+    mkdirSync(path.join(tmp, "t3-abc.removing-tAc2gn"), { recursive: true });
+    writeFileSync(path.join(tmp, "t3-abc.removing-tAc2gn", "README.md"), "x");
+    // Non-ghost 1: real scratch folder with files
+    mkdirSync(path.join(tmp, "ettin-page-shots"), { recursive: true });
+    writeFileSync(path.join(tmp, "ettin-page-shots", "shot.png"), "png");
+    // Non-ghost 2: real linked worktree (has .git file)
+    mkdirSync(path.join(tmp, "t3-live", "node_modules"), { recursive: true });
+    writeFileSync(path.join(tmp, "t3-live", ".git"), "gitdir: x");
+
+    assert.equal(isGhostWorktreeDir(path.join(tmp, "t3-ghost-1")), true);
+    assert.equal(isGhostWorktreeDir(path.join(tmp, "t3-abc.removing-tAc2gn")), true);
+    assert.equal(isGhostWorktreeDir(path.join(tmp, "ettin-page-shots")), false);
+    assert.equal(isGhostWorktreeDir(path.join(tmp, "t3-live")), false);
+    assert.deepEqual(findGhostWorktrees(tmp).map((p) => path.basename(p)).sort(), ["t3-abc.removing-tAc2gn", "t3-ghost-1"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("worktree-life: --reap never selects a parked branch, by the worktree's branch or its thread's", () => {
@@ -120,13 +165,14 @@ test("worktree-life: finds linked worktrees, counts commits off trunk, summarize
   assert.equal(offTrunkCommits("- abc one\n+ def two\n+ 123 three"), 2);
   assert.equal(offTrunkCommits(""), 0);
   const ws = [
-    { ageDays: 5, onTrunk: true, changes: 0, ignored: "target/", lastCommitDays: 4, offTrunk: 0 },
+    { ageDays: 5, onTrunk: true, changes: 0, ignored: ".env.local", lastCommitDays: 4, offTrunk: 0 },
+    { ageDays: 3, onTrunk: true, changes: 0, ignored: "target/", lastCommitDays: 3, offTrunk: 0 },
     { ageDays: 1, onTrunk: false, changes: 0, ignored: "", lastCommitDays: 1, offTrunk: 3 },
     { ageDays: 2, onTrunk: true, changes: 2, ignored: "", lastCommitDays: 2, offTrunk: 0 },
   ];
-  assert.deepEqual(ws.map(finished), [true, false, false]);
+  assert.deepEqual(ws.map(finished), [true, true, false, false]);
   const s = summarize(ws);
-  assert.equal(s.finished, 1);
+  assert.equal(s.finished, 2);
   assert.equal(s.finishedWithIgnored, 1);
   assert.equal(s.offTrunk, 1);
   assert.equal(s.localChanges, 1);
