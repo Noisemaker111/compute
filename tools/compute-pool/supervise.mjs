@@ -88,9 +88,11 @@ export function startLines({ cmdline, cwd, env, baseEnv, winLimits = null }) {
   const b64 = (s) => Buffer.from(String(s), "utf8").toString("base64");
   const lines = [];
   for (const [k, v] of Object.entries(env ?? {})) if (v != null && baseEnv?.[k] !== v) lines.push(`env ${b64(`${k}=${v}`)}`);
-  // RAM only: no CPU cap, priority or I/O class is ever passed (host-guard.mjs winJobLimits, self-throttle.mjs).
+  // Never a CPU cap. Below-normal CPU and low I/O only for a background job (host-guard.mjs winJobLimits).
   const ram = Number(winLimits?.ramMb) > 0 ? Math.round(Number(winLimits.ramMb)) : 0;
-  if (ram) lines.push(`limits 0 ${ram} 0 0`);
+  const below = winLimits?.belowNormal ? 1 : 0;
+  const bgIo = winLimits?.bgIo ? 1 : 0;
+  if (ram || below || bgIo) lines.push(`limits 0 ${ram} ${below} ${bgIo}`);
   if (cwd) lines.push(`cwd ${b64(cwd)}`);
   lines.push(`start ${b64(cmdline)}`);
   return lines.join("\n") + "\n";
@@ -980,6 +982,8 @@ export function supervise(opts) {
       } else {
         const winArgs = ["--stat-ms", String(opts.statMs ?? STAT_MS), "--cwd", opts.cwd ?? process.cwd()];
         if (wl?.ramMb > 0) winArgs.push("--ram-mb", String(Math.round(wl.ramMb)));
+        if (wl?.belowNormal) winArgs.push("--below-normal");
+        if (wl?.bgIo) winArgs.push("--bg-io");
         winArgs.push("--cmdline", cmdline);
         child = spawn(WIN_SUPERVISE, winArgs, { cwd: opts.cwd, env: childEnv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: Boolean(opts.detach) });
       }

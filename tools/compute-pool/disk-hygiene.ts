@@ -31,6 +31,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameS
 import os from "node:os";
 import path from "node:path";
 import { main, step, verify } from "../cli-kit/run.ts";
+import { removeTree } from "./trash.mjs";
 
 const IS_WIN = process.platform === "win32";
 const DAY = 86_400_000;
@@ -1085,7 +1086,7 @@ export function applyReleasePrune(plan: ReleasePlan, { apply = false } = {}): Re
       }
     }
     try {
-      rmSync(entry.path, { recursive: true, force: true, maxRetries: 3 });
+      removeTree(entry.path);
     } catch (e) {
       res.failed.push({ ...entry, reasons: [(e as Error).message] });
       continue;
@@ -1698,7 +1699,7 @@ export function applyWorktreePrune(
       const r = mainRepo ? sh(["git", "-C", mainRepo, "worktree", "remove", "--force", c.path]) : { code: 1, out: "", err: "missing commonDir" };
       if (existsSync(c.path)) {
         try {
-          rmSync(c.path, { recursive: true, force: true, maxRetries: 3 });
+          removeTree(c.path);
         } catch (e) {
           res.failed.push({ ...c, reason: `${r.code !== 0 ? r.err.trim().split("\n")[0] : "leftovers remained"}: ${(e as Error).message}` });
           continue;
@@ -1708,7 +1709,7 @@ export function applyWorktreePrune(
     } else {
       unlinkReparsePoints(aside);
       try {
-        rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+        removeTree(aside);
       } catch (e) {
         res.failed.push({ ...c, reason: `ghost delete failed at ${aside}: ${(e as Error).message}` });
         continue;
@@ -1906,7 +1907,7 @@ export function applyMbxPrune(plan: MbxPlan, { apply = false, snap = snapshotPro
     }
     unlinkReparsePoints(aside);
     try {
-      rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+      removeTree(aside);
     } catch (e) {
       res.failed.push({ ...it, reason: `delete failed at ${aside}: ${(e as Error).message}` });
       continue;
@@ -2072,7 +2073,7 @@ export function applyOpenArkAcceptPrune(plan: AcceptPlan, { apply = false, snap 
     try {
       const st = lstatSync(aside);
       if (st.isDirectory()) unlinkReparsePoints(aside, 6);
-      rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+      removeTree(aside);
     } catch (e) {
       res.failed.push({ ...it, reason: `delete failed at ${aside}: ${(e as Error).message}` });
       continue;
@@ -2138,7 +2139,7 @@ export function applyCandidates(cands: Item[], o: Opts, snap = snapshotProcs()):
       // directories (like node_modules) behind; finish clearing those leftovers now that git has detached the worktree.
       if (existsSync(c.path)) {
         try {
-          rmSync(c.path, { recursive: true, force: true, maxRetries: 3 });
+          removeTree(c.path);
         } catch (e) {
           res.failed.push({ ...c, reason: `worktree detached, leftovers remained: ${(e as Error).message}` });
           continue;
@@ -2148,7 +2149,7 @@ export function applyCandidates(cands: Item[], o: Opts, snap = snapshotProcs()):
     } else {
       try {
         if (c.kind === "ghost-worktree") unlinkReparsePoints(aside);
-        rmSync(aside, { recursive: true, force: true, maxRetries: 2 });
+        removeTree(aside);
         if (c.kind === "wt-slot") {
           for (const side of [`${c.path}.state`, `${c.path}.gitconfig`]) {
             try {

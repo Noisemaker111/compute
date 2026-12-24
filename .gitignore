@@ -7,6 +7,7 @@ dist/
 compute-fleet/worker/agent-bundle.ts
 compute-fleet/public/downloads/*.exe
 tools/compute/pc-probe.exe
+tools/compute/trash-reaper.exe
 tools/compute-pool/win-supervise.exe
 tools/compute-pool/compute-supervise
 apps/compute-give-blood/build/

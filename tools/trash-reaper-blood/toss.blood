@@ -1,0 +1,110 @@
+/// `toss`: one same-volume rename into a `.trash` folder, after refusing anything that must never be deleted.
+namespace trash_reaper
+
+pub struct Env {
+    pub home: str
+    /// `TRASH_REAPER_DIR`, or "" for the default.
+    pub trash: str
+    /// Windows, Program Files and the like: nothing inside them may be tossed.
+    pub system: Vec<str>
+    pub windows: bool
+}
+
+/// One spelling for comparison: forward slashes, no trailing slash, case folded on Windows.
+pub fn key(path: str, windows: bool) -> str {
+    let p: str = path.replace("\\", "/")
+    while p.len() > 1u64 && p.ends_with("/") { p = p[0u64..p.len() - 1u64].clone() }
+    if !windows { return p }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lo: u8 = 'A'
+    let hi: u8 = 'Z'
+    for b in std.bytes.of_str(p) {
+        out.push_byte(if b >= lo && b <= hi { b + 32u8 } else { b })
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => p }
+}
+
+/// True when `path` is `root` or lies under it (both already keyed).
+pub fn within(path: str, root: str) -> bool {
+    if path == root { return true }
+    let prefix: str = root.clone()
+    if !prefix.ends_with("/") { prefix.push("/") }
+    path.starts_with(prefix)
+}
+
+pub fn leaf_of(path: str) -> str {
+    let p: str = path.replace("\\", "/")
+    let parts: Vec<str> = []
+    for part in p.split("/") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Why `real` (parent links already resolved) must not be tossed, or `.None`.
+pub fn refuse_why(real: str, volume: str, env: Env) -> Option<str> {
+    let p: str = key(real, env.windows)
+    if p == key(volume, env.windows) || p == "/" || p.len() == 0u64 || (env.windows && p.len() <= 2u64) {
+        return .Some("it is a volume root")
+    }
+    let home: str = key(env.home, env.windows)
+    if !home.is_empty() && within(home, p) { return .Some("it is, or holds, the home folder") }
+    for s in env.system {
+        let root: str = key(s, env.windows)
+        if !root.is_empty() && (within(p, root) || within(root, p)) { return .Some("it is, or is inside, an OS folder") }
+    }
+    for part in p.split("/") {
+        if part == ".trash" { return .Some("it is already trash, or holds the trash folder") }
+    }
+    let leaf: str = leaf_of(real)
+    if leaf == "." || leaf == ".." { return .Some("name the folder itself, not . or ..") }
+    .None
+}
+
+priv fn join(dir: str, name: str, windows: bool) -> str {
+    let out: str = dir.clone()
+    if !out.ends_with("/") && !out.ends_with("\\") { out.push(if windows { "\\" } else { "/" }) }
+    out.push(name)
+    out
+}
+
+/// The `.trash` for a file on `volume`: beside the home folder when they share a volume (no rights needed at the root),
+/// else at the volume's root.
+pub fn trash_for(volume: str, home_volume: str, env: Env) -> str {
+    if !env.trash.is_empty() { return env.trash.clone() }
+    if !env.home.is_empty() && key(volume, env.windows) == key(home_volume, env.windows) {
+        return join(env.home, ".trash", env.windows)
+    }
+    join(volume, ".trash", env.windows)
+}
+
+/// Only a folder actually named `.trash` is ever drained.
+pub fn is_trash_name(dir: str) -> bool {
+    leaf_of(dir) == ".trash"
+}
+
+pub struct Tossed {
+    pub dest: str
+    pub trash: str
+    pub micros: u64
+}
+
+/// Moves `path` into its volume's trash. Never copies and never deletes: an in-use or cross-volume move fails.
+pub fn toss_one(path: str, env: Env) -> Result<Tossed, str> needs { TrShim } {
+    let .Some(real) = os_real_path(path) else { return .Err("no such path") }
+    if !os_exists(real) { return .Err("no such path") }
+    let .Some(volume) = os_volume_root(real) else { return .Err("cannot tell which volume it is on") }
+    if refuse_why(real, volume, env) is .Some(why) { return .Err("refused: ${why}") }
+    let home_volume: str = os_volume_root(env.home) ?? ""
+    let trash: str = trash_for(volume, home_volume, env)
+    if !is_trash_name(trash) { return .Err("refused: the trash folder must be named .trash, not ${trash}") }
+    if !os_make_dir(trash) { return .Err("cannot create ${trash}") }
+    if !os_is_real_dir(trash) { return .Err("refused: ${trash} is a link, not a folder") }
+    let leaf: str = leaf_of(real)
+    let cut: u64 = if leaf.len() > 40u64 { leaf.floor_char_boundary(40u64) } else { leaf.len() }
+    let dest: str = join(trash, "${TrShim.tr_stamp_ms()}-${TrShim.tr_random() % 1_000_000_000u64}-${leaf[0u64..cut]}", env.windows)
+    let moved: i64 = os_rename(real, dest)
+    if moved < 0i64 { return .Err("in use or not movable (OS error ${0i64 - moved}); nothing was deleted") }
+    .Ok(Tossed { dest, trash, micros: moved.to_u64() })
+}

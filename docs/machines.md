@@ -91,6 +91,20 @@ compute toolchains bake vps
 compute toolchains bake vps --apply
 ```
 
+## Keeping a Windows PC smooth
+
+**Background jobs yield.** A local job started by an agent (no terminal attached) runs in a Job Object at below-normal CPU priority and low I/O priority, with the RAM ceiling. Your apps and games are served first; on an idle PC the job still gets the whole machine. Jobs you start in a terminal and `quiet` benchmarks stay at Normal. Set `COMPUTE_WIN_NORMAL_PRIORITY=1` to keep a background job at Normal.
+
+**Big deletes return at once.** `trash-reaper toss <path>` renames a tree into its volume's `.trash` (`~/.trash` on the home volume) and starts a drain. `trash-reaper drain` deletes what is there at background CPU and very low I/O priority, and removes junctions as links without following them. There is no resident service: each toss starts a drain, which exits when the trash is empty. Build it with `node tools/native.mjs build trash-reaper`.
+
+**Dev Drive and Defender.** This sets up a ReFS Dev Drive and excludes only the dev build and cache folders (`Projects`, `.cache`, `.door`, `AppData\Local\OpenARK-accept`, `.t3\worktrees`) from Defender. Run it from the repository root; it asks for administrator rights once:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\compute\setup-dev-drive.ps1
+```
+
+It creates `C:\DevDrive.vhdx` (grows as used, up to 300 GB) as `V:`, trusts it, mounts it at every start, and reads every setting back. `-DryRun` prints the plan, `-Check` verifies, `-Undo` removes the exclusions and the mount task. With no workers running, `-Migrate` moves worktrees and caches to `V:` and leaves junctions; each original is kept as `<folder>.pre-devdrive` until you delete it.
+
 ## Windows Local Sandbox (`compute pc-sandbox`)
 
 This optional feature needs a compatible T3 installation. It starts a separate T3 server with its own `T3CODE_HOME`. The default Windows Job Object manages process lifetime and limits. For file access restrictions, review the dedicated account option below.

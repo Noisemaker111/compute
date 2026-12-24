@@ -855,12 +855,12 @@ async function runJobLive(opts, snap, id, live) {
         if (gpu?.state !== "refused") {
           const onSpawn = gpu?.state === "granted" ? (pid) => (repointed = repointGpu({ jobId: id, pid }, { url: opts.gpuBrokerUrl })) : undefined;
           const env = { ...process.env, COMPUTE_JOB_ID: id, COMPUTE_PLACE: chosen.place };
-          const winLimits = process.platform === "win32" ? winJobLimits({ env }) : null;
+          const winLimits = process.platform === "win32" ? winJobLimits({ env, background: !process.stdout.isTTY && !need.quiet }) : null;
           const built = opts.supervise === false ? { ok: false, error: "supervise: false" } : process.platform === "win32" ? ensureWinSupervise() : { ok: true };
           if (!built.ok && (events.stall || events.spin)) return degraded(`cannot enforce ${events.stall ? "--stall" : "--spin"} without a supervisor (${built.error})`, chosen.place, false);
           if (!built.ok && opts.supervise !== false) p.info(`supervisor unavailable (${built.error}); running unsupervised`);
           if (built.ok) {
-            if (winLimits) p.info(`os-clamp: Job Object kill-on-close, RAM ${winLimits.ramMb} MB; normal priority, no CPU cap`);
+            if (winLimits) p.info(`os-clamp: Job Object kill-on-close, RAM ${winLimits.ramMb} MB; ${winLimits.bgIo ? "background job: below-normal CPU, low I/O" : "normal priority"}, no CPU cap`);
             const onEvent = (ev) => ev.t === "stat" && live?.stat(ev);
             // Direct-exec fast path for local jobs with no declared needs/setup: skip bash preflight wrapping so simple
             // commands launch straight via CreateProcess/execvp (0 ms pwsh/bash boot).

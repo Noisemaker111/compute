@@ -29,6 +29,20 @@ export const HELPERS = {
     exe: "tools/compute/pc-probe.exe",
     sources: ["tools/compute/pc-probe.cs", "tools/compute/smooth.cs", "tools/compute/watch.cs", "tools/compute/console-guard.cs", "tools/compute/procs.cs", "tools/compute/specs.cs", "tools/compute/run-job.cs"],
   },
+  "trash-reaper": {
+    kind: "blood",
+    exe: "tools/compute/trash-reaper.exe",
+    dir: "tools/trash-reaper-blood",
+    sources: [
+      "tools/trash-reaper-blood/package.blood",
+      "tools/trash-reaper-blood/main.blood",
+      "tools/trash-reaper-blood/toss.blood",
+      "tools/trash-reaper-blood/drain.blood",
+      "tools/trash-reaper-blood/sys_shim.blood",
+      "tools/trash-reaper-blood/sys_shim.c",
+      "tools/trash-reaper-blood/trash_reaper_tests.blood",
+    ],
+  },
   "win-supervise": {
     kind: "blood",
     exe: "tools/compute-pool/win-supervise.exe",

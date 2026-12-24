@@ -1,0 +1,55 @@
+/// `drain`: empties `.trash` folders in paced bursts at background priority, one drainer per folder.
+namespace trash_reaper
+
+pub struct DrainOpts {
+    pub burst: u64 = 256u64
+    pub pause_ms: u64 = 5u64
+}
+
+pub struct Drained {
+    pub files: u64 = 0u64
+    pub dirs: u64 = 0u64
+    pub links: u64 = 0u64
+    pub failed: u64 = 0u64
+    /// Another drainer holds this folder; it will see what is there.
+    pub busy: bool = false
+    pub refused: bool = false
+}
+
+/// Deletes everything inside `trash` (never the folder itself). After letting go of the lock it looks once more, so
+/// an entry tossed while it was finishing (whose own drainer found the lock taken) is not left behind.
+pub fn drain_one(trash: str, opts: DrainOpts) -> Drained needs { TrShim } {
+    let total: Drained = Drained {}
+    if !is_trash_name(trash) || !os_is_real_dir(trash) {
+        total.refused = true
+        return total
+    }
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(trash)? } catch { std.Malformed { .. } => return total }
+        let stats: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+        loop {
+            let lock: i64 = TrShim.tr_lock(p)
+            if lock < 0i64 {
+                total.busy = true
+                break
+            }
+            loop {
+                let before: u64 = stats[0u64] + stats[1u64] + stats[2u64]
+                if TrShim.tr_empty(p, opts.burst, opts.pause_ms, mut stats.items.slice_mut(0u64, 4u64)) != 0i32 {
+                    total.refused = true
+                    break
+                }
+                // Only what cannot be removed (in use, no rights) is left once a pass removes nothing.
+                if stats[0u64] + stats[1u64] + stats[2u64] == before { break }
+            }
+            let stuck: u64 = TrShim.tr_listing_hash(p)
+            TrShim.tr_unlock(lock)
+            if total.refused || TrShim.tr_listing_hash(p) == stuck { break }
+        }
+        total.files = stats[0u64]
+        total.dirs = stats[1u64]
+        total.links = stats[2u64]
+        total.failed = stats[3u64]
+    }
+    total
+}

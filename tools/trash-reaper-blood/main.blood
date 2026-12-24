@@ -1,0 +1,172 @@
+/// `trash-reaper`: delete big trees without stalling the PC. `toss` renames into `.trash` at once; `drain` deletes in
+/// the background.
+namespace trash_reaper
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let out: str = line.clone()
+    out.push("\n")
+    let _wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())? }
+}
+
+priv fn usage() -> str {
+    let t: str = "trash-reaper: instant delete, reaped in the background\n\n"
+    t.push("  trash-reaper toss [--trash <dir>] [--no-drain] <path>...\n")
+    t.push("      rename each path into its volume's .trash (under 1 ms), then start a drain\n")
+    t.push("  trash-reaper drain [--trash <dir>] [--burst 256] [--pause-ms 5]\n")
+    t.push("      empty the .trash folders at background CPU and very low I/O priority; junctions are never followed\n\n")
+    t.push("Default trash: ~/.trash on the home volume, <volume>/.trash elsewhere (or TRASH_REAPER_DIR).\n")
+    t.push("Exit: 0 done, 1 something could not be moved or deleted, 2 usage.")
+    t
+}
+
+pub struct Cli {
+    pub command: str
+    pub trash: str = ""
+    pub paths: Vec<str>
+    pub no_drain: bool = false
+    pub opts: DrainOpts
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Cli, str> {
+    let cli: Cli = Cli { command: "help", paths: [], opts: DrainOpts {} }
+    if args.is_empty() { return .Ok(cli) }
+    cli.command = args[0u64].clone()
+    if cli.command == "-h" || cli.command == "--help" { cli.command = "help" }
+    if cli.command != "toss" && cli.command != "drain" && cli.command != "help" { return .Err("unknown command ${cli.command}") }
+    let i: u64 = 1u64
+    let flags: bool = true
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if flags && a == "--" {
+            flags = false
+        } else if flags && a == "--no-drain" && cli.command == "toss" {
+            cli.no_drain = true
+        } else if flags && (a == "--trash" || a == "--burst" || a == "--pause-ms") {
+            i += 1u64
+            if i >= args.len() { return .Err("${a} needs a value") }
+            if a == "--trash" {
+                cli.trash = args[i].clone()
+            } else {
+                let n: u64 = try { std.num.parse_u64(args[i])? } catch { _ => return .Err("${a} needs a number") }
+                if a == "--burst" { cli.opts.burst = n } else { cli.opts.pause_ms = n }
+            }
+        } else if flags && a.starts_with("--") {
+            return .Err("unknown option ${a}")
+        } else if cli.command == "toss" {
+            cli.paths.push(a)
+        } else {
+            return .Err("drain takes no paths; toss them first")
+        }
+        i += 1u64
+    }
+    if cli.command == "toss" && cli.paths.is_empty() { return .Err("toss needs a path") }
+    .Ok(cli)
+}
+
+priv fn var_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    fallback.clone()
+}
+
+priv fn load_env(flag_trash: str) -> Env needs { std.sys.Env, TrShim } {
+    let windows: bool = os_is_windows()
+    let home: str = var_or(if windows { "USERPROFILE" } else { "HOME" }, "")
+    let system: Vec<str> = []
+    if windows {
+        system.push(var_or("SystemRoot", "C:\\Windows"))
+        system.push(var_or("ProgramFiles", "C:\\Program Files"))
+        system.push(var_or("ProgramFiles(x86)", "C:\\Program Files (x86)"))
+        system.push(var_or("ProgramData", "C:\\ProgramData"))
+    } else {
+        for s in ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr"] {
+            system.push(s.clone())
+        }
+    }
+    let trash: str = if flag_trash.is_empty() { var_or("TRASH_REAPER_DIR", "") } else { flag_trash.clone() }
+    if !trash.is_empty() { trash = os_real_path(trash) ?? trash }
+    Env { home, trash, system, windows }
+}
+
+priv fn run_toss(cli: Cli) -> u8 needs { std.sys.Env, std.sys.Stdio, TrShim } {
+    let env: Env = load_env(cli.trash)
+    let code: u8 = 0u8
+    let trashes: Vec<str> = []
+    for path in cli.paths {
+        match toss_one(path, env) {
+            .Ok(t) => {
+                say("tossed ${path} -> ${t.dest} (rename ${t.micros} us)")
+                if !trashes.contains(t.trash) { trashes.push(t.trash.clone()) }
+            },
+            .Err(why) => {
+                std.sys.Stdio.eprintln("trash-reaper: ${path}: ${why}")
+                code = 1u8
+            },
+        }
+    }
+    if !cli.no_drain {
+        for trash in trashes {
+            if !os_spawn_drain(trash) {
+                std.sys.Stdio.eprintln("trash-reaper: could not start a drain; run: trash-reaper drain --trash ${trash}")
+                code = 1u8
+            }
+        }
+    }
+    code
+}
+
+/// Every `.trash` a toss can have made: the one named, else the home one and each fixed volume's.
+priv fn trash_folders(env: Env) -> Vec<str> needs { TrShim } {
+    if !env.trash.is_empty() { return [env.trash.clone()] }
+    let out: Vec<str> = []
+    if !env.home.is_empty() {
+        let home: str = env.home.clone()
+        home.push(if env.windows { "\\.trash" } else { "/.trash" })
+        out.push(home)
+    }
+    for root in os_fixed_roots() {
+        let t: str = root.clone()
+        t.push(".trash")
+        out.push(t)
+    }
+    out
+}
+
+priv fn run_drain(cli: Cli) -> u8 needs { std.sys.Env, std.sys.Stdio, TrShim } {
+    let env: Env = load_env(cli.trash)
+    let background: bool = TrShim.tr_background() != 0i32
+    let io: i32 = TrShim.tr_io_priority()
+    let code: u8 = 0u8
+    for trash in trash_folders(env) {
+        if !os_exists(trash) { continue }
+        let d: Drained = drain_one(trash, cli.opts)
+        if d.refused {
+            std.sys.Stdio.eprintln("trash-reaper: refused ${trash}: only a real folder named .trash is drained")
+            code = 1u8
+        } else if d.busy {
+            say("${trash}: another drain has it")
+        } else {
+            say("${trash}: deleted ${d.files} files, ${d.dirs} folders, ${d.links} links; ${d.failed} left (background=${background} ioPriority=${io})")
+            if d.failed > 0u64 { code = 1u8 }
+        }
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, TrShim } {
+        let cli: Cli = match parse_args(std.os.args()) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("trash-reaper: ${msg}")
+                std.sys.Stdio.eprintln(usage())
+                return 2u8
+            },
+        }
+        if cli.command == "toss" { return run_toss(cli) }
+        if cli.command == "drain" { return run_drain(cli) }
+        say(usage())
+        0u8
+    }
+}

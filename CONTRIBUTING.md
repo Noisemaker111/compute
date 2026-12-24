@@ -34,7 +34,7 @@ node scripts/check.mjs
 
 What `node scripts/check.mjs` runs:
 
-1. **Windows native helpers** (on Windows): builds `pc-probe.exe`, `pc-sandbox-supervisor.exe`, and `win-supervise.exe`.
+1. **Windows native helpers** (on Windows): builds `pc-probe.exe`, `pc-sandbox-supervisor.exe`, and `win-supervise.exe` (`trash-reaper.exe` is built on first use).
 2. **Node test suite** (`node --test`): `state-dir`, `env-gate`, `compute` CLI, router, pool, `vps-guard`, repo `tasks`, and `ssh-mux`.
 3. **Bun test suite** (`bun test`): smoothness/sandbox benches, command hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, GPU broker, and `pc-sandbox`.
 4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pc-sandbox` fluid limits, `pool-state`, and `compute-fleet` leases.

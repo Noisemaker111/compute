@@ -1,0 +1,115 @@
+/// OS primitives backed by `sys_shim.c`. Every path crosses as a NUL-terminated C string.
+namespace trash_reaper
+
+pub shareable extern service TrShim {
+    fn tr_is_windows() -> i32 = "tr_is_windows";
+    fn tr_is_real_dir(path: std.ffi.CStr) -> i32 = "tr_is_real_dir";
+    fn tr_exists(path: std.ffi.CStr) -> i32 = "tr_exists";
+    fn tr_real_path(path: std.ffi.CStr, mut out: [u8]) -> i64 = "tr_real_path";
+    fn tr_volume_root(path: std.ffi.CStr, mut out: [u8]) -> i64 = "tr_volume_root";
+    fn tr_fixed_roots(mut out: [u8]) -> i64 = "tr_fixed_roots";
+    fn tr_make_dir(path: std.ffi.CStr) -> i32 = "tr_make_dir";
+    fn tr_rename(src: std.ffi.CStr, dest: std.ffi.CStr) -> i64 = "tr_rename";
+    fn tr_stamp_ms() -> u64 = "tr_stamp_ms";
+    fn tr_random() -> u64 = "tr_random";
+    fn tr_background() -> i32 = "tr_background";
+    fn tr_io_priority() -> i32 = "tr_io_priority";
+    fn tr_lock(trash: std.ffi.CStr) -> i64 = "tr_lock";
+    fn tr_unlock(handle: i64) = "tr_unlock";
+    fn tr_listing_hash(trash: std.ffi.CStr) -> u64 = "tr_listing_hash";
+    fn tr_empty(trash: std.ffi.CStr, burst: u64, pause_ms: u64, mut stats: [u64]) -> i32 = "tr_empty";
+    fn tr_spawn_drain(trash: std.ffi.CStr) -> i32 = "tr_spawn_drain";
+    fn tr_symlink(target: std.ffi.CStr, link: std.ffi.CStr) -> i32 = "tr_symlink";
+}
+
+pub fn os_is_windows() -> bool needs { TrShim } {
+    TrShim.tr_is_windows() != 0i32
+}
+
+priv fn zeroed(n: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { buf.push(0u8) }
+    buf
+}
+
+priv fn text_of(buf: [u8], n: i64) -> Option<str> {
+    if n < 0i64 { return .None }
+    try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn os_is_real_dir(path: str) -> bool needs { TrShim } {
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        TrShim.tr_is_real_dir(p) != 0i32
+    }
+}
+
+pub fn os_exists(path: str) -> bool needs { TrShim } {
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        TrShim.tr_exists(p) != 0i32
+    }
+}
+
+/// The path with junctions/symlinks in its parent resolved; the leaf stays as named.
+pub fn os_real_path(path: str) -> Option<str> needs { TrShim } {
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let buf: Vec<u8> = zeroed(32768u64)
+        let n: i64 = TrShim.tr_real_path(p, mut buf.items.slice_mut(0u64, 32768u64))
+        text_of(buf.view_of(), n)
+    }
+}
+
+pub fn os_volume_root(path: str) -> Option<str> needs { TrShim } {
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        let buf: Vec<u8> = zeroed(4096u64)
+        let n: i64 = TrShim.tr_volume_root(p, mut buf.items.slice_mut(0u64, 4096u64))
+        text_of(buf.view_of(), n)
+    }
+}
+
+/// Fixed volume roots (Windows; empty elsewhere).
+pub fn os_fixed_roots() -> Vec<str> needs { TrShim } {
+    let buf: Vec<u8> = zeroed(512u64)
+    let n: i64 = TrShim.tr_fixed_roots(mut buf.items.slice_mut(0u64, 512u64))
+    let out: Vec<str> = []
+    if text_of(buf.view_of(), n) is .Some(all) {
+        for line in all.lines() {
+            if !line.is_empty() { out.push(line.clone()) }
+        }
+    }
+    out
+}
+
+pub fn os_make_dir(path: str) -> bool needs { TrShim } {
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        TrShim.tr_make_dir(p) != 0i32
+    }
+}
+
+/// Microseconds the one rename took, or the negated OS error.
+pub fn os_rename(src: str, dest: str) -> i64 needs { TrShim } {
+    provide { std.mem.Arena } {
+        let a: std.ffi.CStr = try { std.ffi.CStr.from_str(src)? } catch { std.Malformed { .. } => return -1i64 }
+        let b: std.ffi.CStr = try { std.ffi.CStr.from_str(dest)? } catch { std.Malformed { .. } => return -1i64 }
+        TrShim.tr_rename(a, b)
+    }
+}
+
+pub fn os_spawn_drain(trash: str) -> bool needs { TrShim } {
+    provide { std.mem.Arena } {
+        let p: std.ffi.CStr = try { std.ffi.CStr.from_str(trash)? } catch { std.Malformed { .. } => return false }
+        TrShim.tr_spawn_drain(p) != 0i32
+    }
+}
+
+pub fn os_symlink(target: str, link: str) -> bool needs { TrShim } {
+    provide { std.mem.Arena } {
+        let a: std.ffi.CStr = try { std.ffi.CStr.from_str(target)? } catch { std.Malformed { .. } => return false }
+        let b: std.ffi.CStr = try { std.ffi.CStr.from_str(link)? } catch { std.Malformed { .. } => return false }
+        TrShim.tr_symlink(a, b) != 0i32
+    }
+}

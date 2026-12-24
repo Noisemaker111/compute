@@ -1,0 +1,113 @@
+/// Real files, real links, real renames in a temp folder.
+namespace trash_reaper
+
+priv fn test_env(root: str) -> Env {
+    let home: str = root.clone()
+    home.push("/home")
+    Env { home, trash: "", system: ["/usr"], windows: false }
+}
+
+priv fn put(path: str) needs { std.sys.Fs } {
+    let _w: Result<(), std.sys.IoError> = try { std.sys.write_text(path, "x")? }
+}
+
+priv fn mkdirs(path: str) needs { std.sys.Fs } {
+    let _m: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(path)? }
+}
+
+test "guards refuse roots, home, OS folders and the trash itself" {
+    let env: Env = Env { home: "C:\\Users\\me", trash: "", system: ["C:\\Windows", "C:\\Program Files"], windows: true }
+    for bad in ["C:\\", "C:\\Users", "c:\\users\\me", "C:\\Users\\me\\", "C:\\Windows\\System32", "C:\\program files", "C:\\Users\\me\\.trash", "C:\\Users\\me\\.trash\\1-2-x", "V:\\"] {
+        assert(refuse_why(bad, if bad.starts_with("V") { "V:\\" } else { "C:\\" }, env).is_some())
+    }
+    for fine in ["C:\\Users\\me\\Projects\\old", "C:\\Users\\me\\AppData\\Local\\OpenARK-accept\\rig-1", "V:\\build", "C:\\WindowsApps-copy"] {
+        assert(refuse_why(fine, if fine.starts_with("V") { "V:\\" } else { "C:\\" }, env).is_none())
+    }
+}
+
+test "trash sits by home on the home volume and at the root of another" {
+    let env: Env = Env { home: "C:\\Users\\me", trash: "", system: [], windows: true }
+    assert(trash_for("C:\\", "c:\\", env) == "C:\\Users\\me\\.trash")
+    assert(trash_for("V:\\", "C:\\", env) == "V:\\.trash")
+}
+
+test "cli parsing" {
+    assert(parse_args(["toss"]).is_err())
+    assert(parse_args(["drain", "x"]).is_err())
+    assert(parse_args(["purge"]).is_err())
+    if parse_args(["toss", "--no-drain", "--", "--odd name"]) is .Ok(c) {
+        assert(c.no_drain)
+        assert(c.paths[0u64] == "--odd name")
+    } else {
+        assert(false)
+    }
+}
+
+test "toss then drain removes the tree and never follows a link out of it" {
+    provide { std.sys.Host, TrShim } {
+        let td_res: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("trash-reaper-")? }
+        let .Ok(td) = move td_res else {
+            assert(false)
+            return
+        }
+        defer { let _c: Result<(), std.sys.IoError> = try { td.close()? } }
+        let root: str = os_real_path(td.path()) ?? td.path().clone()
+        let env: Env = test_env(root)
+        mkdirs("${root}/home")
+        mkdirs("${root}/keep/deep")
+        put("${root}/keep/deep/precious.txt")
+        mkdirs("${root}/victim/a/b")
+        put("${root}/victim/a/b/f")
+        put("${root}/victim/a/g")
+        assert(os_symlink("${root}/keep", "${root}/victim/a/link-to-keep"))
+        assert(os_symlink("${root}/keep/deep/precious.txt", "${root}/victim/a/b/link-to-file"))
+
+        if os_is_windows() { return }
+        let .Ok(t) = toss_one("${root}/victim", env) else {
+            assert(false)
+            return
+        }
+        assert(!os_exists("${root}/victim"))
+        assert(os_exists(t.dest))
+        let d: Drained = drain_one(t.trash, DrainOpts { burst: 2u64, pause_ms: 1u64 })
+        assert(!d.refused && d.failed == 0u64)
+        assert(d.files == 2u64)
+        assert(d.links == 2u64)
+        assert(d.dirs == 3u64)
+        assert(!os_exists(t.dest))
+        assert(os_is_real_dir(t.trash))
+        assert(os_exists("${root}/keep/deep/precious.txt"))
+    }
+}
+
+test "tossing a link moves the link, and a linked trash folder is never drained" {
+    provide { std.sys.Host, TrShim } {
+        let td_res: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("trash-reaper-link-")? }
+        let .Ok(td) = move td_res else {
+            assert(false)
+            return
+        }
+        defer { let _c: Result<(), std.sys.IoError> = try { td.close()? } }
+        if os_is_windows() { return }
+        let root: str = os_real_path(td.path()) ?? td.path().clone()
+        let env: Env = test_env(root)
+        mkdirs("${root}/home")
+        mkdirs("${root}/keep")
+        put("${root}/keep/precious.txt")
+        assert(os_symlink("${root}/keep", "${root}/shortcut"))
+        let .Ok(t) = toss_one("${root}/shortcut", env) else {
+            assert(false)
+            return
+        }
+        assert(!os_exists("${root}/shortcut"))
+        let d: Drained = drain_one(t.trash, DrainOpts {})
+        assert(d.links == 1u64 && d.files == 0u64)
+        assert(os_exists("${root}/keep/precious.txt"))
+
+        mkdirs("${root}/other")
+        assert(os_symlink("${root}/keep", "${root}/other/.trash"))
+        assert(drain_one("${root}/other/.trash", DrainOpts {}).refused)
+        assert(drain_one("${root}/keep", DrainOpts {}).refused)
+        assert(os_exists("${root}/keep/precious.txt"))
+    }
+}

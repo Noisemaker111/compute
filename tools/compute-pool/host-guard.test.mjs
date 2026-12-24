@@ -41,7 +41,7 @@ test("a job on Jon's PC gets no thread caps: compute sets no CARGO_BUILD_JOBS, R
 
 test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   const wl = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: {} });
-  // A RAM ceiling and nothing else: no CPU cap, Normal priority and I/O, and no opt-back-in (one system: 2026-12-21).
+  // A terminal job: a RAM ceiling and nothing else, and no CPU-cap opt-back-in (one system: 2026-12-21).
   assert.deepEqual(wl, { ramMb: winRamCapMb(64 * 1024 ** 3, WIN_RAM_CAP_PCT) });
   const old = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: { COMPUTE_WIN_BELOW_NORMAL: "1", COMPUTE_WIN_BG_IO: "1", COMPUTE_WIN_CPU_CAP_PCT: "35" } });
   assert.deepEqual(old, wl, "the old opt-ins do nothing");
@@ -144,18 +144,18 @@ test("logGuardEvent appends os-clamp/spillover rows to cmd-history.jsonl without
 onWindows.gate(test)("a job on Jon's PC runs in a kill-on-close Job Object at Normal priority and I/O with no CPU cap (kernel read-back)", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "win-nocap-proof-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const events = [];
-  const r = await supervise({
-    cmdline: `"${process.execPath}" -e "process.stdout.write('ok')"`,
-    cwd: dir,
-    winLimits: winJobLimits({ env: {} }),
-    onEvent: (ev) => events.push(ev),
-  });
-  assert.equal(r.code, 0);
-  const started = events.find((e) => e.t === "started");
-  assert.ok(started, "started event received");
+  const run = async (winLimits) => {
+    const events = [];
+    const r = await supervise({ cmdline: `"${process.execPath}" -e "process.stdout.write('ok')"`, cwd: dir, winLimits, onEvent: (ev) => events.push(ev) });
+    assert.equal(r.code, 0);
+    return events.find((e) => e.t === "started");
+  };
+  // Against a job given no limits at all: priority and I/O class are inherited from whoever runs this test.
+  const control = await run(null);
+  const started = await run(winJobLimits({ env: {} }));
+  assert.ok(started && control, "started events received");
   assert.equal(started.cpuPct, 100, "kernel read-back: no CPU rate cap on the job");
-  assert.equal(started.priority, 0x20, "kernel read-back: NORMAL_PRIORITY_CLASS");
-  assert.notEqual(started.ioPrio, 1, "kernel read-back: not IoPriorityLow");
+  assert.equal(started.priority, control.priority, "kernel read-back: the limits lower no priority");
+  assert.equal(started.ioPrio, control.ioPrio, "kernel read-back: the limits lower no I/O priority");
   assert.ok(started.ramMb > 0, "the RAM ceiling stays");
 });

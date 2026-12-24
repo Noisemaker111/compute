@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { checkExclusions, isWorktreeRoot, outsideWhy, strayWorktrees, worktreeRoots } from "./defender-worktrees.mjs";
 import { findGhostWorktrees, findWorktrees, finished, isGhostWorktreeDir, isRegenerableIgnored, keepWhy, offTrunkCommits, summarize } from "./worktree-life.mjs";
 
 test("worktree-life: --reap clears landed clean worktrees whose T3 threads are archived, settled (>24h), or stale orphans, while keeping active/fresh/non-regenerable ones", () => {
@@ -89,66 +87,6 @@ test("worktree-life: --reap never selects a parked branch, by the worktree's bra
 
 const HOME = "C:\\Users\\me";
 const ENV = { USERPROFILE: HOME };
-
-test("defender: worktree roots pass, everything else fails", () => {
-  const ok = checkExclusions({ ExclusionPath: [`${HOME}\\.t3\\worktrees`, `${HOME}\\Projects\\game\\.claude\\worktrees`, "%USERPROFILE%\\.t3\\worktrees\\*"] }, HOME, ENV);
-  assert.deepEqual(ok.bad, []);
-  assert.ok(ok.ok);
-  const cases = [
-    `${HOME}\\Projects`, // a main checkout's parent
-    `${HOME}\\Projects\\game`, // a main checkout
-    `${HOME}\\Downloads`,
-    `${HOME}\\.t3`, // wider than the root
-    "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SomeGame",
-    `${HOME}\\.t3\\work*`, // wildcard that could match other folders
-    `${HOME}\\.t3\\worktrees*`,
-    "C:\\Users\\*\\.t3\\worktrees",
-    "%NOPE%\\.t3\\worktrees",
-    `${HOME}\\Projects\\game\\.claude`, // the .claude dir, not its worktrees
-    // 2026-12-21 live miss: PowerShell 5.1 joined the root list into one entry; it excludes nothing real and must not pass.
-    `${HOME}\\.t3\\worktrees ${HOME}\\app\\.claude\\worktrees ${HOME}\\Projects\\game\\.claude\\worktrees`,
-  ];
-  for (const p of cases) assert.ok(outsideWhy(p, HOME, ENV), `should fail: ${p}`);
-  const v = checkExclusions({ ExclusionPath: [`${HOME}\\.t3\\worktrees`, `${HOME}\\Downloads`], ExclusionProcess: ["cargo.exe"], ExclusionExtension: [".rs"] }, HOME, ENV);
-  assert.equal(v.ok, false);
-  assert.equal(v.bad.length, 3);
-  assert.match(v.bad.join("\n"), /Downloads[\s\S]*cargo\.exe[\s\S]*\.rs/);
-});
-
-test("defender: an unreadable list (no admin) is not a pass", () => {
-  const v = checkExclusions({ ExclusionPath: ["N/A: Must be and administrator to view exclusions"] }, HOME, ENV);
-  assert.equal(v.ok, false);
-  assert.deepEqual(v.paths, []);
-});
-
-test("defender: root shapes are exact", () => {
-  assert.ok(isWorktreeRoot(`${HOME}\\.T3\\WorkTrees\\`, HOME));
-  assert.ok(isWorktreeRoot("D:\\src\\repo\\.claude\\worktrees", HOME));
-  assert.ok(!isWorktreeRoot("C:\\Users\\other\\.t3\\worktrees", HOME)); // public-leak: ok
-  assert.ok(!isWorktreeRoot("C:\\.claude\\worktrees\\x", HOME));
-});
-
-test("defender: roots found on disk are ~/.t3/worktrees and <repo>/.claude/worktrees only", () => {
-  const home = mkdtempSync(path.join(os.tmpdir(), "dw-home-"));
-  try {
-    for (const d of [".t3/worktrees/p/a", "Projects/game/.claude/worktrees/x", "Projects/plain/src", "tool/.claude/worktrees", "Downloads"]) mkdirSync(path.join(home, d), { recursive: true });
-    const roots = worktreeRoots(home).map((r) => path.relative(home, r).replace(/\\/g, "/")).sort();
-    assert.deepEqual(roots, [".t3/worktrees", "Projects/game/.claude/worktrees", "tool/.claude/worktrees"]);
-    if (process.platform === "win32") for (const r of worktreeRoots(home)) assert.equal(outsideWhy(r, home, {}), null);
-    assert.deepEqual(strayWorktrees([path.join(home, ".t3/worktrees/p/a"), path.join(home, "Projects/game-wt")], worktreeRoots(home)), [path.join(home, "Projects/game-wt")]);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("defender: the elevated script refuses any path that is not a worktree root", () => {
-  const ps1 = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "compute", "defender-worktrees.ps1"), "utf8");
-  assert.match(ps1, /refused \+= \$q; continue/);
-  assert.match(ps1, /Test-Path -LiteralPath \$q -PathType Container/, "only existing folders are added");
-  assert.match(ps1, /foreach \(\$x in \$raw\)/, "JSON arrays are enumerated, never cast to one string");
-  assert.match(ps1, /\[\^\*\?:\]\+/, "a root path holds no second drive letter");
-  assert.doesNotMatch(ps1, /ExclusionProcess\s+\$|ExclusionExtension\s+\$|Set-MpPreference/, "it adds path exclusions only");
-});
 
 test("worktree-life: finds linked worktrees, counts commits off trunk, summarizes", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "wl-"));

@@ -90,6 +90,13 @@
       "run": "if command -v blood >/dev/null 2>&1; then cd tools/compute-supervise-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
     },
     {
+      "name": "trash-reaper-blood check & test",
+      "when": [
+        "tools/trash-reaper-blood/**"
+      ],
+      "run": "if command -v blood >/dev/null 2>&1; then cd tools/trash-reaper-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
+    },
+    {
       "name": "compute-give-blood check & test",
       "when": [
         "apps/compute-give-blood/**"

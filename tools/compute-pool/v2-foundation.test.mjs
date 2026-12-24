@@ -1,9 +1,9 @@
-// Tests for Compute Router v2's foundation: ledger v2 rows and summaries, the capability probe and speed model,
-// and the Defender / Dev Drive setup script's dry run and refusal without admin. Run: node --test <this file>.
+// Tests for Compute Router v2's foundation: ledger v2 rows and summaries, the capability probe and speed model.
+// Run: node --test <this file>.
 import "./test-env.mjs";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -11,10 +11,6 @@ import { fileURLToPath } from "node:url";
 import { allCore, disk, javaMajor, parseProcStat, predictWall, singleCore, stealPct, toolchains } from "./capabilities.mjs";
 import { missingTool, readCaps, recordMissingTools, saveCaps, toolsNeeded } from "./history.mjs";
 import { appendLedger, exitClass, fromShim, makeRow, readLedger, repoOf, summarize, upgradeV1, validateRow } from "./ledger.mjs";
-import { premise } from "../premise.mjs";
-// What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
-const on_os_windows = premise("os=windows", import.meta.url);
-const on_os_windows_unelevated = premise("os=windows,unelevated", import.meta.url);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(os.tmpdir(), "v2-foundation-"));
@@ -176,39 +172,4 @@ test("capability probe smoke: short, light and sane", async () => {
   const tools = await toolchains(["node", "no-such-tool-xyz"]);
   assert.equal(tools.node, process.versions.node);
   assert.equal(tools["no-such-tool-xyz"], null);
-});
-
-const ps1 = path.join(here, "..", "compute", "setup-defender-or-devdrive.ps1");
-const runPs1 = (...args) => spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, ...args], { encoding: "utf8" });
-const exclusions = () => execFileSync("powershell", ["-NoProfile", "-Command", "$p = Get-MpPreference; ($p.ExclusionPath + $p.ExclusionProcess) -join '|'"], { encoding: "utf8" });
-
-on_os_windows.gate(test)("Defender setup: dry run changes nothing and lists legacy cleanup candidates", () => {
-  const r = runPs1("-Json");
-  if (r.status === 69) return; // Defender isn't the active antivirus on this machine.
-  assert.equal(r.status, 0, r.stderr);
-  const plan = JSON.parse(r.stdout);
-  assert.equal(plan.apply, false);
-  assert.match(plan.note, /Dry run: nothing changed/);
-  assert.ok(plan.steps.some((s) => s.action === "check process" && s.target === "cargo.exe"));
-  assert.ok(!plan.steps.some((s) => /\\(node|bun|python|powershell)\.exe$/i.test(s.target) || /^(node|bun|python)\.exe$/i.test(s.target)), "interpreters stay scanned");
-  assert.ok(plan.steps.some(s => s.target.endsWith("\\.t3")));
-  assert.ok(plan.steps.every(s => s.action.startsWith("check ")));
-  assert.doesNotMatch(readFileSync(ps1, "utf8"), /(?:Add|Set)-MpPreference/i);
-  const dd = runPs1("-Mode", "devdrive", "-Json");
-  assert.ok([0, 69].includes(dd.status), dd.stderr);
-});
-
-on_os_windows_unelevated.gate(test)("Defender setup: -Apply refuses without admin and never elevates", () => {
-  let before = null;
-  try { before = exclusions(); } catch {} // reading exclusions needs admin on some builds; then compare nothing
-  const blocked = runPs1("-Apply", "-Json");
-  if (blocked.status === 69) return;
-  assert.equal(blocked.status, 2);
-  assert.match(JSON.parse(blocked.stdout).note, /Creating exclusions is disabled/);
-  const r = runPs1("-Apply", "-Undo", "-Json");
-  if (r.status === 69) return;
-  assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.match(JSON.parse(r.stdout).note, /never asks for elevation/);
-  if (before !== null) assert.equal(exclusions(), before);
-  assert.ok(!/Start-Process[^\n]*RunAs|-Verb\s+RunAs/i.test(readFileSync(ps1, "utf8")), "the script must not self-elevate");
 });

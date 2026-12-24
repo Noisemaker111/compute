@@ -170,17 +170,18 @@ export function winRamCapMb(totalBytes = os.totalmem(), pct = WIN_RAM_CAP_PCT) {
 }
 
 /**
- * The Windows Job Object a local compute job on Jon's PC runs in: kill-on-close plus a RAM ceiling, nothing else.
- * No CPU cap, no lowered priority, no background I/O and no thread caps: work that runs gets Normal priority and the
- * whole machine, and pc-budget.mjs (a ~70% whole-PC target, the game first) decides whether it starts on the PC at all.
- * 2026-12-21 (asks 11, 40): a 35% CPU cap, a 25% thread cap and BELOW_NORMAL by default starved gates on a busy PC, and
- * their failures were rerun. Returns null only when COMPUTE_WIN_UNCAP=1 (no RAM ceiling either).
+ * The Windows Job Object a local compute job on Jon's PC runs in: kill-on-close plus a RAM ceiling. A `background` job
+ * (an agent's: nobody is at a terminal waiting, and it is not a timed `quiet` run) also gets the below-normal CPU class
+ * and low I/O priority, so Jon's apps and games are served first; with the machine idle it still gets all of it. There is
+ * no CPU cap and no thread cap either way, and pc-budget.mjs still decides whether it starts on the PC at all.
+ * COMPUTE_WIN_NORMAL_PRIORITY=1 keeps a background job at Normal. Returns null only when COMPUTE_WIN_UNCAP=1.
  */
-export function winJobLimits({ totalBytes = os.totalmem(), env = process.env, policy = null } = {}) {
+export function winJobLimits({ totalBytes = os.totalmem(), env = process.env, policy = null, background = false } = {}) {
   if (env?.COMPUTE_WIN_UNCAP === "1") return null;
   const dials = dialsForHost("pc", policy);
   const ramPct = envPct(env, "COMPUTE_WIN_RAM_CAP_PCT", dials.ramCapPct, 20, 100);
-  return { ramMb: winRamCapMb(totalBytes, ramPct) };
+  const low = background && env?.COMPUTE_WIN_NORMAL_PRIORITY !== "1";
+  return { ramMb: winRamCapMb(totalBytes, ramPct), ...(low && { belowNormal: true, bgIo: true }) };
 }
 
 /** systemd CPUQuota percentage for a Linux host with `cores` CPUs (per-core percentage: 70% of 8c = 560%). */

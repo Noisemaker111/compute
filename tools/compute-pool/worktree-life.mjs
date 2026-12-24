@@ -11,6 +11,7 @@ import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync, renam
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { removeTree } from "./trash.mjs";
 
 const IS_WIN = process.platform === "win32";
 const DAY = 86_400_000;
@@ -377,7 +378,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       const r = await git(w.path, ["worktree", "remove", "--force", w.path]);
       if (existsSync(w.path)) {
         try {
-          rmSync(w.path, { recursive: true, force: true, maxRetries: 3 });
+          removeTree(w.path);
         } catch (e) {
           if (r.code !== 0) { res.failed.push(`${w.path}: ${r.err.split("\n")[0]} / ${e.message}`); continue; }
         }
@@ -404,7 +405,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       }
       unlinkReparsePoints(aside);
       try {
-        rmSync(aside, { recursive: true, force: true, maxRetries: 3 });
+        removeTree(aside);
         if (!existsSync(aside)) res.removedGhosts.push(g);
         else res.failed.push(`${g}: ghost still on disk`);
       } catch (e) {

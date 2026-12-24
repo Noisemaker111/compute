@@ -5,8 +5,8 @@
 //   --all also prints the sites the exceptions file lets through, with their reasons (the inventory)
 //
 // One system decides where and when work runs: compute. Heavy work is remote by default; on Jon's PC one admission rule
-// (pc-budget.mjs: a ~70% whole-PC target, the game first) decides whether a job starts, and whatever runs runs at Normal
-// priority with no CPU cap. T3 and chats are never throttled. 2026-12-21 (asks 11, 39, 40): tools had each invented
+// (pc-budget.mjs: a ~70% whole-PC target, the game first) decides whether a job starts, and nothing gets a CPU cap. An
+// agent's background job runs below-normal with low I/O (host-guard.mjs winJobLimits); T3 and chats stay at Normal. 2026-12-21 (asks 11, 39, 40): tools had each invented
 // their own: `start /low` on gates (whose tests then failed asserting Normal priority and were rerun), per-command Job
 // Object caps in the bash shim, thread caps, a 35% pool-job cap and a 40% cap on agent work beside T3.
 //
@@ -36,10 +36,11 @@ export const PATTERNS = [
 
 /**
  * Files of compute's own mechanism (the one system), relative to the compute repo, and why each may name a priority or a
- * cap. None of them is passed a CPU cap or a lower priority by any caller on Jon's PC (host-guard.mjs winJobLimits).
+ * cap. On Jon's PC no caller passes a CPU cap, and only background work gets a lower priority (host-guard.mjs winJobLimits).
  */
 export const ALLOWED = [
-  [/^tools\/compute-supervise-blood\//, "the Job Object container (kill-on-close, RAM ceiling); it can apply a cap only when a caller passes one, and none does"],
+  [/^tools\/compute-supervise-blood\//, "the Job Object container (kill-on-close, RAM ceiling; below-normal and low I/O for background jobs); no caller passes a CPU cap"],
+  [/^tools\/trash-reaper-blood\//, "the delete reaper runs in Windows background mode on purpose, so a big delete never stalls the PC"],
   [/^tools\/pc-sandbox\//, "the contained side T3 server's sandbox, not the live T3"],
   [/^tools\/compute-pool\/(?:vps-guard|door)\./, "Linux runner and game-host slices; being replaced by shared runner seats (door leftovers item 9)"],
   [/^tools\/compute-pool\/self-throttle(?:-exceptions)?\./, "this check and its exceptions list"],
