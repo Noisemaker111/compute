@@ -16,6 +16,8 @@ T3 Code already ships everything needed for remote workers:
 
 ## 2. Host-Agnostic Setup & Lifecycle (`t3-worker.mjs`, `t3-worker-bootstrap.sh`)
 
+Permanent fleet hosts are the entries in `tokens-and-context/harness/hosts.json`: `4thwall sync` gives them the CLIs and subscription settings and keeps the PC's tunnel tasks, and `bun run t3:release` in `customize` gives them T3 as the `t3.service` user unit. Do not set those up by hand. The script and config below are for temporary workers.
+
 Hosts are configured in `~/.compute-fleet/t3-workers.json` with a `boat` or `ssh` driver. A `gcp` driver exists but [cannot start a VM](cloud.md#google-cloud-platform-switched-off).
 - **Bootstrap any Ubuntu/Debian host**: `bash tools/compute-pool/t3-worker-bootstrap.sh --label cloud-worker-1 --port 3773`
   - Installs Node/Bun/git/gh/ripgrep/Playwright deps, `t3` loopback-only systemd service (`enable-linger`, `t3 browser setup`), official unmodified provider CLIs, periodic 5-min dirty-worktree checkpoint timer (`refs/heads/wip/cloud/<host>/<branch>`, never `main`), and a blocking GCP Spot preemption event watcher (`t3-worker-preempt-watch.sh`).
