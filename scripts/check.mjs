@@ -140,12 +140,12 @@ async function placeNotRun(records, nodeTests) {
       continue;
     }
     const pattern = namePattern(g.names);
-    // compute-fleet's tests are vitest, run from the fleet folder like its own check does.
+    // compute-fleet's tests run from the fleet folder, where its bunfig.toml preload is.
     const runner = nodeTests.includes(g.file)
       ? ["node", "--test", `--test-name-pattern=${pattern}`, g.file]
       : g.file.startsWith("compute-fleet/")
-        ? // The placed checkout installs only the root's dependencies; the fleet's own (vitest) come from its lockfile.
-          ["bash", "-c", `cd compute-fleet && bun install --frozen-lockfile >/dev/null && bun run test '${g.file.slice("compute-fleet/".length)}' -t '${pattern}'`]
+        ? // The placed checkout installs only the root's dependencies; the fleet's own come from its lockfile.
+          ["bash", "-c", `cd compute-fleet && bun install --frozen-lockfile >/dev/null && bun test './${g.file.slice("compute-fleet/".length)}' -t '${pattern}'`]
         : // A ./ path: bun runs a file not named *.test.ts (a split body, <name>.tests.ts) only when given as a path.
           ["bun", "test", `./${g.file}`, "-t", pattern];
     // The placed run gets its own state dir in the job's checkout, never the machine's real compute state.

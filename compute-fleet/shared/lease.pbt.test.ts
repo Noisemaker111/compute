@@ -1,6 +1,6 @@
 import { expect } from "vitest";
 import { gen, property } from "@anomaly/tear/pbt";
-import { propTest } from "@anomaly/tear/pbt/vitest";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import { choosePlace, type Candidate, type Lease } from "./lease";
 
 const PLACES = ["pc:gpu", "boat:warm-1", "vps", "pc"] as const;

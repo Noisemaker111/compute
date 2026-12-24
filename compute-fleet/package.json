@@ -7,7 +7,7 @@
     "dev": "vite --port 4174 --host 127.0.0.1",
     "build": "vite build",
     "check-types": "node scripts/bundle-agent.mjs && tsc --noEmit",
-    "test": "vitest run",
+    "test": "bun test shared src worker worker-agent",
     "test:tear": "tear test shared/lease.tear.ts shared/queue.tear.ts --runs 200",
     "check": "bun run check-types && bun run test && bun run build",
     "deploy": "bun scripts/deploy.mjs deploy",
