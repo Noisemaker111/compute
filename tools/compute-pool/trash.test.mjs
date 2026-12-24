@@ -6,25 +6,27 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { premise } from "../premise.mjs";
 import { removeTree, trashReaper } from "./trash.mjs";
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "trash-reaper-blood");
 const win = process.platform === "win32";
+// Windows builds the reaper on first use (nativeExe); elsewhere the tests build it with Blood.
+const built = premise(win ? "os=windows" : "cmd:blood", import.meta.url);
+const onWindows = premise("os=windows", import.meta.url);
 
 function reaper(dir) {
   if (win) return trashReaper({});
   const exe = path.join(dir, "trash-reaper");
   const r = spawnSync("blood", ["build", "--release", "-o", exe], { cwd: SRC, encoding: "utf8" });
-  if (r.error) return null;
   assert.equal(r.status, 0, r.stdout + r.stderr);
   return exe;
 }
 
-test("a tree with a junction inside is tossed and drained; what the junction points at survives", (t) => {
+built.gate(test)("a tree with a junction inside is tossed and drained; what the junction points at survives", (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "trash-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const exe = reaper(dir);
-  if (!exe) return t.skip("blood is not installed");
   const keep = path.join(dir, "keep");
   const victim = path.join(dir, "victim");
   mkdirSync(path.join(keep, "deep"), { recursive: true });
@@ -53,11 +55,10 @@ test("a tree with a junction inside is tossed and drained; what the junction poi
   assert.ok(existsSync(path.join(keep, "deep", "precious.txt")), refused.stdout + refused.stderr);
 });
 
-test("a toss succeeds while a drain is busy in the same trash, and that drain takes it too", async (t) => {
+built.gate(test)("a toss succeeds while a drain is busy in the same trash, and that drain takes it too", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "trash-busy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const exe = reaper(dir);
-  if (!exe) return t.skip("blood is not installed");
   const trash = path.join(dir, ".trash");
   for (const name of ["big", "second"]) {
     mkdirSync(path.join(dir, name));
@@ -80,18 +81,17 @@ test("a toss succeeds while a drain is busy in the same trash, and that drain ta
   assert.deepEqual(readdirSync(trash), []);
 });
 
-test("toss refuses the home folder", (t) => {
+built.gate(test)("toss refuses the home folder", (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "trash-home-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const exe = reaper(dir);
-  if (!exe) return t.skip("blood is not installed");
   const r = spawnSync(exe, ["toss", "--no-drain", os.homedir()], { encoding: "utf8" });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /refused/);
 });
 
 // Only the garbage delete runs in the background: agent jobs stay Normal (supervise-priority.test.mjs).
-test("drain deletes at background CPU and very low I/O priority", { skip: !win && "Windows priority classes" }, (t) => {
+onWindows.gate(test)("drain deletes at background CPU and very low I/O priority", (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "trash-prio-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const exe = reaper(dir);
