@@ -69,28 +69,28 @@
       "when": [
         "tools/compute-cli-blood/**"
       ],
-      "run": "if command -v blood >/dev/null 2>&1; then cd tools/compute-cli-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
+      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd tools/compute-cli-blood && blood check --all-errors && blood test --release"
     },
     {
       "name": "compute-supervise-blood check & test",
       "when": [
         "tools/compute-supervise-blood/**"
       ],
-      "run": "if command -v blood >/dev/null 2>&1; then cd tools/compute-supervise-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
+      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd tools/compute-supervise-blood && blood check --all-errors && blood test --release"
     },
     {
       "name": "trash-reaper-blood check & test",
       "when": [
         "tools/trash-reaper-blood/**"
       ],
-      "run": "if command -v blood >/dev/null 2>&1; then cd tools/trash-reaper-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
+      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd tools/trash-reaper-blood && blood check --all-errors && blood test --release"
     },
     {
       "name": "compute-give-blood check & test",
       "when": [
         "apps/compute-give-blood/**"
       ],
-      "run": "if command -v blood >/dev/null 2>&1; then cd apps/compute-give-blood && blood check --all-errors && blood test --release; else echo 'skip: blood not installed on this runner'; fi"
+      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd apps/compute-give-blood && blood check --all-errors && blood test --release"
     }
   ],
   "leak": {
