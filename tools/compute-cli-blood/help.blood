@@ -1,7 +1,7 @@
 /// Top-level CLI argument routing and `compute help` text (exact parity with `tools/compute.mjs`).
 namespace compute_cli
 
-pub const SHORT_HELP: str = "compute <cmd...>             Run it on the best machine now; output streams, changed files come back\ncompute --here <cmd...>      Keep a machine-bound task here (dev server, local port, Windows-only test)\ncompute --gpu <cmd...>       On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)\ncompute --out <glob> <cmd>   Also bring back files git ignores (build output)\ncompute --inputs <json> <cmd>  Cache SHA-256 pinned inputs on a configured Linux SSH host\ncompute --file <path|->      Run a Bash script from a file or stdin (-)\ncompute --need quiet <cmd>   A machine to itself for a timed run (a fresh VM, never a shared box); fails if none\ncompute --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s> <cmd>   End on an event, never a timeout\ncompute check | test | build This repo's own check, test or build, routed the same way\ncompute status | why last | ps | stop <id> | cost   Machines and load | why it went there | jobs | stop one | spend\nPut compute flags first. Use -- before a command that shares a compute name, e.g. compute -- node --help.\nSeparate arguments stay literal. For pipes, pass one Bash line, e.g. compute 'make 2>&1 | tail -20' (pipefail).\ncompute help all | compute help <command>   Everything else"
+pub const SHORT_HELP: str = "compute: runs a command on the best machine; output streams, changed files come back. You never pick one.\n\nEveryday:\n  compute 'bun test src/db.test.ts'      # one Bash line; pipes work: compute 'make 2>&1 | tail -20' (pipefail)\n  compute check | test | build           # this repo's own check, test or build\n  compute --here bun run dev             # stays on this machine (dev server, local port, Windows-only test)\n  compute status                         # machines and their load\n  compute why last                       # where the last job went and why; also: ps | stop <id> | cost\n\n  --gpu             On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)\n  --out <glob>      Also bring back files git ignores (build output)\n  --inputs <json>   Cache SHA-256 pinned inputs on a configured Linux SSH host\n  --file <path|->   Run a Bash script from a file or stdin (-)\n  --need quiet      A machine to itself for a timed run (a fresh VM, never a shared box); fails if none\n  --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s>     End on an event, never a timeout\nPut compute flags first. Use -- before a command that shares a compute name, e.g. compute -- node --help.\ncompute help all | compute help <command>   Everything else"
 
 pub enum Route {
     Sub(str),
@@ -23,6 +23,23 @@ pub fn is_subcommand_word(word: str) -> bool {
 
 priv fn is_status_only_flag(a: str) -> bool {
     a == "--fast" || a == "--local" || a == "--json"
+}
+
+priv fn same_tail(a: str, x: u64, b: str, y: u64) -> bool {
+    if x > a.len() || y > b.len() || a.len() - x != b.len() - y { return false }
+    for i in 0..a.len() - x {
+        if a.byte(x + i) != b.byte(y + i) { return false }
+    }
+    true
+}
+
+/// One letter added, dropped, changed, or two neighbours swapped.
+pub fn one_slip(a: str, b: str) -> bool {
+    if a == b { return false }
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if same_tail(a, i + 1, b, i + 1) || same_tail(a, i + 1, b, i) || same_tail(a, i, b, i + 1) { return true }
+    i + 1 < a.len() && i + 1 < b.len() && a.byte(i) == b.byte(i + 1) && a.byte(i + 1) == b.byte(i) && same_tail(a, i + 2, b, i + 2)
 }
 
 /// Exact parity with `tools/compute.mjs routeArgs(argv)`.
@@ -53,6 +70,13 @@ pub fn route_args(argv: Vec<str>) -> Route {
     }
     if all_status {
         return .Sub("status")
+    }
+    // A lone word one slip from a built-in (`compute statsu`) used to become a job on another machine.
+    if argv.len() == 1u64 && a0.len() >= 4 {
+        let targets: Vec<str> = ["status", "check", "test", "build", "why", "tail", "stop", "cost", "help", "doctor", "queue", "collect", "usage"]
+        for w in targets {
+            if one_slip(a0, w) { return .Hint("compute ${w}") }
+        }
     }
     .Sub("exec")
 }

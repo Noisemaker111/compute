@@ -2301,18 +2301,22 @@ const STATUS_ONLY = new Set(["--fast", "--local", "--json"]);
  * What `compute help`, `compute --help` and `compute run --help` print: one screen, the forms that cover everyday use.
  * No flag in it is required, and none picks a machine: compute decides that (help.test.mjs snapshots this text).
  */
-export const SHORT_HELP = `compute <cmd...>             Run it on the best machine now; output streams, changed files come back
-compute --here <cmd...>      Keep a machine-bound task here (dev server, local port, Windows-only test)
-compute --gpu <cmd...>       On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)
-compute --out <glob> <cmd>   Also bring back files git ignores (build output)
-compute --inputs <json> <cmd>  Cache SHA-256 pinned inputs on a configured Linux SSH host
-compute --file <path|->      Run a Bash script from a file or stdin (-)
-compute --need quiet <cmd>   A machine to itself for a timed run (a fresh VM, never a shared box); fails if none
-compute --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s> <cmd>   End on an event, never a timeout
-compute check | test | build This repo's own check, test or build, routed the same way
-compute status | why last | ps | stop <id> | cost   Machines and load | why it went there | jobs | stop one | spend
+export const SHORT_HELP = `compute: runs a command on the best machine; output streams, changed files come back. You never pick one.
+
+Everyday:
+  compute 'bun test src/db.test.ts'      # one Bash line; pipes work: compute 'make 2>&1 | tail -20' (pipefail)
+  compute check | test | build           # this repo's own check, test or build
+  compute --here bun run dev             # stays on this machine (dev server, local port, Windows-only test)
+  compute status                         # machines and their load
+  compute why last                       # where the last job went and why; also: ps | stop <id> | cost
+
+  --gpu             On a GPU (--gpu=24 for GB of VRAM, --gpu=h100 for a tier, --gpu=3070! for this PC's card)
+  --out <glob>      Also bring back files git ignores (build output)
+  --inputs <json>   Cache SHA-256 pinned inputs on a configured Linux SSH host
+  --file <path|->   Run a Bash script from a file or stdin (-)
+  --need quiet      A machine to itself for a timed run (a fresh VM, never a shared box); fails if none
+  --until-log <re> | --until-port <port> | --fail-on <re> | --stall <s>     End on an event, never a timeout
 Put compute flags first. Use -- before a command that shares a compute name, e.g. compute -- node --help.
-Separate arguments stay literal. For pipes, pass one Bash line, e.g. compute 'make 2>&1 | tail -20' (pipefail).
 compute help all | compute help <command>   Everything else`;
 
 /** The `compute help all` text, generated from the command spec. */
@@ -2339,6 +2343,17 @@ export function helpFor(usage, word) {
   return out.length ? out.join("\n") : null;
 }
 
+const TYPO_TARGETS = ["status", "check", "test", "build", "why", "tail", "stop", "cost", "help", "doctor", "queue", "collect", "usage"];
+
+/** One letter added, dropped, changed, or two neighbours swapped. */
+function oneSlip(a, b) {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (a[i] === b[i]) i++;
+  const rest = (x, y) => a.slice(x) === b.slice(y);
+  return rest(i + 1, i + 1) || rest(i + 1, i) || rest(i, i + 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && rest(i + 2, i + 2));
+}
+
 /** What a command line asks for: a subcommand, `help`, `status` (nothing or only status flags), or `exec` (run a command). */
 export function routeArgs(argv) {
   const a0 = argv[0];
@@ -2350,6 +2365,9 @@ export function routeArgs(argv) {
   if (a0 === "runs" && (argv.length === 1 || argv[1] === "--limit")) return { hint: "compute ps for running jobs or compute why last for the last result" };
   if (a0 === "issues" && argv[1] === "list") return { hint: "compute why last for the last result or compute tail last for its log" };
   if (!argv.length || argv.every((a) => STATUS_ONLY.has(a))) return { sub: "status" };
+  // A lone word one slip from a built-in (`compute statsu`) used to become a job on another machine.
+  const near = argv.length === 1 && a0.length >= 4 && TYPO_TARGETS.find((w) => oneSlip(a0, w));
+  if (near) return { hint: `compute ${near}` };
   return { sub: "exec" };
 }
 

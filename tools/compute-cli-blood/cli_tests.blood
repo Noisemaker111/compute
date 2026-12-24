@@ -22,6 +22,11 @@ test "route_args parity" {
     assert(route_args(["runs", "--limit", "5"]) is .Hint(_))
     assert(route_args(["issues", "list"]) is .Hint(_))
     assert(route_args(["hosts", "extra"]) is .Sub("exec"))
+    assert(route_args(["statsu"]) is .Hint(_))
+    assert(route_args(["chekc"]) is .Hint(_))
+    assert(route_args(["make"]) is .Sub("exec"))
+    assert(route_args(["statsu", "x"]) is .Sub("exec"))
+    for line in SHORT_HELP.split("\n") { assert(line.len() <= 120) }
 }
 
 test "gpu_need and parse_need parity" {
