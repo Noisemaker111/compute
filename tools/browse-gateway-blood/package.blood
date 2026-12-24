@@ -11,4 +11,5 @@ Package {
             libs: ["bcrypt", "psapi"]
         }
     }
+    toolchain: "0.0.21"
 }

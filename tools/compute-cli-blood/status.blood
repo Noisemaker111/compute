@@ -163,6 +163,7 @@ priv fn parse_pc_probe_json(
     let bytes: Vec<u8> = std.bytes.of_str(pr.stdout.trim())
     let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
     if j_field(c, "games") is .Some(gc) {
+        let gc = gc
         let ok: bool = try {
             loop {
                 let .Some(el) = gc.next_elem()? else { break }
@@ -177,6 +178,7 @@ priv fn parse_pc_probe_json(
         let _ = ok
     }
     if j_field(c, "agentGames") is .Some(ac) {
+        let ac = ac
         let ok: bool = try {
             loop {
                 let .Some(el) = ac.next_elem()? else { break }
@@ -191,6 +193,7 @@ priv fn parse_pc_probe_json(
         let _ = ok
     }
     if j_field(c, "heavy") is .Some(hc) {
+        let hc = hc
         let ok: bool = try {
             loop {
                 let .Some(el) = hc.next_elem()? else { break }
@@ -485,6 +488,7 @@ priv fn print_vps_from_daemon(
         for (uk, ulbl) in [("gameUnits", "game"), ("measureUnits", "measurement"), ("idleUnits", "idle slice")] {
             let items: Vec<str> = []
             if j_field(hs, uk) is .Some(uc) {
+                let uc = uc
                 let ok_u: bool = try {
                     loop {
                         let .Some(el) = uc.next_elem()? else { break }
@@ -501,6 +505,7 @@ priv fn print_vps_from_daemon(
         }
     }
     if j_field(c, "vpsThreads") is .Some(vt) {
+        let vt = vt
         let ok_t: bool = try {
             loop {
                 let .Some(el) = vt.next_elem()? else { break }
@@ -678,6 +683,7 @@ pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
                 let bytes: Vec<u8> = std.bytes.of_str(fleet_r.body)
                 let fc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
                 if j_field(fc, "nodes") is .Some(nc) {
+                    let nc = nc
                     let vps_host: str = vps_hostname_of(cfg)
                     let node_lines: Vec<str> = []
                     let online_n: u64 = 0u64

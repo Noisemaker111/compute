@@ -19,4 +19,5 @@ Package {
             libs: ["dl"]
         }
     }
+    toolchain: "0.0.21"
 }

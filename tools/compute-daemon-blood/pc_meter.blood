@@ -323,6 +323,7 @@ pub fn PcMeter.apply(mut m: PcMeter, msg: ProbeCpuMsg) {
         let k: str = ws_keys[i].clone()
         let v: u64 = ws_sum.lookup(k) ?? 0u64
         if b.fam.lookup(k) is .Some(st) {
+            let st = st
             if v > st.peak_ws {
                 st.peak_ws = v
                 b.fam.insert(k, st)
@@ -471,12 +472,14 @@ pub fn parse_pc_probe_cpu_line(line: str) -> ProbeLine {
         let sys_kernel: u64 = 0u64
         let sys_user: u64 = 0u64
         if c.get_field("sys")? is .Some(sc) {
+            let sc = sc
             if sc.next_elem()? is .Some(e0) { sys_idle = e0.as_u64()? }
             if sc.next_elem()? is .Some(e1) { sys_kernel = e1.as_u64()? }
             if sc.next_elem()? is .Some(e2) { sys_user = e2.as_u64()? }
         }
         let up: Vec<ProbeUpRow> = []
         if c.get_field("up")? is .Some(uc) {
+            let uc = uc
             loop {
                 let row_opt: Option<std.json.Cursor> = uc.next_elem()?
                 let .Some(rc) = row_opt else { break }
@@ -500,6 +503,7 @@ pub fn parse_pc_probe_cpu_line(line: str) -> ProbeLine {
         }
         let gone: Vec<u64> = []
         if c.get_field("gone")? is .Some(gc) {
+            let gc = gc
             loop {
                 let e_opt: Option<std.json.Cursor> = gc.next_elem()?
                 let .Some(ec) = e_opt else { break }
@@ -974,6 +978,7 @@ pub fn sample_door_runners_json() -> (str, u64) needs { std.sys.Fs, std.sys.Env,
     try {
         let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
         if root.get_field("runners")? is .Some(rc) {
+            let rc = rc
             loop {
                 let e_opt: Option<std.json.Cursor> = rc.next_elem()?
                 let .Some(e) = e_opt else { break }
@@ -1164,6 +1169,7 @@ priv fn sample_one_runner(spec: str, load_cmd: str) -> str needs { std.sys.Fs, s
     try {
         let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(ls_out).view_of())
         if root.get_field("sandboxes")? is .Some(sc) {
+            let sc = sc
             loop {
                 let e_opt: Option<std.json.Cursor> = sc.next_elem()?
                 let .Some(e) = e_opt else { break }

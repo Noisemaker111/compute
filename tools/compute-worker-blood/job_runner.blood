@@ -53,6 +53,7 @@ pub fn parse_job_request(msg_json: str, service_lease: bool) -> Option<JobReques
         let outs: Vec<str> = []
         if !service_lease {
             if c.get_field("outs")? is .Some(oc) {
+                let oc = oc
                 if oc.kind()? is std.json.Kind.Array {
                     loop {
                         let elem_opt: Option<std.json.Cursor> = oc.next_elem()?

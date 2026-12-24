@@ -929,6 +929,7 @@ pub fn parse_verify_json(stdout: str, exit_code: i32, checked_at: str, digest: O
         let has_results: bool = false
         let has_failed: bool = false
         if c.get_field("results")? is .Some(rc) {
+            let rc = rc
             if rc.kind()? is std.json.Kind.Array {
                 has_results = true
                 loop {
@@ -945,6 +946,7 @@ pub fn parse_verify_json(stdout: str, exit_code: i32, checked_at: str, digest: O
                 }
             }
         } else if c.get_field("failed")? is .Some(fc) {
+            let fc = fc
             if fc.kind()? is std.json.Kind.Array {
                 has_failed = true
                 loop {

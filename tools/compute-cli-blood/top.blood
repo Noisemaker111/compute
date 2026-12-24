@@ -88,6 +88,7 @@ priv fn accumulate_bucket(
     minutes.push(PcMinuteStat { pct: pct_opt, agent_pct: ag_opt })
 
     if j_field(b, "fam") is .Some(fc) {
+        let fc = fc
         let ok_fam: bool = try {
             loop {
                 let .Some(fld) = fc.next_field()? else { break }
@@ -139,6 +140,7 @@ pub fn build_pc_hour_report(hist_json: str, top_n: u64) -> Option<PcHourReport> 
     let bucket_count: u64 = 0u64
 
     if j_field(c, "ring") is .Some(rc) {
+        let rc = rc
         let ok_ring: bool = try {
             loop {
                 let .Some(b) = rc.next_elem()? else { break }

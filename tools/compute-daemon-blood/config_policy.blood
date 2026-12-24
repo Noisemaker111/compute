@@ -302,6 +302,7 @@ pub fn parse_guard_policy_json(txt: str, roles: Map<str, str>) -> GuardPolicy {
             if !u.is_empty() { base.updated_at = u }
         }
         if root.get_field("hosts")? is .Some(hc) {
+            let hc = hc
             loop {
                 let f_opt: Option<std.json.Field> = hc.next_field()?
                 let .Some(f) = f_opt else { break }
@@ -313,6 +314,7 @@ pub fn parse_guard_policy_json(txt: str, roles: Map<str, str>) -> GuardPolicy {
             }
         }
         if root.get_field("pinnedLocal")? is .Some(pc) {
+            let pc = pc
             let seen: Set<str> = Set.new<str>()
             loop {
                 let e_opt: Option<std.json.Cursor> = pc.next_elem()?

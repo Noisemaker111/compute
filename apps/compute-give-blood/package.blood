@@ -14,4 +14,5 @@ Package {
             libs: ["pthread"]
         }
     }
+    toolchain: "0.0.21"
 }

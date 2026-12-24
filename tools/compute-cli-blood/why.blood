@@ -146,6 +146,7 @@ pub fn format_why_json(raw_json: str, owner_lbl: str) -> Vec<str> {
         if n_runs > 0i64 {
             let per_parts: Vec<str> = []
             if j_field(hc, "byPlace") is .Some(bp) {
+                let bp = bp
                 let ok_bp: bool = try {
                     loop {
                         let .Some(fld) = bp.next_field()? else { break }
@@ -191,6 +192,7 @@ pub fn format_why_json(raw_json: str, owner_lbl: str) -> Vec<str> {
     }
 
     if j_field(c, "candidates") is .Some(cands) {
+        let cands = cands
         let ok_c: bool = try {
             let idx_c: u64 = 0u64
             loop {

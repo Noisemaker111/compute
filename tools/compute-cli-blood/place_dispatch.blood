@@ -428,6 +428,7 @@ pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Ve
             let fc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
             let vps_host: str = vps_hostname_of(cfg)
             if j_field(fc, "nodes") is .Some(nc) {
+                let nc = nc
                 let ok_nodes: bool = try {
                     loop {
                         let .Some(n) = nc.next_elem()? else { break }

@@ -11,4 +11,5 @@ Package {
             libs: ["winhttp", "bcrypt", "psapi"]
         }
     }
+    toolchain: "0.0.21"
 }

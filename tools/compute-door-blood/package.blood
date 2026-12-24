@@ -8,4 +8,5 @@ Package {
             c_sources: ["sys_shim.c"]
         }
     }
+    toolchain: "0.0.21"
 }
