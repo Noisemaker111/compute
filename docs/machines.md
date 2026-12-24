@@ -93,7 +93,7 @@ compute toolchains bake vps --apply
 
 ## Keeping a Windows PC smooth
 
-**Jobs run at full speed.** A job that runs on the PC, an agent's included, runs at Normal CPU and I/O priority with no CPU cap. When the PC is busy, work that Linux can do goes to a remote box, and work that needs the PC waits for room under the ~70% whole-PC target. Only the trash drain below runs in the background.
+**Jobs run at full speed.** A job that runs on the PC, an agent's included, runs at Normal CPU and I/O priority with no CPU cap. When the PC is busy, work that Linux can do goes to a remote box, and work that needs the PC waits for room under the ~70% whole-PC target. Only the trash drain below runs in the background. Linux hosts managed by `4thwall sync` (tokens-and-context) are the one exception on the server side: all logins together are held to 80% of the cores by a kernel `CPUQuota` on `user.slice`, with 3 whole cores kept back on a host that has live game maps.
 
 **Big deletes return at once.** `trash-reaper toss <path>` renames a tree into its volume's `.trash` (`~/.trash` on the home volume) and starts a drain. `trash-reaper drain` deletes what is there at background CPU and very low I/O priority, and removes junctions as links without following them. There is no resident service: each toss starts a drain, which exits when the trash is empty. Build it with `node tools/native.mjs build trash-reaper`.
 

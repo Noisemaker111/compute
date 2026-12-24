@@ -6,7 +6,8 @@
 //
 // One system decides where and when work runs: compute. Heavy work is remote by default; on Jon's PC one admission rule
 // (pc-budget.mjs: a ~70% whole-PC target, the game first) decides whether a job starts, and whatever runs runs at Normal
-// priority with no CPU cap. T3 and chats are never throttled. 2026-12-21 (asks 11, 39, 40): tools had each invented
+// priority with no CPU cap. T3 and chats are never throttled on the PC. (Linux hosts have one kernel ceiling, 2026-12-24:
+// tokens-and-context `4thwall sync` holds user.slice at 80% of the cores.) 2026-12-21 (asks 11, 39, 40): tools had each invented
 // their own: `start /low` on gates (whose tests then failed asserting Normal priority and were rerun), per-command Job
 // Object caps in the bash shim, thread caps, a 35% pool-job cap and a 40% cap on agent work beside T3.
 //
