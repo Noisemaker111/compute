@@ -999,8 +999,6 @@ async function runJobLive(opts, snap, id, live) {
         limits: chosen.limits ?? null,
         git: ws?.head ? { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted } : null,
         stat: Boolean(events.stall || events.spin),
-        // A door runner counts this job in its seats (runner-seats.mjs); one that is full sends it elsewhere.
-        seatCores: need.cores || 1,
         ...(inlineBoxLease ? { boxLease: inlineBoxLease } : {}),
         // A holder's vps lease dies with this process (the mux cancels the holder); the job's supervisor takes it over.
         ...(box && chosen.place === "vps" ? { boxLeaseHeld: true } : {}),

@@ -43,7 +43,7 @@ export const ALLOWED = [
   [/^tools\/compute-supervise-blood\//, "the Job Object container (kill-on-close, RAM ceiling); it can apply a cap only when a caller passes one, and none does"],
   [/^tools\/trash-reaper-blood\//, "the delete reaper runs in Windows background mode on purpose, so a big delete never stalls the PC"],
   [/^tools\/pc-sandbox\//, "the contained side T3 server's sandbox, not the live T3"],
-  [/^tools\/compute-pool\/(?:vps-guard|door)\./, "Linux runner and game-host slices; being replaced by shared runner seats (door leftovers item 9)"],
+  [/^tools\/compute-pool\/(?:vps-guard|door)\./, "Linux runner and game-host slices"],
   [/^tools\/compute-pool\/self-throttle(?:-exceptions)?\./, "this check and its exceptions list"],
   [/^tools\/compute-pool\/host-share\./, "the game host's share: every other login is idle-weight beside Jon's live game servers, on purpose (like vps-guard's game-host slice)"],
   [/^tools\/compute\/(?:sandbox-bench|smoothness-bench|smooth)\./, "benches that measure what a priority class does to the desktop"],
