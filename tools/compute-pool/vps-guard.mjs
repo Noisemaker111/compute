@@ -174,7 +174,7 @@ export function ioDelegated(uid = process.getuid?.(), root = CGROUP) {
 
 export function poolSystemdArgs(limits, io = false) {
   // No CPU cap and no idle weight on the pool: both are reset (an empty assignment clears an older runtime value), and
-  // seats and placement are the only throttle. RAM stays bounded.
+  // placement is the only throttle. RAM stays bounded.
   const props = [
     "CPUQuota=",
     "CPUWeight=",
@@ -289,7 +289,7 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length, do
   };
 }
 
-/** Durable 75% MemoryHigh / IOWeight=50 cgroup v2 slices + sshd protection for any Linux worker host (a fleet server, Boat, GCP); no CPU cap (seats and placement are the throttle). */
+/** Durable 75% MemoryHigh / IOWeight=50 cgroup v2 slices + sshd protection for any Linux worker host (a fleet server, Boat, GCP); no CPU cap (placement is the throttle). */
 export function renderLinuxHostGuardUnits({ cores = os.cpus().length, io = true } = {}) {
   const ceil = linuxSliceCeiling({ cores });
   const sliceBody = (desc, withIo) => [

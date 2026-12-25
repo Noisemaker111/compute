@@ -58,7 +58,7 @@ test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   });
 
   const units = renderLinuxHostGuardUnits({ cores: 12, io: true });
-  // No CPU cap on a fleet host's slices: on a door runner its seats are the throttle (runner-seats.mjs).
+  // No CPU cap on a fleet host's slices: placement is the only throttle.
   assert.doesNotMatch(units["/etc/systemd/system/compute-pool.slice"], /CPUQuota|CPUWeight/);
   assert.doesNotMatch(units["/etc/systemd/system/compute.slice"], /CPUQuota|CPUWeight/);
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^MemoryHigh=75%$/m);
@@ -66,7 +66,7 @@ test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   assert.match(units["/etc/systemd/system/ssh.service.d/50-compute-guard.conf"], /^CPUWeight=10000$/m);
 });
 
-test("remoteScript keeps RAM and IO bounded on Linux remotes, with no thread or CPU cap (seats are the throttle)", () => {
+test("remoteScript keeps RAM and IO bounded on Linux remotes, with no thread or CPU cap (placement is the throttle)", () => {
   const s = remoteScript({ id: "cj-test01", nonce: "abcd", tarBytes: 0, cmd: "cargo test" });
   assert.ok(!s.includes("CARGO_BUILD_JOBS"), "no thread cap");
   assert.ok(s.includes(`MemoryHigh=${LINUX_MEM_HIGH_PCT}%`));
