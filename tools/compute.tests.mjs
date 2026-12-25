@@ -674,6 +674,8 @@ grep() {
       "ctl --user start compute-pool.slice",
       "ctl --user set-property --runtime compute-pool.slice " + properties,
       "scope --user", "scope --scope", "scope --quiet", `scope --unit=cw-${id}-<pid>`, "scope --slice=compute-pool.slice",
+      // Every job has a ceiling of its own inside the pool's.
+      ...["-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill"].map((a) => `scope ${a}`),
       "payload",
     ]);
   }
@@ -2263,7 +2265,7 @@ test("VPS PSI, CPU, live and projected load, leases and low memory overflow to p
     [{ psi: { cpu10: 15 } }, [], "PSI cpu 15% >= 15%"],
     [{ psi: { mem10: 5 } }, [], "PSI mem 5% >= 5%"],
     [{ psi: { io10: 20 } }, [], "PSI io 20% >= 20%"],
-    [{ cpuPct: 70 }, [], "CPU 70% >= 70%"],
+    [{ cpuPct: 92 }, [], "CPU 92% >= 92% hard ceiling"],
     [{ load1: 8 }, [], "load 8.0 >= 8 pool cores"],
     [{ load1: 7.6 }, [], "load 7.6 + 1 requested > 8.5"],
     [{}, held, "8 cores leased + 1 requested > 8 pool cores"],

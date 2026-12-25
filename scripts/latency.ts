@@ -76,7 +76,8 @@ export function probeState(env: Record<string, string | undefined> = process.env
  */
 // The helper list is tools/native.mjs's (a copy here had already lost procs.cs and specs.cs).
 const BUILD_CMD: Record<string, string> = { "pc-probe": "tools\\compute\\build.cmd", "win-supervise": "tools\\compute-pool\\build-supervise.cmd" };
-export const NATIVE_HELPERS = Object.entries(HELPERS).map(([name, h]) => ({ exe: h.exe, sources: h.sources, build: BUILD_CMD[name] }));
+const buildCmd = (name: string, dir?: string) => BUILD_CMD[name] ?? `\`blood build\` in ${dir}`;
+export const NATIVE_HELPERS = Object.entries(HELPERS).map(([name, h]) => ({ exe: h.exe, sources: h.sources, build: buildCmd(name, (h as { dir?: string }).dir) }));
 
 /** Why this checkout cannot stand for the real install (a native helper missing or older than its source), or []. */
 export function nativeHelperProblems(root: string, platform: string = process.platform): string[] {

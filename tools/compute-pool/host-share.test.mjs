@@ -116,7 +116,7 @@ test("drop-ins: every login slice idle-weight by default, the game logins at nor
   ]);
 });
 
-const ks5 = (hostSplit) => ({ reachable: true, cores: 8, cpuPct: 100, load1: 15, ramAvailGb: 40, diskFreeGb: 500, psi: { cpu10: 60, mem10: 0, io10: 0 }, hostSplit });
+const ks5 = (hostSplit) => ({ reachable: true, cores: 8, cpuPct: 85, load1: 15, ramAvailGb: 40, diskFreeGb: 500, psi: { cpu10: 60, mem10: 0, io10: 0 }, hostSplit });
 
 test("placement: a full game host share sends heavy work to Boat/Colab first with the reason, and a free share keeps it on the box at load 15", () => {
   const need = parseNeed("cpu");

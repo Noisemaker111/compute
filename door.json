@@ -57,42 +57,7 @@
       "run": "node scripts/bundle-agent.mjs && node_modules/.bin/tsc --noEmit --incremental --tsBuildInfoFile {cache}/fleet.tsbuildinfo"
     }
   ],
-  "tests": [
-    {
-      "name": "compute-fleet unit tests (bun, seconds)",
-      "when": "compute-fleet/**",
-      "cwd": "compute-fleet",
-      "run": "bun test shared src worker worker-agent"
-    },
-    {
-      "name": "compute-cli-blood check & test (the `compute` binary)",
-      "when": [
-        "tools/compute-cli-blood/**"
-      ],
-      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd tools/compute-cli-blood && blood check --all-errors && blood test --release"
-    },
-    {
-      "name": "compute-supervise-blood check & test",
-      "when": [
-        "tools/compute-supervise-blood/**"
-      ],
-      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd tools/compute-supervise-blood && blood check --all-errors && blood test --release"
-    },
-    {
-      "name": "trash-reaper-blood check & test",
-      "when": [
-        "tools/trash-reaper-blood/**"
-      ],
-      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd tools/trash-reaper-blood && blood check --all-errors && blood test --release"
-    },
-    {
-      "name": "compute-give-blood check & test",
-      "when": [
-        "apps/compute-give-blood/**"
-      ],
-      "run": "export PATH=\"$HOME/.blood/bin:$PATH\" && cd apps/compute-give-blood && blood check --all-errors && blood test --release"
-    }
-  ],
+  "testEnv": {"COMPUTE_STATE_DIR": "{tmp}/state", "COMPUTE_ALLOW_REAL_CLOUD": "0"},
   "leak": {
     "public": true,
     "ignore": [

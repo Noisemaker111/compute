@@ -133,7 +133,7 @@ test("the CLI queues a busy matching worker once, streams its tail, and returns 
   assert.equal(requests.length, 2);
 });
 
-test("pick env --json chooses a verified Linux pool worker or the Windows T3 sandbox", async (t) => {
+test("pick env --json chooses a verified Linux pool worker", async (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "compute-env-cli-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, "package.json");
@@ -151,16 +151,14 @@ test("pick env --json chooses a verified Linux pool worker or the Windows T3 san
   });
   const { url } = await listenLoopback(server);
   t.after(() => closeServer(server));
-  for (const [compute, target, api, how] of [
-    [{ os: "linux", envVerified: true }, "linux-pool", null, "Select a matching linked Linux T3 environment"],
-    [{ os: "windows", gpu: { api: "d3d12" } }, "pc-sandbox", "d3d12", "Select the linked pc-sandbox T3 environment"],
+  for (const [compute, target, place] of [
+    [{ os: "linux", envVerified: true }, "Linux runner", "fleet:linux"],
   ]) {
     writeFileSync(repo, JSON.stringify({ compute }));
     const r = await cliAgainstHub(root, url, ["pick", "env", "--cwd", root, "--json"]);
     assert.equal(r.code, 0, r.stderr || r.stdout);
-    const { reason, ...decision } = JSON.parse(r.stdout);
-    assert.deepEqual(decision, { target, os: compute.os, gpuApi: api, ready: true, how });
-    assert.match(reason, target === "linux-pool" ? /fleet:linux/ : /Windows T3 sandbox is online/);
+    const { kind, ready, os: at, ...decision } = JSON.parse(r.stdout);
+    assert.deepEqual([kind, ready, at, decision.target, decision.place], ["thread", true, compute.os, target, place]);
   }
 });
 

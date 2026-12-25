@@ -52,9 +52,8 @@ describe("native helper guard", () => {
     const root = tree(1_000_000);
     try {
       const p = nativeHelperProblems(root, "win32");
-      expect(p).toHaveLength(2);
-      expect(p[0]).toContain("pc-probe.exe is missing");
-      expect(p[1]).toContain("win-supervise.exe is missing");
+      expect(p.map((l) => l.split(" is missing; build it with ")[0])).toEqual(NATIVE_HELPERS.map((h) => h.exe));
+      expect(p.join()).not.toContain("undefined");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
