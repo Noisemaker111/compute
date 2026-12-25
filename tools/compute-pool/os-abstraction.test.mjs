@@ -23,6 +23,7 @@ test("explicit OS capability table: OS-agnostic tools route to Linux; tiny Windo
     "pytest -q",
     "git.exe status",
     "rg foo src",
+    "cargo +1.99.1 xwin build --target x86_64-pc-windows-msvc --release",
   ]) {
     const c = classifyOsCapability(cmd);
     assert.equal(c.scope, "os-agnostic", `${cmd} -> ${JSON.stringify(c)}`);
