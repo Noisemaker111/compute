@@ -37,7 +37,7 @@ import { needsProvision } from "./provision.mjs";
 import { GPU_APIS } from "./profile.mjs";
 import { hostShareVerdict } from "./host-share.mjs";
 import { pcOverTarget } from "./pc-budget.mjs";
-import { dialsForHost, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
+import { dialsForHost, HARD_CPU_PCT, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
 import { readClosedPlaces } from "./game-host.mjs";
 import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
@@ -694,7 +694,8 @@ function buildRaw(need, snap) {
       const ramUsedPct = vps.ramTotalGb > 0 && vps.ramAvailGb != null
         ? Math.round(((vps.ramTotalGb - vps.ramAvailGb) / vps.ramTotalGb) * 100)
         : null;
-      const cpuBusy = share ? (share.full ? share.reason : null)
+      const cpuBusy = vps.cpuPct != null && vps.cpuPct >= HARD_CPU_PCT ? `busy (CPU ${vps.cpuPct}% >= ${HARD_CPU_PCT}% hard ceiling)`
+        : share ? (share.full ? share.reason : null)
         : vpsDials.spillCpuPct < 100 && vps.cpuPct >= vpsCpuLimit ? `busy (CPU ${vps.cpuPct}% >= ${vpsCpuLimit}%)`
         : load != null && load >= capacityCores ? `busy (load ${load.toFixed(1)} >= ${capacityCores} pool cores)`
         : load != null && load + reqCores > capacityCores + 0.5 ? `busy (load ${load.toFixed(1)} + ${reqCores} requested > ${capacityCores + 0.5})`
@@ -752,6 +753,10 @@ function buildRaw(need, snap) {
       }
       const nodeDials = dialsForHost(`fleet:${n.id}`, snap.guardPolicy ?? null);
       const nodeCpuPct = n.telemetry?.cpuPct;
+      if (nodeCpuPct != null && nodeCpuPct >= HARD_CPU_PCT) {
+        notes.push(`fleet ${n.label}: busy (CPU ${nodeCpuPct}% >= ${HARD_CPU_PCT}% hard ceiling, spilling to next coolest node)`);
+        continue;
+      }
       if (nodeDials.spillCpuPct < 100 && nodeCpuPct != null && nodeCpuPct >= nodeDials.spillCpuPct) {
         notes.push(`fleet ${n.label}: busy (CPU ${nodeCpuPct}% >= ${nodeDials.spillCpuPct}%, spilling to next coolest node)`);
         continue;

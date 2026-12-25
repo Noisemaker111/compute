@@ -83,17 +83,17 @@ test("live host-load.json triggers fluid spillover at >= 70% CPU or >= 75% RAM a
   assert.equal(hostOverloaded(f, 101_000), null);
 
   writeHostLoad({ at: 100_000, cpuPct: SPILL_CPU_PCT, ramUsedPct: 50 }, f);
-  assert.match(hostOverloaded(f, 101_000) ?? "", /host CPU 70% >= 70%/);
+  assert.match(hostOverloaded(f, 101_000) ?? "", new RegExp(`host CPU ${SPILL_CPU_PCT}% >= ${SPILL_CPU_PCT}%`));
 
   writeHostLoad({ at: 100_000, cpuPct: 20, ramUsedPct: SPILL_RAM_PCT }, f);
-  assert.match(hostOverloaded(f, 101_000) ?? "", /host RAM 75% >= 75%/);
+  assert.match(hostOverloaded(f, 101_000) ?? "", new RegExp(`host RAM ${SPILL_RAM_PCT}% >= ${SPILL_RAM_PCT}%`));
 
   // Stale reading (> 15 s) never triggers false spillover.
   assert.equal(hostOverloaded(f, 120_000), null);
 });
 
-test("placement enforces 70% CPU / 75% RAM spillover across PC, VPS, and fleet nodes and orders fleet nodes coolest-first", () => {
-  assert.match(pcPressure({ cpuPct: 20, ramTotalGb: 64, ramFreeGb: 14 }) ?? "", /RAM 78% used \(>= 75%\)/);
+test("placement enforces 80% CPU / 80% RAM spillover across PC, VPS, and fleet nodes and orders fleet nodes coolest-first", () => {
+  assert.match(pcPressure({ cpuPct: 20, ramTotalGb: 64, ramFreeGb: 10 }) ?? "", new RegExp(`RAM 84% used \\(>= ${SPILL_RAM_PCT}%\\)`));
   assert.equal(pcPressure({ cpuPct: 20, ramTotalGb: 64, ramFreeGb: 32 }), null);
 
   const mkNode = (id, label, cpuPct, ramFreeGb, ramTotalGb = 48) => ({
@@ -106,10 +106,10 @@ test("placement enforces 70% CPU / 75% RAM spillover across PC, VPS, and fleet n
     caps: ["workspace"],
   });
   const snap = {
-    vps: { reachable: true, cores: 8, cpuPct: 72, load1: 2, ramTotalGb: 64, ramAvailGb: 40, diskFreeGb: 200 },
+    vps: { reachable: true, cores: 8, cpuPct: 82, load1: 2, ramTotalGb: 64, ramAvailGb: 40, diskFreeGb: 200 },
     fleetNodes: [
-      mkNode("hot-cpu", "hot-cpu", 75, 40),
-      mkNode("hot-ram", "hot-ram", 10, 10, 48), // 79% RAM used -> spills
+      mkNode("hot-cpu", "hot-cpu", 85, 40),
+      mkNode("hot-ram", "hot-ram", 10, 8, 48), // 83% RAM used -> spills
       mkNode("warm-node", "warm-node", 40, 30),
       mkNode("cool-node", "cool-node", 8, 40),
     ],
@@ -122,9 +122,9 @@ test("placement enforces 70% CPU / 75% RAM spillover across PC, VPS, and fleet n
   const { candidates, notes } = buildCandidates(parseNeed("cpu"), snap);
   assert.deepEqual(candidates.map((c) => c.place), ["fleet:cool-node", "fleet:warm-node"]);
   assert.equal(candidates[0].ssh, "pool-box", "SSH-reachable Linux fleet node carries direct ssh-mux alias");
-  assert.ok(notes.some((n) => /vps: busy \(CPU 72% >= 70%\)/.test(n)));
-  assert.ok(notes.some((n) => /fleet hot-cpu: busy \(CPU 75% >= 70%/.test(n)));
-  assert.ok(notes.some((n) => /fleet hot-ram: busy \(RAM 79% >= 75%/.test(n)));
+  assert.ok(notes.some((n) => new RegExp(`vps: busy \\(CPU 82% >= ${SPILL_CPU_PCT}%\\)`).test(n)));
+  assert.ok(notes.some((n) => new RegExp(`fleet hot-cpu: busy \\(CPU 85% >= ${SPILL_CPU_PCT}%`).test(n)));
+  assert.ok(notes.some((n) => new RegExp(`fleet hot-ram: busy \\(RAM 83% >= ${SPILL_RAM_PCT}%`).test(n)));
 });
 
 test("logGuardEvent appends os-clamp/spillover rows to cmd-history.jsonl without polluting readCmdHistory averages", (t) => {

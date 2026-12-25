@@ -52,6 +52,7 @@ In a project directory, preview the detected tests with `compute test --dry-run`
 compute test
 compute status --fast
 compute ps
+compute place --kind thread --json
 compute tail last -f
 ```
 

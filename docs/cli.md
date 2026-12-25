@@ -50,6 +50,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute gcp [status \| ps [--fast] \| sync [--no-push] \| guard [--vm-day <usd>] \| credit <usd> [--as-of <ISO>] \| prices \| sweep \| door [up\|down\|status]] [--json]` | Every rented GCP VM, disk, IP and bucket with $/h and accrued $, official hub credit, prices, orphan sweep (starting VMs is switched off in code) | |
 | `compute gcp record --event up\|down --name <vm> [--zone z --machine m --disk-gb N --gpu L4[:N] --spot\|--on-demand --egress-gb N --project-tag repo] [--no-push\|--dry-run] [--json]` | A script that made or deleted a VM itself reports it: usage row, fresh gcp-status.json, hub push | |
 | `compute pick env [--cwd <dir>] [--json]` | Pick a T3 environment using the repo target profile and live pool | |
+| `compute place [--kind job\|thread\|door] [--need <need>] [--cmd <cmd>] [--cwd <dir>] [--runners a,b,c] [--json]` | Single source of truth for job, T3 thread, and door runner placement from live fleet load | |
 
 ### Routing order
 

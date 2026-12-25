@@ -1066,7 +1066,12 @@ export async function placementSnapshot(need, opts = {}) {
   const early = orderFor();
   // A box whose game host share is full (host-share.mjs) cannot take new heavy work: probe Boat and the rest now.
   const shareFull = (box) => Boolean(hostShareVerdict(box?.hostSplit, 1)?.full);
-  if (fleetFacts && tier !== "full" && !shareFull(view) && view?.reachable && !excluded.has("vps") && vpsFirstIn(fleetFacts.routing, early ? rankKeys(["vps", "boat", "colab", "pc", "gcp"], early.cpu).keys : null)) {
+  const hasOtherFleetNode = (routing) => {
+    const off = new Set(routing?.disabled ?? []);
+    if ((routing?.cpuOrder ?? []).some((k) => k.startsWith("fleet:") && !off.has(k))) return true;
+    return Object.keys(readHostSshByNode()).some((id) => !off.has(`fleet:${id}`));
+  };
+  if (fleetFacts && tier !== "full" && !shareFull(view) && view?.reachable && !excluded.has("vps") && !hasOtherFleetNode(fleetFacts.routing) && vpsFirstIn(fleetFacts.routing, early ? rankKeys(["vps", "boat", "colab", "pc", "gcp"], early.cpu).keys : null)) {
     const { colab, gcp } = cold();
     return { vps: view, vpsNode: fleetFacts.vpsNode, fleetNodes: [], leases: [], colab, gcp, onVps: IS_VPS, routing: fleetFacts.routing, costOrder: early, ...deferred("vps is first and answered for itself"), boxHop: hop };
   }
@@ -2220,6 +2225,9 @@ export const LEGACY_RUN = {
   "gpu-lease": (argv) => runGpuLeaseCli(argv.slice(1)),
   gcp: (argv) => gcpCommand(argv.slice(1), argv.includes("--json")),
   "pick-env": (argv) => pickEnvCommand(argv.slice(2)),
+  place: async (argv) => (await import("./compute-pool/place-unified.mjs")).placeCommand(argv.slice(1), {
+    placementSnapshot, buildCandidates, probePc, probeVps, probeFleetHub, probeT3Link, findVpsNode, loadRepoProfile, profileNeedTokens,
+  }),
   disk: (argv) => diskCommand(argv.slice(1)),
   clean: async (argv) => (await import("./compute-pool/clean.mjs")).main(argv.slice(1)),
   "pc-sandbox": (argv) => pcSandboxCommand(argv.slice(1)),

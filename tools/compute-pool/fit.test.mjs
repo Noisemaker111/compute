@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { choosePlace } from "../../compute-fleet/shared/lease.ts";
 import { ALL_CORES_RE, fitFor, jobWeight, leasedAt, orderByFit } from "./fit.mjs";
+import { freeDoorCores, MAX_CPU_PCT, placeThread, rankDoorRunners } from "./place-unified.mjs";
 import { buildCandidates, FIT_RESERVE, parseNeed } from "./place.mjs";
 import { readSeeds } from "./facts.mjs";
 
@@ -229,4 +230,22 @@ test("contiguous fitting flat hosts (pool-box + game-host) load-balance coolest-
     leases: [{ place: "fleet:worker-east", cores: 4 }],
   }, R);
   assert.deepEqual(r5.candidates.map((c) => c.place), ["fleet:worker-east", "boat:new", "vps"]);
+});
+
+test("placeThread and rankDoorRunners balance across PC, game host, and fleet nodes under 80% target / 92% hard ceiling", () => {
+  const mkSnap = ({ pcCpu = 25, gameCores = 2.0, hostIdle = 1.5, hostCpu = 45, poolCpu = 2 } = {}) => ({
+    pc: { local: true, cores: 24, cpuPct: pcCpu, ramFreeGb: 32, ramTotalGb: 64, diskFreeGb: 500, activeGames: [], gpu: { name: "RTX 3070", utilPct: 0, vramUsedMb: 1900, vramTotalMb: 8192 } },
+    vpsNode: { id: "gh", label: "game-host", hardware: { hostname: "game-host" } },
+    vps: { reachable: true, t3Active: true, cores: 8, cpuPct: hostCpu, load1: 3.5, ramAvailGb: 40, ramTotalGb: 64, diskFreeGb: 150, hostSplit: { cores: 8, windowS: 10, gameCores, measureCores: 0, systemCores: 0.1, idleCores: hostIdle } },
+    fleetNodes: [{ id: "worker-east", label: "pool-box", online: true, hardware: { platform: "linux", cores: 12, ramTotalGb: 48, diskTotalGb: 200 }, telemetry: { cpuPct: poolCpu, ramFreeGb: 42, diskFreeGb: 190 }, limits: { enabled: true, maxCores: 12, maxRamGb: 42, maxCpuPct: 100 } }],
+    t3Links: { localEnvId: "env-pc", links: [{ environmentId: "env-gh", label: "game-host", reachable: true }, { environmentId: "env-pb", label: "pool-box-worker", reachable: true }] },
+  });
+  assert.equal(placeThread("os=linux", mkSnap({ hostIdle: 2.0, hostCpu: 50, poolCpu: 2 })).target, "pool-box-worker");
+  assert.equal(placeThread("cpu", mkSnap({ gameCores: 1.5, hostIdle: 0.2, hostCpu: 20, poolCpu: 70 })).target, "game-host");
+  const full = placeThread("os=linux", mkSnap({ gameCores: 4.5, hostIdle: 2.5, hostCpu: 88, poolCpu: 95 }));
+  assert.equal(full.ready, false);
+  assert.match(full.machines.find((m) => m.target === "pool-box-worker").skipReason, new RegExp(`>= ${MAX_CPU_PCT}%`));
+  for (const n of ["os=windows", "gpu", "rtx3070", "local"]) assert.equal(placeThread(n, mkSnap({ pcCpu: 35, poolCpu: 2 })).target, "pc");
+  assert.equal(freeDoorCores({ cores: 16, doorBusyPct: 95, state: "up" }), 0);
+  assert.deepEqual(rankDoorRunners(["a", "b"], { file: "/nonexistent/fleet-load.json", now: 1 }).ordered, ["a", "b"]);
 });

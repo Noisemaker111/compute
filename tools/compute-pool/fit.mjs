@@ -53,7 +53,7 @@ export function placeKind(c) {
 /** The place class history is kept under (ledger.mjs placeClass): "vps", "pc", "boat", "fleet", ... */
 const histClass = (c) => String(c?.place ?? "").split(":")[0];
 
-export const LOAD_BALANCE_MARGIN = 0.2;
+export const LOAD_BALANCE_MARGIN = 0.15;
 
 /**
  * The job's expected weight at a candidate whose machine has `machineCores` cores.

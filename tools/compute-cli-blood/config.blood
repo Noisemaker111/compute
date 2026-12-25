@@ -8,8 +8,8 @@ pub const WIN_CPU_CAP_PCT: i64 = 70i64
 pub const WIN_RAM_CAP_PCT: i64 = 60i64
 pub const LINUX_CPU_CAP_PCT: i64 = 70i64
 pub const LINUX_MEM_HIGH_PCT: i64 = 75i64
-pub const SPILL_CPU_PCT: i64 = 70i64
-pub const SPILL_RAM_PCT: i64 = 75i64
+pub const SPILL_CPU_PCT: i64 = 80i64
+pub const SPILL_RAM_PCT: i64 = 80i64
 
 pub struct ComputeConfig {
     pub owner_name: str,
