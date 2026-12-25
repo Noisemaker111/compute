@@ -91,6 +91,10 @@ compute toolchains bake vps
 compute toolchains bake vps --apply
 ```
 
+## Keeping disks clean
+
+`compute clean` lists what this machine can give back; `compute clean --apply` does it. It removes only what rebuilds itself (idle Cargo targets and runner-slot Blood stores, temp files, kept job output, Blood cache over 4 GB), T3 worktrees whose threads are all settled and whose work is committed and pushed, and it hardlinks identical Blood objects. Clean main checkouts are fast-forwarded; dirty or diverged ones are only named. Each user on a box cleans their own files, so run it as both the worker and the runner user. Over 80% full, the landing tool starts `compute clean --auto` after a run (once an hour).
+
 ## Keeping a Windows PC smooth
 
 **Jobs run at full speed.** A job that runs on the PC, an agent's included, runs at Normal CPU and I/O priority with no CPU cap. When the PC is busy, work that Linux can do goes to a remote box, and work that needs the PC waits for room under the ~70% whole-PC target. Only the trash drain below runs in the background. Linux hosts managed by `4thwall sync` (tokens-and-context) are the one exception on the server side: all logins together are held to 80% of the cores by a kernel `CPUQuota` on `user.slice`, with 3 whole cores kept back on a host that has live game maps.

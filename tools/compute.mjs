@@ -1758,8 +1758,7 @@ function hookCommand(args) {
   return 0;
 }
 
-/** compute disk [...]: Auto Disk Hygiene (tools/compute-pool/disk-hygiene.ts, Bun); dry run unless --apply. */
-function diskCommand(args) {
+function diskCommand(args) { // tools/compute-pool/disk-hygiene.ts (Bun); dry run unless --apply
   const script = path.join(__dirname, "compute-pool", "disk-hygiene.ts");
   const r = spawnSync(IS_WIN ? "bun.exe" : "bun", [script, ...args], { stdio: "inherit" });
   if (r.error) {
@@ -2222,6 +2221,7 @@ export const LEGACY_RUN = {
   gcp: (argv) => gcpCommand(argv.slice(1), argv.includes("--json")),
   "pick-env": (argv) => pickEnvCommand(argv.slice(2)),
   disk: (argv) => diskCommand(argv.slice(1)),
+  clean: async (argv) => (await import("./compute-pool/clean.mjs")).main(argv.slice(1)),
   "pc-sandbox": (argv) => pcSandboxCommand(argv.slice(1)),
   gpu: (argv) => gpuCommand(argv.slice(1)),
   catalog: (argv) => catalogCommand(argv.slice(1)),
