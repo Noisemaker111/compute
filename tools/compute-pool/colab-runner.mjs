@@ -6,7 +6,7 @@
 // reverse tunnel to the hub (the first ssh runner in ~/.door/config.json). Colab empties ~/.ssh/authorized_keys after each
 // of its own connections and has its sshd on port 2222, so ours has another key file and port. The tunnel's key is made in
 // the session, replaces the one before it, and may only open that one port on the hub and read the game mods Steam does
-// not serve (contentScript).
+// not serve and the pinned build inputs (contentScript).
 //
 // The state file is what `door` reads: { state: "starting" | "ready" | "down", ssh: [options], notBefore, why }. "ready"
 // means reachable; which repos the session may check is on the session itself (~/door/.passed/<repo>, written once that
@@ -75,14 +75,25 @@ chmod 600 ~/.ssh/door_keys
 cat ~/.ssh/tunnel.pub ~/.ssh/door_host.pub
 `;
 
-/** On the hub: what the tunnel's key may read. Only files this account can read go, so the session sees what it sees. */
+/**
+ * On the hub: what the tunnel's key may read. Only files this account can read go, so the session sees what it sees.
+ * Nothing is compressed: gzip at idle weight on a busy hub was slower than the link (40 MB/s).
+ */
 export const contentScript = `#!/usr/bin/env bash
 # What a Colab door session may read here (compute tools/compute-pool/colab-runner.mjs). The rest of the server is on Steam.
-[ "\${SSH_ORIGINAL_COMMAND:-}" = mods ] || exit 1
-cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
-mods=()
-for m in [0-9]*.mod; do n=\${m%.mod}; [ -r "$m" ] && [ -r "$n/mod.info" ] && mods+=("$m" "$n"); done
-exec nice -n 19 tar -czf - --ignore-failed-read "\${mods[@]}"
+set -- \${SSH_ORIGINAL_COMMAND:-}
+case "\${1:-}" in
+  mods)
+    cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
+    mods=()
+    for m in [0-9]*.mod; do n=\${m%.mod}; [ -r "$m" ] && [ -r "$n/mod.info" ] && mods+=("$m" "$n"); done
+    exec nice -n 19 tar -cf - --ignore-failed-read "\${mods[@]}"
+    ;;
+  input) # a pinned build input, by its SHA-256
+    [[ "\${2:-}" =~ ^[0-9a-f]{64}$ ]] && exec cat ~/.cache/compute-pool/inputs-v1/"$2"
+    ;;
+esac
+exit 1
 `;
 
 /** On the hub: this session's key in place of the last one's, and the port freed of a tunnel whose session vanished. */
