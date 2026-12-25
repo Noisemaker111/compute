@@ -1023,7 +1023,7 @@ mkdir -p "$x" && printf '#!/bin/sh\\n' > "$x/chrome-headless-shell" && chmod +x 
     const first = await runRemote(ws, "echo ran", { cache, env, prelude: install() });
     assert.equal(first.code, 0, first.err.join("\n"));
     assert.deepEqual(first.out, ["ran"], "the command runs whatever the browser step found");
-    assert.deepEqual(callsMade(), ["install chromium"]);
+    assert.deepEqual(callsMade(), ["install chromium"], `calls: ${callsMade()}\n${first.err.join("\n")}\nPATH ${env.PATH}\nBASH_ENV ${env.BASH_ENV}`);
     assert.match(said(first)[0], /Playwright 1\.64\.1's chromium-1248 chromium_headless_shell-1248 not on this box, installing it once/);
     assert.match(said(first)[1], /Chromium ready in \d+ ms/);
     assert.match(said(first)[2], /Chromium lacks system libraries here: libnss3\.so\. They did not install/, "no passwordless sudo: it says what is missing");
