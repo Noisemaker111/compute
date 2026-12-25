@@ -6,13 +6,13 @@
 // reverse tunnel to the hub (the first ssh runner in ~/.door/config.json). Colab empties ~/.ssh/authorized_keys after each
 // of its own connections and has its sshd on port 2222, so ours has another key file and port. The tunnel's key is made in
 // the session, replaces the one before it, and may only open that one port on the hub and read the game mods Steam does
-// not serve (contentScript).
+// not serve and the pinned build inputs (contentScript).
 //
 // The state file is what `door` reads: { state: "starting" | "ready" | "down", ssh: [options], notBefore, why }. "ready"
 // means reachable; which repos the session may check is on the session itself (~/door/.passed/<repo>, written once that
 // repo's own trunk has passed there: `door setup-runner`).
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { colabEnv, colabSshArgs, ensurePoolKey, localSessions, POOL_KEY, reapIdleColabWarm, startSession, stopSession } from "./colab.mjs";
@@ -75,14 +75,25 @@ chmod 600 ~/.ssh/door_keys
 cat ~/.ssh/tunnel.pub ~/.ssh/door_host.pub
 `;
 
-/** On the hub: what the tunnel's key may read. Only files this account can read go, so the session sees what it sees. */
+/**
+ * On the hub: what the tunnel's key may read. Only files this account can read go, so the session sees what it sees.
+ * Nothing is compressed: gzip at idle weight on a busy hub was slower than the link (40 MB/s).
+ */
 export const contentScript = `#!/usr/bin/env bash
 # What a Colab door session may read here (compute tools/compute-pool/colab-runner.mjs). The rest of the server is on Steam.
-[ "\${SSH_ORIGINAL_COMMAND:-}" = mods ] || exit 1
-cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
-mods=()
-for m in [0-9]*.mod; do n=\${m%.mod}; [ -r "$m" ] && [ -r "$n/mod.info" ] && mods+=("$m" "$n"); done
-exec nice -n 19 tar -czf - --ignore-failed-read "\${mods[@]}"
+set -- \${SSH_ORIGINAL_COMMAND:-}
+case "\${1:-}" in
+  mods)
+    cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
+    mods=()
+    for m in [0-9]*.mod; do n=\${m%.mod}; [ -r "$m" ] && [ -r "$n/mod.info" ] && mods+=("$m" "$n"); done
+    exec nice -n 19 tar -cf - --ignore-failed-read "\${mods[@]}"
+    ;;
+  input) # a pinned build input, by its SHA-256
+    [[ "\${2:-}" =~ ^[0-9a-f]{64}$ ]] && exec cat ~/.cache/compute-pool/inputs-v1/"$2"
+    ;;
+esac
+exit 1
 `;
 
 /** On the hub: this session's key in place of the last one's, and the port freed of a tunnel whose session vanished. */
@@ -150,7 +161,7 @@ async function connect(hub, log) {
 const answers = async (ssh) => (await sshRun(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ...ssh, "colab-door"], "true\n")).code === 0;
 
 /** Brings the session up when it does not answer. One at a time; a second caller leaves at once. */
-export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}) {
+export async function colabRunnerUp({ log = console.log, now = Date.now(), output = "inherit" } = {}) {
   assertCloudAllowed("colab", "door runner");
   const lock = await tryLocalLock("colab-door-up");
   if (!lock) return log("colab-runner: already starting"), 0;
@@ -181,7 +192,7 @@ export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}
     // door's own setup: its tools, then each repo's content, clone and build, which go on in the session by themselves.
     const door = path.join(os.homedir(), "Projects", "tokens-and-context", "tools", "door", "door.mjs");
     if (!existsSync(door)) throw new Error("no door checkout to set the runner up from");
-    return await new Promise((resolve) => spawn(process.execPath, [door, "setup-runner", COLAB_DOOR], { stdio: "inherit", windowsHide: true }).on("close", (code) => resolve(code ?? 1)));
+    return await new Promise((resolve) => spawn(process.execPath, [door, "setup-runner", COLAB_DOOR], { stdio: ["ignore", output, output], windowsHide: true }).on("close", (code) => resolve(code ?? 1)));
   } catch (e) {
     writeColabDoor({ state: "down", why: e.message.slice(0, 300), notBefore: Date.now() + REFUSED_MS });
     log(`colab-runner: ${e.message}`);
@@ -191,8 +202,13 @@ export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}
   }
 }
 
-/** `compute colab-runner [status]` */
+/** `compute colab-runner [status]`; door starts it detached with `--log <file>`, where there is no terminal to write to. */
 export async function colabRunnerCommand(argv) {
+  const at = argv.indexOf("--log");
+  if (at >= 0) {
+    const fd = openSync(argv[at + 1], "a");
+    return colabRunnerUp({ output: fd, log: (t) => writeSync(fd, `${new Date().toISOString()} ${t}\n`) });
+  }
   if (argv[0] !== "status") return colabRunnerUp();
   const st = readColabDoor();
   const died = st.state === "starting" && Date.now() - st.at > STARTING_MS;
