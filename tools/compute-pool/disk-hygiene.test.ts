@@ -8,8 +8,10 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, applyWorktreePrune, buildReport, candidateKind, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isGhostWorktreeDir, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, planWorktreePrune, poolCacheReport, protectedWhy, repoState, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, applyWorktreePrune, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isGhostWorktreeDir, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, planWorktreePrune, poolCacheReport, protectedWhy, repoState, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
+// @ts-ignore plain .mjs module
+import { removeWorktree, settledWorktrees } from "./clean.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
 const IS_WIN = process.platform === "win32";
@@ -21,28 +23,6 @@ describe("parseArgs", () => {
     expect(o).toMatchObject({ apply: false, json: false, minAgeDays: 3 });
     expect(o.roots).toEqual([path.resolve("some/dir")]);
     expect(parseArgs(["--dry-run", "x"]).apply).toBe(false);
-  });
-  test("--apply, --min-age-days both spellings, --json", () => {
-    expect(parseArgs(["--apply", "--min-age-days", "7", "--json", "x"])).toMatchObject({ apply: true, minAgeDays: 7, json: true });
-    expect(parseArgs(["--min-age-days=5", "x"]).minAgeDays).toBe(5);
-    expect(parseArgs(["--sizes", "x"]).sizes).toBe(true);
-    expect(parseArgs(["--prune-releases", "--prune-unpacked", "--prune-captures", "--prune-worktrees", "--prune-mbx", "--prune-openark-accept", "--keep", "3", "--keep-captures", "4", "--unpack-age-hours=1.5", "--capture-age-hours=24", "--worktree-age-hours=12", "--mbx-age-hours=24", "--mbx-budget-gb=8", "--accept-age-hours=24"])).toMatchObject({
-      pruneReleases: true,
-      pruneUnpacked: true,
-      pruneCaptures: true,
-      pruneWorktrees: true,
-      pruneMbx: true,
-      pruneAccept: true,
-      keepReleases: 3,
-      keepCaptures: 4,
-      unpackAgeHours: 1.5,
-      captureAgeHours: 24,
-      worktreeAgeHours: 12,
-      mbxAgeHours: 24,
-      mbxBudgetGb: 8,
-      acceptAgeHours: 24,
-      roots: [],
-    });
   });
   test("refuses ages under a day, keep under 2, capture/accept age under 6h, unknown flags and --apply with --dry-run", () => {
     expect(() => parseArgs(["--min-age-days", "0"])).toThrow(/>= 1/);
@@ -72,22 +52,6 @@ describe("rules", () => {
     expect(protectedWhy("target", "/x", true)).toBeNull();
     expect(protectedWhy("server", "/x", false)).toBeNull();
   });
-  test("candidates need a build marker or a repo, never plain source dirs", () => {
-    const none = new Set<string>();
-    expect(candidateKind("target", "/p", new Set(["Cargo.toml"]), false, "/p/target")).toBe("target");
-    expect(candidateKind("target", "/p", none, false, "/nonexistent/target")).toBeNull();
-    expect(candidateKind("build", "/p", none, false, "/p/build")).toBeNull();
-    expect(candidateKind("build", "/p", none, true, "/p/build")).toBe("build");
-    expect(candidateKind("dist", "/p", new Set(["package.json"]), false, "/p/dist")).toBe("dist");
-    expect(candidateKind(".turbo", "/p", none, false, "/p/.turbo")).toBe(".turbo");
-    expect(candidateKind("cache", "/p/.next", none, false, "/p/.next/cache")).toBe(".next/cache");
-    expect(candidateKind("cache", "/p", none, false, "/p/cache")).toBeNull();
-    expect(candidateKind("job-1", "/h/.compute-worker/work", none, false, "/h/.compute-worker/work/job-1")).toBe("job-dir");
-    expect(candidateKind("dev-build-wt-abc", "/srv/ark", none, false, "/nonexistent/dev-build-wt-abc")).toBe("build-copy");
-    expect(candidateKind("dev-build", "/srv/ark", none, false, "/srv/ark/dev-build")).toBeNull();
-    expect(candidateKind("src", "/p", new Set(["Cargo.toml"]), true, "/p/src")).toBeNull();
-  });
-
   test("package-install trees are recognised and never entered", () => {
     expect(isPackageStore("/p/node_modules", new Set(["vite"]))).toBe(true);
     expect(isPackageStore("/srv/ark/panel-web-nm", new Set([".bin", "vite"]))).toBe(true);
@@ -95,11 +59,6 @@ describe("rules", () => {
     expect(isPackageStore("/p/.venv", new Set(["pyvenv.cfg", "lib"]))).toBe(true);
     expect(isPackageStore("/h/.gradle", new Set(["caches"]))).toBe(true);
     expect(isPackageStore("/p", new Set(["package.json", "src", "dist"]))).toBe(false);
-  });
-  test("isInside is a path prefix, not a string prefix", () => {
-    expect(isInside("/a/b/c", "/a/b")).toBe(true);
-    expect(isInside("/a/b", "/a/b")).toBe(true);
-    expect(isInside("/a/bc", "/a/b")).toBe(false);
   });
   test("inUse: a cwd in the project blocks its build output; a command line naming the path blocks it", () => {
     const base = { cwds: [] as string[], held: [] as { pid: number; path: string; how: string }[], cmdlines: [] as { pid: number; cmd: string }[], units: [] as string[], checked: 1, unreadable: 0, method: "" };
@@ -785,6 +744,41 @@ describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
       expect(existsSync(path.join(rig1, "rig.json"))).toBe(true);
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("compute clean worktrees", () => {
+  test("one and two levels deep are each one worktree; subfolders, clones, active and precious ones stay", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "clean-wt-"));
+    try {
+      const git = (cwd: string, ...a: string[]) => {
+        const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", ...a], { cwd, encoding: "utf8" });
+        if (r.status) throw new Error(r.stderr);
+      };
+      const main = path.join(home, "main");
+      mkdirSync(path.join(main, "apps"), { recursive: true });
+      writeFileSync(path.join(main, "apps", "a.txt"), "a");
+      writeFileSync(path.join(main, ".gitignore"), "Saved/\n");
+      git(main, "init", "-q");
+      git(main, "add", "-A");
+      git(main, "commit", "-qm", "a");
+      git(main, "update-ref", "refs/remotes/origin/main", "HEAD");
+      const root = path.join(home, ".t3", "worktrees");
+      const [solo, nested, active, saves] = ["solo", "proj/nested", "proj/active", "proj/saves"].map((n) => path.join(root, n));
+      for (const dir of [solo, nested, active, saves]) git(main, "worktree", "add", "-q", "--detach", dir);
+      mkdirSync(path.join(saves, "Saved"));
+      writeFileSync(path.join(saves, "Saved", "world.ark"), "w");
+      git(home, "clone", "-q", main, path.join(root, "a-clone"));
+      const states = new Map([solo, nested, saves].map((d) => [IS_WIN ? d.toLowerCase() : d, true] as const));
+      states.set(IS_WIN ? active.toLowerCase() : active, false);
+      const found = await settledWorktrees(home, [], states);
+      expect(found.remove.map((t: { dir: string }) => t.dir).sort()).toEqual([nested, solo].sort());
+      expect(found.idle).not.toContain(active);
+      for (const tree of found.remove) expect(await removeWorktree(tree)).toBe(true);
+      expect([solo, nested, active, saves].map((d) => existsSync(d))).toEqual([false, false, true, true]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

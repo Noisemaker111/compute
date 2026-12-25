@@ -7,7 +7,8 @@
 //
 // It only ever removes things that rebuild themselves, plus T3 worktrees whose threads are all settled and whose work is
 // clean and pushed. It works as the user it runs as, so a box with two users (runner and worker) runs it as each.
-// Never entered: anything outside this user's folders, ShooterGame/Saved, /srv/ark.
+// Never entered: anything outside this user's folders, ShooterGame/Saved, /srv/ark, worktrees that stay.
+// The preview answers within PREVIEW_MS: what it could not finish is marked ">=" and said so, never guessed.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,6 +19,8 @@ export const AUTO_PCT = 80;
 const HOUR = 3600_000;
 const GIB = 2 ** 30;
 const BLOOD_CACHE_MAX_GB = 4;
+export const PREVIEW_MS = 8000;
+const NEVER = Number.POSITIVE_INFINITY;
 const OBJECT_DIRS = new Set(["k2-objects", "objs"]);
 const run = promisify(execFile);
 const sh = async (cmd, args, opts = {}) => {
@@ -53,23 +56,50 @@ const freeGb = (dir) => {
   return (s.bavail * s.bsize) / GIB;
 };
 
-/** Newest mtime under `dir`, `depth` levels down. */
-function newest(dir, depth = 3) {
-  let at = stat(dir)?.mtimeMs ?? 0;
-  if (depth > 0)
-    for (const e of ls(dir)) {
-      const p = path.join(dir, e.name);
-      at = Math.max(at, e.isDirectory() ? newest(p, depth - 1) : (stat(p)?.mtimeMs ?? 0));
-    }
-  return at;
+/** Runs `fn` over `items`, 32 at a time. `fn` may push more items. */
+async function pool(items, fn) {
+  let next = 0;
+  let busy = 0;
+  await new Promise((done, fail) => {
+    const pump = () => {
+      while (busy < 32 && next < items.length) {
+        busy++;
+        fn(items[next++]).then(() => {
+          busy--;
+          pump();
+        }, fail);
+      }
+      if (!busy && next >= items.length) done();
+    };
+    pump();
+  });
 }
 
-/** Bytes that deleting `p` would give back: a file another folder still hardlinks costs nothing. */
-function bytes(p) {
+/** Whether anything `depth` levels down was written after `cutoff`; stops at the first such thing. */
+function writtenSince(p, cutoff, depth = 3) {
   const s = stat(p);
-  if (!s) return 0;
-  if (!s.isDirectory()) return s.nlink > 1 ? 0 : s.blocks ? s.blocks * 512 : s.size;
-  return ls(p).reduce((n, e) => n + bytes(path.join(p, e.name)), 0);
+  if (!s) return false;
+  if (s.mtimeMs > cutoff) return true;
+  return depth > 0 && s.isDirectory() && ls(p).some((e) => writtenSince(path.join(p, e.name), cutoff, depth - 1));
+}
+
+/** Bytes that deleting `p` would give back (a file another folder still hardlinks costs nothing), and whether all of it was counted by `deadline`. Links are never followed. */
+async function size(p, deadline) {
+  let total = 0;
+  let whole = true;
+  const this_ = [p];
+  await pool(this_, async (item) => {
+    if (Date.now() > deadline) {
+      whole = false;
+      return;
+    }
+    try {
+      const s = await fs.promises.lstat(item);
+      if (s.isDirectory()) for (const name of await fs.promises.readdir(item)) this_.push(path.join(item, name));
+      else if (s.nlink <= 1) total += s.blocks ? s.blocks * 512 : s.size;
+    } catch {}
+  });
+  return { total, whole };
 }
 
 /** Every path a live process has as cwd, program or open file (Linux; on Windows the rename in `remove` is the guard). */
@@ -103,11 +133,22 @@ function slotHeld(p) {
   }
 }
 
-/** One walk of this user's folders: Blood object folders, Blood stores and cargo targets. */
-export function scan(roots) {
-  const found = { objects: [], stores: [], targets: [] };
-  const walk = (dir, depth) => {
-    const entries = ls(dir);
+/** One walk of this user's folders: Blood object folders, Blood stores and cargo targets. `skip` holds folders left alone. */
+export async function scan(roots, { skip = new Set(), deadline = NEVER } = {}) {
+  const found = { objects: [], stores: [], targets: [], whole: true };
+  const queue = roots.map((dir) => [dir, 9]);
+  await pool(queue, async ([dir, depth]) => {
+    if (skip.has(dir)) return;
+    if (Date.now() > deadline) {
+      found.whole = false;
+      return;
+    }
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
     const names = new Set(entries.map((e) => e.name));
     const base = path.basename(dir);
     if (OBJECT_DIRS.has(base) && /[\\/](\.blood|blood)[\\/]|[\\/]s\d-db[\\/]|[\\/]db[^\\/]*[\\/]/.test(dir)) return void found.objects.push(dir);
@@ -118,10 +159,9 @@ export function scan(roots) {
       if (!e.isDirectory() || e.name === "node_modules" || e.name === ".git" || e.name === "Saved") continue;
       const p = path.join(dir, e.name);
       if (base === ".blood" && e.name.startsWith("store")) found.stores.push(p);
-      walk(p, depth - 1);
+      queue.push([p, depth - 1]);
     }
-  };
-  for (const r of roots) walk(r, 9);
+  });
   return found;
 }
 
@@ -129,11 +169,16 @@ export function scan(roots) {
  * Hardlinks Blood objects that are the same bytes under the same name across stores. Safe because Blood writes an object
  * to a temp file and renames it into place, so no write ever reaches the other link. Nothing is lost.
  */
-export async function dedupe(objectDirs, apply) {
+export async function dedupe(objectDirs, apply, deadline = NEVER) {
   const seen = new Map();
   const pairs = [];
+  let whole = true;
   for (const dir of objectDirs)
     for (const e of ls(dir)) {
+      if (Date.now() > deadline) {
+        whole = false;
+        break;
+      }
       if (!e.isFile() || !/\.(o|obj)$/.test(e.name)) continue;
       const file = path.join(dir, e.name);
       const s = stat(file);
@@ -163,7 +208,7 @@ export async function dedupe(objectDirs, apply) {
     }
   };
   await Promise.all(Array.from({ length: 16 }, worker));
-  return { saved, files };
+  return { saved, files, whole };
 }
 
 /** Renames first, so a folder something holds (Windows) is left whole, then deletes. */
@@ -179,13 +224,13 @@ function remove(p) {
 }
 
 /** Rebuildable things idle long enough, as [why, path] rows. */
-export function stale(home, found, held, now = Date.now()) {
+export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
   const rows = [];
   const listed = new Set();
   const add = (why, p, hours) => {
-    if (listed.has(p)) return;
+    if (listed.has(p) || Date.now() > deadline) return;
     const s = stat(p);
-    if (s && mine(s) && now - newest(p) > hours * HOUR && !inUse(held, p) && !slotHeld(p)) {
+    if (s && mine(s) && !writtenSince(p, now - hours * HOUR) && !inUse(held, p) && !slotHeld(p)) {
       listed.add(p);
       rows.push([why, p]);
     }
@@ -199,6 +244,8 @@ export function stale(home, found, held, now = Date.now()) {
   for (const e of ls(tmp)) if ((e.isDirectory() || e.isFile()) && !keep.test(e.name)) add("temp file idle 6 h", path.join(tmp, e.name), process.platform === "win32" ? 48 : 6);
   return rows;
 }
+
+const key = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
 
 /** Worktree path -> whether every T3 thread using it is settled, archived or deleted. Null: T3's state can't be read. */
 async function threadStates(home) {
@@ -214,8 +261,7 @@ async function threadStates(home) {
       const t = JSON.parse(r.p);
       if (!t.worktreePath) continue;
       const done = Boolean(t.deletedAt || t.archivedAt || t.settledAt || t.settledOverride === "settled") && t.settledOverride !== "active";
-      const key = path.resolve(t.worktreePath);
-      states.set(key, (states.get(key) ?? true) && done);
+      states.set(key(t.worktreePath), (states.get(key(t.worktreePath)) ?? true) && done);
     }
     return states;
   } catch {
@@ -223,24 +269,59 @@ async function threadStates(home) {
   }
 }
 
-/** T3 worktrees safe to remove: no live thread, no process, nothing uncommitted, nothing unpushed. */
-export async function settledWorktrees(home, held, states) {
+/**
+ * The linked worktrees under ~/.t3/worktrees, `<name>` or `<project>/<name>`. A folder holding `.git` is one checkout
+ * and is never looked inside; only a `.git` *file* makes it a linked worktree (a `.git` folder is a clone: left alone).
+ */
+export function worktrees(home) {
   const out = [];
-  if (!states) return out;
+  const visit = (dir, depth) => {
+    const git = stat(path.join(dir, ".git"));
+    if (git) return void (git.isFile() && out.push(dir));
+    if (depth > 0) for (const e of ls(dir)) if (e.isDirectory()) visit(path.join(dir, e.name), depth - 1);
+  };
   const root = path.join(home, ".t3/worktrees");
-  for (const repo of ls(root))
-    for (const e of ls(path.join(root, repo.name))) {
-      const dir = path.join(root, repo.name, e.name);
-      const done = states.get(dir);
-      if (done === false || (done === undefined && Date.now() - newest(dir, 2) < 72 * HOUR)) continue;
-      if (inUse(held, dir) || process.cwd().startsWith(dir)) continue;
-      const dirty = await sh("git", ["-C", dir, "status", "--porcelain"]);
-      if (!dirty.ok || dirty.out) continue;
-      const unpushed = await sh("git", ["-C", dir, "log", "--oneline", "-1", "HEAD", "--not", "--remotes"]);
-      if (!unpushed.ok || unpushed.out) continue;
-      out.push(dir);
-    }
+  for (const e of ls(root)) if (e.isDirectory()) visit(path.join(root, e.name), 1);
   return out;
+}
+
+/** Ignored files that a rebuild does not bring back: a worktree holding one stays. */
+const PRECIOUS = /(^|\/)(Saved|saves|backups)(\/|$)|\.(sqlite|db|gguf|safetensors)$/;
+
+/**
+ * T3 worktrees safe to remove: no live thread, no process, not locked, nothing uncommitted, unpushed or precious.
+ * `idle` lists those whose threads are done (safe to look inside even when they stay); `whole` is false past `deadline`.
+ */
+export async function settledWorktrees(home, held, states, deadline = NEVER) {
+  const found = { remove: [], idle: [], whole: true };
+  if (!states) return found;
+  await pool(worktrees(home), async (dir) => {
+    const done = states.get(key(dir));
+    if (done === false || (done === undefined && writtenSince(dir, Date.now() - 72 * HOUR, 2))) return;
+    if (inUse(held, dir) || key(process.cwd()).startsWith(key(dir))) return;
+    found.idle.push(dir);
+    const git = (...a) => sh("git", ["--no-optional-locks", "-C", dir, ...a], { timeout: Math.max(1, Math.min(60_000, deadline - Date.now())) });
+    const [dirs, status, unpushed] = await Promise.all([
+      git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"),
+      git("status", "--porcelain", "--ignored"),
+      git("log", "--oneline", "-1", "HEAD", "--not", "--remotes"),
+    ]);
+    if (!dirs.ok || !status.ok || !unpushed.ok) {
+      if (Date.now() >= deadline) found.whole = false;
+      return;
+    }
+    const [gitDir, commonDir] = dirs.out.split("\n");
+    const keep = status.out.split("\n").some((l) => l && (!l.startsWith("!! ") || PRECIOUS.test(l.slice(3))));
+    if (!keep && !unpushed.out && !fs.existsSync(path.join(gitDir, "locked"))) found.remove.push({ dir, commonDir });
+  });
+  return found;
+}
+
+/** Deletes without following links or junctions (git's own remove can follow a junction into a shared store). */
+export async function removeWorktree({ dir, commonDir }) {
+  if (!remove(dir)) return false;
+  await sh("git", ["--git-dir", commonDir, "worktree", "prune"]);
+  return true;
 }
 
 /** Fast-forwards each clean main checkout under ~/Projects; a dirty or diverged one is named and left alone. */
@@ -251,7 +332,7 @@ export async function mainCheckouts(home, apply) {
     repos.map(async (dir) => {
       const name = path.basename(dir);
       const git = (...a) => sh("git", ["-C", dir, ...a], { timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
-      if (!(await git("fetch", "-q")).ok) return `${name}: could not fetch`;
+      if (apply && !(await git("fetch", "-q")).ok) return `${name}: could not fetch`;
       const counts = await git("rev-list", "--left-right", "--count", "HEAD...@{upstream}");
       if (!counts.ok) return null;
       const [ahead, behind] = counts.out.split(/\s+/).map(Number);
@@ -266,42 +347,53 @@ export async function mainCheckouts(home, apply) {
 }
 
 export async function clean({ home = os.homedir(), apply = false, log = console.log } = {}) {
-  const gb = (n) => `${(n / GIB).toFixed(1)} GB`;
+  const started = Date.now();
+  const deadline = apply ? NEVER : started + PREVIEW_MS;
+  let whole = true;
+  const gb = (n, all = true) => `${all ? "" : ">="}${(n / GIB).toFixed(1)} GB`;
   const before = freeGb(home);
   log(`compute clean${apply ? "" : " (dry run, add --apply)"}: ${os.hostname()} ${os.userInfo().username}, disk ${diskPct(home)}% full, ${before.toFixed(1)} GB free`);
-  const roots = ["Projects", ".t3/worktrees", "door", ".cache"].map((r) => path.join(home, r));
   const states = await threadStates(home);
   if (!states && fs.existsSync(path.join(home, ".t3/userdata"))) log("  T3 state could not be read: no worktree is removed");
   let held = heldPaths();
 
-  for (const dir of await settledWorktrees(home, held, states)) {
-    const size = bytes(dir);
-    const ok = !apply || (await sh("git", ["-C", dir, "worktree", "remove", dir])).ok;
-    log(`  ${ok ? "" : "FAILED "}${gb(size)}  settled worktree  ${dir}`);
-  }
-
-  const found = scan(roots);
+  const trees = await settledWorktrees(home, held, states, deadline);
+  whole &&= trees.whole;
+  const going = new Set(trees.remove.map((t) => t.dir));
+  // Worktrees that are active stay unread; so are the ones about to go, which are counted as a whole.
+  const skip = new Set(worktrees(home).filter((d) => going.has(d) || !trees.idle.includes(d)));
+  const roots = ["Projects", ".t3/worktrees", "door", ".cache"].map((r) => path.join(home, r));
+  // The preview keeps a third of its time for sizing what it finds.
+  const found = await scan(roots, { skip, deadline: apply ? NEVER : started + (PREVIEW_MS * 2) / 3 });
+  whole &&= found.whole;
   held = heldPaths();
+  const idle = stale(home, found, held, Date.now(), deadline);
+  const rows = [...trees.remove.map((t) => ["settled worktree", t.dir, t]), ...idle];
+  const sizes = [];
+  for (const [, p] of rows) sizes.push(await size(p, deadline));
   let total = 0;
-  for (const [why, p] of stale(home, found, held)) {
-    const size = bytes(p);
-    const ok = !apply || remove(p);
-    total += size;
-    if (size > GIB / 10 || !ok) log(`  ${ok ? "" : "IN USE "}${gb(size)}  ${why}  ${p}`);
+  for (const [i, [why, p, tree]] of rows.entries()) {
+    const ok = !apply || (tree ? await removeWorktree(tree) : remove(p));
+    const n = sizes[i];
+    total += n.total;
+    whole &&= n.whole;
+    if (tree || !n.whole || n.total > GIB / 10 || !ok) log(`  ${ok ? "" : "IN USE "}${gb(n.total, n.whole)}  ${why}  ${p}`);
   }
-  log(`  ${gb(total)}  idle build output and temp files in all`);
+  log(`  ${gb(total, whole)}  settled worktrees, idle build output and temp files in all`);
 
   const exe = [path.join(home, ".local/bin/blood"), path.join(home, ".blood/bin", process.platform === "win32" ? "blood.exe" : "blood")].find((p) => fs.existsSync(p));
   if (exe) {
-    const r = await sh(exe, ["cache", "prune", "--max-gb", String(BLOOD_CACHE_MAX_GB), ...(apply ? [] : ["--dry-run"])]);
-    log(`  Blood cache: ${r.out.split("\n").pop()}`);
+    const r = await sh(exe, ["cache", "prune", "--max-gb", String(BLOOD_CACHE_MAX_GB), ...(apply ? [] : ["--dry-run"])], apply ? {} : { timeout: Math.max(1000, deadline - Date.now()) });
+    log(`  Blood cache: ${r.out.split("\n").pop() || "not measured in time"}`);
   }
 
-  const shared = await dedupe(found.objects.filter((d) => stat(d)), apply);
-  log(`  ${gb(shared.saved)}  ${shared.files} duplicate Blood object(s) ${apply ? "now" : "can be"} shared by hardlink`);
+  const shared = await dedupe(found.objects.filter((d) => stat(d)), apply, deadline);
+  whole &&= shared.whole && Date.now() <= deadline;
+  log(`  ${gb(shared.saved, shared.whole)}  ${shared.files} duplicate Blood object(s) ${apply ? "now" : "can be"} shared by hardlink`);
 
   for (const line of await mainCheckouts(home, apply)) log(`  checkout ${line}`);
   if (apply) log(`compute clean: ${before.toFixed(1)} -> ${freeGb(home).toFixed(1)} GB free, disk ${diskPct(home)}% full`);
+  else if (!whole) log(`  PREVIEW CUT OFF at ${PREVIEW_MS / 1000} s: totals are floors and some rows are missing; --apply does the whole job`);
 }
 
 /** `--auto`: only over AUTO_PCT, once an hour. */
