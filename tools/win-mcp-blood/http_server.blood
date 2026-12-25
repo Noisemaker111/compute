@@ -61,6 +61,8 @@ pub struct HttpHead {
     pub path: str,
     pub auth: Option<str>,
     pub accept: Option<str>,
+    pub host: Option<str>,
+    pub origin: Option<str>,
     pub content_length: u64,
     pub is_chunked: bool,
     pub body_start: u64,
@@ -113,6 +115,8 @@ pub fn parse_http_head(buf: [u8]) -> HeadParse {
 
     let auth: Option<str> = .None
     let accept: Option<str> = .None
+    let host: Option<str> = .None
+    let origin: Option<str> = .None
     let content_length: u64 = 0u64
     let is_chunked: bool = false
 
@@ -126,6 +130,10 @@ pub fn parse_http_head(buf: [u8]) -> HeadParse {
             auth = .Some(v)
         } else if k == "accept" {
             accept = .Some(v)
+        } else if k == "host" {
+            host = .Some(v)
+        } else if k == "origin" {
+            origin = .Some(v)
         } else if k == "content-length" {
             let cl_opt: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
             let .Some(cl) = cl_opt else { return HeadParse.Bad { code: 400u16, msg: "Invalid Content-Length" } }
@@ -141,10 +149,48 @@ pub fn parse_http_head(buf: [u8]) -> HeadParse {
             path,
             auth,
             accept,
+            host,
+            origin,
             content_length,
             is_chunked,
             body_start: hdr_end + 4u64,
         },
+    }
+}
+
+/// `127.0.0.1`, `localhost` or `[::1]`, with an optional port and nothing else (`localhost.evil.com` is not local).
+pub fn is_loopback_authority(authority: str) -> bool {
+    let a: str = to_lower_ascii(authority.trim())
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if !a.starts_with(name) { continue }
+        let rest: str = a[name.len()..a.len()]
+        if rest.is_empty() { return true }
+        if rest.len() < 2u64 || rest.byte(0u64) != 58u8 { return false }
+        for i in 1u64..rest.len() {
+            if rest.byte(i) < 48u8 || rest.byte(i) > 57u8 { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Every tool here can act on the desktop, so a web page must never reach them. Browsers put `Origin` on each
+/// cross-site POST (native MCP clients send none), and a rebound DNS name shows up in `Host`. With an auth key
+/// the page would need the key, so only then may the server be reached under another name.
+pub fn is_local_request(origin: Option<str>, host: Option<str>, auth_key: Option<str>) -> bool {
+    if origin is .Some(o) {
+        let low: str = to_lower_ascii(o.trim())
+        let ok: bool = if low.starts_with("http://") { is_loopback_authority(low[7u64..low.len()]) }
+            else if low.starts_with("https://") { is_loopback_authority(low[8u64..low.len()]) }
+            else { false }
+        if !ok { return false }
+    }
+    if auth_key is .Some(k) {
+        if !k.is_empty() { return true }
+    }
+    match host {
+        .Some(h) => is_loopback_authority(h),
+        .None => false,
     }
 }
 
@@ -197,6 +243,7 @@ priv fn status_text(code: u16) -> str {
         202u16 => "Accepted",
         400u16 => "Bad Request",
         401u16 => "Unauthorized",
+        403u16 => "Forbidden",
         404u16 => "Not Found",
         405u16 => "Method Not Allowed",
         413u16 => "Payload Too Large",
@@ -322,6 +369,10 @@ priv fn handle_connection(
 
     if head.path == "/healthz" {
         let _ = send_response(fd, 200u16, "text/plain", "", "ok")
+        return
+    }
+    if !is_local_request(head.origin, head.host, ctx.cfg.auth_key) {
+        let _ = send_response(fd, 403u16, "text/plain", "", "Requests from web pages are not allowed")
         return
     }
     if head.method == "OPTIONS" {

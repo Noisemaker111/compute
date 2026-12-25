@@ -285,7 +285,8 @@ export type MeasureOpts = {
   /** Stop at the first protected hit or file newer than this (the path is skipped anyway); bytes are then partial. */
   stopAfterMs?: number;
   /** A git worktree: its tracked files (rel paths, "/"-separated) are safe on the remote, so a protected dir NAME (models/, server/…)
-   *  blocks only when it holds an untracked or ignored file. *.gguf / *.safetensors / CAS files block whether tracked or not. */
+   *  blocks only when it holds an untracked or ignored file. *.gguf / *.safetensors / CAS files block whether tracked or not;
+   *  a database blocks when git does not have it. */
   tracked?: Set<string>;
 };
 
@@ -326,6 +327,7 @@ export function measure(root: string, o: MeasureOpts = {}): Measure {
         continue;
       }
       if (why) m.protectedHit ??= `${why}: ${p}`;
+      if (o.tracked && !nm && /\.(sqlite3?|db3?)$/i.test(e.name) && !o.tracked.has(rel(p))) m.protectedHit ??= `database: ${p}`;
       if (prot && o.tracked && !o.tracked.has(rel(p))) m.protectedHit ??= `${prot} (holds untracked ${path.basename(p)})`;
       let s;
       try {
@@ -1620,7 +1622,8 @@ export function planWorktreePrune(
       skipped.push({ ...it, reason: "could not list tracked files", measured: false });
       continue;
     }
-    const m = measure(dir, { tracked: new Set(tracked), stopAfterMs: sizes ? undefined : now - archiveQuietMs });
+    // Only a protected file may end the walk early: a recent file says nothing about what is in the folders after it.
+    const m = measure(dir, { tracked: new Set(tracked), stopAfterMs: sizes ? undefined : Infinity });
     it.bytes = m.bytes;
     it.newestMs = m.newestMs;
     it.newestPath = m.newestPath;

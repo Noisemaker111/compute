@@ -286,7 +286,31 @@ export function worktrees(home) {
 }
 
 /** Ignored files that a rebuild does not bring back: a worktree holding one stays. */
-const PRECIOUS = /(^|\/)(Saved|saves|backups)(\/|$)|\.(sqlite|db|gguf|safetensors)$/;
+const PRECIOUS = /(^|\/)(Saved|saves|backups)(\/|$)|\.(sqlite3?|db3?|gguf|safetensors)$/i;
+
+/** Is `rel` precious, or a folder holding something precious? Git names an ignored folder but not what is in it.
+ *  Installed packages are not entered. A folder that cannot be read, or not before `deadline`, counts as precious. */
+async function holdsPrecious(dir, rel, deadline) {
+  if (PRECIOUS.test(rel)) return true;
+  if (!rel.endsWith("/")) return false;
+  const folders = [rel.slice(0, -1)];
+  for (const folder of folders) {
+    if (/^node_modules(\.|$)/.test(path.posix.basename(folder))) continue;
+    if (Date.now() >= deadline) return true;
+    let entries;
+    try {
+      entries = await fs.promises.readdir(path.join(dir, folder), { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const e of entries) {
+      const child = `${folder}/${e.name}`;
+      if (PRECIOUS.test(child)) return true;
+      if (e.isDirectory()) folders.push(child);
+    }
+  }
+  return false;
+}
 
 /**
  * T3 worktrees safe to remove: no live thread, no process, not locked, nothing uncommitted, unpushed or precious.
@@ -303,7 +327,7 @@ export async function settledWorktrees(home, held, states, deadline = NEVER) {
     const git = (...a) => sh("git", ["--no-optional-locks", "-C", dir, ...a], { timeout: Math.max(1, Math.min(60_000, deadline - Date.now())) });
     const [dirs, status, unpushed] = await Promise.all([
       git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"),
-      git("status", "--porcelain", "--ignored"),
+      git("status", "--porcelain", "--ignored", "-z"),
       git("log", "--oneline", "-1", "HEAD", "--not", "--remotes"),
     ]);
     if (!dirs.ok || !status.ok || !unpushed.ok) {
@@ -311,8 +335,14 @@ export async function settledWorktrees(home, held, states, deadline = NEVER) {
       return;
     }
     const [gitDir, commonDir] = dirs.out.split("\n");
-    const keep = status.out.split("\n").some((l) => l && (!l.startsWith("!! ") || PRECIOUS.test(l.slice(3))));
-    if (!keep && !unpushed.out && !fs.existsSync(path.join(gitDir, "locked"))) found.remove.push({ dir, commonDir });
+    const lines = status.out.split("\0").filter(Boolean);
+    if (unpushed.out || lines.some((l) => !l.startsWith("!! ")) || fs.existsSync(path.join(gitDir, "locked"))) return;
+    for (const l of lines) {
+      if (!(await holdsPrecious(dir, l.slice(3), deadline))) continue;
+      if (Date.now() >= deadline) found.whole = false;
+      return;
+    }
+    found.remove.push({ dir, commonDir });
   });
   return found;
 }

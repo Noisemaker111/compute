@@ -561,25 +561,25 @@ describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
       const wtRoot = path.join(base, "worktrees", "repo");
       git(base, "init", "-q", "--bare", "-b", "main", bare);
       git(base, "clone", "-q", bare, mainRepo);
-      file(path.join(mainRepo, ".gitignore"), "target/\nnode_modules/\n");
+      file(path.join(mainRepo, ".gitignore"), "target/\nnode_modules/\ndata/\n");
       file(path.join(mainRepo, "a.txt"), "v1\n");
       git(mainRepo, "add", "-A");
       git(mainRepo, "commit", "-qm", "init");
       git(mainRepo, "push", "-q", "origin", "main");
 
-      // Create 4 linked worktrees:
-      // 1) wt-rebased: local unpushed branch whose commit was cherry-picked onto origin/main (door rebase landing!)
-      // 2) wt-active: clean on trunk, owned by an active thread
-      // 3) wt-protected: clean on trunk, branch in protect set
-      // 4) wt-fresh-settled: clean on trunk, settled 2h ago (<24h)
+      // wt-rebased: unpushed branch whose commit was cherry-picked onto origin/main (door rebase landing!). The others are clean on
+      // trunk: wt-active has an active thread, wt-protected's branch is in the protect set, wt-fresh-settled was settled 2h ago
+      // (<24h), and wt-database holds a just-written database in an ignored folder.
       const wRebased = path.join(wtRoot, "wt-rebased");
       const wActive = path.join(wtRoot, "wt-active");
       const wProt = path.join(wtRoot, "wt-protected");
       const wFresh = path.join(wtRoot, "wt-fresh-settled");
-      for (const [br, dir] of [["t3/rebased", wRebased], ["t3/active", wActive], ["hq/parked", wProt], ["t3/fresh", wFresh]]) {
+      const wData = path.join(wtRoot, "wt-database");
+      for (const [br, dir] of [["t3/rebased", wRebased], ["t3/active", wActive], ["hq/parked", wProt], ["t3/fresh", wFresh], ["t3/data", wData]]) {
         git(mainRepo, "worktree", "add", "-q", "-b", br, dir);
         file(path.join(dir, "node_modules", "pkg", "index.js"), "x".repeat(2048));
       }
+      file(path.join(wData, "data", "deep", "app.sqlite"), "d");
       // Make a commit on wt-rebased, then land a patch-equivalent commit on origin/main (different SHA, local branch NOT pushed!)
       file(path.join(wRebased, "feat.txt"), "hello\n");
       git(wRebased, "add", "-A");
@@ -621,6 +621,7 @@ describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
         { path: wActive, branch: "t3/active", archived: false, settled: false, snoozed: false, pinned: false, quietMs: 50 * H, settledMs: null },
         { path: wProt, branch: "hq/parked", archived: true, settled: true, snoozed: false, pinned: false, quietMs: 50 * H, settledMs: 50 * H },
         { path: wFresh, branch: "t3/fresh", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 2 * H, settledMs: 2 * H },
+        { path: wData, branch: "t3/data", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 30 * H, settledMs: 30 * H },
       ];
       const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
       const plan = planWorktreePrune(wtRoot, { now, minAgeHours: 24, snap, threads, protect: new Set(["hq/parked"]) });
@@ -628,12 +629,12 @@ describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
       expect(plan.skipped.find((s) => path.basename(s.path) === "wt-active")?.reason).toMatch(/active/);
       expect(plan.skipped.find((s) => path.basename(s.path) === "wt-protected")?.reason).toMatch(/protected/);
       expect(plan.skipped.find((s) => path.basename(s.path) === "wt-fresh-settled")?.reason).toMatch(/settled under 24 h/);
+      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-database")?.reason).toMatch(/database/);
 
       const res = applyWorktreePrune(plan, { apply: true, now, snap, threads, protect: new Set(["hq/parked"]) });
-      expect(res.deleted.length).toBe(3);
-      expect(res.failed).toEqual([]);
+      expect([res.deleted.length, res.failed]).toEqual([3, []]);
       for (const gone of [wRebased, ghost, removing]) expect(existsSync(gone), gone).toBe(false);
-      for (const keep of [wActive, wProt, wFresh, scratch]) expect(existsSync(keep), keep).toBe(true);
+      for (const keep of [wActive, wProt, wFresh, wData, scratch]) expect(existsSync(keep), keep).toBe(true);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -757,30 +758,29 @@ describe("compute clean worktrees", () => {
         if (r.status) throw new Error(r.stderr);
       };
       const main = path.join(home, "main");
-      mkdirSync(path.join(main, "apps"), { recursive: true });
-      writeFileSync(path.join(main, "apps", "a.txt"), "a");
-      writeFileSync(path.join(main, ".gitignore"), "Saved/\n");
-      git(main, "init", "-q");
-      git(main, "add", "-A");
-      git(main, "commit", "-qm", "a");
-      git(main, "update-ref", "refs/remotes/origin/main", "HEAD");
+      file(path.join(main, "apps", "a.txt"), "a");
+      file(path.join(main, ".gitignore"), "Saved/\ndata/\nmy models/\nnode_modules/\n");
+      for (const a of ["init -q", "add -A", "commit -qm a", "update-ref refs/remotes/origin/main HEAD"]) git(main, ...a.split(" "));
       const root = path.join(home, ".t3", "worktrees");
-      const [solo, nested, active, saves] = ["solo", "proj/nested", "proj/active", "proj/saves"].map((n) => path.join(root, n));
-      for (const dir of [solo, nested, active, saves]) git(main, "worktree", "add", "-q", "--detach", dir);
-      mkdirSync(path.join(saves, "Saved"));
-      writeFileSync(path.join(saves, "Saved", "world.ark"), "w");
-      git(home, "clone", "-q", main, path.join(root, "a-clone"));
-      const states = new Map([solo, nested, saves].map((d) => [IS_WIN ? d.toLowerCase() : d, true] as const));
-      states.set(IS_WIN ? active.toLowerCase() : active, false);
+      const [solo, nested, active, saves, database, model] = ["solo", "proj/nested", "proj/active", "proj/saves", "proj/database", "proj/model"].map((n) => path.join(root, n));
+      for (const dir of [solo, nested, active, saves, database, model]) git(main, "worktree", "add", "-q", "--detach", dir);
+      file(path.join(saves, "Saved", "world.ark"), "w");
+      // Git reports only the ignored folder's name, so these must be found inside it. A package's own cache does not count.
+      file(path.join(database, "data", "deep", "app.sqlite"), "d");
+      file(path.join(model, "my models", "a.gguf"), "m");
+      file(path.join(nested, "node_modules", ".vite", "cache.db"), "c");
+      file(path.join(nested, "data", "log.txt"), "l");
+      mkdirSync(path.join(root, "a-clone", ".git"), { recursive: true });
+      const states = new Map([solo, nested, active, saves, database, model].map((d) => [IS_WIN ? d.toLowerCase() : d, d !== active] as const));
       const found = await settledWorktrees(home, [], states);
       expect(found.remove.map((t: { dir: string }) => t.dir).sort()).toEqual([nested, solo].sort());
       expect(found.idle).not.toContain(active);
       for (const tree of found.remove) expect(await removeWorktree(tree)).toBe(true);
-      expect([solo, nested, active, saves].map((d) => existsSync(d))).toEqual([false, false, true, true]);
+      expect([solo, nested, active, saves, database, model].map((d) => existsSync(d))).toEqual([false, false, true, true, true, true]);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 });
 
 describe("live process snapshot", () => {

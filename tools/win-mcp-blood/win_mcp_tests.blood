@@ -58,13 +58,17 @@ test "schemas contain all 21 tools and valid json" {
 }
 
 priv fn raw_http_post(port: u16, path: str, body: str, accept: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    raw_http_post_as(port, path, body, accept, "Host: 127.0.0.1:${port}\r\n")?
+}
+
+priv fn raw_http_post_as(port: u16, path: str, body: str, accept: str, who: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
         port,
     }
     let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
     defer std.sys.Net.close_quiet(move fd)
-    let req: str = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nAccept: ${accept}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let req: str = "POST ${path} HTTP/1.1\r\n${who}Content-Type: application/json\r\nAccept: ${accept}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
     std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     loop {
@@ -131,6 +135,18 @@ test "loopback mcp initialize tools list and core tools" {
             assert(r_list.contains("DisplayInventory"))
             assert(r_list.contains("Screenshot"))
             assert(r_list.contains("Snapshot"))
+
+            // 3b. A web page, or a DNS name pointed at this machine, reaches no tool; a page served from this machine does.
+            let ask: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+            let local: str = "Host: 127.0.0.1:${port}\r\n"
+            for bad in ["${local}Origin: https://example.com\r\n", "${local}Origin: null\r\n", "${local}Origin: http://localhost.example.com\r\n",
+                "Host: rebound.example.com:${port}\r\n", "Host: 127.0.0.1.example.com\r\n", ""] {
+                let r_bad: str = raw_http_post_as(port, "/mcp", ask, "application/json", bad)?
+                assert(r_bad.contains("403 Forbidden"))
+                assert(!r_bad.contains("DisplayInventory"))
+            }
+            let r_page: str = raw_http_post_as(port, "/mcp", ask, "application/json", "${local}Origin: http://localhost:3000\r\n")?
+            assert(r_page.contains("DisplayInventory"))
 
             // 4. ControlStatus
             let r_cs: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ControlStatus\",\"arguments\":{}}}", "application/json")?

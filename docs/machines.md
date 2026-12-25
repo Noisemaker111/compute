@@ -93,7 +93,7 @@ compute toolchains bake vps --apply
 
 ## Keeping disks clean
 
-`compute clean` lists, within seconds, what this machine can give back (it marks totals `>=` when cut off at 8 s); `compute clean --apply` does it. It removes only what rebuilds itself (idle Cargo targets and runner-slot Blood stores, temp files, kept job output, Blood cache over 4 GB), T3 worktrees whose threads are all settled and whose work is committed and pushed (locked ones and ones holding ignored saves or databases stay), and it hardlinks identical Blood objects. Clean main checkouts are fast-forwarded; dirty or diverged ones are only named. Each user on a box cleans their own files, so run it as both the worker and the runner user. Over 80% full, the landing tool starts `compute clean --auto` after a run (once an hour).
+`compute clean` lists, within seconds, what this machine can give back (it marks totals `>=` when cut off at 8 s); `compute clean --apply` does it. It removes only what rebuilds itself (idle Cargo targets and runner-slot Blood stores, temp files, kept job output, Blood cache over 4 GB), T3 worktrees whose threads are all settled and whose work is committed and pushed (locked ones and ones holding saves, a database or a model file git does not have, however deep in an ignored folder, stay), and it hardlinks identical Blood objects. Clean main checkouts are fast-forwarded; dirty or diverged ones are only named. Each user on a box cleans their own files, so run it as both the worker and the runner user. Over 80% full, the landing tool starts `compute clean --auto` after a run (once an hour).
 
 ## Keeping a Windows PC smooth
 
