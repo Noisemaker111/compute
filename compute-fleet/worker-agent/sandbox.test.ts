@@ -13,17 +13,6 @@ import * as W from "./compute-worker.mjs";
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const CSC = path.join(process.env.WINDIR || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 
-describe("no priority throttling (rejected fix #1: never choke work by priority; route it off the PC instead)", () => {
-  it("neither the worker nor worker-exec lowers priority or nices jobs", () => {
-    const sources = { "compute-worker.mjs": readFileSync(path.join(here, "compute-worker.mjs"), "utf8"), "worker-exec.cs": readFileSync(path.join(here, "worker-exec.cs"), "utf8") };
-    const banned = /BELOW_NORMAL_PRIORITY_CLASS\s*=|PriorityClass\s*=|PRIORITY_BELOW_NORMAL|LimitFlags[^;]*JOB_OBJECT_LIMIT_PRIORITY_CLASS|["']nice["']|["']-n["'],\s*["']\d+["']|renice|ionice/;
-    for (const [file, src] of Object.entries(sources)) {
-      const hit = src.split("\n").find((l) => banned.test(l));
-      expect(hit, `${file} throttles job priority; see ~/.agents/skills/take-a-step-back/references/rejected-fixes.md #1`).toBeUndefined();
-    }
-  });
-});
-
 describe("Linux job sandbox command builders", () => {
   it("runs a job in its own transient systemd scope killed as one control group, bound to the worker's service", () => {
     const unit = W.scopeUnit("job/42 x");

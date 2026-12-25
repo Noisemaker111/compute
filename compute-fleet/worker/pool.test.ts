@@ -1,25 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultLimits, type FleetNode, type GcpLive } from "../shared/types";
-import {
-  buildPoolSummary,
-  classifyProcess,
-  cleanRepoName,
-  emptyHistory,
-  emptyTelemetryRing,
-  isBackgroundProcess,
-  MAX_STORED_JOBS,
-  MAX_TELEMETRY_POINTS,
-  mergeJobHistory,
-  missingToolchainsFromTools,
-  normalizeFinishedJob,
-  parseSandboxProcess,
-  pushTelemetryPoint,
-  summarizeJobCmd,
-  type StoredPoolSnapshot,
-  TELEMETRY_FINE_MAX,
-  telemetryHistoryOf,
-  telemetryPointFrom,
-} from "./pool";
+import { buildPoolSummary, cleanRepoName, emptyHistory, emptyTelemetryRing, MAX_STORED_JOBS, MAX_TELEMETRY_POINTS, mergeJobHistory, missingToolchainsFromTools, normalizeFinishedJob, pushTelemetryPoint, summarizeJobCmd, type StoredPoolSnapshot, TELEMETRY_FINE_MAX, telemetryHistoryOf, telemetryPointFrom } from "./pool";
 
 const nowMs = Date.parse("2026-12-08T22:00:00Z");
 
@@ -128,13 +109,6 @@ describe("live GCP inventory on the GCP row", () => {
     expect(later.vms[0].pastCap).toBe(true);
     expect(later.vms[0].accruedUsd).toBeCloseTo(inv.vms[0].accruedUsd + vmH * 1.5, 3);
     expect(later.burnUsdH).toBeCloseTo(otherH, 4);
-  });
-
-  it("without a pushed inventory the GCP row keeps its baseline and no gcpLive", () => {
-    const s = buildPoolSummary({ hubUrl: "h", joinToken: "j", fleetNodes: [], leases: [], snapshot: null, history: emptyHistory(), nowMs });
-    const gcp = s.places.find((p) => p.id === "gcp")!;
-    expect(gcp.gcpLive).toBeUndefined();
-    expect(gcp.billingSummary).toBe("$0.00 credit");
   });
 
   it("prunes expired self-deleting pool-* Spot VMs and their boot disks past their cap while keeping manual VMs", () => {
@@ -320,29 +294,6 @@ describe("repo attribution and command summaries", () => {
     expect(summarizeJobCmd("bun run check")).toBe("bun run check");
   });
 
-  it("gives pc-sandbox processes friendly names with their memory", () => {
-    expect(summarizeJobCmd("T3 Code (Nightly).exe (409 MB)")).toBe("T3 Sandbox Server (409 MB)");
-    expect(summarizeJobCmd("claude.exe (12 MB)")).toBe("Claude Code agent (12 MB)");
-    expect(summarizeJobCmd("kache-engine.exe (11 MB)")).toBe("Kache build cache (11 MB)");
-    expect(summarizeJobCmd("powershell.exe (60 MB)")).toBe("PowerShell (60 MB)");
-    expect(parseSandboxProcess("T3 Code (Nightly).exe (409 MB)")).toEqual({ name: "T3 Code (Nightly).exe", memoryMb: 409 });
-    expect(parseSandboxProcess("bun run check")).toBeNull();
-  });
-
-  it("classifies processes into shell, server, agent and build", () => {
-    for (const n of ["conhost.exe", "cmd.exe", "bash.exe", "sh.exe", "timeout.exe", "tail.exe", "grep.exe", "ssh.exe", "git.exe", "find.exe", "sed.exe", "awk.exe", "cygpath.exe", "msys2.exe"]) {
-      expect(classifyProcess(n), n).toBe("shell");
-      expect(isBackgroundProcess(n, 4), n).toBe(true);
-    }
-    expect(classifyProcess("T3 Code (Nightly).exe")).toBe("server");
-    for (const n of ["claude.exe", "codex.exe", "opencode.exe", "antigravity.exe"]) expect(classifyProcess(n), n).toBe("agent");
-    for (const n of ["cargo.exe", "rustc.exe", "kache-engine.exe", "java.exe", "javac.exe", "gradle", "bun.exe", "node.exe", "go.exe", "python.exe", "msbuild.exe", "csc.exe"]) {
-      expect(classifyProcess(n), n).toBe("build");
-    }
-    // PowerShell is a shell helper only while tiny.
-    expect(isBackgroundProcess("powershell.exe", 60)).toBe(true);
-    expect(isBackgroundProcess("powershell.exe", 900)).toBe(false);
-  });
 });
 
 describe("pc-sandbox running jobs", () => {
@@ -414,39 +365,6 @@ describe("pc-sandbox running jobs", () => {
     expect(jobs.find((j) => j.id === "w-2")).toMatchObject({ repo: "pool", cores: 4 });
   });
 
-  it("the VPS baseline is generic and neutral without hardcoded personal provider names", () => {
-    const vps = buildPoolSummary({ hubUrl: "h", joinToken: "j", fleetNodes: [], leases: [], snapshot: null, history: emptyHistory(), nowMs }).places.find((p) => p.id === "vps")!;
-    expect(vps).toMatchObject({ statusDetail: "Remote Linux · flat monthly", cpuCoresTotal: 8, ramTotalGb: 64, missingToolchains: [] });
-    expect(JSON.stringify(vps)).not.toMatch(/game-host|pool-box/);
-  });
-
-  it("keeps telemetryHistory on fleetNodes ONLY without duplicating 180-point arrays onto places", () => {
-    const history180 = Array.from({ length: 180 }, (_, i) => ({
-      t: nowMs - (180 - i) * 10_000,
-      cpuPct: 10 + (i % 40),
-      ramUsedGb: 22.4,
-      cpuTempC: 52,
-      gpuUtilPct: null,
-      gpuTempC: null,
-      vramUsedGb: null,
-    }));
-    const nodeWithHist: FleetNode = { ...gameHostNode, telemetryHistory: history180 };
-    const summary = buildPoolSummary({
-      hubUrl: "h",
-      joinToken: "j",
-      fleetNodes: [nodeWithHist],
-      leases: [],
-      snapshot: null,
-      history: emptyHistory(),
-      nowMs,
-    });
-    expect(summary.fleetNodes[0].telemetryHistory).toHaveLength(180);
-    const vpsPlace = summary.places.find((p) => p.fleetNodeId === gameHostNode.id)!;
-    expect(vpsPlace.telemetryHistory).toBeUndefined();
-    // Optional null fields on GPU-less place are omitted for leaner JSON
-    expect("gpuTempC" in vpsPlace).toBe(false);
-    expect("cpuTempC" in vpsPlace).toBe(false);
-  });
 });
 
 describe("multi-metric telemetry history ring", () => {

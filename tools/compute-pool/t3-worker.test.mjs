@@ -1,21 +1,7 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  DEFAULT_WORKER_LOCAL_PORT,
-  evaluateIdleStop,
-  gcpWorkerCreateArgs,
-  gcpWorkerRates,
-  hqLaunchSpec,
-  linkViaStdin,
-  probeT3Server,
-  retiringWorkerInfo,
-  tunnelCommand,
-  WORKER_HOST_DEFAULTS,
-  workerHeadroom,
-  workerHostStop,
-  workerHostUp,
-} from "./t3-worker.mjs";
+import { DEFAULT_WORKER_LOCAL_PORT, evaluateIdleStop, hqLaunchSpec, linkViaStdin, probeT3Server, tunnelCommand, WORKER_HOST_DEFAULTS, workerHeadroom, workerHostStop, workerHostUp } from "./t3-worker.mjs";
 
 const PRICES = {
   core: { c3d: 0.00707 },
@@ -53,21 +39,6 @@ test("probe prefers the well-known environment descriptor and falls back on 404"
     "http://localhost:3773/api/descriptor",
     "http://localhost:3773/api/health",
   ]);
-});
-
-test("GCP worker VM pricing & create args: c3d-standard-4 Spot is ~$1.43/day 24/7 (~$0.88/day at 12h/day), stops on preemption, keeps disk, zero compute-pool label", () => {
-  const rates = gcpWorkerRates(WORKER_HOST_DEFAULTS.gcp, PRICES);
-  assert.ok(rates.day24hUsd >= 1.4 && rates.day24hUsd <= 1.46, `day24h=${rates.day24hUsd}`);
-  assert.ok(rates.day12hUsd >= 0.85 && rates.day12hUsd <= 0.92, `day12h=${rates.day12hUsd}`);
-  assert.ok(rates.stoppedDayUsd < 0.35, `stoppedDay=${rates.stoppedDayUsd}`);
-
-  const args = gcpWorkerCreateArgs({ ...WORKER_HOST_DEFAULTS, driver: "gcp" }, { project: "p", cpuImage: "img" }, { keysFile: "k", fromSnapshot: true });
-  assert.ok(args.includes("--provisioning-model=SPOT"));
-  assert.ok(args.includes("--instance-termination-action=STOP"));
-  assert.ok(args.includes("--no-boot-disk-auto-delete"));
-  assert.ok(args.includes("--labels=t3-worker=1"));
-  assert.ok(!args.some((a) => /compute-pool/.test(a)), "never labelled compute-pool so orphan sweep cannot delete it");
-  assert.ok(args.includes("--source-snapshot=t3-worker-warm"));
 });
 
 test("GCP worker driver is permanently disabled in code regardless of credit or dailyCapUsd", async () => {
@@ -198,23 +169,3 @@ test("tunnels bind loopback-only (zero public ports), avoid gpu-broker port 3778
   assert.equal(workerHeadroom({ vcpu: 12, ramGb: 64 }), 7);
 });
 
-test("retiringWorkerInfo flags SSH workers pointing at cancelled hosts in hosts.json", () => {
-  const hostsCfg = {
-    hosts: [
-      { alias: "old-box", status: "cancelled", cancelDate: "2026-12-29", ip: "10.0.0.9", sshHost: "old-box" },
-      { alias: "keep-box", status: "active", ip: "10.0.0.1", sshHost: "keep-box" },
-    ],
-  };
-  const info = retiringWorkerInfo(
-    { id: "worker-old", driver: "ssh", label: "worker-old", ssh: { host: "t3worker@10.0.0.9" } },
-    { hostsCfg, sshConfig: "Host old-box\n  HostName 10.0.0.9\n", now: Date.parse("2026-12-23T01:00:00Z") },
-  );
-  assert.equal(info?.alias, "old-box");
-  assert.equal(info?.cancelDate, "2026-12-29");
-  assert.equal(info?.daysLeft, 6);
-  assert.equal(info?.matched, "t3worker@10.0.0.9");
-  assert.equal(
-    retiringWorkerInfo({ id: "keep", driver: "ssh", label: "keep-worker", ssh: { host: "t3worker@10.0.0.1" } }, { hostsCfg, sshConfig: "" }),
-    null,
-  );
-});

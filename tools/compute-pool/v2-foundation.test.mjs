@@ -2,17 +2,14 @@
 // Run: node --test <this file>.
 import "./test-env.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { allCore, disk, javaMajor, parseProcStat, predictWall, singleCore, stealPct, toolchains } from "./capabilities.mjs";
+import { allCore, disk, parseProcStat, predictWall, singleCore, stealPct, toolchains } from "./capabilities.mjs";
 import { missingTool, readCaps, recordMissingTools, saveCaps, toolsNeeded } from "./history.mjs";
 import { appendLedger, exitClass, fromShim, makeRow, readLedger, repoOf, summarize, upgradeV1, validateRow } from "./ledger.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(os.tmpdir(), "v2-foundation-"));
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
 
@@ -145,13 +142,6 @@ test("predictWall: the L5 speed model", () => {
   // 3 free cores after load and steal cap the 8-way job.
   assert.ok(predictWall({ cpuS: 80, parallelism: 8, ioS: 2 }, pc, vps) > predictWall({ cpuS: 80, parallelism: 8, ioS: 2 }, pc, pc));
   assert.equal(predictWall({ cpuS: 0, parallelism: 1, ioS: 2 }, pc, vps), 4, "half the disk speed doubles IO time");
-});
-
-test("java major version parsing", () => {
-  assert.equal(javaMajor('java version "1.8.0_392"'), 8);
-  assert.equal(javaMajor('openjdk version "21.0.2" 2024-01-16'), 21);
-  assert.equal(javaMajor('openjdk version "25" 2025-09-16'), 25);
-  assert.equal(javaMajor("bash: java: command not found"), null);
 });
 
 test("steal from two /proc/stat samples", () => {

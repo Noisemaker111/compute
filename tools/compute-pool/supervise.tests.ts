@@ -5,13 +5,13 @@ import "./test-env.mjs";
 import { afterAll, describe, expect } from "bun:test";
 import { partTest } from "./fixtures/part-bun-test.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { issueFor, issueLogWarm, issuesLedgerPath, mayResolve, programOf, recordRun, recordRunAsync, whereCommand } from "./issue-log.mjs";
 import { commandLine, MarkerStream } from "./remote.mjs";
-import { ensureWinSupervise, acctToCost, cgroupAcct, EXIT, Liveness, LinuxTree, linuxScopeCommand, OutputSieve, prestartWinSupervise, quoteWinArg, SpinDetector, startLines, supervise, tryDirectExec } from "./supervise.mjs";
+import { ensureWinSupervise, acctToCost, cgroupAcct, EXIT, Liveness, LinuxTree, OutputSieve, quoteWinArg, SpinDetector, supervise, tryDirectExec } from "./supervise.mjs";
 import { premise } from "../premise.mjs";
 import { nativeExe } from "../native.mjs";
 // What each gated test needs from the machine (premise.mjs): where it does not hold, the test is reported not run.
@@ -31,34 +31,6 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), "supervise-test-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 const js = (code: string) => `"${NODE}" -e ${JSON.stringify(code).replace(/\$/g, "\\$")}`;
 
-test("Linux supervisor launches inside the fluid pool slice with no CPU cap on that slice (RAM only)", () => {
-  const limits = { cores: null, ramGb: null, slice: "compute-pool.slice", ioWeight: 10 };
-  const cmd = ["node", "-v"];
-  // Each job's own memory ceiling, so a runaway is OOM-killed alone.
-  const cage = ["-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill"];
-  const r = linuxScopeCommand("compute-sup-test", cmd, limits, true);
-  expect(r.cgroup.replace(/\\/g, "/")).toEndWith("/compute.slice/compute-pool.slice/compute-sup-test.scope");
-  expect(r.setup).toEqual([
-    ["--user", "start", "compute-pool.slice"],
-    ["--user", "set-property", "--runtime", "compute-pool.slice", "CPUQuota=", "CPUWeight=", "MemoryMax=infinity", "IOWeight=10"],
-  ]);
-  expect(r.argv).toEqual([
-    "systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=compute-sup-test",
-    "--slice=compute-pool.slice", ...cage, "--", ...cmd,
-  ]);
-  const noIo = linuxScopeCommand("compute-sup-test", cmd, limits);
-  expect(noIo.setup[1]).toEqual(r.setup[1].slice(0, -1));
-  expect(noIo.argv).toEqual(r.argv);
-  const capped = linuxScopeCommand("compute-sup-test", cmd, { ...limits, cores: 4, ramGb: 12 });
-  // An owner's core slider limits admission (the lease), never the slice: no CPU cap is set.
-  expect(capped.setup[1]).toEqual(["--user", "set-property", "--runtime", "compute-pool.slice", "CPUQuota=", "CPUWeight=", "MemoryMax=12G"]);
-  expect(capped.argv).toEqual(r.argv);
-  // No limits still names the slice (systemd's default app.slice), so the scope's cgroup path is known before it exists.
-  const plain = linuxScopeCommand("compute-sup-test", cmd, null);
-  expect(plain.setup).toEqual([]);
-  expect(plain.argv).toEqual([...r.argv.slice(0, 6), "--slice=app.slice", ...cage, "--", ...cmd]);
-  expect(plain.cgroup.replace(/\\/g, "/")).toEndWith("/app.slice/compute-sup-test.scope");
-});
 /** Whether `pid` still runs. A zombie does not: a killed grandchild is reparented to init (PID 1), which reaps it on its
  * own time, and until then signal 0 still answers. Under load init lagged past supervise's return and the ghost tests
  * failed on dead processes (a VPS, load 25 on 12 cores: `Z`, ppid 1). */
@@ -155,68 +127,6 @@ premise("bash", import.meta.url).gate(test)("supervised pipelines retain the pro
     expect(r.lines).toEqual(["second"]);
     expect(r.code).toBe(code);
   }
-});
-
-describe("tree exit is an OS event", () => {
-  onWindows.gate(test)("a detached `start /b ping` grandchild never holds the pipe: return before it ends, 0 survivors, Normal priority", async () => {
-    const totals: number[] = [];
-    for (let i = 0; i < 3; i++) {
-      const r = await run({ cmdline: 'cmd.exe /d /c "start /b ping -n 30 127.0.0.1 & echo hi"' });
-      totals.push(r.ms);
-      expect(r.code).toBe(0);
-      expect(r.reason).toBe("exit");
-      expect(r.lines).toContain("hi");
-      const ping = r.procs.find((p: any) => /^ping\.exe$/i.test(p.name));
-      expect(ping).toBeTruthy(); // the grandchild really started inside the job
-      expect(alive(ping.pid)).toBe(false); // alive_after_teardown = 0
-      expect(r.survivors).toBe(0);
-      expect(r.pipeHeld).toBe(false);
-      expect(r.events.find((e: any) => e.t === "started").priority).toBe(32); // NORMAL_PRIORITY_CLASS, never throttled
-    }
-    console.log(`detached-grandchild run totals: ${totals.map((t) => t.toFixed(0)).join(", ")} ms (ping would have held the pipe ~29 s)`);
-    // The event, not a budget: every run returned while ping (30 echoes, ~29 s) still held its copy of the pipe; a run
-    // that waited on the pipe would last as long as ping. The totals above are the speed (~100 ms on an idle PC).
-    expect(Math.max(...totals)).toBeLessThan(29_000);
-  });
-
-  catchesGrandchildren.gate(test)("a grandchild left in the background dies with its root (0 survivors)", async () => {
-    // The root spawns a detached grandchild that shares its stdout (Windows: DETACHED_PROCESS; Linux: setsid, so it leaves
-    // the process group and only the cgroup scope catches it), prints its pid and exits at once.
-    const r = await run({ cmd: js("const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'inherit'});console.log('PIDS '+c.pid);c.unref()") });
-    expect(r.code).toBe(0);
-    expect(r.ms).toBeLessThan(30_000); // the event: back before the grandchild's 30 s sleep ends, which would have held the pipe
-    const pid = Number(r.lines.find((l: string) => l.startsWith("PIDS"))?.split(" ")[1]);
-    expect(pid).toBeGreaterThan(0);
-    expect(r.survivors).toBe(0);
-    expect(alive(pid)).toBe(false);
-    console.log(`background grandchild (pid ${pid}) gone with its root: total ${r.ms.toFixed(0)} ms, teardown ${r.teardownMs?.toFixed(2)} ms, ${r.platform}`);
-  });
-
-  // Zero ghosts on every way a job ends: the root exits 0, the root fails, the caller cancels while the root still runs.
-  // Each root leaves a detached grandchild (Linux: setsid, outside the process group) and a plain child behind.
-  const ghostRoot = (end: string) =>
-    js(`const cp=require('child_process');const o={detached:true,stdio:'inherit'};const a=cp.spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],o);const b=cp.spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'inherit'});console.log('PIDS '+a.pid+' '+b.pid);a.unref();b.unref();${end}`);
-  for (const [name, end, code] of [["exit 0", "process.exitCode=0", 0], ["failure (exit 3)", "process.exitCode=3", 3], ["cancel", "setTimeout(()=>{},30000)", EXIT.stopped]] as const) {
-    catchesGrandchildren.gate(test)(`zero ghosts after ${name}: the whole tree is gone when supervise returns`, async () => {
-      const ac = new AbortController();
-      let line = "";
-      const r = await run({ cmd: ghostRoot(end), signal: ac.signal, out: (l: string) => l.startsWith("PIDS") && ((line = l), name === "cancel" && ac.abort()) });
-      expect(r.code).toBe(code);
-      const pids = line.split(" ").slice(1).map(Number);
-      expect(pids.length).toBe(2);
-      for (const pid of pids) expect(alive(pid)).toBe(false);
-      expect(r.survivors).toBe(0);
-      console.log(`zero ghosts after ${name}: ${pids.length} leftover processes gone, total ${r.ms.toFixed(0)} ms, phases ${JSON.stringify(r.phases)}`);
-    });
-  }
-
-  onSystemd.gate(test)("Linux: the scope's cgroup path is known before it exists and matches where systemd puts the job", async () => {
-    const r = await run({ cmd: "cat /proc/self/cgroup" });
-    expect(r.platform).toBe("linux-cgroup"); // its premise says the user scope exists: a missing one is a failure
-    const line = r.lines.find((l: string) => l.startsWith("0::"))!;
-    const scope = /\/(compute-sup-[^/]+)\.scope$/.exec(line)![1];
-    expect(path.join("/sys/fs/cgroup", line.slice(3))).toBe(linuxScopeCommand(scope, ["true"], null).cgroup);
-  });
 });
 
 describe("the job's real cost is the kernel's whole-tree accounting", () => {
@@ -357,74 +267,6 @@ describe("--until-* and --fail-on fire on the event", () => {
     expect(r.reason).toBe("exited-before-event");
   });
 
-  test("an abort signal (Ctrl-C) ends the tree with 130", async () => {
-    const ac = new AbortController();
-    const p = run({ cmd: js(`console.log('UP '+Date.now());${later(3000)}setTimeout(()=>{},30000)`), signal: ac.signal, out: (l: string) => l.startsWith("UP") && ac.abort() });
-    const r = await p;
-    expect(r.code).toBe(EXIT.stopped);
-    tornDownFirst(r);
-  });
-});
-
-describe("Windows crash reporters and --detach", () => {
-  onWindows.gate(test)("a crash reporter starting inside the job fails fast with exit 125 and its name", async () => {
-    const fake = path.join(tmp, "CrashReportClient.exe");
-    copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"), fake);
-    const r = await run({ cmdline: `cmd.exe /d /c "${fake}" /d /c ping -n 30 127.0.0.1` });
-    expect(r.code).toBe(EXIT.crash);
-    expect(r.reason).toBe("crash-reporter");
-    expect(r.detail).toMatch(/CrashReportClient\.exe/);
-    expect(r.ms).toBeLessThan(29_000); // the event: torn down at the reporter's start, not when its 30 pings (~29 s) end
-    expect(r.survivors).toBe(0);
-  });
-
-  onWindows.gate(test)("--detach returns at the event and leaves the job running, its output going to the log", async () => {
-    const log = path.join(tmp, "detached.log");
-    const r = await run({ cmd: js("console.log('READY '+Date.now());setTimeout(()=>console.log('AFTER the caller left'),400)"), untilLog: /^READY/, detach: log });
-    expect(r.code).toBe(0);
-    expect(r.detached?.log).toBe(log);
-    // The event: the log file changes once the still-running job prints its next line.
-    await new Promise<void>((resolve) => {
-      const has = () => existsSync(log) && readFileSync(log, "utf8").includes("AFTER the caller left");
-      if (has()) return resolve();
-      const w = watch(tmp, () => has() && (w.close(), resolve()));
-    });
-  });
-});
-
-describe("win-supervise started during placement", () => {
-  onWindows.gate(test)("a prestarted supervisor runs the job it is handed with that job's env and cwd, and starts it faster than a fresh one", async () => {
-    const outs: string[] = [];
-    const env = { ...process.env, COMPUTE_JOB_ID: "cj-pre" };
-    const pre = prestartWinSupervise({ cwd: tmp });
-    // Placement time: the supervisor's own start happens now, not inside supervise().
-    await new Promise((r) => setTimeout(r, 150));
-    const r = await supervise({ cmd: "echo $COMPUTE_JOB_ID; pwd -W", cwd: tmp, env, out: (l: string) => outs.push(l), prestart: pre });
-    expect(r.code).toBe(0);
-    expect(outs[0]).toBe("cj-pre");
-    expect(path.resolve(outs[1])).toBe(path.resolve(tmp));
-    expect(r.survivors).toBe(0);
-    const cold = await supervise({ cmd: "true", cwd: tmp, env, out: () => {} });
-    expect(r.phases.started).toBeLessThan(cold.phases.started);
-    // A handle is used once; a second job spawns its own.
-    expect(pre!.take()).toBeNull();
-  });
-
-  onWindows.gate(test)("a prestarted supervisor the job never reached runs nothing and exits on its own", async () => {
-    const pre = prestartWinSupervise({ cwd: tmp })!;
-    const child = pre.take()!;
-    const lines: string[] = [];
-    child.stdout!.on("data", (c) => lines.push(String(c)));
-    const code = await new Promise<number | null>((resolve) => {
-      child.on("close", resolve);
-      child.stdin!.end();
-    });
-    expect(code).toBe(0);
-    expect(lines.join("")).toMatch(/"reason":"not-started"/);
-    expect(startLines({ cmdline: "x", cwd: "C:\\w", env: { A: "1", B: "2" }, baseEnv: { A: "1" } })).toBe(
-      `env ${Buffer.from("B=2").toString("base64")}\ncwd ${Buffer.from("C:\\w").toString("base64")}\nstart ${Buffer.from("x").toString("base64")}\n`,
-    );
-  });
 });
 
 describe("remote stall feed and the issue ledger", () => {

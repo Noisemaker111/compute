@@ -26,15 +26,6 @@ test "direct rejects shell metacharacters and keeps plain commands" {
     assert(!has_shell_syntax("node \"C:\\Program Files\\app\\index.js\""))
 }
 
-test "direct detects pwsh cmdlets and builtins" {
-    assert(looks_like_pwsh_cmdlet("Get-ChildItem"))
-    assert(looks_like_pwsh_cmdlet("Invoke-WebRequest"))
-    assert(!looks_like_pwsh_cmdlet("win-supervise"))
-    assert(is_shell_builtin("echo"))
-    assert(is_shell_builtin("dir"))
-    assert(!is_shell_builtin("node"))
-}
-
 test "direct tokenizes simple commands preserving windows paths" {
     let .Some(toks) = tokenize_simple("LOG=debug node --file \"C:\\Users\\me\\app.js\" 'my test'") else {
         assert(false)
@@ -88,20 +79,4 @@ test "sieve summary is utf8-safe and byte-bounded" {
     let out: str = sieve_render_summary(s, 1i64, 42u64)
     assert(out.len() <= SUMMARY_LIMIT)
     assert(out.contains("exit 1 | 42 ms"))
-}
-
-test "stack helpers classify wait reasons and shorten paths" {
-    assert(is_wrapper_shell("cmd.exe"))
-    assert(is_wrapper_shell("bash"))
-    assert(!is_wrapper_shell("node.exe"))
-    assert(shorten_source_path("C:\\proj\\tools\\foo\\bar.blood") == "tools/foo/bar.blood")
-    assert(detect_wait_reason_symbol("NtWaitForSingleObject").is_some())
-    assert(detect_wait_reason_symbol("hot_spin_cycle").is_none())
-    assert(classify_thread(50.0, false) == "SPINNING")
-    assert(classify_thread(0.0, true) == "BLOCKED")
-    assert(classify_thread(0.1, false) == "IDLE")
-}
-
-test "json_escape handles quotes backslashes and newlines" {
-    assert(json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd")
 }

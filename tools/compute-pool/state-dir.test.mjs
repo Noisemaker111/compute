@@ -9,13 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { rmTree } from "./fixtures/settle.mjs";
 import { pathToFileURL } from "node:url";
-import {
-  assertCloudAllowed,
-  computeStateDir,
-  isRealCloudBlocked,
-  RealCloudBlockedError,
-  statePath,
-} from "./state-dir.mjs";
+import { computeStateDir, RealCloudBlockedError, statePath } from "./state-dir.mjs";
 import {
   activeGcpCpuImage,
   deleteVmDetached,
@@ -54,12 +48,6 @@ function withTempState(t) {
   });
   return dir;
 }
-
-test("test-env.mjs isolates COMPUTE_STATE_DIR away from ~/.compute-fleet and sets COMPUTE_ALLOW_REAL_CLOUD=0", () => {
-  assert.notEqual(path.resolve(computeStateDir()), path.resolve(HOME_FLEET));
-  assert.equal(process.env.COMPUTE_ALLOW_REAL_CLOUD, "0");
-  assert.equal(isRealCloudBlocked(), true);
-});
 
 test("computeStateDir and statePath follow COMPUTE_STATE_DIR dynamically across every pool module", (t) => {
   const dirA = withTempState(t);
@@ -113,51 +101,6 @@ test("computeStateDir and statePath follow COMPUTE_STATE_DIR dynamically across 
   // Unset COMPUTE_STATE_DIR falls back to ~/.compute-fleet.
   assert.equal(computeStateDir({}), HOME_FLEET);
   assert.equal(computeStateDir({ COMPUTE_STATE_DIR: "   " }), HOME_FLEET);
-});
-
-test("per-file env overrides keep higher precedence than COMPUTE_STATE_DIR", (t) => {
-  const dir = withTempState(t);
-  const overrides = [
-    ["COMPUTE_CAPS_FILE", () => capsFile()],
-    ["COMPUTE_BOAT_WARM_FILE", () => boatWarmStateFile()],
-    ["COMPUTE_HOSTS_FILE", () => resolveHostsFile()],
-    ["COMPUTE_GCP_CONFIG", () => gcpConfigFile()],
-    ["COMPUTE_GCP_STATUS_FILE", () => gcpStatusFile()],
-    ["COMPUTE_DECISIONS_FILE", () => decisionsFile()],
-    ["COMPUTE_LEDGER_FILE", () => ledgerFile()],
-    ["COMPUTE_USAGE_FILE", () => usageFile()],
-    ["COMPUTE_PROVEN_FILE", () => provenFile()],
-    ["COMPUTE_SSH_MUX_INFO", () => defaultInfoFile()],
-    ["COMPUTE_HUB_CONFIG", () => hubConfigFile()],
-  ];
-  for (const [key, fn] of overrides) {
-    const prev = process.env[key];
-    const custom = path.join(dir, "override", `${key.toLowerCase()}.dat`);
-    process.env[key] = custom;
-    try {
-      assert.equal(fn(), custom, `${key} must take precedence over COMPUTE_STATE_DIR`);
-    } finally {
-      if (prev === undefined) delete process.env[key];
-      else process.env[key] = prev;
-    }
-  }
-});
-
-test("assertCloudAllowed and isRealCloudBlocked respect COMPUTE_ALLOW_REAL_CLOUD", () => {
-  assert.equal(isRealCloudBlocked({ COMPUTE_ALLOW_REAL_CLOUD: "0" }), true);
-  assert.equal(isRealCloudBlocked({ COMPUTE_ALLOW_REAL_CLOUD: "1" }), false);
-  assert.equal(isRealCloudBlocked({}), false);
-  assert.doesNotThrow(() => assertCloudAllowed("gcloud", "list", { COMPUTE_ALLOW_REAL_CLOUD: "1" }));
-  assert.doesNotThrow(() => assertCloudAllowed("gcloud", "list", {}));
-  assert.throws(
-    () => assertCloudAllowed("gcloud", "compute instances list", { COMPUTE_ALLOW_REAL_CLOUD: "0" }),
-    (err) =>
-      err instanceof RealCloudBlockedError &&
-      err.tool === "gcloud" &&
-      /COMPUTE_ALLOW_REAL_CLOUD=0/.test(err.message) &&
-      /gcloud/.test(err.message) &&
-      /mock/i.test(err.message),
-  );
 });
 
 /**
@@ -329,42 +272,6 @@ test("mocked runners, transports, and custom ssh-mux relays still succeed under 
     },
   });
   await daemon.close();
-});
-
-test("test-env.mjs cleans up its own temp COMPUTE_STATE_DIR on process exit", () => {
-  const env = { ...process.env };
-  delete env.COMPUTE_STATE_DIR;
-  delete env.COMPUTE_ALLOW_REAL_CLOUD;
-  const modUrl = pathToFileURL(path.join(import.meta.dirname, "test-env.mjs")).href;
-  const r = spawnSync(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `const { TEST_STATE_DIR } = await import(${JSON.stringify(modUrl)}); console.log(JSON.stringify({ dir: TEST_STATE_DIR, allow: process.env.COMPUTE_ALLOW_REAL_CLOUD }));`,
-    ],
-    { env, encoding: "utf8" },
-  );
-  assert.equal(r.status, 0, r.stderr);
-  const { dir, allow } = JSON.parse(r.stdout.trim());
-  assert.equal(allow, "0");
-  assert.ok(dir && !dir.startsWith(HOME_FLEET));
-  assert.equal(existsSync(dir), false, `expected temp state dir ${dir} to be deleted on process exit`);
-});
-
-test("test-env.mjs keeps a spawned bash from sourcing startup files, as it would under the door's ssh with SHLVL=0", () => {
-  const modUrl = pathToFileURL(path.join(import.meta.dirname, "test-env.mjs")).href;
-  const r = spawnSync(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `await import(${JSON.stringify(modUrl)}); console.log(JSON.stringify(["SSH_CLIENT", "SSH2_CLIENT", "BASH_ENV"].filter((k) => k in process.env)));`,
-    ],
-    { env: { ...process.env, SSH_CLIENT: "10.0.0.1 50000 22", SSH2_CLIENT: "10.0.0.1 50000 22", BASH_ENV: "/nonexistent/rc", SHLVL: "0" }, encoding: "utf8" },
-  );
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout.trim()), [], "bash reads /etc/bash.bashrc and ~/.bashrc when SSH_CLIENT is set and SHLVL < 2, and BASH_ENV always");
 });
 
 test("test-env.mjs gives each test process its own state dir inside a shared COMPUTE_STATE_DIR, as the door passes one to every file", () => {

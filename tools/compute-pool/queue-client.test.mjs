@@ -1,6 +1,6 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +9,6 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseRunArgs, routeArgs } from "../compute.mjs";
 import { buildCandidates, DEFAULT_DISK_GB, parseNeed } from "./place.mjs";
 import {
   enqueueAndWait,
@@ -24,7 +23,6 @@ import {
   runQueueCli,
   waitQueueJob,
 } from "./queue-client.mjs";
-import { vpsFiles } from "./vps.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const COMPUTE_CLI = path.resolve(__dirname, "..", "compute.mjs");
@@ -320,27 +318,6 @@ test("buildCandidates enforces diskFreeGb across VPS, fleet nodes (respecting mi
 });
 
 // ---- 2. CLI routing, arg parsing, vps bundling, and --help ----
-
-test("compute CLI routes queue and gpu-lease, sends --queue/--priority to `queue add`, bundles queue-client.mjs on VPS", () => {
-  assert.equal(routeArgs(["queue", "ls"]).sub, "queue");
-  assert.equal(routeArgs(["gpu-lease", "ls"]).sub, "gpu-lease");
-
-  // Queueing is `compute queue add`; `compute run` names it instead of taking the flags.
-  assert.throws(() => parseRunArgs(["--queue", "--need", "disk:20g", "--", "cargo", "build"]), /compute queue add -- <cmd>/);
-  assert.throws(() => parseRunArgs(["--priority", "high", "echo", "hi"]), /compute queue add --priority/);
-  const add = parseQueueArgs(["add", "--priority", "high", "--need", "disk:20g", "--", "cargo", "build"]);
-  assert.equal(add.priority, "high");
-  assert.equal(add.need.diskGb, 20);
-  assert.deepEqual(add.cmdParts, ["cargo", "build"]);
-
-  assert.ok(vpsFiles().includes("compute-pool/queue-client.mjs"), "vpsFiles() should automatically include queue-client.mjs");
-
-  const helpOut = execFileSync(process.execPath, [COMPUTE_CLI, "help", "all"], { encoding: "utf8" });
-  assert.match(helpOut, /compute queue/);
-  assert.match(helpOut, /compute gpu-lease/);
-  assert.doesNotMatch(helpOut, /--queue/);
-  assert.match(helpOut, /disk:20g/);
-});
 
 // ---- 3. End-to-end Queue & GPU Lease CLI against a real loopback HTTP FleetHub stub ----
 

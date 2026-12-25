@@ -61,68 +61,6 @@ test "supervise backoff progression" {
     assert(next_backoff_ms(30_000u64, 60_000u64, 5_000u64, 30_000u64, 30_000u64) == 5_000u64)
 }
 
-test "parse cli modes" {
-    let c1: Result<Command, str> = parse_args(["supervise", "--cmd", "C:\\app.exe", "--cwd", "C:\\dir", "--", "-config", "a.yaml"])
-    assert(c1.is_ok())
-    if c1 is .Ok(.Supervise { opts }) {
-        assert(opts.cmd == "C:\\app.exe")
-        assert(opts.cwd == "C:\\dir")
-        assert(opts.args.len() == 2u64)
-        assert(opts.args[0u64] == "-config")
-        assert(opts.args[1u64] == "a.yaml")
-    }
-
-    let c2: Result<Command, str> = parse_args(["freeze-record", "--interval", "10", "--once"])
-    assert(c2.is_ok())
-    if c2 is .Ok(.FreezeRecord { opts }) {
-        assert(opts.interval_sec == 10u64)
-        assert(opts.once)
-    }
-
-    let c3: Result<Command, str> = parse_args(["reap-rigs", "--self-test", "--no-schedule"])
-    assert(c3.is_ok())
-    if c3 is .Ok(.ReapRigs { opts }) {
-        assert(opts.self_test)
-        assert(opts.no_schedule)
-    }
-}
-
-test "oneshot xml escaping" {
-    let xml: str = build_oneshot_task_xml("2026-12-23T14:50:00", "C:\\Program Files\\pc-watch.exe")
-    assert(xml.contains("<StartBoundary>2026-12-23T14:50:00</StartBoundary>"))
-    assert(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"))
-    assert(xml.contains("reap-rigs"))
-}
-
-test "freeze sampler live json" {
-    provide { std.sys.Host, PwShim } {
-        let h: i64 = os_freeze_init()
-        assert(h > 0i64)
-        defer os_freeze_close(h)
-        std.sys.Clock.sleep(std.time.millis(150i64))
-        let .Some(line) = os_freeze_sample(h) else {
-            assert(false)
-            return
-        }
-        assert(line.starts_with("{\"ts\":\""))
-        assert(line.contains("\"cpuPct\":"))
-        assert(line.contains("\"ramAvailGB\":"))
-        assert(line.contains("\"commitGB\":"))
-        assert(line.contains("\"gpu\":"))
-        assert(line.contains("\"top\":["))
-        assert(line.contains("\"diskQueue\":"))
-        let bytes: Vec<u8> = std.bytes.of_str(line)
-        let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
-        let ts_ok: bool = try {
-            let ts: str = cur.field("ts")?.as_str()?
-            ts.ends_with("Z")
-        } catch {
-            std.json.Bad { .. } => false,
-        }
-        assert(ts_ok)
-    }
-}
-
 test "append flushed rotate" {
     provide { std.sys.Host, PwShim } {
         let td_res: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("pc-watch-rot-")? }

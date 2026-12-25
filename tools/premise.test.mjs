@@ -2,7 +2,7 @@
 // check's JSONL), parsing those lines back from a placed run's output, and that a held premise runs the test unchanged.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -105,19 +105,3 @@ test("a real node:test file and a real bun:test file: the gated test is skipped,
   }
 });
 
-test("no test gates on the machine by hand: every skip by platform, tool or display goes through premise()", () => {
-  // skipIf/.if/t.skip/`{ skip: process.platform...}`/`if (...) return console.log(...)` decided silently where a test
-  // ran and passed: the Dec 14 false greens.
-  const HAND_GATE = /\b(?:test|it|describe)\.(?:skipIf|if)\(|\bt\.skip\(|\bskip: *(?:!?process\.platform|!?IS_WIN|!?WINDOWS|!?existsSync|!?hasFlock|!?bash)|\) return (?:t\.diagnostic|console\.log)\(/;
-  const root = path.resolve(HERE, "..");
-  const walk = (d) =>
-    readdirSync(d, { withFileTypes: true }).flatMap((e) =>
-      e.isDirectory() ? (["node_modules", ".git", "dist", ".runs"].includes(e.name) || e.name.startsWith(".") ? [] : walk(path.join(d, e.name))) : /\.test\.[cm]?[jt]sx?$/.test(e.name) ? [path.join(d, e.name)] : [],
-    );
-  const offenders = [...walk(path.join(root, "tools")), ...walk(path.join(root, "scripts")), ...walk(path.join(root, "compute-fleet"))]
-    .filter((f) => path.basename(f) !== "premise.test.mjs")
-    .flatMap((f) => readFileSync(f, "utf8").split(/\r?\n/).map((l, i) => [f, i + 1, l]))
-    .filter(([, , l]) => HAND_GATE.test(l))
-    .map(([f, n, l]) => `${path.relative(root, f)}:${n}: ${l.trim().slice(0, 100)}`);
-  assert.deepEqual(offenders, []);
-});

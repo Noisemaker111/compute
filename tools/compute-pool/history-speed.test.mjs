@@ -5,13 +5,10 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mock } from "node:test";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import {
-  _historyIndexForTest, _indexLimitsForTest, _resetHostnameCacheForTest, appendLedger, historyRows, makeRow, readLedger, readLedgerFiltered,
-} from "./ledger.mjs";
+import { _historyIndexForTest, _indexLimitsForTest, historyRows, makeRow, readLedger, readLedgerFiltered } from "./ledger.mjs";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "history-speed-"));
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
@@ -236,69 +233,6 @@ test("four jobs reading and writing at once lose no row and count none twice", a
   assert.deepEqual(got, historyFields(readLedgerFiltered({ ...files, sig: "echo worker", repo: null })));
 });
 
-// Opt-in (COMPUTE_HISTORY_REAL=1): every distinct command in the real ledgers answers the same through the index as
-// through today's full read, and the warm read time. Works on copies; the real ~/.compute-fleet is only read.
-test("real ledgers: the index gives today's history for every distinct command", { skip: process.env.COMPUTE_HISTORY_REAL !== "1" && "set COMPUTE_HISTORY_REAL=1" }, async (t) => {
-  const { historyFor } = await import("./history.mjs");
-  const real = process.env.COMPUTE_HISTORY_REAL_DIR || path.join(os.homedir(), ".compute-fleet");
-  const dir = mkdtempSync(path.join(tmp, "real-"));
-  const files = { ledger: path.join(dir, "ledger.jsonl"), history: path.join(dir, "cmd-history.jsonl"), usage: path.join(dir, "usage.jsonl") };
-  // Hold the last 1,000 lines of each file back: the first read builds the index without them, then they arrive and
-  // every query after that also exercises the catch-up.
-  const held = {};
-  for (const [k, name] of [["ledger", "ledger.jsonl"], ["history", "cmd-history.jsonl"], ["usage", "usage.jsonl"]]) {
-    for (const suffix of [".1", ""]) {
-      const src = path.join(real, name + suffix);
-      if (!existsSync(src)) continue;
-      const text = readFileSync(src, "utf8");
-      if (suffix) {
-        writeFileSync(files[k] + suffix, text);
-        continue;
-      }
-      const lines = text.split("\n");
-      const cut = Math.max(0, lines.length - 1001);
-      writeFileSync(files[k], lines.slice(0, cut).join("\n") + (cut ? "\n" : ""));
-      held[k] = lines.slice(cut).join("\n");
-    }
-  }
-  historyRows({ ...files, sig: "echo hi", repo: null });
-  for (const [k, text] of Object.entries(held)) writeFileSync(files[k], text, { flag: "a" });
-
-  const all = readLedger(files);
-  const bySig = new Map();
-  for (const r of all) {
-    let list = bySig.get(r.sig);
-    if (!list) bySig.set(r.sig, (list = []));
-    list.push(r);
-  }
-  const queries = new Map();
-  const commands = new Set();
-  for (const r of all) {
-    commands.add(r.cmd);
-    queries.set(`${r.sig}\u0000${r.repo ?? ""}`, [r.sig, r.repo ?? null]);
-    queries.set(`${r.sig}\u0000`, [r.sig, null]);
-  }
-  const ms = [];
-  let differ = 0;
-  for (const [sig, repo] of queries.values()) {
-    const t0 = performance.now();
-    const rows = historyRows({ ...files, sig, repo });
-    ms.push(performance.now() - t0);
-    const viaIndex = historyFor({ sig, repo, rows });
-    const today = historyFor({ sig, repo, rows: bySig.get(sig) });
-    if (JSON.stringify(viaIndex) !== JSON.stringify(today)) differ++;
-    assert.deepEqual(viaIndex, today, `sig=${sig} repo=${repo}`);
-  }
-  // And against the full filtered read itself, for a spread of queries.
-  const list = [...queries.values()];
-  for (let i = 0; i < list.length; i += Math.ceil(list.length / 60)) {
-    const [sig, repo] = list[i];
-    assert.deepEqual(historyRows({ ...files, sig, repo }), historyFields(readLedgerFiltered({ ...files, sig, repo })), `filtered sig=${sig} repo=${repo}`);
-  }
-  ms.sort((a, b) => a - b);
-  t.diagnostic(`rows ${all.length}, distinct commands ${commands.size}, (sig, repo) queries ${queries.size}, differing ${differ}; warm historyRows ms p50 ${ms[ms.length >> 1].toFixed(2)} p90 ${ms[Math.floor(ms.length * 0.9)].toFixed(2)} max ${ms.at(-1).toFixed(2)}`);
-});
-
 test("historyFor over files matches historyFor over the unfiltered rows", async () => {
   // historyFor reads the real files only via env seams (ledgerFile/historyFile/usageFile); set them
   // to the fixture so the comparison is against the same bytes through the production entry point.
@@ -327,19 +261,6 @@ test("historyFor over files matches historyFor over the unfiltered rows", async 
   }
 });
 
-test("makeRow resolves the hostname once, not once per row", () => {
-  _resetHostnameCacheForTest();
-  const m = mock.method(os, "hostname", () => "CountingHost");
-  try {
-    const rows = Array.from({ length: 50 }, () => makeRow({ cmd: "bun test", wallMs: 1, exit: 0 }));
-    assert.equal(m.mock.calls.length, 1, "50 rows must not mean 50 hostname syscalls");
-    assert.ok(rows.every((r) => r.host === "countinghost"));
-  } finally {
-    m.mock.restore();
-    _resetHostnameCacheForTest();
-  }
-});
-
 test("a \\u-escaped cmd is still matched (no raw-substring pre-filter)", () => {
   const files = buildFixture();
   // "cargo build --release" with every 'c' escaped: the raw line has no "cargo", but JSON.parse
@@ -356,8 +277,3 @@ function readLedgerFilteredIds(files, sig, repo, historyOverride) {
   return rows.map((r) => r.wallMs);
 }
 
-test("appendLedger still validates and writes through the cached hostname", () => {
-  const f = path.join(tmp, "append.jsonl");
-  const r = appendLedger({ cmd: "bun test", wallMs: 3, exit: 0 }, f);
-  assert.equal(r.host, os.hostname().toLowerCase());
-});

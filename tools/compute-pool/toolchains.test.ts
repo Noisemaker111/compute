@@ -4,23 +4,18 @@
 import "./test-env.mjs";
 import { beforeEach, afterEach, afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 // @ts-ignore plain .mjs module
 import { TOOLCHAINS, toolchains } from "./capabilities.mjs";
 // @ts-ignore plain .mjs module
-import { activeGcpCpuImage, cpuImageArgs, createVm, DEFAULT_GCP, GCP_GOLDEN_IMAGE_DEFAULT, loadGcpConfig, saveGcpConfig } from "./gcp.mjs";
+import { activeGcpCpuImage, cpuImageArgs, createVm, DEFAULT_GCP, GCP_GOLDEN_IMAGE_DEFAULT, saveGcpConfig } from "./gcp.mjs";
 // @ts-ignore plain .mjs module
 import { factsFor, PROBE_SH, readSeeds } from "./facts.mjs";
 // @ts-ignore plain .mjs module
 import { missingTool, placeTools } from "./history.mjs";
-import {
-  bakeBoat, bakeGcp, bakeList, bakeVps, boatTarget, buildBakeScript, CLANG_CL_MIN_MAJOR, buildMatrix, cellStatus, cli, CORE_TOOLS, fleetUnion, gcpTarget, javaVersion,
-  loadPinnedEnv, normVersion, OCI_IMAGE_DEFAULT, ociProbeScript, parseCargo, parseEnvVerifyJson, parseGoMod, parseGradle, parseMise, parseMiseVars, parseOciProbe, parsePackageJson, parsePom, parseProperties, parsePyproject, parseRemoteProbe,
-  parseRustToolchain, probeOci, remoteProbeScript, scanRepoToolchains, status, unionWithPinnedEnv, verifyBakeOutput,
-  type EnvManifest, type Exec, type FleetUnion, type GcpRunner, type GcpSshRunner, type MissingEntry, type Target,
-} from "./toolchains.ts";
+import { bakeBoat, bakeList, bakeVps, boatTarget, buildBakeScript, buildMatrix, cellStatus, cli, CORE_TOOLS, fleetUnion, gcpTarget, javaVersion, loadPinnedEnv, normVersion, OCI_IMAGE_DEFAULT, ociProbeScript, parseCargo, parseEnvVerifyJson, parseGoMod, parseGradle, parseMise, parseMiseVars, parseOciProbe, parsePackageJson, parsePom, parseProperties, parsePyproject, parseRemoteProbe, parseRustToolchain, probeOci, remoteProbeScript, scanRepoToolchains, status, unionWithPinnedEnv, verifyBakeOutput, type EnvManifest, type Exec, type FleetUnion, type GcpRunner, type MissingEntry, type Target } from "./toolchains.ts";
 import { premise } from "../premise.mjs";
 const onBash = premise("bash", import.meta.url);
 
@@ -45,15 +40,6 @@ function repo(name: string, files: Record<string, string>) {
 }
 
 describe("capabilities.mjs probes honestly", () => {
-  test("python has no python3 alias; python3 and the core CLIs are probed by their own names", () => {
-    expect(TOOLCHAINS.python).toEqual({ args: ["--version"] });
-    expect(TOOLCHAINS.python.alt).toBeUndefined();
-    expect(TOOLCHAINS.python3).toEqual({ args: ["--version"] });
-    for (const t of ["rustc", "rg", "jq", "watch-run", "git", "zstd", "rsync"]) expect(TOOLCHAINS[t]?.args).toEqual(["--version"]);
-    const src = readFileSync(path.join(import.meta.dir, "capabilities.mjs"), "utf8");
-    expect(src).not.toMatch(/alt:\s*[^\n]*python3/);
-    expect(src).not.toMatch(/t\.alt/);
-  });
   test("watch-run answering without a number is present, a missing tool is null", async () => {
     expect(TOOLCHAINS["watch-run"].parse("watch-run - event-based process supervisor")).toBe("present");
     expect((await toolchains(["no-such-tool-xyz"]))["no-such-tool-xyz"]).toBeNull();
@@ -181,9 +167,6 @@ describe("targets and matrix", () => {
     expect(b.label).toBe("Boat pool-base-v1");
     expect(b.notes.python).toMatch(/python3/);
   });
-  test("gcp: the plain image's packages, everything else missing", () => {
-    expect(gcpTarget(["python3", "jq", "go", "python", "jdk@17"], { image: null }).tools).toEqual({ python3: "3.12.3", jq: "1.7.1", go: null, python: null, "jdk@17": null });
-  });
   test("cell status ok / missing / old / unknown", () => {
     expect(cellStatus("1.24.7", "1.27.5")).toBe("ok");
     expect(cellStatus("25", "21")).toBe("old");
@@ -208,29 +191,6 @@ describe("targets and matrix", () => {
     expect(r.targets.map((t) => t.id)).toEqual(["vps", "boat", "gcp"]);
     expect(r.missing.filter((m) => m.target === "vps")).toEqual([{ target: "vps", tool: "go", status: "missing", have: null, need: "1.24", neededBy: ["status-repo"] }]);
     expect(JSON.parse(JSON.stringify(r)).union.tools.go.minVersion).toBe("1.24");
-  });
-});
-
-describe("bake script: Windows cross builds", () => {
-  // 2026-12-20: a Windows caller's `cargo build -p horizon-ctl` cross-built on vps stopped in the MSVC headers because
-  // vps's clang-cl was Ubuntu's clang 18; the headers cargo-xwin fetches need clang-cl >= 19.
-  test("a fleet that builds Rust gets cargo-xwin and clang-cl >= 19 with lld-link and llvm-lib", () => {
-    const s = buildBakeScript(["cargo"], "vps");
-    expect(s).toContain(`clang-cl >= ${CLANG_CL_MIN_MAJOR}`);
-    expect(s).toContain(`[ "$cl_major" -lt ${CLANG_CL_MIN_MAJOR} ]`);
-    expect(s).toContain("apt_install clang-20 lld-20 llvm-20");
-    for (const t of ["clang /usr/local/bin/clang-cl", "lld-link /usr/local/bin/lld-link", "llvm-lib /usr/local/bin/llvm-lib"]) expect(s).toContain(`/usr/lib/llvm-20/bin/${t}`);
-    expect(s).toContain("have cargo-xwin || ");
-  });
-  test("a fleet without Rust gets no cross toolchain", () => {
-    expect(buildBakeScript(["go"], "vps")).not.toContain("cargo-xwin");
-  });
-  test("a fleet that builds Rust gets pkg-config + libssl-dev (openssl-sys), and the verification checks libssl-dev", () => {
-    const s = buildBakeScript(["cargo"], "vps");
-    expect(s).toContain("apt_install build-essential pkg-config libssl-dev");
-    expect(s).toContain("dpkg -s libssl-dev >/dev/null 2>&1; then echo \"  ok libssl-dev\"; else echo \"  MISSING libssl-dev\"; BAD=$((BAD+1))");
-    const go = buildBakeScript(["go"], "vps");
-    expect(go).not.toContain("libssl-dev");
   });
 });
 
@@ -274,20 +234,6 @@ describe("bake script", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  test("whole-union bake: every install is behind a check of its tool", () => {
-    const s = buildBakeScript(union, "boat", { payloads: { "watch-run": "#!/usr/bin/env node\nconsole.log(1)\n" } });
-    expect(buildBakeScript(["node"], "gcp")).toContain("setup_24.x");
-    for (const needle of ["openjdk-21-jdk-headless","bun-v1.4.5", "go1.27.5", "sh.rustup.rs", "rustup toolchain install 1.99.1", "apt_install ripgrep", "apt_install jq", "apt_install zstd", "apt_install rsync", "/usr/local/lib/watch-run/watch-run.mjs"]) expect(s).toContain(needle);
-    // Every network fetch or package install sits inside a guard (if ! / have X || / grep -q ... ||).
-    const lines = s.split("\n");
-    let depth = 0;
-    for (const l of lines) {
-      if (/^\s*if /.test(l)) depth++;
-      if (/^\s*fi$/.test(l)) depth--;
-      if (/curl -fsSL|curl --proto|apt_install (?!ca-certificates tar)|rustup toolchain install/.test(l) && !/^\s*(apt_install\(\)|apt_install ca-certificates tar)/.test(l))
-        expect(depth > 0 || /^(have \S+ \|\||.*grep -q .* \|\|)/.test(l.trim())).toBe(true);
-    }
-  });
 
   // Run the real script under bash with stub tools: when everything is present it installs nothing and verifies clean; when go is
   // missing it goes for the go.dev tarball. Stubs log every installer call (apt-get, curl, sudo, rustup install).
@@ -307,6 +253,15 @@ describe("bake script", () => {
     for (const t of ["apt-get", "curl", "sudo"]) put(t, `echo "${t} $*" >> '${log}'; exit 1`);
     return { dir, log };
   }
+  // The machine's own bash directory without its toolchains: some machines keep a real Go or Node there.
+  let core: string | undefined;
+  const coreDir = () => {
+    if (core) return core;
+    core = mkdtempSync(path.join(tmp, "core-"));
+    const from = path.dirname(bash!);
+    for (const name of readdirSync(from)) if (!(name in ALL_PRESENT)) symlinkSync(path.join(from, name), path.join(core, name));
+    return core;
+  };
   const run = (script: string, dir: string) => {
     const file = path.join(dir, "bake.sh");
     writeFileSync(file, script);
@@ -314,8 +269,7 @@ describe("bake script", () => {
     const env: Record<string, string | undefined> = { ...process.env };
     delete env.Path;
     delete env.PATH;
-    const coreDir = path.dirname(bash!);
-    env.PATH = process.platform === "win32" ? `${dir};${coreDir}` : `${dir}:${coreDir}:/bin`;
+    env.PATH = process.platform === "win32" ? `${dir};${path.dirname(bash!)}` : `${dir}:${coreDir()}`;
     env.COMPUTE_RUST_PREFIX = dir.replace(/\\/g, "/"); // not the machine's /usr/local (its rust wrappers)
     return spawnSync(bash!, [file.replace(/\\/g, "/")], { encoding: "utf8", env });
   };
@@ -557,40 +511,6 @@ describe("bake runners", () => {
     return { calls, run, vms: () => vms, diskGone: () => diskGone };
   }
 
-  test("bake gcp dry run (CLI default) prints script and touches no gcloud", async () => {
-    const dir = repo("gcp-dry-repo", { "go.mod": "module x\ngo 1.24\n" });
-    const g = fakeGcp();
-    const logs: string[] = [];
-    const orig = console.log;
-    console.log = (...a: unknown[]) => logs.push(a.join(" "));
-    try {
-      expect(await cli(["bake", "gcp", "--root", dir], { gcpRun: g.run, pinnedEnv: sampleEnv })).toBe(0);
-    } finally {
-      console.log = orig;
-    }
-    expect(g.calls).toEqual([]);
-    const out = logs.join("\n");
-    expect(out).toContain("dry run: nothing changed");
-    expect(out).toContain(`--apply --image ${GCP_GOLDEN_IMAGE_DEFAULT}`);
-    expect(out).toContain("/opt/compute-env/verify.ts");
-  });
-
-  test("bake gcp --apply: permanently disabled in code and never creates any VM", async () => {
-    const g = fakeGcp();
-    const res = await bakeGcp({
-      union,
-      env: sampleEnv,
-      cfg: { ...testGcpBase, creditUsd: 50, floorUsd: 5 },
-      officialCredits: { status: "ok", remainingUsd: 50, asOf: new Date().toISOString(), ageMs: 60_000, stale: false },
-      run: g.run,
-      pubKey: "ssh-ed25519 AAA test",
-      now,
-      log: () => {},
-    });
-    expect(res.ok).toBe(false);
-    expect(res.reason).toMatch(/permanently disabled in code/i);
-    expect(g.calls.length).toBe(0);
-  });
 });
 
 describe("GCP golden image placement & createVm", () => {

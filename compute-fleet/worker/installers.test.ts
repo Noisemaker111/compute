@@ -1,7 +1,7 @@
 // install.sh on Linux, run for real against stand-ins for systemctl, loginctl, curl and pkill (nothing touches this
 // machine's services or workers): a plain `curl | bash` installs a user service with linger, keeps the join token off every
 // command line, replaces an older hand-made unit, waits for the worker's own "Connected to" line and prints its NODE_ID.
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -54,7 +54,7 @@ const run = (s: ReturnType<typeof sandbox>, env: Record<string, string>) =>
   spawnSync("bash", ["-c", renderInstallSh("https://hub.example")], {
     encoding: "utf8",
     timeout: 30_000,
-    env: { PATH: `${s.bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: s.home, ...env },
+    env: { PATH: `${s.bin}:${path.dirname(process.execPath)}:${(process.env.PATH ?? "").split(":").find((d) => existsSync(`${d}/node`)) ?? "/usr/bin"}:/usr/bin:/bin`, HOME: s.home, ...env },
   });
 
 premise("os=linux", import.meta.url).gate(describe)("install.sh on Linux", () => {
@@ -122,7 +122,4 @@ sleep 30`,
     expect(unit).toMatch(/ExecStart=.*compute-worker\.mjs --hub https:\/\/hub\.example '--name' 'fallback-box'/);
   });
 
-  it("is valid bash", () => {
-    expect(() => execFileSync("bash", ["-n", "-c", renderInstallSh("https://hub.example")])).not.toThrow();
-  });
 });

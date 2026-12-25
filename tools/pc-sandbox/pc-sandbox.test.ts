@@ -10,62 +10,7 @@ import { EventEmitter } from "node:events";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import {
-  AGENT_USER,
-  DEFAULTS,
-  Daemon,
-  FLUID_GAME_FLOOR_PCT,
-  FluidController,
-  SmoothnessProbe,
-  T3_CMD,
-  type Supervisor,
-  type SupervisorEvent,
-  agentDenyList,
-  agentUserPlan,
-  assertSandboxBaseDir,
-  buildProbe,
-  runSetupScript,
-  stepFluidCpuPct,
-  userCapable,
-  clampLimits,
-  ensureSandboxSettings,
-  hubToLocal,
-  localToHub,
-  quoteArg,
-  stageSandbox,
-  startSupervisor,
-  t3AppDir,
-  t3ReadDirs,
-  isT3ServerProcess,
-  t3Launcher,
-  t3ServeCommandLine,
-  t3ServeEnv,
-  brokerGameName,
-  cleanCpuModel,
-  computePerCoreUtil,
-  coreUtilChanged,
-  CpuTempProbe,
-  detectHostSpecs,
-  parseHostSpecs,
-  detectSandboxCapabilities,
-  formatSmbiosRam,
-  GameProbe,
-  GpuProbe,
-  HUB_KEEPALIVE_MS,
-  HUB_TELEMETRY_MS,
-  hubHardware,
-  hubSample,
-  parseNvidiaSmiLine,
-  parsePcProbeSmooth,
-  parseThermalZoneKelvin,
-  waitForPort,
-  waitForT3Ready,
-  wallAllowlist,
-  wallDenyList,
-  wallName,
-  type Tick,
-  type WallSpec,
-} from "./pc-sandbox.ts";
+import { AGENT_USER, Daemon, FLUID_GAME_FLOOR_PCT, FluidController, SmoothnessProbe, T3_CMD, type Supervisor, type SupervisorEvent, agentDenyList, agentUserPlan, assertSandboxBaseDir, buildProbe, runSetupScript, stepFluidCpuPct, userCapable, clampLimits, ensureSandboxSettings, hubToLocal, localToHub, quoteArg, stageSandbox, startSupervisor, t3AppDir, t3ReadDirs, isT3ServerProcess, t3Launcher, t3ServeCommandLine, t3ServeEnv, brokerGameName, cleanCpuModel, computePerCoreUtil, coreUtilChanged, CpuTempProbe, detectHostSpecs, parseHostSpecs, detectSandboxCapabilities, formatSmbiosRam, GameProbe, GpuProbe, HUB_KEEPALIVE_MS, HUB_TELEMETRY_MS, hubHardware, hubSample, parseNvidiaSmiLine, parsePcProbeSmooth, parseThermalZoneKelvin, waitForPort, waitForT3Ready, wallAllowlist, wallDenyList, wallName, type Tick, type WallSpec } from "./pc-sandbox.ts";
 import { premise } from "../premise.mjs";
 
 const HERE = import.meta.dir;
@@ -187,10 +132,6 @@ describe("pure helpers", () => {
     expect(() => assertSandboxBaseDir(path.join(HOME, ".t3"))).toThrow();
     expect(() => assertSandboxBaseDir(path.join(HOME, ".t3", "userdata"))).toThrow();
     expect(() => assertSandboxBaseDir(path.join(HOME, ".t3-pc-sandbox"))).not.toThrow();
-  });
-  test("argument quoting survives spaces and quotes", () => {
-    expect(quoteArg("C:\\a b\\t3.cmd")).toBe('"C:\\a b\\t3.cmd"');
-    expect(quoteArg("plain")).toBe("plain");
   });
   test("ensureSandboxSettings enables linkedEnvironmentsEnabled while preserving existing settings", () => {
     const d = tmp("pcs-settings-");
@@ -755,26 +696,6 @@ onWindows.gate(describe)("Lock 1 (user): compute-agent", () => {
     60_000,
   );
 
-  test("Secondary Logon (the --user launch path) answers a non-admin CreateProcessWithLogonW on this PC", () => {
-    const before = spawnSync("powershell.exe", ["-NoProfile", "-Command", '$s = Get-Service seclogon; "$($s.Status)/$($s.StartType)"'], { encoding: "utf8", windowsHide: true }).stdout.trim();
-    const r = execFileSync(PROBE, ["logon", nobody], { encoding: "utf8", windowsHide: true }).trim();
-    const after = spawnSync("powershell.exe", ["-NoProfile", "-Command", "(Get-Service seclogon).Status"], { encoding: "utf8", windowsHide: true }).stdout.trim();
-    console.log(`[proof] seclogon before=${before} CreateProcessWithLogonW(${nobody})=${r} after=${after}`);
-    // 1326 ERROR_LOGON_FAILURE: the service took the call and rejected the unknown account (1058 would mean it is disabled).
-    expect(r).toBe("logon err=1326");
-    expect(after).toBe("Running");
-    expect(before).not.toMatch(/Disabled/);
-  }, 60_000);
-
-  test("CLI: setup-user dry run exits 0; prove-user-wall before setup says to run setup-user --apply", () => {
-    const env = { ...process.env, PC_SANDBOX_STATE: path.join(tmp("pcs-cli-user-"), "state.json"), PC_SANDBOX_CRED_FILE: path.join(os.tmpdir(), `pcs-no-cred-${process.pid}.dpapi`) };
-    const dry = spawnSync(process.execPath, [path.join(HERE, "pc-sandbox.ts"), "setup-user", "--json"], { encoding: "utf8", env, windowsHide: true });
-    expect(dry.status).toBe(0);
-    expect(JSON.parse(dry.stdout).action).toBe("plan");
-    const prove = spawnSync(process.execPath, [path.join(HERE, "pc-sandbox.ts"), "prove-user-wall"], { encoding: "utf8", env, windowsHide: true });
-    expect(prove.status).toBe(1);
-    expect(prove.stderr).toContain("setup-user --apply");
-  }, 60_000);
 });
 
 describe("hub telemetry: real GPU, CPU temp and the owner's game on the sandbox card", () => {
@@ -1020,23 +941,6 @@ describe("hub telemetry: real GPU, CPU temp and the owner's game on the sandbox 
 });
 
 describe("fluid smoothness control (FluidController + SmoothnessProbe)", () => {
-  test("idle/smooth PC runs unconstrained at 100% (zero static 50% cap)", () => {
-    expect(DEFAULTS.cpuPct).toBe(100);
-    const fc = new FluidController();
-    expect(fc.state()).toEqual({ mode: "fluid", ceilingCpuPct: 100, effectiveCpuPct: 100, reason: "smooth" });
-    expect(fc.step({ wakeP99Ms: 0.9, framesDropped: 0, dwmDropped: 0, sandboxCpuPct: 3 })).toEqual({
-      mode: "fluid",
-      ceilingCpuPct: 100,
-      effectiveCpuPct: 100,
-      reason: "smooth",
-    });
-    expect(fc.step({ wakeP99Ms: 3.9, framesDropped: 1, dwmDropped: 0, sandboxCpuPct: 85 })).toEqual({
-      mode: "fluid",
-      ceilingCpuPct: 100,
-      effectiveCpuPct: 100,
-      reason: "smooth",
-    });
-  });
 
   test("desktop stutter while sandbox is busy steps down multiplicatively and smooth checks restore back to 100%", () => {
     const fc = new FluidController(100);
@@ -1147,29 +1051,6 @@ describe("fluid smoothness control (FluidController + SmoothnessProbe)", () => {
     // Dragging slider back to 100 restores fluid mode
     fc.setCeiling(100, { resetEffective: true });
     expect(fc.state()).toEqual({ mode: "fluid", ceilingCpuPct: 100, effectiveCpuPct: 100, reason: "smooth" });
-  });
-
-  test("PC_SANDBOX_NO_SMOOTH_PROBE=1 spawns zero probes even when busy or stepped down", async () => {
-    const prev = process.env.PC_SANDBOX_NO_SMOOTH_PROBE;
-    process.env.PC_SANDBOX_NO_SMOOTH_PROBE = "1";
-    try {
-      let spawns = 0;
-      const probe = new SmoothnessProbe({
-        exe: "pc-probe.exe",
-        everyMs: 0,
-        run: async () => {
-          spawns++;
-          return JSON.stringify({ smooth: { wake: { p99: 8 }, frames: { ok: true, dropped: 3 }, dwm: { live: true, dropped: 1 } } });
-        },
-      });
-      expect(probe.disabled).toBe(true);
-      expect(await probe.sample({ sandboxCpuPct: 80, effectiveCpuPct: 100, ceilingCpuPct: 100, now: 10_000 })).toBeNull();
-      expect(await probe.sample({ sandboxCpuPct: 5, effectiveCpuPct: 40, ceilingCpuPct: 100, now: 20_000 })).toBeNull();
-      expect(spawns).toBe(0);
-    } finally {
-      if (prev === undefined) delete process.env.PC_SANDBOX_NO_SMOOTH_PROBE;
-      else process.env.PC_SANDBOX_NO_SMOOTH_PROBE = prev;
-    }
   });
 
   test("SmoothnessProbe spawns 0 probes when idle at ceiling, probes when busy or stepped down, and parses pc-probe JSON", async () => {

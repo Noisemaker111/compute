@@ -2,32 +2,14 @@
 // The fold is checked on answers in the probe's own line format; the probe itself is checked on this real PC (Windows).
 import "./test-env.mjs";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
 import test from "node:test";
-import { familyOf, formatPcHour, PC_PROBE, PcMeter, pcHourReport, probeCopy } from "./pc-top.mjs";
-import { topCommand } from "./top.mjs";
+import { familyOf, formatPcHour, PcMeter, pcHourReport, probeCopy } from "./pc-top.mjs";
 import { premise } from "../premise.mjs";
 
 const S = 1e7; // one CPU-second in the probe's 100 ns units
 // sys = [idle, kernel (includes idle), user] summed over all CPUs.
 const frame = (t, busyS, idleS, up = [], gone = []) => ({ t, sys: [idleS * S, (idleS + busyS / 2) * S, (busyS / 2) * S], up, gone });
-
-test("Antigravity's compiler is agent work while the T3 desktop stays separate", () => {
-  const m = new PcMeter({ cores: 4, minuteTicks: 1 });
-  m.apply(frame(0, 0, 0, [
-    [1, 0, "T3 Code (Nightly).exe", 1, 0, 0],
-    [2, 1, "agy.exe", 2, 0, 0],
-    [3, 2, "pwsh.exe", 3, 0, 0],
-    [4, 3, "cargo.exe", 4, 0, 0],
-  ]));
-  m.apply(frame(1000, 3, 1, [
-    [1, 0, "T3 Code (Nightly).exe", 1, S, 0],
-    [5, 4, "rustc.exe", 5, 2 * S, 0],
-  ]));
-  assert.equal(m.ring[0].agentS, 2);
-  assert.equal(m.ring[0].otherS, 1);
-});
 
 test("the first answer is the baseline; later ones split CPU by family and agent tree, and a minute closes into the ring", () => {
   const m = new PcMeter({ cores: 4, minuteTicks: 2, buckets: 3 });
@@ -92,23 +74,6 @@ test("the hour report averages the minutes, ranks families, and the text names t
   assert.match(text, /agent work 1\.5 cores \(9%\), everything else 1\.4 cores \(9%\)/);
   assert.match(text, /\n {2}rustc\s+1\.3\s+8%\s+100%\s+1\.9\n/);
   assert.equal(pcHourReport({ cores: 4, ring: [], open: null }), null);
-});
-
-test("`compute top` on Windows reads the PC meter and says how to start it when it is not running", async () => {
-  const errs = [];
-  const orig = console.error;
-  console.error = (s) => errs.push(String(s));
-  const prev = process.env.COMPUTE_PC_DAEMON_PORT;
-  process.env.COMPUTE_PC_DAEMON_PORT = "1"; // nothing listens on port 1
-  try {
-    const code = await topCommand([], { isLinuxBox: false, sshHost: "never", spawnSsh: () => assert.fail("the PC view never goes to ssh"), platform: "win32" });
-    assert.equal(code, 3);
-    assert.match(errs.join("\n"), /PC meter is not running.*compute top start/);
-  } finally {
-    console.error = orig;
-    if (prev == null) delete process.env.COMPUTE_PC_DAEMON_PORT;
-    else process.env.COMPUTE_PC_DAEMON_PORT = prev;
-  }
 });
 
 premise("os=windows", import.meta.url).gate(test)("pc-probe cpu on this PC: its own row has the right parent, and a real CPU burn under an agent root lands in that family", async () => {

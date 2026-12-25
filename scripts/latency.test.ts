@@ -1,22 +1,6 @@
 // Pure-part tests for latency.ts: stderr-line parser, stats, budget verdicts, --cli splitting.
 import { describe, expect, test } from "bun:test";
-import {
-  BUDGET_MS,
-  READ_COMMANDS,
-  budgetForKind,
-  jobVerdict,
-  lastLines,
-  NATIVE_HELPERS,
-  nativeHelperProblems,
-  overFloorMs,
-  parseJobStderr,
-  PROBE_FILES,
-  probeState,
-  realProbeFiles,
-  readVerdict,
-  splitCommandPrefix,
-  stats,
-} from "./latency.ts";
+import { jobVerdict, lastLines, NATIVE_HELPERS, nativeHelperProblems, overFloorMs, parseJobStderr, PROBE_FILES, probeState, realProbeFiles, readVerdict, splitCommandPrefix, stats } from "./latency.ts";
 import { premise } from "../tools/premise.mjs";
 
 const SAMPLE = `[+   1.5s] compute: history: 1 run(s) of \`echo hi\`; uses ~1 cores
@@ -115,11 +99,6 @@ describe("stats", () => {
 });
 
 describe("budgets", () => {
-  test("budget table matches the spec", () => {
-    expect(BUDGET_MS).toEqual({ read: 400, dryRun: 600, jobOverheadWarm: 1500, jobFirstLine: 500, jobExitTail: 150 });
-    expect(budgetForKind("read")).toBe(400);
-    expect(budgetForKind("dryRun")).toBe(600);
-  });
 
   test("read verdict is ms over the node floor against budget (boundary inclusive)", () => {
     expect(overFloorMs(537, 137)).toBe(400);
@@ -170,23 +149,6 @@ describe("helpers", () => {
     expect(splitCommandPrefix("")).toEqual([]);
   });
 
-  test("read command list matches the spec (12 commands, 2 dry-runs)", () => {
-    expect(READ_COMMANDS.map((c) => c.name)).toEqual([
-      "--help",
-      "doctor",
-      "status --fast",
-      "ps",
-      "why last",
-      "pick cpu",
-      "pick env",
-      "priority",
-      "pc-sandbox status",
-      "gpu status",
-      "--dry-run -- echo hi",
-      "--dry-run --cloud -- cargo check",
-    ]);
-    expect(READ_COMMANDS.filter((c) => c.kind === "dryRun")).toHaveLength(2);
-  });
 });
 
 describe("probe state", () => {

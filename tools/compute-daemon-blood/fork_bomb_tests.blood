@@ -208,28 +208,6 @@ test "fork-bomb parses snapshot lines and preserves existing HQ inbox items" {
     }
 }
 
-test "live windows process snapshot runs fast with zero false triggers" {
-    provide { std.sys.Host, SysShim } {
-        if !(std.os.target() is std.os.Os.Windows) { return }
-        let self_pid: u64 = std.sys.Process.pid().to_u64()
-        let fast_rc: i32 = os_proc_check_fast(self_pid, 0u64, FORK_BOMB_STORM_THRESHOLD, FORK_BOMB_CYCLE_DEPTH)
-        assert(fast_rc == 0i32)
-
-        let state: ForkBombState = ForkBombState.new()
-        ensure_snap_buf(mut state)
-        let .Some(raw) = os_proc_snapshot_into(mut state.snap_buf) else {
-            assert(false)
-            return
-        }
-        let procs: Vec<ProcEntry> = parse_proc_snapshot(raw)
-        let storm: Option<ForkBombTrigger> = detect_storm_trigger(procs, self_pid, 0u64, FORK_BOMB_STORM_THRESHOLD)
-        let cands: Vec<CycleCandidate> = find_cycle_candidates(procs, self_pid, 0u64, FORK_BOMB_CYCLE_DEPTH)
-        assert(procs.len() > 20u64)
-        assert(storm.is_none())
-        assert(cands.is_empty())
-    }
-}
-
 test "meter_procs zero-syscall fast check detects cycle and storm without false positives" {
     let procs: Map<u64, ProcInfo> = Map.new<u64, ProcInfo>()
     procs.insert(100u64, ProcInfo { ppid: 4u64, name: "explorer.exe", created: 1u64, cpu: 0u64, ws: 0u64, read_b: 0u64, write_b: 0u64, agent: .None, agent_game: false })

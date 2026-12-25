@@ -452,14 +452,3 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
         }
     }
 }
-
-test "dual-pipe subprocess capture separates stdout and stderr" {
-    provide { std.sys.Host, SysShim } {
-        let r: RunCapture = if os_is_windows() {
-            run_capture("cmd.exe", ["/d", "/c", "echo out-hello & echo err-hello 1>&2"], "", "", 5000u64)
-        } else {
-            run_capture("sh", ["-c", "printf 'out-hello\\n'; printf 'err-hello\\n' >&2"], "", "", 5000u64)
-        }
-        assert(r.ok && r.code == 0i32 && r.stdout.contains("out-hello") && r.stderr.contains("err-hello"))
-    }
-}

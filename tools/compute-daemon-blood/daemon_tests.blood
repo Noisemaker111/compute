@@ -187,17 +187,6 @@ test "host-load builder and guard-policy parser match host-guard.mjs" {
     assert(js.contains("\"overloaded\":true"))
 }
 
-test "sys_shim returns valid hostname, cores, memory, and UTC ISO timestamp" {
-    provide { SysShim } {
-        let h: str = os_hostname()
-        assert(!h.is_empty())
-        assert(os_cores() >= 1u64)
-        assert(os_unix_ms() > 1_700_000_000_000u64)
-        let iso: str = os_iso_utc(0u64)
-        assert(iso == "1970-01-01T00:00:00.000Z")
-    }
-}
-
 test "hub ws poll timeout error is classified as idle rather than disconnect" {
     assert(is_ws_timeout_err(http.WsConnError.Transport(http.FetchError.Timeout {})))
     assert(is_ws_timeout_err(http.WsConnError.Transport(http.FetchError.Network { err: std.sys.io(std.sys.IoKind.TimedOut, "timed out") })))

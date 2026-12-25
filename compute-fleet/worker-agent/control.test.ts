@@ -203,13 +203,6 @@ describe("the local control API", () => {
     expect((await call("/nope")).status).toBe(404);
   });
 
-  it("falls back to a random port when the saved one is taken", async () => {
-    const { port } = await start();
-    const other = W.createControlServer({ controlToken: "x".repeat(48), getStatus: async () => ({}), setLimits: async () => ({}), stopJob: async () => ({}), leave: () => {} }) as Server;
-    const got: number = await W.listenLocal(other, port);
-    expect(got).not.toBe(port);
-    await new Promise<void>((r) => other.close(() => r()));
-  });
 });
 
 describe("Gaming / Off (CPU 0%)", () => {

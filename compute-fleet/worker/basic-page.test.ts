@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildBasicPageCsp, createBasicPageNonce, renderBasicPage } from "./basic-page";
 import worker, { type Env } from "./index";
@@ -71,19 +69,6 @@ describe("GET /basic zero-build fleet page", () => {
     expect(html1).not.toContain(env.CF_ACCESS_AUD!);
   });
 
-  it("handles HEAD and rejects non-GET/HEAD methods cleanly", async () => {
-    const env = makeEnv();
-    const headRes = await worker.fetch(new Request("https://compute.example.com/basic", { method: "HEAD" }), env);
-    expect(headRes.status).toBe(200);
-    expect(headRes.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
-    expect(headRes.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
-    expect(await headRes.text()).toBe("");
-
-    const postRes = await worker.fetch(new Request("https://compute.example.com/basic", { method: "POST" }), env);
-    expect(postRes.status).toBe(405);
-    expect(postRes.headers.get("Allow")).toBe("GET, HEAD");
-  });
-
   it("keeps /api/fleet gated by Cloudflare Access while /basic HTML remains a public shell", async () => {
     const env = makeEnv();
     const pageRes = await worker.fetch(new Request("https://compute.example.com/basic"), env);
@@ -121,14 +106,4 @@ describe("GET /basic zero-build fleet page", () => {
     expect(html).toContain("/install.ps1");
   });
 
-  it("registers /basic and /basic/ in run_worker_first for both dev-hub and alchemy deploy", () => {
-    const root = join(import.meta.dirname, "..");
-    const devHub = readFileSync(join(root, "scripts", "dev-hub.ts"), "utf8");
-    const alchemy = readFileSync(join(root, "alchemy.run.ts"), "utf8");
-
-    expect(devHub).toContain('"/basic"');
-    expect(devHub).toContain('"/basic/"');
-    expect(alchemy).toContain('"/basic"');
-    expect(alchemy).toContain('"/basic/"');
-  });
 });

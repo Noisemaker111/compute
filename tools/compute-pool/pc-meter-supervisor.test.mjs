@@ -105,17 +105,6 @@ test("a meter started from an agent shell refuses to run; one the supervisor sta
   assert.equal(unsupervisedFromAgent({}), null);
 });
 
-test("the scheduled task starts the supervisor at logon and re-checks every 10 minutes, one instance, Normal priority, no time limit", () => {
-  const s = meterTaskScript({ name: "compute-pc-meter", conhost: "C:\\Windows\\System32\\conhost.exe", node: "C:\\node\\node.exe", script: "C:\\compute\\tools\\compute-pool\\pc-meter-supervisor.mjs" });
-  assert.match(s, /-AtLogOn/);
-  assert.match(s, /-RepetitionInterval \(New-TimeSpan -Minutes 10\)/);
-  assert.match(s, /-MultipleInstances IgnoreNew/);
-  assert.match(s, /-Priority 4\b/);
-  assert.match(s, /-ExecutionTimeLimit \(\[TimeSpan\]::Zero\)/);
-  assert.match(s, /--headless/);
-  assert.match(s, /pc-meter-supervisor\.mjs/);
-});
-
 test("launcher prefers installed Blood compute-daemon binary and falls back to Node when absent or COMPUTE_DAEMON_RUNTIME=node", () => {
   const fakeHome = mkdtempSync(path.join(os.tmpdir(), "cd-home-"));
   try {

@@ -1,0 +1,125 @@
+name: checks
+# Everything a pull request has to pass. Trunk's copy of this file is the one that runs, so a pull request cannot edit its judge.
+on:
+  pull_request_target:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  COMPUTE_STATE_DIR: /tmp/compute-state
+  COMPUTE_ALLOW_REAL_CLOUD: "0"
+jobs:
+  node:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - name: Take Java away, as the tests set up a machine without it
+        run: |
+          sudo rm -rf /usr/lib/jvm
+      - run: |
+          timeout -s INT 240 node --test --test-concurrency=4 --test-timeout=60000 $(git ls-files '*.test.mjs')
+  bun:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          bun test --timeout 60000 $(git ls-files 'tools/*.test.ts')
+  fleet:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          cd compute-fleet
+          node scripts/bundle-agent.mjs
+          node_modules/.bin/tsc --noEmit & types=$!
+          bun test shared src worker worker-agent & tests=$!
+          node_modules/.bin/vite build --logLevel error & build=$!
+          wait $types; wait $tests; wait $build
+  races:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/pc-sandbox/fluid.tear.ts tools/compute-pool/pool-state.tear.ts --runs 200 & root=$!
+          (cd compute-fleet && bun run test:tear) & fleet=$!
+          wait $root; wait $fleet
+  audit:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          node compute-fleet/node_modules/typescript/bin/tsc -p tools/compute-api
+          node tools/compute-api/docs.ts --check
+          node scripts/public-audit.mjs

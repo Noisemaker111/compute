@@ -7,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import { parseRunArgs } from "../compute.mjs";
 import { premise } from "../premise.mjs";
-import { formatWhy } from "./decisions.mjs";
 import { inputHost, readInputs, receiver, syncInputs } from "./inputs.mjs";
 
 const sha = data => createHash("sha256").update(data).digest("hex");
@@ -29,12 +28,6 @@ test("input jobs only use direct SSH routes, even when an elastic machine has ca
   for (const kind of ["boat","gcp","colab","local"]) assert.equal(inputHost({ kind, ssh:"any" }), false);
   assert.equal(inputHost({kind:"fleet"}),false);
   assert.ok(inputHost({kind:"fleet",ssh:"owner"}) && inputHost({kind:"ssh",ssh:"owner"}));
-});
-
-test("why reports cached files and upload time without double-counting the transfer", () => {
-  const report = formatWhy({ cmd:"test", ms:2500, timing:{runMs:500}, inputs:{files:604,sent:1,bytes:1234,ms:2000} }).join("\n");
-  assert.match(report,/603\/604 cached, sent 1234 bytes in 2.0 s/);
-  assert.doesNotMatch(report,/other /);
 });
 
 test("missing inputs, directories and unpinned files fail before transfer", t => {

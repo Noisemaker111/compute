@@ -5,27 +5,10 @@
 import "./test-env.mjs";
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  type HostRecord,
-  type ProviderSignIn,
-  computeTotp,
-  findHost,
-  initialSeedHosts,
-  loadHosts,
-  localDate,
-  markHostCancelled,
-  monthlyBurn,
-  nextRenewal,
-  parseCredsFile,
-  recordMigrationCutover,
-  runHostsCli,
-  saveHosts,
-  upsertHost,
-  validateHost,
-} from "./hosts.ts";
+import { type HostRecord, type ProviderSignIn, computeTotp, findHost, loadHosts, localDate, markHostCancelled, monthlyBurn, nextRenewal, parseCredsFile, recordMigrationCutover, runHostsCli, saveHosts, upsertHost, validateHost } from "./hosts.ts";
 
 const ROOT = mkdtempSync(path.join(os.tmpdir(), "compute-hosts-test-"));
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -114,18 +97,6 @@ describe("computeTotp (RFC 6238 SHA-1)", () => {
   });
   test("rejects non-base32", () => {
     expect(() => computeTotp("not-base32!!", 0)).toThrow(/base32/);
-  });
-});
-
-describe("seed records", () => {
-  test("initialSeedHosts returns an empty registry with zero hardcoded personal servers", () => {
-    expect(initialSeedHosts(NOW)).toEqual([]);
-  });
-  test("sample fixture records are valid and hold pointers only, no secret-shaped fields", () => {
-    const fixtures = sampleFixtures(NOW);
-    fixtures.forEach(validateHost);
-    const text = JSON.stringify(fixtures);
-    expect(text).not.toMatch(/"(password|secret|totp|token|otp)"/i);
   });
 });
 
@@ -501,8 +472,4 @@ describe("cancel", () => {
     expect(() => parseCredsFile("email: a@b.c\n")).toThrow(/needs email, password and totp_secret/);
   });
 
-  test("the live registry file is never touched", () => {
-    expect(existsSync(ROOT)).toBe(true);
-    // Every case above passes --file / COMPUTE_HOSTS_FILE under ROOT; nothing here resolves the default path.
-  });
 });

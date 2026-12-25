@@ -575,12 +575,20 @@ function userSystemd() {
   return scopeOk;
 }
 
+let keepsDollar = null;
+/** systemd 256 and later expand `$NAME` inside a scope's arguments, which rewrites the job's own command; 254 added the switch that stops it. */
+function literalDollars(argv) {
+  if (!argv.some((arg) => arg.includes("$"))) return [];
+  keepsDollar ??= Number(/^systemd (\d+)/.exec(spawnSync("systemctl", ["--version"], { encoding: "utf8" }).stdout ?? "")?.[1]) >= 254;
+  return keepsDollar ? ["--expand-environment=no"] : [];
+}
+
 /** systemd-run argv for one job scope, always with an explicit slice so the scope's cgroup path is known before it exists. */
 export function linuxScopeCommand(unit, argv, limits, io = false) {
   const pool = limits && poolSystemdArgs(limits, io);
   return {
     setup: pool ? [pool.start, pool.set] : [],
-    argv: ["systemd-run", "--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, `--slice=${limits?.slice ?? DEFAULT_SLICE}`, ...JOB_MEMORY_PROPS.flatMap((p) => ["-p", p]), "--", ...argv],
+    argv: ["systemd-run", "--user", "--scope", "--quiet", "--collect", ...literalDollars(argv), `--unit=${unit}`, `--slice=${limits?.slice ?? DEFAULT_SLICE}`, ...JOB_MEMORY_PROPS.flatMap((p) => ["-p", p]), "--", ...argv],
     cgroup: path.join(cgroupPaths().manager, slicePath(limits?.slice ?? DEFAULT_SLICE), `${unit}.scope`),
   };
 }

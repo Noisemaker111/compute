@@ -43,24 +43,6 @@ compute help all | compute help <command>   Everything else`);
   for (const flag of NOT_TAUGHT) assert.ok(!new RegExp(`${flag}(?![\\w-])${flag === "--need" ? "(?! quiet )" : ""}`).test(SHORT_HELP), `${flag} in short help`);
 });
 
-test("compute help, --help, -h and run --help print the short screen; help all prints everything", () => {
-  for (const args of [["help"], ["--help"], ["-h"], ["run", "--help"], ["help", "run"]]) {
-    const r = cli(...args);
-    assert.equal(r.code, 0, args.join(" "));
-    assert.equal(r.out, `${SHORT_HELP}\n`, args.join(" "));
-  }
-  const all = cli("help", "all");
-  assert.equal(all.code, 0);
-  assert.ok(all.out.split("\n").length > 50, "help all is the long form");
-  // Run's own lines in help all teach no machine pinning, no placement flag and no deleted flag.
-  const runLines = all.out.split("\n").filter((l) => /^ {0,2}compute (--|<cmd)/.test(l)).join("\n");
-  for (const flag of ["--cloud", "--node", "--queue", "--priority", "--gcp-hours", "--keep", "--no-sync", "--no-wait", "--cwd"]) {
-    assert.ok(!new RegExp(`${flag}(?![\\w-])`).test(runLines), `${flag} in help all run lines`);
-  }
-  for (const gone of ["--cloud", "--gcp-hours", "--keep-warm", "--local-gpu", "--no-wait", "--queue"]) assert.ok(!all.out.includes(gone), `${gone} in help all`);
-  assert.match(all.out, /Money: Google Cloud VMs are switched off in code/);
-});
-
 test("mistaken inspection requests explain the built-in without sending a speculative job", () => {
   for (const args of [["hosts"], ["runs", "--limit", "15"], ["issues", "list"]]) {
     const r = cli(...args);

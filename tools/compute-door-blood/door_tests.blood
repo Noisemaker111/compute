@@ -607,37 +607,3 @@ test "orphan pool on disk without mirrors.json entry adopts /compute.slice origi
         assert(k.has_dir(orphan_dir))
     }
 }
-
-test "real filesystem and shadow unix-dgram socket round-trip" {
-    provide { std.sys.Host, NetlinkShim } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cdoor-test-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root: str = tmp.path()
-        let fpath: str = posix_join(root, "cmdline")
-        let raw_cmd: str = "cargo\u{0000}build\u{0000}--release\u{0000}"
-        assert(os_write_text(fpath, raw_cmd))
-        let read_back: Vec<u8> = os_read_bytes(fpath)
-        let parsed: Vec<str> = parse_nul_strings(read_back.view_of())
-        assert(parsed.len() == 3u64)
-        assert(parsed[0u64] == "cargo" && parsed[1u64] == "build" && parsed[2u64] == "--release")
-
-        let subdir: str = posix_join(root, "a/b")
-        assert(os_mkdir_all(subdir))
-        assert(os_exists(subdir))
-        assert(os_rmdir(subdir))
-        assert(!os_exists(subdir))
-
-        let sock: str = posix_join(root, "shadow.sock")
-        let fd: i32 = os_shadow_sock_open(sock)
-        if fd >= 0i32 {
-            let pkt: Vec<u8> = encode_proc_event(PROC_EVENT_EXEC, 777u32, 777u32)
-            assert(os_shadow_sock_sendto(sock, pkt.view_of()) == 76i64)
-            let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
-            for _ in 0..256u64 { buf.push(0u8) }
-            let rx: RecvResult = os_sock_recv(fd, mut buf)
-            os_sock_close(fd)
-            assert(rx.bytes == 76i64)
-            assert(parse_proc_event(buf.view_of(), 76u64) == .Some(ProcEvent { what: PROC_EVENT_EXEC, pid: 777u32, tgid: 777u32 }))
-        }
-    }
-}

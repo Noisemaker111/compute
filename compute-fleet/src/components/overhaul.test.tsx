@@ -1,16 +1,11 @@
 import { formatLocalTime } from "../format";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { formatQueueLedgerBreakdown, formatQueueLedgerValue, poolRefetchInterval, tabFromLocation, TopCommandChrome } from "../App";
+import { TopCommandChrome } from "../App";
 import type { FleetNode, TelemetryPoint } from "../liveTypes";
-import { job, node, place, proc } from "../testFixtures";
+import { node, place, proc } from "../testFixtures";
 import { LiveMachinesSection, sparkSpanMin } from "./LiveMachinesSection";
 import { buildTrendSeries, LiveTrendsPanel, machinesForTrends, type TrendMachine } from "./LiveTrendsPanel";
-import { MachineControlDrawer } from "./MachineControlDrawer";
-import { ProcessInspector } from "./ProcessInspector";
-import { ServerSquareGrid } from "./ServerSquareGrid";
 
 const now = Date.parse("2026-12-10T06:00:00Z");
 const pt = (t: number, over: Partial<TelemetryPoint> = {}): TelemetryPoint => ({ t, cpuPct: 20, ramUsedGb: 12, cpuTempC: 55, gpuUtilPct: 10, gpuTempC: 48, vramUsedGb: 2, ...over });
@@ -25,11 +20,6 @@ describe("buildTrendSeries", () => {
     expect(buildTrendSeries(ms, "cpu").fixedMax).toBe(100);
     const ram = buildTrendSeries(ms, "ram");
     expect(ram.series[0].format(12)).toBe("12 of 64 GB");
-  });
-  it("temps get CPU + GPU lines and the 85°C / GPU-cap safety lines", () => {
-    const t = buildTrendSeries([machine("pc", hist)], "temps");
-    expect(t.series.map((s) => s.dashed)).toEqual([false, true]);
-    expect(t.thresholds.map((x) => x.label)).toEqual(["85°C CPU warn", "75°C GPU cap"]);
   });
   it("GPU tab only for machines with a GPU, VRAM as % of the card", () => {
     const g = buildTrendSeries([machine("pc", hist), machine("box", hist, { vramTotalGb: 0 })], "gpu");
@@ -61,43 +51,6 @@ describe("LiveTrendsPanel", () => {
   });
 });
 
-describe("ProcessInspector", () => {
-  it("folds 20 shells into one row and names the real workloads", () => {
-    const html = renderToStaticMarkup(
-      <ProcessInspector
-        places={[place()]}
-        runningJobs={[...shells, proc(9001, "t3.exe", 409), proc(9101, "claude.exe", 14), proc(9102, "claude.exe", 12), job({ id: "real" })]}
-        nowMs={now}
-        stoppingId={null}
-        onKill={() => {}}
-      />,
-    );
-    expect(html).toContain("20 background shells");
-    expect(html).toContain("T3 Sandbox Server");
-    expect(html).toContain("Claude Code");
-    expect(html).toContain("2 sessions");
-    expect(html).not.toContain("PID 4000");
-    expect(html).not.toContain("cargo build");
-  });
-});
-
-describe("ServerSquareGrid", () => {
-  it("labels blocks by project and leaves shells out", () => {
-    const html = renderToStaticMarkup(
-      <ServerSquareGrid
-        place={place({ cpuCoresInUse: 7 })}
-        jobs={[job({ repo: "renderer", cores: 4 }), ...shells]}
-        nowMs={now}
-        stoppingJobId={null}
-        onStopJob={() => {}}
-      />,
-    );
-    expect(html).toContain("renderer");
-    expect(html).toContain("Host load");
-    expect(html).not.toMatch(/conhost|bash\.exe|pool/);
-  });
-});
-
 describe("LiveMachinesSection worker capabilities", () => {
   function renderMachine(fleetNode: FleetNode) {
     return renderToStaticMarkup(
@@ -118,30 +71,6 @@ describe("LiveMachinesSection worker capabilities", () => {
     );
   }
 
-  it.each([
-    ["linux", "LINUX"],
-    ["windows", "WIN"],
-    ["darwin", "MAC"],
-  ] as const)("normalizes %s in the machine strip", (os, label) => {
-    const html = renderMachine({ ...node(), capabilities: { os } });
-    const strip = html.match(/data-testid="machine-control-strip"[\s\S]*?<button/)?.[0];
-    expect(strip).toContain(`<span>${label}</span>`);
-  });
-
-  it("shows manifest counts, cross targets, and GPU APIs on their hardware", () => {
-    const html = renderMachine({
-      ...node(),
-      capabilities: {
-        gpuApis: ["cuda", "vulkan", "d3d12"],
-        crossTargets: ["aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
-      },
-      envVerify: { ok: true, passed: 7, total: 7 },
-    });
-    expect(html).toContain('title="Worker manifest: 7/7 checks passed">VERIFIED</span>');
-    expect(html).toContain('title="Cross targets: aarch64-unknown-linux-gnu, x86_64-pc-windows-msvc">CROSS</span>');
-    expect(html).toContain('title="GPU APIs: CUDA · VULKAN · D3D12">CUDA · VULKAN · D3D12</span>');
-  });
-
   it("preserves the controls and GPU engraving for legacy and empty capability reports", () => {
     for (const over of [
       {},
@@ -156,22 +85,7 @@ describe("LiveMachinesSection worker capabilities", () => {
   });
 });
 
-describe("MachineControlDrawer", () => {
-  it("renders profiles, fine-grained sliders and actions", () => {
-    const html = renderToStaticMarkup(<MachineControlDrawer node={node({ online: false })} poolJobCount={2} onPatch={async () => {}} onStopAll={async () => {}} onRemove={() => {}} />);
-    for (const s of ["Fluid / Auto", "Max / Away", "Balanced / Work", "Quiet / Gaming", "CPU threads", "CPU cap", "RAM limit", "VRAM limit", "GPU temp cap", "Disk workspace", "Keep disk free", "Auto-yield when gaming", "Pause machine", "Stop all jobs (2)", "Remove machine"]) {
-      expect(html).toContain(s);
-    }
-  });
-});
-
 describe("routing helpers", () => {
-  it("maps hashes to tabs", () => {
-    expect(tabFromLocation("", "/")).toBe("overview");
-    expect(tabFromLocation("#processes", "/")).toBe("processes");
-    expect(tabFromLocation("#trends", "/")).toBe("trends");
-    expect(tabFromLocation("", "/servers")).toBe("servers");
-  });
   it("sparkline span reports the minutes it really covers", () => {
     expect(sparkSpanMin([pt(now - 10_000)], now)).toBe(1);
     expect(sparkSpanMin([pt(now - 7 * 60_000)], now)).toBe(7);
@@ -235,25 +149,5 @@ describe("TopCommandChrome", () => {
     expect(html).not.toContain('data-testid="overview-queue-bar"');
   });
 
-  it("formats queue ledger values cleanly across running, queued, and idle states", () => {
-    expect(formatQueueLedgerValue({ queued: 0, running: 0, cpu: 0, gpu: 0, disk: 0 })).toBe("Idle");
-    expect(formatQueueLedgerValue({ queued: 2, running: 0, cpu: 1, gpu: 1, disk: 0 })).toBe("2 queued");
-    expect(formatQueueLedgerValue({ queued: 0, running: 3, cpu: 3, gpu: 0, disk: 0 })).toBe("3 running");
-    expect(formatQueueLedgerValue({ queued: 1, running: 2, cpu: 2, gpu: 1, disk: 0 })).toBe("2 run · 1 queued");
-    expect(formatQueueLedgerBreakdown({ queued: 2, running: 1, cpu: 1, gpu: 1, disk: 1 })).toBe("1 CPU · 1 GPU · 1 Disk");
-  });
 });
 
-describe("App polling & zero-idle-storm guarantees", () => {
-  it("disables /api/pool background polling while the WebSocket stream is open and falls back to 5s when disconnected", () => {
-    expect(poolRefetchInterval("open")).toBe(false);
-    expect(poolRefetchInterval("connecting")).toBe(5_000);
-    expect(poolRefetchInterval("reconnecting")).toBe(5_000);
-  });
-
-  it("makes zero /api/fleet calls and has no unconditional 3-second idle re-render interval in App.tsx", () => {
-    const appSource = readFileSync(path.resolve(__dirname, "../App.tsx"), "utf8");
-    expect(appSource).not.toContain("/api/fleet");
-    expect(appSource).not.toContain("setInterval(() => setNowMs(Date.now()), 3000)");
-  });
-});

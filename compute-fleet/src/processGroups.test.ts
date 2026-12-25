@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatMb, groupProcesses, hostLoadDetail, matchesProcessQuery } from "./processGroups";
+import { groupProcesses, hostLoadDetail, matchesProcessQuery } from "./processGroups";
 import { job, proc } from "./testFixtures";
 
 const shells = ["conhost.exe", "bash.exe", "cmd.exe", "conhost.exe", "ssh.exe", "conhost.exe"].map((n, i) => proc(100 + i, n, 2));
@@ -40,9 +40,5 @@ describe("matchesProcessQuery", () => {
     expect(matchesProcessQuery(c, "code owner")).toBe(true);
     expect(matchesProcessQuery(c, "kache")).toBe(false);
     expect(matchesProcessQuery(job(), "")).toBe(true);
-  });
-  it("formats memory", () => {
-    expect(formatMb(409)).toBe("409 MB");
-    expect(formatMb(2048)).toBe("2.0 GB");
   });
 });

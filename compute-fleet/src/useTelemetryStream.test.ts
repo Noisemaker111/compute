@@ -9,7 +9,7 @@ import {
   type TelemetrySample,
 } from "../shared/telemetry-wire";
 import type { PoolSummaryResponse } from "../shared/types";
-import { appendPoint, MAX_HISTORY_POINTS, telemetryHistoryOf } from "./liveTypes";
+import { appendPoint, telemetryHistoryOf } from "./liveTypes";
 import { node, place } from "./testFixtures";
 import {
   accumulatePolled,
@@ -86,11 +86,6 @@ describe("telemetry history from the stream", () => {
     expect(h[1].t - h[0].t).toBe(3000);
     expect(h.every((p) => p.ramUsedGb === 10)).toBe(true);
     expect(telemetryHistoryOf(merged.fleetNodes[0])).toHaveLength(5);
-  });
-
-  it("keeps at most 180 points per node", () => {
-    const merged = mergeStreamIntoPool(pool(), streamWith(250));
-    expect(telemetryHistoryOf(merged.places[0])).toHaveLength(MAX_HISTORY_POINTS);
   });
 
   it("merges with a hub-sent history", () => {

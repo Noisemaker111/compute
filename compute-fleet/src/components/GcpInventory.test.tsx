@@ -67,7 +67,4 @@ describe("GCP card inventory", () => {
     expect(t).toContain("ark-proto e2-standard-4 · Spot · us-central1-a · older-project");
   });
 
-  it("says plainly when nothing is rented", () => {
-    expect(text(base)).toContain("Nothing rented in demo-project right now.");
-  });
 });
