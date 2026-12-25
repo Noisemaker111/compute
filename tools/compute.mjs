@@ -376,6 +376,22 @@ async function sampleCpuPct(ms = 300) {
   return all > 0 ? Math.round((1 - (b.idle - a.idle) / all) * 100) : null;
 }
 
+const GPU_QUERY = ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"];
+
+function parseGpu(res) {
+  const parts = res.ok && res.stdout ? res.stdout.split(/\r?\n/)[0].split(",").map((s) => s.trim()) : [];
+  if (parts.length < 5) return null;
+  const powerW = parts.length >= 6 && Number.isFinite(Number(parts[5])) ? Number(parts[5]) : null;
+  return { name: parts[0], utilPct: Number(parts[1]), vramUsedMb: Number(parts[2]), vramTotalMb: Number(parts[3]), tempC: Number(parts[4]), powerW };
+}
+
+/** The card for a yield check: heat moves slowly, so one nvidia-smi serves 15 s. */
+let gpuSeen = { at: 0, read: null };
+function watchedGpu() {
+  if (Date.now() - gpuSeen.at >= 15_000) gpuSeen = { at: Date.now(), read: runAsync("nvidia-smi", GPU_QUERY, { timeout: 4000 }).then(parseGpu) };
+  return gpuSeen.read;
+}
+
 /**
  * The local PC's state. With `fast` (status --fast, cost --fast, pick thread) the 300 ms CPU-% sample, pc-probe's
  * 250 ms smoothness window and the GPU-broker read are skipped (cpuPct/smooth/gpuBroker null): no fast reader prints
@@ -385,7 +401,7 @@ async function sampleCpuPct(ms = 300) {
  * judges real load when a game is active), and for a GPU need which card this is. pc-probe runs without its 250 ms
  * smoothness window (--smooth-ms 0), nvidia-smi only for a GPU need, and no broker read or T3 thread list.
  */
-export async function probePc({ fast = false, here = false, gpu: wantGpu = true } = {}) {
+export async function probePc({ fast = false, here = false, gpu: wantGpu = true, watch = false } = {}) {
   if (!IS_WIN) {
     return {
       host: IS_VPS ? "local-pc (remote)" : os.hostname(),
@@ -399,6 +415,11 @@ export async function probePc({ fast = false, here = false, gpu: wantGpu = true 
       activeThreads: [],
     };
   }
+
+  // A running job's yield check, every few seconds: the PC meter already knows whether a game is up, so with none
+  // nothing is started (a GPU job still reads the card's temperature). A game, or no fresh reading, probes in full.
+  const meter = watch ? readFleetPc() : null;
+  if (meter && !meter.game) return { local: true, activeGames: [], gpu: wantGpu ? await watchedGpu() : null };
 
   const totalRamGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
   const freeRamGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
@@ -415,7 +436,7 @@ export async function probePc({ fast = false, here = false, gpu: wantGpu = true 
   const sampleCpu = !fast && cachedCpuPct === null;
   let probeExe;
   const [gpuRes, appsRes, probeRes, activeThreads, cpuPct, gpuBroker] = await Promise.all([
-    here && !wantGpu ? none : runAsync("nvidia-smi", ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"], { timeout: 4000 }),
+    here && !wantGpu ? none : runAsync("nvidia-smi", GPU_QUERY, { timeout: 4000 }),
     here ? none : runAsync("nvidia-smi", ["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"], { timeout: 4000 }),
     // The 250 ms smoothness window feeds pcPressure, which only placement reads: fast readers and --here skip it.
     (probeExe = pcProbeExe()) && existsSync(probeExe) ? runAsync(probeExe, light ? ["--smooth-ms", "0"] : [], { timeout: 3000 }) : none,
@@ -424,14 +445,7 @@ export async function probePc({ fast = false, here = false, gpu: wantGpu = true 
     light ? Promise.resolve(null) : brokerStatus(),
   ]);
 
-  let gpu = null;
-  if (gpuRes.ok && gpuRes.stdout) {
-    const parts = gpuRes.stdout.split(/\r?\n/)[0].split(",").map((s) => s.trim());
-    if (parts.length >= 5) {
-      const powerW = parts.length >= 6 && Number.isFinite(Number(parts[5])) ? Number(parts[5]) : null;
-      gpu = { name: parts[0], utilPct: Number(parts[1]), vramUsedMb: Number(parts[2]), vramTotalMb: Number(parts[3]), tempC: Number(parts[4]), powerW };
-    }
-  }
+  const gpu = parseGpu(gpuRes);
 
   let activeGames = [];
   let agentGames = [];

@@ -842,7 +842,7 @@ async function runJobLive(opts, snap, id, live) {
           if (busy || ac.signal.aborted || yieldAc.signal.aborted) return;
           busy = true;
           try {
-            const why = yieldReason(await opts.probePc(), Number(process.env.COMPUTE_GPU_MAX_TEMP_C) || PC_GPU_MAX_TEMP_C, { gpu: onGpu, cores: need.cores || 1 });
+            const why = yieldReason(await opts.probePc({ watch: true, gpu: onGpu }), Number(process.env.COMPUTE_GPU_MAX_TEMP_C) || PC_GPU_MAX_TEMP_C, { gpu: onGpu, cores: need.cores || 1 });
             if (why && watch && !ac.signal.aborted) {
               yieldRequest = why;
               yieldAc.abort();
