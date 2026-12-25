@@ -1736,12 +1736,13 @@ export async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
 
   // Fail closed: a job that needs the wall (friend PC, or the hub said so) never starts without it unless the owner's strict host-access timer is active.
   const requestHostAccess = msg.hostAccess === true;
-  const hostAccessAllowed =
+  const hostAccessAllowed = () =>
     typeof opts?.hostAccessAllowed === "function" ? Boolean(opts.hostAccessAllowed()) : Boolean(opts?.hostAccessAllowed);
+  const requireWall = Boolean(opts?.requireWall || msg.wall === true);
   const plan = jobSandboxPlan({
-    requireWall: Boolean(opts?.requireWall || msg.wall === true),
+    requireWall,
     wantWall: Boolean(opts?.wall),
-    hostAccessAllowed,
+    hostAccessAllowed: hostAccessAllowed(),
     requestHostAccess,
     winExecExe,
   });
@@ -1919,6 +1920,14 @@ export async function runJob(msg, ws, winExecExe, tgz = null, opts = null) {
   if (plan.wall && !(IS_WIN && winExecExe)) {
     // Unreachable when the plan is honest; kept so a future edit can never turn a walled job into a bare one.
     const reason = "Refused: the sandbox wall is not available; nothing ran";
+    send({ type: "job_error", jobId, message: reason });
+    emitExit(EXIT_NO_WALL, reason, "pool");
+    await cleanup();
+    return;
+  }
+  if (requireWall && !plan.wall && !hostAccessAllowed()) {
+    // The owner ended full access during the set-up above. No await from here to the spawn, so nothing slips past.
+    const reason = "Refused: full access to this machine ended before the job started; nothing ran";
     send({ type: "job_error", jobId, message: reason });
     emitExit(EXIT_NO_WALL, reason, "pool");
     await cleanup();

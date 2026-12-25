@@ -228,10 +228,9 @@ test "hardware, dmi memory, gpu, verify json, and facts parsers" {
     assert(parse_linux_dmi_memory(dmi) is .Some("DDR4-2400 ECC"))
 
     let gpu: Option<GpuSample> = parse_gpu_sample("NVIDIA GeForce RTX 3070, 41, 1740, 8192, 46")
-    assert(gpu.is_some())
     if gpu is .Some(g) {
         assert(g.name == "NVIDIA GeForce RTX 3070" && g.util_pct == 41u64 && g.vram_used_mb == 1740u64 && g.temp_c is .Some(46u64))
-    }
+    } else { assert(false) }
 
     let ev_ok: EnvVerifyResult = parse_verify_json("{\"ok\":true,\"passed\":3,\"total\":3,\"results\":[{\"name\":\"node\",\"ok\":true}]}", 0i32, "2026-12-23T00:00:00.000Z", .Some("sha256:0123456789abcdef"))
     assert(ev_ok.ok && ev_ok.passed == 3u64 && ev_ok.failed.is_empty())
@@ -375,8 +374,7 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
                         let r401: Result<http.ClientResponse, http.ClientError> = try {
                             http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${port}/status"))?
                         }
-                        assert(r401.is_ok())
-                        if r401 is .Ok(resp) { assert(resp.status == 401u16) }
+                        assert(r401 is .Ok(resp) && resp.status == 401u16)
 
                         // 2. Origin header -> 403
                         let req403_r: Result<http.ClientRequest, http.InvalidHeader> = try {
@@ -387,8 +385,7 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
                         assert(req403_r.is_ok())
                         if req403_r is .Ok(req403) {
                             let r403: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req403)? }
-                            assert(r403.is_ok())
-                            if r403 is .Ok(resp) { assert(resp.status == 403u16) }
+                            assert(r403 is .Ok(resp) && resp.status == 403u16)
                         }
 
                         // 3. Valid GET /status -> 200 with connected:true & nodeId
@@ -402,10 +399,7 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
                             if r_st is .Ok(resp) {
                                 assert(resp.status == 200u16)
                                 let body: str = bytes_to_str_lossy(resp.body.view_of())
-                                assert(body.contains("\"connected\":true"))
-                                assert(body.contains("\"nodeId\":\"test-node-123456\""))
-                                assert(body.contains("\"hardware\":"))
-                                assert(body.contains("\"telemetry\":"))
+                                for x in ["\"connected\":true", "\"nodeId\":\"test-node-123456\"", "\"hardware\":", "\"telemetry\":"] { assert(body.contains(x)) }
                             }
                         }
 
@@ -418,11 +412,9 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
                         assert(req_lim_r.is_ok())
                         if req_lim_r is .Ok(req_lim) {
                             let r_lim: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req_lim)? }
-                            assert(r_lim.is_ok())
+                            assert(r_lim is .Ok(ok) && ok.status == 200u16)
                             if r_lim is .Ok(resp) {
-                                assert(resp.status == 200u16)
-                                let body: str = bytes_to_str_lossy(resp.body.view_of())
-                                assert(body.contains("\"maxCpuPct\":80"))
+                                assert(bytes_to_str_lossy(resp.body.view_of()).contains("\"maxCpuPct\":80"))
                             }
                         }
 
@@ -433,11 +425,9 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
                         assert(req_p_r.is_ok())
                         if req_p_r is .Ok(req_p) {
                             let r_p: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req_p)? }
-                            assert(r_p.is_ok())
+                            assert(r_p is .Ok(ok) && ok.status == 200u16)
                             if r_p is .Ok(resp) {
-                                assert(resp.status == 200u16)
-                                let body: str = bytes_to_str_lossy(resp.body.view_of())
-                                assert(body.contains("\"enabled\":false"))
+                                assert(bytes_to_str_lossy(resp.body.view_of()).contains("\"enabled\":false"))
                             }
                         }
 
@@ -446,6 +436,18 @@ test "live loopback control API enforces auth, origin/host, status, and limit pa
                     serve_control_listener(ctx, move listener, false)
                     std.tasks.Task.join_ok(move cli)
                 }
+
+                // Full access that ends while a job is still being set up: the job never starts.
+                let ran: str = std.path.join(root, "ran.txt")
+                assert(write_text_ok(std.path.join(root, "big"), "0123456789abcdef".repeat(2_000_000u64)) && run_capture("tar", ["-czf", "big.tgz", "big"], root, "", 20_000u64).ok)
+                let work: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(std.path.join(root, "big.tgz"))?) } catch { std.sys.IoError { .. } => .None }
+                let .Some(late) = parse_job_request("{\"jobId\":\"late\",\"wall\":true,\"hostAccess\":true,\"cmd\":${json_str("echo ran> \"$ran\"")}}", false) else { return }
+                std.sync.Shared.with_mutex<WorkerShared, ()>(ctx.shared, { mut st =>
+                    st.limits = .None
+                    st.host_access = HostAccessState { enabled: true, expires_at_ms: os_unix_ms() + 3u64, deadline_mono_ms: os_mono_ms() + 3u64, auto_revoke: false, expired_on_boot: false }
+                })
+                run_job_live(ctx, late, work)
+                assert(!fs_exists(ran))
             }
         }
     }
@@ -458,8 +460,6 @@ test "dual-pipe subprocess capture separates stdout and stderr" {
         } else {
             run_capture("sh", ["-c", "printf 'out-hello\\n'; printf 'err-hello\\n' >&2"], "", "", 5000u64)
         }
-        assert(r.ok && r.code == 0i32)
-        assert(r.stdout.contains("out-hello"))
-        assert(r.stderr.contains("err-hello"))
+        assert(r.ok && r.code == 0i32 && r.stdout.contains("out-hello") && r.stderr.contains("err-hello"))
     }
 }

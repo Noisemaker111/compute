@@ -24,7 +24,7 @@ Keep personal settings, tokens, host inventories, logs and billing records out o
 
 While the timer is active, `compute node run` can automatically choose host access for that paired PC. To require sandboxed execution on a paired PC, use `--sandbox`. The `--host-access` flag requires a live grant and fails if the timer has expired. Check `compute pair` before dispatching work.
 
-When the grant ends, the worker stops unsandboxed jobs. Expiry cannot undo changes a job already made or recall data it sent. If the app cannot reach the hub during revocation, confirm the device is gone from `compute pair` or revoke it at the hub.
+When the grant ends, the worker stops unsandboxed jobs and refuses one it is still setting up. Expiry cannot undo changes a job already made or recall data it sent. If the app cannot reach the hub during revocation, confirm the device is gone from `compute pair` or revoke it at the hub.
 
 ## Windows AppContainer wall
 

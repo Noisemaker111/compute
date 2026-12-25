@@ -145,6 +145,19 @@ premise("os=windows", import.meta.url).gate(describe)("a real friend job on Wind
       { type: "job_exit", jobId: "host-exp", code: 126, poolFailure: true },
     ]);
 
+    // The owner ends full access while the job is still being set up: it never starts.
+    const endedHub = fakeHub();
+    let asked = 0;
+    const late = await W.runWorkerJob(
+      { jobId: "host-late", cmd: `type "${canary}"`, hostAccess: true },
+      endedHub.ws,
+      exe_,
+      null,
+      { requireWall: true, wall: true, hostAccessAllowed: () => asked++ === 0 },
+    );
+    await late?.done;
+    expect(endedHub.sent.map((m) => [m.type, m.code])).toEqual([["job_error", undefined], ["job_exit", 126]]);
+
     // Env parser strictly clamps absurdly long durations to HOST_ACCESS_MAX_SEC (8 hours).
     const now = 1_700_000_000_000;
     const clamped = W.parseHostAccessEnv(

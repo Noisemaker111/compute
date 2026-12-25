@@ -480,6 +480,13 @@ priv fn cleanup_job_dir(job_dir: str, overlay_kind: Option<str>, merged: Option<
     }
 }
 
+/// Reports a job that failed before it started and gives its GPU lease back.
+priv fn abort_setup(ctx: WorkerContext, req: JobRequest, code: i32, reason: str, lease_at: Option<str>) needs { std.sys.Clock, http.Client, SysShim } {
+    emit_job_error(ctx, req.job_id, reason)
+    emit_job_exit(ctx, req.job_id, req.service_lease, code, .Some(reason.clone()), "pool")
+    if lease_at is .Some(burl) { let _ = release_gpu_broker(burl, req.job_id) }
+}
+
 pub fn run_job_live(
     ctx: WorkerContext,
     req: JobRequest,
@@ -617,9 +624,7 @@ pub fn run_job_live(
         let _ = os_remove_tree(tgz_file)
         if !x.ok {
             let reason: str = "workspace unpack failed: ${x.stderr.trim()}"
-            emit_job_error(ctx, job_id, reason)
-            emit_job_exit(ctx, job_id, req.service_lease, 70i32, .Some(reason), "pool")
-            if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+            abort_setup(ctx, req, 70i32, reason, if broker_granted { broker_url } else { .None })
             cleanup_job_dir(job_dir, .None, .None)
             return
         }
@@ -634,18 +639,14 @@ pub fn run_job_live(
                     let m: RunCapture = run_capture(bin, args, "", "", 10_000u64)
                     if !m.ok {
                         let reason: str = "copy-on-write store mount failed: ${m.stderr.trim()}"
-                        emit_job_error(ctx, job_id, reason)
-                        emit_job_exit(ctx, job_id, req.service_lease, 70i32, .Some(reason), "pool")
-                        if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+                        abort_setup(ctx, req, 70i32, reason, if broker_granted { broker_url } else { .None })
                         cleanup_job_dir(job_dir, .None, .None)
                         return
                     }
                     mounted = true
                 },
                 .Err(err) => {
-                    emit_job_error(ctx, job_id, err)
-                    emit_job_exit(ctx, job_id, req.service_lease, 70i32, .Some(err), "pool")
-                    if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+                    abort_setup(ctx, req, 70i32, err, if broker_granted { broker_url } else { .None })
                     cleanup_job_dir(job_dir, .None, .None)
                     return
                 },
@@ -665,9 +666,7 @@ pub fn run_job_live(
     if !fs_exists(cwd) {
         let reason: str = "working directory does not exist: ${cwd}"
         emit_job_chunk(ctx, job_id, "stderr", "compute: ${reason}\n")
-        emit_job_error(ctx, job_id, reason)
-        emit_job_exit(ctx, job_id, req.service_lease, 1i32, .Some(reason), "pool")
-        if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+        abort_setup(ctx, req, 1i32, reason, if broker_granted { broker_url } else { .None })
         cleanup_job_dir(job_dir, if mounted { sb.overlay_kind.clone() } else { .None }, if mounted { .Some(ov_merged) } else { .None })
         return
     }
@@ -690,6 +689,15 @@ pub fn run_job_live(
         if req.remote_port is .Some(rp) {
             job_env.push("COMPUTE_GPU_LEASE_PORT=${rp}")
         }
+    }
+
+    let host_now: bool = std.sync.Shared.with_mutex<WorkerShared, bool>(ctx.shared, { st => is_host_access_active(st.host_access, os_unix_ms(), os_mono_ms()) })
+    if (ctx.cfg.friend || req.wall) && !plan.wall && !host_now {
+        // The owner ended full access during the set-up above.
+        let reason: str = "Refused: full access to this machine ended before the job started; nothing ran"
+        abort_setup(ctx, req, EXIT_NO_WALL, reason, if broker_granted { broker_url } else { .None })
+        cleanup_job_dir(job_dir, if mounted { sb.overlay_kind.clone() } else { .None }, if mounted { .Some(ov_merged) } else { .None })
+        return
     }
 
     let unit: str = scope_unit(sb.scope_prefix, job_id)
@@ -722,9 +730,7 @@ pub fn run_job_live(
 
     if handle <= 0i64 {
         let reason: str = "failed to spawn job process"
-        emit_job_error(ctx, job_id, reason)
-        emit_job_exit(ctx, job_id, req.service_lease, 1i32, .Some(reason), "pool")
-        if broker_granted { if broker_url is .Some(burl) { let _ = release_gpu_broker(burl, job_id) } }
+        abort_setup(ctx, req, 1i32, reason, if broker_granted { broker_url } else { .None })
         cleanup_job_dir(job_dir, if mounted { sb.overlay_kind.clone() } else { .None }, if mounted { .Some(ov_merged) } else { .None })
         return
     }
