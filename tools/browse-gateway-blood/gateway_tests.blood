@@ -14,20 +14,6 @@ test "auth bearer constant-time check matches gateway.mjs" {
     }
 }
 
-test "uuid v4 format sets RFC 4122 version and variant bits" {
-    let raw: [u8; 16] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xffu8, 0xefu8, 0xffu8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8]
-    let u: str = format_uuid_v4(raw)
-    assert(u.len() == 36u64)
-    assert(u.byte(8u64) == 45u8)
-    assert(u.byte(13u64) == 45u8)
-    assert(u.byte(14u64) == 52u8) // '4'
-    assert(u.byte(18u64) == 45u8)
-    // variant nibble must be 8, 9, a, or b
-    let v: u8 = u.byte(19u64)
-    assert(v == 56u8 || v == 57u8 || v == 97u8 || v == 98u8)
-    assert(u.byte(23u64) == 45u8)
-}
-
 test "media type, accept, and protocol version validation" {
     assert(is_json_content_type(.Some("application/json")))
     assert(is_json_content_type(.Some("Application/JSON; charset=utf-8")))

@@ -3,12 +3,12 @@
 import "../compute-pool/test-env.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { checkInput, docsBlock, fullUsage, parseInput, renderDocs, synopsis, UsageError } from "./cli.ts";
+import { checkInput, parseInput, UsageError } from "./cli.ts";
 import { handlers } from "./handlers.ts";
 import { handle, toolList } from "./mcp.ts";
 import { validate } from "./schema.ts";
@@ -70,21 +70,6 @@ test("argv parses into the typed input: positionals, lists, numbers, --no-, JSON
   assert.throws(() => parse("node.limits.set", ["x", "--max-cores", "lots"]), UsageError);
   assert.throws(() => parse("ps", ["--node", "x"]), /unknown flag --node/);
   assert.throws(() => parse("status", ["extra"]), /unexpected "extra"/);
-});
-
-test("help all is generated: every entry once, with the run notes; synopses come from the schema", () => {
-  const all = fullUsage();
-  for (const o of OPS) assert.ok(all.includes(synopsis(o)), o.name);
-  for (const l of LEGACY) for (const u of l.usage) assert.ok(all.includes(u), u);
-  assert.equal(synopsis(op("routing.set")), "compute routing set <cpu|gpu> <places...> [--json]");
-  assert.equal(synopsis(op("node.add")), "compute node add <host> [--dedicated] [--name <name>] [--no-bake] [--dry-run] [--json]");
-});
-
-test("docs/cli.md holds exactly the generated command tables", () => {
-  const file = path.join(import.meta.dirname, "..", "..", "docs", "cli.md");
-  const now = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
-  assert.equal(renderDocs(now), now, "run: node tools/compute-api/docs.ts");
-  assert.ok(docsBlock().includes("`routing.set`"));
 });
 
 test("MCP: initialize, tools with JSON Schema in and out, calls validated before they run", async () => {

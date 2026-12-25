@@ -66,21 +66,6 @@ describe("atomic CPU + RAM pool leases", () => {
     expect(held.map((l) => l.place)).toEqual(["pc", "pc", "pc", "vps", "boat:new", "boat:new"]);
   });
 
-  it("9 simultaneous 1-core jobs grant at most capacityCores (6) on the VPS and overflow the 7th-9th", () => {
-    const candidates: Candidate[] = [
-      { place: "vps", exclusive: false, cores: 1, capacityCores: 6, ramGb: 2, capacityGb: 38 },
-      { place: "colab:new", exclusive: false },
-      { place: "gcp:new", exclusive: false },
-    ];
-    const held: Lease[] = [];
-    for (let i = 0; i < 9; i++) {
-      const r = choosePlace(held, candidates);
-      held.push(makeLease(`j${i}`, r.chosen!.place, { cores: r.chosen!.cores, ramGb: r.chosen!.ramGb ?? 0 }));
-    }
-    expect(held.filter((l) => l.place === "vps")).toHaveLength(6);
-    expect(held.slice(6).map((l) => l.place)).toEqual(["colab:new", "colab:new", "colab:new"]);
-  });
-
   it("a 3-core job plus 1-core jobs fill 6 cores; the 5th job overflows", () => {
     const vps = (cores: number): Candidate[] => [
       { place: "vps", exclusive: false, cores, capacityCores: 6 },

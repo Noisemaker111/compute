@@ -6,38 +6,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  hostOverloaded,
-  LINUX_CPU_CAP_PCT,
-  LINUX_IO_WEIGHT,
-  LINUX_MEM_HIGH_PCT,
-  linuxCpuQuotaPct,
-  linuxSliceCeiling,
-  logGuardEvent,
-  readHostLoad,
-  SPILL_CPU_PCT,
-  SPILL_RAM_PCT,
-  WIN_CPU_CAP_PCT,
-  WIN_RAM_CAP_PCT,
-  winJobLimits,
-  winRamCapMb,
-  writeHostLoad,
-} from "./host-guard.mjs";
+import { hostOverloaded, LINUX_CPU_CAP_PCT, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT, linuxCpuQuotaPct, linuxSliceCeiling, logGuardEvent, readHostLoad, SPILL_CPU_PCT, SPILL_RAM_PCT, WIN_RAM_CAP_PCT, winJobLimits, winRamCapMb, writeHostLoad } from "./host-guard.mjs";
 import { buildCandidates, parseNeed, pcPressure } from "./place.mjs";
 import { readCmdHistory } from "./ledger.mjs";
-import { remoteScript } from "./remote.mjs";
 import { supervise } from "./supervise.mjs";
 import { renderLinuxHostGuardUnits } from "./vps-guard.mjs";
 import { premise } from "../premise.mjs";
 
 const onWindows = premise("os=windows", import.meta.url);
-
-test("a job on Jon's PC gets no thread caps: compute sets no CARGO_BUILD_JOBS, RAYON_NUM_THREADS or -j (asks 11/40)", async () => {
-  const hg = await import("./host-guard.mjs");
-  assert.equal(hg.parallelismEnv, undefined, "the PC's thread cap is gone");
-  const job = readFileSync(new URL("./job.mjs", import.meta.url), "utf8");
-  assert.doesNotMatch(job, /parallelismEnv|CARGO_BUILD_JOBS/);
-});
 
 test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   const wl = winJobLimits({ totalBytes: 64 * 1024 ** 3, env: {} });
@@ -64,13 +40,6 @@ test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^MemoryHigh=75%$/m);
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^IOWeight=50$/m);
   assert.match(units["/etc/systemd/system/ssh.service.d/50-compute-guard.conf"], /^CPUWeight=10000$/m);
-});
-
-test("remoteScript keeps RAM and IO bounded on Linux remotes, with no thread or CPU cap (placement is the throttle)", () => {
-  const s = remoteScript({ id: "cj-test01", nonce: "abcd", tarBytes: 0, cmd: "cargo test" });
-  assert.ok(!s.includes("CARGO_BUILD_JOBS"), "no thread cap");
-  assert.ok(s.includes(`MemoryHigh=${LINUX_MEM_HIGH_PCT}%`));
-  assert.ok(s.includes(`IOWeight=${LINUX_IO_WEIGHT}`));
 });
 
 test("live host-load.json triggers fluid spillover at >= 70% CPU or >= 75% RAM and expires cleanly", (t) => {

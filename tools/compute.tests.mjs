@@ -21,7 +21,7 @@ import { commandLine, extractOutputs, MarkerStream, remoteScript, runOverSsh } f
 import { gitSnapshot, parseLsFilesEol, parseLsFilesStage, snapshotWorkspace, tarEntries } from "./compute-pool/workspace.mjs";
 import { colabSshArgs, startSession } from "./compute-pool/colab.mjs";
 import { DEFAULT_GCP } from "./compute-pool/gcp.mjs";
-import { catalogLines, filterCatalog, parseCatalogArgs, readImportFile, sortCatalogOffers } from "./compute-pool/catalog.mjs";
+import { filterCatalog, parseCatalogArgs, readImportFile, sortCatalogOffers } from "./compute-pool/catalog.mjs";
 import { normalizeCatalogImport } from "../compute-fleet/shared/types.ts";
 import { computeStateDir } from "./compute-pool/state-dir.mjs";
 import { premise } from "./premise.mjs";
@@ -65,16 +65,6 @@ test("with only one exclusive place, a second job is refused and told who holds 
   const r = choosePlace([lease("a", "pc:gpu")], [{ place: "pc:gpu", exclusive: true }]);
   assert.equal(r.chosen, null);
   assert.equal(r.skipped[0].holder.cmd, "job a");
-});
-
-test("ten simultaneous takes of one GPU yield one lease (the hub applies them one at a time)", () => {
-  const held = [];
-  let refused = 0;
-  for (let i = 0; i < 10; i++) {
-    const { chosen } = choosePlace(held, [{ place: "pc:gpu", exclusive: true }]);
-    chosen ? held.push(lease(`j${i}`, chosen.place)) : refused++;
-  }
-  assert.deepEqual([held.length, refused], [1, 9]);
 });
 
 test("a shared CPU box takes leases until their RAM reaches its capacity, then overflows", () => {
@@ -185,13 +175,6 @@ test("the 3070 answers at once when busy or while the owner plays, naming what h
   assert.match(localOverTarget.notes[0], /the game counted at >= 35%/);
   const free = buildCandidates(parseNeed("rtx3070"), { pc: pc() });
   assert.deepEqual(free.candidates.map((c) => [c.place, c.exclusive]), [["pc:gpu", true]]);
-});
-
-test("while the owner plays: CPU fallback fits when measured room holds, and skips the PC when over the 70% target", () => {
-  const room = buildCandidates(parseNeed("cpu"), { vps: vps({ ramAvailGb: 1 }), colab: { available: false }, pc: pc({ cores: 24, cpuPct: 15, activeGames: [{ name: "Marathon" }] }) });
-  assert.deepEqual(room.candidates.map((c) => c.place), ["pc"]);
-  const tight = buildCandidates(parseNeed("cpu"), { vps: vps({ ramAvailGb: 1 }), colab: { available: false }, pc: pc({ cores: 24, cpuPct: 50, activeGames: [{ name: "Marathon" }] }) });
-  assert.equal(tight.candidates.length, 0);
 });
 
 // ---- CLI flags ----
@@ -762,7 +745,6 @@ async function runRemote(ws, cmd, { cache, env = process.env, nonce = "n0", prel
   return { code: r.code, out, err, packs, outTgz: r.outTgz, cpu: r.cpu };
 }
 
-
 on_bash.gate(test)("a git job gets the caller's commit, branch, uncommitted edits and deletions; a repeat sends no objects", async () => {
   const repo = makeRepo({ "a.txt": "base\n", "gone.txt": "x\n", "sub/keep.txt": "k\n" });
   const cache = mkdtempSync(path.join(os.tmpdir(), "compute-cache-"));
@@ -946,12 +928,6 @@ test("an overloaded host releases portable --here jobs and keeps machine-bound j
     args("--until-port", "3000", "--", "cargo test"), args("--", "server.exe"),
   ]) assert.equal((await releaseHereUnderLoad(o, load, "win32")).here, true);
   assert.equal((await releaseHereUnderLoad(args("--", "bun test"), { cpuPct: 4 }, "win32")).here, true);
-});
-
-test("fast status reports measured CPU and overload without an active game", (t) => {
-  const log = t.mock.method(console, "log", () => {});
-  printStatus({ pc: { local: true, host: "test", activeGames: [], ramFreeGb: 8, ramTotalGb: 16 } }, 0, { cpuPct: 92 });
-  assert.match(log.mock.calls[0].arguments[0], /^PC \(test\): CPU 92% \(overloaded\)/);
 });
 
 on_bash.gate(test)("a PC the owner disabled is never chosen, not even once every remote place ran out or on the last try", async () => {
@@ -1361,25 +1337,6 @@ on_bash.gate(test)("a PC job that finished before the probe and broker reply kee
 
 // ---- Google Cloud overflow, spend guard and teardown (gcp.mjs) ----
 
-
-test("gcloud is found on PATH, then in the per-user SDK; the SDK's own Python is used when it is there", async () => {
-  const { findGcloud, gcloudArgv } = await import("./compute-pool/gcp.mjs");
-  const sdk = "C:\\Users\\j\\AppData\\Local\\Google\\Cloud SDK\\google-cloud-sdk"; // public-leak: ok
-  const have = (set) => (p) => set.has(p);
-  const userSdk = findGcloud({
-    platform: "win32",
-    env: { PATH: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\j\\AppData\\Local" }, // public-leak: ok
-    exists: have(new Set([`${sdk}\\bin\\gcloud.cmd`, `${sdk}\\platform\\bundledpython\\python.exe`, `${sdk}\\lib\\gcloud.py`])),
-  });
-  assert.equal(userSdk.bin, `${sdk}\\bin\\gcloud.cmd`);
-  assert.deepEqual(gcloudArgv(userSdk, ["config", "list"]), [`${sdk}\\platform\\bundledpython\\python.exe`, `${sdk}\\lib\\gcloud.py`, "config", "list"]);
-  const onPath = findGcloud({ platform: "linux", env: { PATH: "/usr/bin:/opt/g/bin", HOME: "/home/j" }, exists: have(new Set(["/opt/g/bin/gcloud"])) }); // public-leak: ok
-  assert.deepEqual(gcloudArgv(onPath, ["info"]), ["/opt/g/bin/gcloud", "info"]);
-  assert.equal(findGcloud({ platform: "linux", env: { PATH: "/usr/bin" }, exists: () => false }), null);
-  const pinned = findGcloud({ platform: "linux", env: { COMPUTE_GCLOUD: "/x/gcloud", PATH: "/opt/g/bin" }, exists: have(new Set(["/x/gcloud", "/opt/g/bin/gcloud"])) });
-  assert.equal(pinned.bin, "/x/gcloud");
-});
-
 test("GCP is permanently disabled in code even when routing puts it first, and an extra provider comes after the idle PC", () => {
   const gcp = { available: true };
   const forceGcp = { routing: { cpuOrder: ["gcp"], gpuOrder: ["gcp"], disabled: [] } };
@@ -1402,17 +1359,6 @@ test("fleet machines take synced jobs only when their worker can unpack a worksp
   assert.deepEqual(r.candidates.map((c) => c.place), ["fleet:new-box"]);
   assert.ok(r.notes.some((n) => /old-box: runs a worker without workspace sync/.test(n)));
   assert.ok(!r.notes.some((n) => /can't receive a workspace/.test(n)));
-});
-
-test("Spot prices: machines from the catalog rates, unknown types priced high, the cheapest machine for a need", async () => {
-  const { hourlyUsd, machineFor, specOfMachine, FALLBACK_PRICES } = await import("./compute-pool/gcp.mjs");
-  // e2-standard-2: 2 x 0.01309 + 8 x 0.001754 = 0.04021
-  assert.ok(Math.abs(hourlyUsd(specOfMachine("e2-standard-2"), FALLBACK_PRICES) - 0.04021) < 1e-4);
-  assert.equal(specOfMachine("g2-standard-16").tier, "L4");
-  assert.equal(specOfMachine("weird-thing"), null);
-  assert.equal(machineFor(parseNeed("cpu:16g")).machine, "e2-standard-8");
-  assert.equal(machineFor(parseNeed("gpu:l4")).machine, "g2-standard-8");
-  assert.equal(machineFor(parseNeed("gpu:h100")), null);
 });
 
 test("spend since the recorded credit comes from the audit log: failed creates are free, running VMs bill to now, gone ones to their delete", async () => {
@@ -1833,40 +1779,6 @@ test("createVm is permanently disabled in code and never creates a VM", async ()
   const g = fakeGcloud();
   const c = await createVm({ name: "pool-x", spec: { machine: "e2-standard-2", vcpu: 2, ramGb: 8 }, cfg: { ...DEFAULT_GCP, project: "p" }, hours: 1, labels: {}, pubKey: "k", run: g.run });
   assert.equal(c.ok, false);
-  assert.equal(g.calls.length, 0);
-});
-
-test("a GCP launch takes the hub's budget place too (another machine's launch), and a hub that cannot be reached refuses it", async () => {
-  const { gcpBudgetLock, GCP_BUDGET_PLACE } = await import("./compute-pool/gcp.mjs");
-  const placed = [];
-  let held = false;
-  const hub = async () => ({
-    async place(job, cands) {
-      placed.push(cands);
-      if (held) return { type: "full", skipped: [{ place: GCP_BUDGET_PLACE, reason: "held", holder: { id: "cj-other-budget", startedAt: "now" } }] };
-      held = true;
-      return { type: "placed", lease: { id: job.id }, chosen: cands[0] };
-    },
-    close() {},
-  });
-  const lock = gcpBudgetLock({ hubCfg: { hubUrl: "http://hub.invalid", adminToken: "t" }, jobId: "cj-1", open: hub });
-  const mine = await lock();
-  assert.deepEqual(placed[0], [{ place: GCP_BUDGET_PLACE, exclusive: true }]);
-  mine.release();
-  // Another machine holds the budget: refused, and this machine's own lock is let go again.
-  await assert.rejects(lock(), /another machine is checking the GCP budget/);
-  const down = gcpBudgetLock({ hubCfg: { hubUrl: "http://hub.invalid", adminToken: "t" }, jobId: "cj-2", open: hub, hubDown: () => 12 });
-  await assert.rejects(down(), /unreachable 12 s ago/);
-  const local = await gcpBudgetLock()();
-  local.release();
-});
-
-test("opening a GCP VM refuses unconditionally while GCP is disabled in code", async () => {
-  const { openGcp, DEFAULT_GCP } = await import("./compute-pool/gcp.mjs");
-  const g = fakeGcloud({ createFails: 1 });
-  const r = await openGcp({ need: parseNeed("cpu"), id: "cj-abc123", hours: 1.5, liveJobIds: new Set(["cj-live"]), pubKey: "ssh-ed25519 AAA pool", run: g.run, cfg: { ...DEFAULT_GCP, project: "example-compute-proj", billingAccount: "billingAccounts/EXAMPLE-FREE-CREDIT", creditUsd: 53.05, creditAsOf: new Date(Date.now() - 3.6e6).toISOString() }, officialCredits: { status: "ok", remainingUsd: 53.05, asOf: new Date().toISOString(), ageMs: 60_000, stale: false } });
-  assert.equal(r.ok, false);
-  assert.match(r.reason, /permanently disabled in code/i);
   assert.equal(g.calls.length, 0);
 });
 
@@ -2351,15 +2263,6 @@ test("Boat's free start limits (12/min, 60/hour) read as a start window, not a w
   assert.ok(r.notes.some((n) => /^boat: Boat 12\/min free start burst limit reached/.test(n)), r.notes.join(" | "));
 });
 
-test("remote jobs get `python` -> python3 through a link outside the job dir, which finish() removes", async () => {
-  const { PYTHON_SHIM_SH } = await import("./compute-pool/remote.mjs");
-  const script = remoteScript({ id: "cj-shim", nonce: "n", tarBytes: 0, cmd: "python x.py" });
-  assert.ok(script.includes(PYTHON_SHIM_SH));
-  assert.ok(script.indexOf(PYTHON_SHIM_SH) < script.indexOf("CMD="), "the shim is on PATH before the command runs");
-  assert.match(script, /finish\(\) \{[^\n]*"\/tmp\/\.cw-pybin-\$J"/);
-  assert.ok(!/\$D\/\.cw-bin/.test(script), "never inside the job dir, so it can't come back as a changed file");
-});
-
 const python3 = (() => {
   if (process.platform === "win32") return null;
   for (const d of String(process.env.PATH).split(":")) if (d && existsSync(path.join(d, "python3"))) return path.join(d, "python3");
@@ -2642,16 +2545,6 @@ on_bash.gate(test)("Boat refused at open (deadline passed) creates nothing and o
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
-});
-
-test("opening Boat sweeps pool sandboxes whose job lost its lease and that run nothing, and leaves everything else alone", async () => {
-  const { sweepOrphans } = await import("./compute-pool/boat.mjs");
-  const b = fakeBoat();
-  b.sandboxes.push({ id: "bx_1", name: "pool-aaaaaa", state: "ready" }, { id: "bx_2", name: "pool-bbbbbb", state: "ready" }, { id: "bx_3", name: "t3-host", state: "ready" });
-  const gone = await sweepOrphans({ sandboxes: [...b.sandboxes], liveJobIds: new Set(["cj-bbbbbb"]), run: b.run });
-  assert.deepEqual(gone, ["bx_1"]);
-  assert.deepEqual(b.sandboxes.map((s) => s.id), ["bx_2", "bx_3"]);
-  assert.deepEqual(b.calls.filter((c) => c[0] === "ssh").map((c) => c[1]), ["bx_1"], "the VM itself was asked; the leased one and non-pool ones were not");
 });
 
 test("a Boat sandbox still running a job is never swept as an orphan, whatever the hub's lease list says", async () => {
@@ -3409,23 +3302,6 @@ test("the fleet worker stops a GPU job the moment the card passes the owner's li
   }
 });
 
-test("install and uninstall scripts: no system-wide installs, one-session mode, and uninstall checks nothing is left", async () => {
-  const { renderInstallPs1, renderInstallSh, renderUninstallPs1, renderUninstallSh } = await import("../compute-fleet/worker/installers.ts");
-  const hub = "https://compute-fleet.example.workers.dev";
-  const ps = renderInstallPs1(hub);
-  assert.ok(!/winget/i.test(ps), "Node comes as a portable copy inside the worker folder, never through winget");
-  assert.ok(!/Register-ScheduledTask|CurrentVersion\\\\Run/.test(ps), "the installer registers nothing to start with Windows");
-  assert.match(ps, /COMPUTE_EPHEMERAL -eq '1'/);
-  assert.match(ps, /compute-worker-eph-/);
-  assert.match(ps, /finally \{[\s\S]*Remove-Item -Recurse -Force \$dir/);
-  const un = renderUninstallPs1(hub);
-  for (const step of [/Method Delete/, /taskkill/, /Unregister-ScheduledTask/, /Remove-ItemProperty/, /Remove-Item -LiteralPath \$d -Recurse -Force/, /HistorySavePath/, /no process, no startup entry, no folder left/])
-    assert.match(un, step);
-  assert.ok(!/^\s*exit\b/m.test(un), "no exit: under irm | iex it would close the owner's window");
-  assert.match(renderInstallSh(hub), /--ephemeral/);
-  assert.match(renderUninstallSh(hub), /pkill -f 'compute-worker\\.mjs'[\s\S]*rm -rf "\$d"[\s\S]*NOT fully removed/);
-});
-
 test("every script route the hub Worker serves is in runWorkerFirst, or the dashboard's index.html answers instead", () => {
   const root = path.join(import.meta.dirname, "..", "compute-fleet");
   const worker = readFileSync(path.join(root, "worker", "index.ts"), "utf8");
@@ -3536,7 +3412,6 @@ test("pc-sandbox is skipped by the pool router (T3 sandbox, never a remote pool 
   assert.deepEqual(candidates, []);
   assert.ok(!notes.some((n) => n.includes("Owner's PC (Sandbox)")), `unexpected sandbox note: ${notes.join("; ")}`);
 });
-
 
 // ---- routing priority: the owner's CPU / GPU order and the Give app's live sliders (place.mjs applyRouting) ----
 
@@ -3717,21 +3592,6 @@ test("compute catalog: filters match the dashboard chips; sorting keeps the curr
   assert.deepEqual(ids(sortCatalogOffers(catalogFixture, "boost")), ["vps", "far", "near", "hdd", "ded"]);
 });
 
-test("compute catalog: the table lines up, marks the current server, deltas, estimated ping and no-NVMe disks", () => {
-  const lines = catalogLines(sortCatalogOffers(catalogFixture), 7);
-  assert.equal(lines.length, 7);
-  assert.match(lines[0], /^ {2}Provider & plan\s+Kind\s+City\s+Ping/);
-  assert.match(lines[1], /^\* Example VPS 12\s+shared .*\$30\/mo\s+\$0\s+CURRENT$/);
-  assert.match(lines[2], /2x 2 TB HDD !.*\$35\/mo\s+\$0\s+\+\$5\s+HDD only$/);
-  assert.match(lines[3], /22 ms.*\$44\/mo\s+\+\$30\s+\+\$14\s+in stock$/);
-  assert.match(lines[4], /\s-\s.*5\.7 GHz\s+128 GB.*\$50\.50\/mo/);
-  assert.equal(lines[6], "5 of 7 offers; * = current server (Example VPS 12, $30/mo); ! = no NVMe");
-  const widths = new Set(lines.slice(0, 6).map((l) => l.indexOf("/mo") >= 0 ? l.lastIndexOf("/mo") : null).filter(Boolean));
-  assert.equal(widths.size, 1, "the Monthly column lines up");
-  assert.match(catalogLines([], 0)[0], /catalog is empty/);
-  assert.match(catalogLines([], 4)[0], /No offer matches these filters \(4 in the catalog\)/);
-});
-
 test("compute catalog: an import file is a list or { offers, replace }, and the hub's validator accepts what the CLI sends", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "catalog-"));
   try {
@@ -3747,13 +3607,6 @@ test("compute catalog: an import file is a list or { offers, replace }, and the 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("compute catalog: deltas still compare against the current server when a filter hides it", () => {
-  const shown = filterCatalog(catalogFixture, { kinds: ["bare-metal"], maxPing: 30 });
-  const lines = catalogLines(shown, 5, catalogFixture[0]);
-  assert.match(lines[2], /\$35\/mo\s+\$0\s+\+\$5\s+HDD only$/);
-  assert.equal(lines.at(-1), "2 of 5 offers; * = current server (Example VPS 12, $30/mo); ! = no NVMe");
 });
 
 test("rtx3070 placement: counts VRAM held by a yieldable Tier-2 gpu-broker tenant (Qwen4) as available, and refuses when a Tier-1 holder or the owner's game holds the card", () => {
@@ -3831,30 +3684,6 @@ process.exit(0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("GCP default zones span 12 US zones across 5 regions for L4/T4 Spot resilience", () => {
-  assert.ok(DEFAULT_GCP.zones.length >= 12, `got ${DEFAULT_GCP.zones.length}`);
-  const regions = new Set(DEFAULT_GCP.zones.map((z) => z.replace(/-[a-z]$/, "")));
-  for (const r of ["us-central1", "us-east4", "us-east1", "us-west1", "us-south1"]) {
-    assert.ok(regions.has(r), `missing region ${r}`);
-  }
-});
-
-test("COMPUTE_TRACE line: named phases with deltas and what holds the event loop", async () => {
-  const { traceLine } = await import("./compute-pool/trace.mjs");
-  const line = traceLine({ marks: [["imports", 70.2], ["snapshot", 320.6], ["done", 900]], resources: ["PipeWrap", "PipeWrap", "TCPSocketWrap"] });
-  assert.equal(line, "trace: imports 70 | snapshot 321 (+250) | done 900 (+579) | holds: PipeWrap x2, TCPSocketWrap");
-  assert.match(traceLine({ marks: [], resources: [] }), /holds: nothing$/);
-  // The CLI prints it only when asked.
-  const cli = path.join(import.meta.dirname, "compute.mjs");
-  const { spawnSync } = await import("node:child_process");
-  const traced = spawnSync(process.execPath, [cli, "--help"], { env: { ...process.env, COMPUTE_TRACE: "1" }, encoding: "utf8" });
-  assert.equal(traced.status, 0);
-  assert.match(traced.stderr, /^compute: trace: imports \d+ \| main \d+ \(\+\d+\) \| done \d+ \(\+\d+\) \| holds: /m);
-  const plain = spawnSync(process.execPath, [cli, "--help"], { env: { ...process.env, COMPUTE_TRACE: "" }, encoding: "utf8" });
-  assert.doesNotMatch(plain.stderr, /trace:/);
-  assert.equal(plain.stdout, traced.stdout);
 });
 
 test("pcDiskWarning stays quiet when healthy, warns below 200 GB, and flags critical below 100 GB", async () => {

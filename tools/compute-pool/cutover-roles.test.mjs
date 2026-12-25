@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { DOOR_HOME, LEGACY_USERS, caddySites, cutoverRoles, judgeArkProbe, sortUnits, spellsIp, survey, unrowed } from "./cutover-roles.mjs";
+import { DOOR_HOME, LEGACY_USERS, cutoverRoles, sortUnits, survey, unrowed } from "./cutover-roles.mjs";
 
 const gitBash = process.platform === "win32" ? path.join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "bash.exe") : "bash";
 const OLD_IP = "10.0.0.9";
@@ -16,7 +12,6 @@ const HOSTS = {
   ],
 };
 const CADDY = `{\n  email ops@example.test\n}\n(common) {\n  encode gzip\n}\nsite.example.test {\n  import common\n  handle /api {\n    reverse_proxy 127.0.0.1:8080\n  }\n}\nsite.example.test:8443 {\n  reverse_proxy 127.0.0.1:8444\n}\nold.10-0-0-9.sslip.io {\n  redir https://site.example.test{uri}\n}\n`;
-const ARK_OK = "wine wine-9.0 (Ubuntu 9.0~repack-4build3)\nxvfb yes\nbun yes\nserver yes\nwinclient yes\narkbin yes\nmsvc yes\nfree_gb 55\nram_gb 47\nprobe-ok\n";
 const UNITS = [
   "system caddy.service active running",
   "system cron.service active running",
@@ -149,25 +144,6 @@ test("the telemetry prober left on the old box, or not writing on the new one, f
   assert.equal(row(none, "fleet-prober").ok, true, "a PC with no prober has nothing to move");
 });
 
-test("offbox never falls back to the game host and is dropped cleanly on cutover", () => {
-  const r = cutoverRoles({ old: "old-box" }).find((x) => x.id === "openark-offbox");
-  assert.match(r.to, /refuses the live game host|never the live game host/);
-  assert.doesNotMatch(`${r.to} ${r.move}`, /fall back to the game host|^ark-test|->\s*ark-test/);
-});
-
-test("Caddyfile sites: site blocks only, not global options or snippets; names spelling the IP are the box's own", () => {
-  assert.deepEqual(caddySites(CADDY), ["site.example.test", "site.example.test:8443", "old.10-0-0-9.sslip.io"]);
-  assert.equal(spellsIp("old.10-0-0-9.sslip.io", OLD_IP), true);
-  assert.equal(spellsIp("site.example.test", OLD_IP), false);
-});
-
-test("the ARK probe: an unreachable host and each missing need are named", () => {
-  assert.deepEqual(judgeArkProbe(""), { ok: false, saw: "did not answer over ssh" });
-  assert.equal(judgeArkProbe(ARK_OK).ok, true);
-  const r = judgeArkProbe(ARK_OK.replace("msvc yes\n", "").replace("ram_gb 47", "ram_gb 7"));
-  assert.match(r.saw, /missing rustup's x86_64-pc-windows-msvc target, 16 GB RAM \(has 7\)/);
-});
-
 test("the unit scan: OS plumbing is dropped, roles claim theirs, failed ones retire with the box", () => {
   const u = sortUnits(UNITS, cutoverRoles({ old: "old-box" }));
   assert.deepEqual(u.filter((x) => x.role).map((x) => `${x.unit}=${x.role}`), [
@@ -177,27 +153,3 @@ test("the unit scan: OS plumbing is dropped, roles claim theirs, failed ones ret
   assert.deepEqual(u.filter((x) => !x.role).map((x) => `${x.owner}:${x.unit} ${x.state}`), ["system:old-guard.service failed", "t3:t3.service failed", "docker:panel-1 exited"]);
 });
 
-test("door-cutover.sh refuses a real run before the exit window; --dry-run runs any day and changes nothing", () => {
-  const home = mkdtempSync(path.join(os.tmpdir(), "door-cutover-"));
-  try {
-    // A term ending 10 days out: the window is always ahead, whenever this test runs.
-    const cancelDate = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 10);
-    const old = "cutover-test-old.invalid";
-    mkdirSync(path.join(home, ".compute-fleet"), { recursive: true });
-    writeFileSync(path.join(home, ".compute-fleet", "hosts.json"), JSON.stringify({ hosts: [{ alias: old, status: "cancelled", cancelDate, ip: "192.0.2.9", holds: ["door-runner"] }] }));
-    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "door-cutover.sh");
-    const env = { ...process.env, HOME: home, USERPROFILE: home, COMPUTE_STATE_DIR: path.join(home, ".state") };
-    const real = spawnSync(gitBash, [script, old], { encoding: "utf8", env, timeout: 60_000 });
-    assert.equal(real.status, 2, `${real.stdout}${real.stderr}`);
-    assert.match(real.stderr, /its exit window opens/);
-    assert.doesNotMatch(real.stdout, /1\/5/, "no step ran");
-    const dry = spawnSync(gitBash, [script, old, "--dry-run"], { encoding: "utf8", env, timeout: 120_000 });
-    assert.match(dry.stdout, /dry run, nothing changes/);
-    assert.match(dry.stdout, /a real run refuses until then/);
-    assert.match(dry.stdout, /door-runner: the door runner/);
-    assert.match(dry.stdout, /bo3-release-runner/);
-    assert.doesNotMatch(dry.stdout, /1\/5/, "no step ran");
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});

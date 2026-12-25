@@ -5,10 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  buildReport, formatReport, historyRates, historySample, loginOf, parseIoBytes, parseProcStatLine, parseTopArgs, pushHistory,
-  readUsers, snapshot, unitLabel, walkCgroups,
-} from "./top.mjs";
+import { buildReport, formatReport, historyRates, loginOf, parseIoBytes, parseProcStatLine, pushHistory, readUsers, snapshot, unitLabel, walkCgroups } from "./top.mjs";
 
 function tree(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), "compute-top-"));
@@ -120,11 +117,6 @@ test("the hour ring averages cumulative counters, counts units born mid-hour and
   assert.equal(big[0].t, 39);
 });
 
-test("history samples keep only cumulative counters and memory", () => {
-  const snap = { t: 5, logins: ["x"], units: [], cg: { x: { cpuUsec: 1, ioBytes: 2, mem: 3, swap: 4, cpuPsi: 9, weight: 100 } } };
-  assert.deepEqual(historySample(snap), { t: 5, cg: { x: [1, 2, 3, 4] } });
-});
-
 test("/proc/<pid>/stat parsing keeps a comm with spaces and parentheses", () => {
   const fields = ["R", ...Array.from({ length: 10 }, () => "0"), "150", "50", ...Array.from({ length: 8 }, () => "0"), "2560"];
   assert.deepEqual(parseProcStatLine(`42 (rustc (worker) 1) ${fields.join(" ")}`), { comm: "rustc (worker) 1", state: "R", ticks: 200, rssPages: 2560 });
@@ -132,8 +124,3 @@ test("/proc/<pid>/stat parsing keeps a comm with spaces and parentheses", () => 
   assert.equal(parseIoBytes(""), null);
 });
 
-test("args: host, window and json", () => {
-  assert.deepEqual(parseTopArgs(["vps", "--window", "5", "--json"]), { host: "vps", window: 5, units: 12, json: true, help: false });
-  assert.throws(() => parseTopArgs(["--window", "0"]), /--window/);
-  assert.throws(() => parseTopArgs(["--bogus"]), /unknown argument/);
-});

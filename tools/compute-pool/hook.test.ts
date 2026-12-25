@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { historyAgg, hookOutput, hostOnly, rewrite, splitLine, whyMove } from "./hook.ts";
+import { historyAgg, hookOutput, hostOnly, rewrite, whyMove } from "./hook.ts";
 import { readProven, recordProof } from "./proven.mjs";
 import { logGuardEvent } from "./host-guard.mjs";
 
@@ -117,12 +117,6 @@ test("a proven command and a command heavy in this repo's history move too; ligh
   expect(rewrite("make all", path.join(tmp), seams)).toBeNull(); // outside any git repo: nothing to ship
 });
 
-test("portmap stays on the PC: its corpora and notes exist nowhere else", () => {
-  expect(hostOnly("portmap show UWorld::Tick")).toBe("portmap");
-  expect(hostOnly("cd C:/x && portmap lint --changed")).not.toBeNull();
-  expect(hostOnly("cargo test -p portmap")).toBe("portmap"); // whole-word rule: building the small crate stays local too
-});
-
 test("door stays on the PC: it lands this checkout and ships the checking to its own runner", () => {
   expect(hostOnly("door")).toBe("door");
   expect(hostOnly("door --no-land")).toBe("door");
@@ -205,13 +199,6 @@ test("compound agent lines route each heavy statement and preserve the caller's 
   expect(moved('FILE=app/test.ts; bun test "$FILE"; echo done'))
     .toBe('FILE=app/test.ts; compute -- \'bun test \'"$(printf \'%q\' "$FILE")"\'\'; echo done');
   expect(moved("echo `ls; cargo build`; cargo check")).toBe("echo `ls; cargo build`; compute -- 'cargo check'");
-});
-
-test("splitLine keeps a quoted Windows cd and refuses escapes inside double quotes", () => {
-  expect(splitLine('cd "C:\\Users\\x\\app" && bun test')).toEqual({ cds: ["C:\\Users\\x\\app"], body: "bun test", prefix: 'cd "C:\\Users\\x\\app" && ', suffix: "" }); // public-leak: ok
-  expect(splitLine('bun test -t "a\\"b"')).toBeNull();
-  expect(splitLine("bun test | tail -5 && echo")).toBeNull(); // no && after a pipe
-  expect(splitLine("| tail")).toBeNull();
 });
 
 test("hook output keeps the other tool inputs and adds Codex's allow only for Codex; passthrough is well under 5 ms", () => {

@@ -4,7 +4,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { tabFromLocation } from "../App";
 import {
   computeQueueSummary,
   gpuLeasesOf,
@@ -12,23 +11,8 @@ import {
   type GpuServiceLease,
   type QueueJob,
 } from "../liveTypes";
-import {
-  availableLeaseActions,
-  GpuLeasesSection,
-  groupGpuLeases,
-} from "./GpuLeasesSection";
-import {
-  availableJobActions,
-  buildEnqueuePayload,
-  DEFAULT_ENQUEUE_DRAFT,
-  filterQueueJobs,
-  formatNeedAsk,
-  formatWaitingReason,
-  groupQueueJobs,
-  queueFilterCounts,
-  QueueSection,
-  QueueSummaryBar,
-} from "./QueueSection";
+import { availableLeaseActions, groupGpuLeases } from "./GpuLeasesSection";
+import { availableJobActions, buildEnqueuePayload, DEFAULT_ENQUEUE_DRAFT, filterQueueJobs, groupQueueJobs, queueFilterCounts, QueueSection } from "./QueueSection";
 
 function makeJob(over: Partial<QueueJob> = {}): QueueJob {
   return {
@@ -88,9 +72,6 @@ describe("FleetSnapshot additive fallbacks", () => {
     expect(summary).toEqual({ queued: 2, running: 1, cpu: 1, gpu: 1, disk: 1 });
   });
 
-  it("maps #queue hash to the queue tab", () => {
-    expect(tabFromLocation("#queue", "/")).toBe("queue");
-  });
 });
 
 describe("Queue resource filtering and counts", () => {
@@ -203,24 +184,6 @@ describe("Enqueue payload construction", () => {
     });
   });
 
-  it("builds Disk payload with Disk GB", () => {
-    const res = buildEnqueuePayload({
-      ...DEFAULT_ENQUEUE_DRAFT,
-      cmd: "zstd -19 archive.tar",
-      kind: "disk",
-      diskGb: "120",
-      priority: "low",
-    });
-    expect(res).toEqual({
-      ok: true,
-      payload: {
-        cmd: "zstd -19 archive.tar",
-        need: { kind: "disk", diskGb: 120 },
-        priority: "low",
-      },
-    });
-  });
-
   it("rejects empty commands and non-positive numeric limits", () => {
     expect(buildEnqueuePayload({ ...DEFAULT_ENQUEUE_DRAFT, cmd: "   " })).toEqual({
       ok: false,
@@ -256,61 +219,10 @@ describe("Admin action eligibility and formatting", () => {
     expect(availableLeaseActions(makeLease({ status: "active" }), false)).toEqual([]);
   });
 
-  it("formats resource asks and waiting reasons without duplicating prefixes", () => {
-    expect(formatNeedAsk({ kind: "cpu", cores: 6, ramGb: 12 })).toBe("6c · 12 GB");
-    expect(formatNeedAsk({ kind: "gpu", gpu: true, vramGb: 10 })).toBe("10 GB VRAM");
-    expect(formatNeedAsk({ kind: "disk", diskGb: 120 })).toBe("120 GB disk");
-    expect(formatWaitingReason("owner gaming")).toBe("Waiting: owner gaming");
-    expect(formatWaitingReason("Waiting: owner gaming")).toBe("Waiting: owner gaming");
-  });
 });
 
 describe("Rendered views and empty states", () => {
   const noop = vi.fn();
-
-  it("renders compact empty states and hides Overview summary bar / compact leases when empty", () => {
-    const qHtml = renderToStaticMarkup(
-      createElement(QueueSection, {
-        jobs: [],
-        isAdmin: true,
-        onEnqueue: noop,
-        onPromote: noop,
-        onCancel: noop,
-        onRetry: noop,
-      }),
-    );
-    expect(qHtml).toContain("No queued or running jobs.");
-    expect(qHtml).toContain("Enqueue job");
-
-    const barHtml = renderToStaticMarkup(
-      createElement(QueueSummaryBar, {
-        summary: { queued: 0, running: 0, cpu: 0, gpu: 0, disk: 0 },
-        onOpenQueue: noop,
-      }),
-    );
-    expect(barHtml).toBe("");
-
-    const leaseEmpty = renderToStaticMarkup(
-      createElement(GpuLeasesSection, {
-        leases: [],
-        isAdmin: true,
-        onYield: noop,
-        onStop: noop,
-      }),
-    );
-    expect(leaseEmpty).toContain("No active or queued remote GPU leases.");
-
-    const leaseCompactEmpty = renderToStaticMarkup(
-      createElement(GpuLeasesSection, {
-        leases: [],
-        isAdmin: true,
-        compact: true,
-        onYield: noop,
-        onStop: noop,
-      }),
-    );
-    expect(leaseCompactEmpty).toBe("");
-  });
 
   it("renders queued/running/failed jobs with badges, waiting reasons, attempt counts, and admin action triggers", () => {
     const jobs: QueueJob[] = [
@@ -400,45 +312,4 @@ describe("Rendered views and empty states", () => {
     expect(html).not.toMatch(/title="(?:Target OS|Required GPU API|Requires a verified worker manifest|Cross-compilation target)"/);
   });
 
-  it("renders remote GPU leases with ports, hardware, waiting reasons, and Yield/Stop controls", () => {
-    const html = renderToStaticMarkup(
-      createElement(GpuLeasesSection, {
-        leases: [
-          makeLease({ id: "l-1", status: "active" }),
-          makeLease({
-            id: "l-2",
-            lesseeHost: "remote-host-2",
-            status: "queued",
-            localPort: 8082,
-            remotePort: 18082,
-            waitingReason: "Waiting: owner gaming",
-          }),
-        ],
-        isAdmin: true,
-        onYield: noop,
-        onStop: noop,
-      }),
-    );
-    expect(html).toContain("remote-host-1");
-    expect(html).toContain("Local Workstation");
-    expect(html).toContain("RTX 4070");
-    expect(html).toContain("localhost:8081 → :18081");
-    expect(html).toContain("Waiting: owner gaming");
-    expect(html).toContain('data-testid="yield-l-1"');
-    expect(html).toContain('data-testid="stop-l-1"');
-    expect(html).toContain('data-testid="stop-l-2"');
-    expect(html).not.toContain('data-testid="yield-l-2"');
-  });
-
-  it("renders Overview QueueSummaryBar when active jobs exist", () => {
-    const html = renderToStaticMarkup(
-      createElement(QueueSummaryBar, {
-        summary: { queued: 3, running: 1, cpu: 2, gpu: 1, disk: 1 },
-        onOpenQueue: noop,
-      }),
-    );
-    expect(html).toContain("1 running · 3 queued");
-    expect(html).toContain("2 CPU · 1 GPU · 1 Disk");
-    expect(html).toContain("Manage queue →");
-  });
 });

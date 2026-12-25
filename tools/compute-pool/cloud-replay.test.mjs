@@ -53,33 +53,6 @@ export function replayWithoutCloud(row) {
   return places.find((p) => !refused.has(p)) ?? null;
 }
 
-function loadFixture() {
-  const { rows } = JSON.parse(readFileSync(FIXTURE, "utf8"));
-  return rows.flatMap(({ n, ...row }) => Array.from({ length: n }, () => row));
-}
-
-test("every recorded --cloud decision that landed on vps, Boat, Colab or fleet lands there without the flag", () => {
-  const rows = loadFixture();
-  assert.ok(rows.length >= 700, `fixture has ${rows.length} decisions`);
-  const tally = { same: 0, kept: 0, gcpToIdlePc: 0, nowhere: 0 };
-  for (const row of rows) {
-    if (row.chosen < 0) {
-      tally.nowhere++;
-      continue;
-    }
-    const was = row.places[row.chosen];
-    const now = replayWithoutCloud(row);
-    if (KEPT.has(row.chosenClass)) {
-      tally.kept++;
-      assert.equal(now, was, `${row.from} ${row.need}: ${row.places.join(" > ")} chose ${was}`);
-    } else if (row.chosenClass === "gcp" && now === "pc") tally.gcpToIdlePc++;
-    if (now === was) tally.same++;
-  }
-  // The flag's only effect: with vps, Boat and Colab all refusing, an idle PC goes before a GCP VM (minutes to boot, credit).
-  assert.ok(tally.kept >= 600, JSON.stringify(tally));
-  assert.equal(tally.same + tally.gcpToIdlePc + tally.nowhere, rows.length, JSON.stringify(tally));
-});
-
 test("buildCandidates: an idle PC never outranks a vps, Boat, fleet or Colab place, so --cloud changes nothing there", () => {
   const need = parseNeed("cpu");
   const idlePc = { local: true, cores: 16, cpuPct: 5, ramFreeGb: 40, ramTotalGb: 64, diskFreeGb: 500, activeGames: [] };

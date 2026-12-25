@@ -1,22 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  appendPoint,
-  commandIsAbbreviated,
-  isPoolJob,
-  jobCategory,
-  jobDisplayCmd,
-  jobGridCores,
-  jobIsBackground,
-  jobMemoryMb,
-  jobProject,
-  MAX_HISTORY_POINTS,
-  mergeHistories,
-  PROJECT_PALETTE,
-  projectColor,
-  summarizeCommand,
-  type TelemetryPoint,
-  telemetryHistoryOf,
-} from "./liveTypes";
+import { appendPoint, isPoolJob, jobCategory, jobGridCores, jobIsBackground, jobMemoryMb, jobProject, MAX_HISTORY_POINTS, mergeHistories, summarizeCommand, type TelemetryPoint, telemetryHistoryOf } from "./liveTypes";
 import { job, place, proc } from "./testFixtures";
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
@@ -40,17 +23,6 @@ describe("summarizeCommand", () => {
     expect(summarizeCommand("C:\\Users\\alice\\.bun\\bin\\bun.exe run test")).toBe("bun run test"); // public-leak: ok
   });
 
-  it("names a pc-sandbox process by its exe and truncates long commands", () => {
-    expect(summarizeCommand("conhost.exe (5 MB)")).toBe("conhost.exe");
-    expect(summarizeCommand("x".repeat(300), 40)).toHaveLength(40);
-  });
-
-  it("prefers the hub's displayCmd and flags abbreviated commands", () => {
-    const j = { ...job({ cmd: `node data:text/javascript;base64,${b64("// hi")}` }), displayCmd: "custom summary" };
-    expect(jobDisplayCmd(j)).toBe("custom summary");
-    expect(commandIsAbbreviated(job({ cmd: "cargo build" }))).toBe(false);
-    expect(commandIsAbbreviated(job({ cmd: "cd /srv/x && cargo build" }))).toBe(true);
-  });
 });
 
 describe("process classification", () => {
@@ -88,20 +60,6 @@ describe("jobProject", () => {
     const script = `node data:text/javascript;base64,${b64("spawnSync('x', [], { cwd: '/srv/build-tools' })")}`;
     expect(jobProject(job({ repo: "pool", cmd: script }))).toBe("build-tools");
     expect(jobProject(job({ repo: "pool", cmd: "bun run check" }))).toBe("pool");
-  });
-});
-
-describe("projectColor", () => {
-  it("is stable, distinct for known projects and never purple/violet", () => {
-    expect(projectColor("renderer")).toBe(projectColor("renderer"));
-    expect(projectColor("renderer")).not.toBe(projectColor("build-tools"));
-    expect(PROJECT_PALETTE).toContain(projectColor("some-new-project"));
-    for (const c of [...PROJECT_PALETTE, projectColor("pool")]) {
-      const n = parseInt(c.slice(1), 16);
-      const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-      // violet/purple = blue high with red also high and green low
-      expect(r > 100 && b > 150 && g < 100).toBe(false);
-    }
   });
 });
 

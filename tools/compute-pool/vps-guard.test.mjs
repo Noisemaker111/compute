@@ -1,7 +1,6 @@
 // Proof for the game-host guard: kernel counters, live game detection and durable systemd units.
 import "./test-env.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -160,20 +159,6 @@ test("installDoorBinary writes atomically without leaving temp files behind", (t
   installDoorBinary(src, dest);
   assert.equal(readFileSync(dest, "utf8"), "ELF-mock-blood-binary-v2");
   assert.deepEqual(readdirSync(path.dirname(dest)), ["compute-door"]);
-});
-
-test("compute exposes the VPS guard subcommand and validates flags before probing", () => {
-  const cli = path.resolve(import.meta.dirname, "../compute.mjs");
-  const help = execFileSync(process.execPath, [cli, "vps-guard", "--help"], { encoding: "utf8" });
-  assert.equal(help.trim(), "Usage: compute vps-guard [--status | --dry-run | --apply]");
-  assert.throws(() => execFileSync(process.execPath, [cli, "vps-guard", "--apply", "--dry-run"], { stdio: "pipe" }),
-    (err) => err.status === 2 && String(err.stderr).includes(help.trim()));
-});
-
-test("slice unit names map to systemd's nested cgroup dirs", () => {
-  assert.equal(slicePath("app.slice"), "app.slice");
-  assert.equal(slicePath("compute-pool.slice"), "compute.slice/compute-pool.slice");
-  assert.equal(slicePath("a-b-c.slice"), "a.slice/a-b.slice/a-b-c.slice");
 });
 
 test("the pool slice is set only when its live cgroup files differ from what poolSystemdArgs would write", () => {

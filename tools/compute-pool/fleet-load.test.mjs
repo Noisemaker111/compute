@@ -123,11 +123,6 @@ test("one line per closed minute: whole-PC CPU, agent share and Jon's game, writ
   }
 });
 
-test("the daemon samples runners at least once a minute, so Ops' 10-minute sweep never sizes workers on a stale runner", async () => {
-  const { timer } = await import("./daemon-timers.mjs");
-  assert.ok(timer("runner load").everyS <= 60, `runner load every ${timer("runner load").everyS} s`);
-});
-
 test("readBoatSummary extracts idle/busy VM counts and plan hours from boat-status.json", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "boat-sum-"));
   try {

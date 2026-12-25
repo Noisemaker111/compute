@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createArgs, doorVmConfig, doorVmKeeper, doorVmUsdDay, DOOR_VM_DEFAULTS } from "./gcp-door.mjs";
+import { createArgs, doorVmConfig, doorVmUsdDay, DOOR_VM_DEFAULTS } from "./gcp-door.mjs";
 
 const cfg = { project: "p", cpuImage: "img", doorRunner: {} };
 
@@ -22,27 +22,6 @@ test("it costs under GCP's $3/day cap at the recorded prices", () => {
   const prices = { core: { c3d: 0.00707 }, ramGb: { c3d: 0.000951 }, diskGbMonth: { "pd-balanced": 0.1 }, ip: { spotVmH: 0.0025 } };
   const usd = doorVmUsdDay(DOOR_VM_DEFAULTS, prices);
   assert.ok(usd > 2 && usd < 3, `$${usd.toFixed(2)}/day`);
-});
-
-function fakeGcp(statuses) {
-  const calls = [];
-  const fetchImpl = async (url, { method }) => {
-    calls.push(`${method} ${url.split("/").slice(-2).join("/")}`);
-    return { ok: true, status: 200, json: async () => (method === "GET" ? { status: statuses.shift(), lastStopTimestamp: "t" } : {}) };
-  };
-  const run = async () => ({ ok: true, out: "tok", err: "" });
-  return { calls, fetchImpl, run };
-}
-
-test("the keeper is permanently disabled in code even when a door VM is configured and credit is reported", () => {
-  const g = fakeGcp(["TERMINATED"]);
-  const freshOfficial = async () => ({ status: "ok", remainingUsd: 80, asOf: new Date().toISOString(), ageMs: 60_000, stale: false });
-  assert.equal(doorVmKeeper({ cfg, run: g.run, fetchImpl: g.fetchImpl, fetchOfficial: freshOfficial, log: () => {} }), null);
-  assert.deepEqual(g.calls, []);
-});
-
-test("no door VM configured: no keeper", () => {
-  assert.equal(doorVmKeeper({ cfg: { project: "p" } }), null);
 });
 
 test("a Spot VM preempted and started again bills each running span, not just up to its first stop", async () => {

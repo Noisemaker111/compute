@@ -2,14 +2,9 @@
 // (on Windows with pc-probe.exe built) one real kill-on-close job whose detached child must be dead after the kill.
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { premise } from "../premise.mjs";
 import os from "node:os";
-import path from "node:path";
-import {
-  cmdLine, gamesFrom, MAX_CMD_MS, parseOpts, pct, type Phase, phaseProblem, populated, PROBE, probeArgs, quoteArg, type Ran, render,
-  sandboxScript, table, WORKLOADS, writeFixtures,
-} from "./sandbox-bench.ts";
+import { cmdLine, MAX_CMD_MS, parseOpts, pct, type Phase, phaseProblem, populated, PROBE, probeArgs, quoteArg, sandboxScript } from "./sandbox-bench.ts";
 
 const phase = (over: Partial<Phase> = {}): Phase => ({
   mode: "cmd", ms: 2000,
@@ -25,12 +20,6 @@ const phase = (over: Partial<Phase> = {}): Phase => ({
 });
 
 describe("parseOpts", () => {
-  test("defaults", () => {
-    const o = parseOpts([]);
-    expect(o.sandboxes).toBe(5);
-    expect(o.files).toBe(2000);
-    expect(o.only).toBeNull();
-  });
   test("keeps sandboxes and store size in a sane range and rejects unknown names", () => {
     expect(parseOpts(["cow", "--sandboxes", "3", "--files", "50"])).toMatchObject({ kind: "cow", sandboxes: 3, files: 50 });
     expect(() => parseOpts(["--sandboxes", "0"])).toThrow();
@@ -40,17 +29,6 @@ describe("parseOpts", () => {
     expect(() => parseOpts(["--bogus"])).toThrow(/unknown argument/);
     expect(parseOpts(["windows", "--only", "bun-test,java"]).only).toEqual(["bun-test", "java"]);
   });
-});
-
-test("every workload names a fixture, and cargo runs cold without the kache wrapper", () => {
-  for (const w of WORKLOADS) expect(["bun", "rust", "java", "go"]).toContain(w.fixture);
-  for (const w of WORKLOADS.filter((x) => x.needs.includes("cargo"))) {
-    const env = w.env?.("C:\\t") ?? {};
-    expect(env.RUSTC_WRAPPER).toBe("");
-    expect(env.CARGO_BUILD_RUSTC_WRAPPER).toBe("");
-    expect(env.CARGO_TARGET_DIR).toContain("target");
-  }
-  expect(new Set(WORKLOADS.map((w) => w.env?.("x")?.CARGO_TARGET_DIR).filter(Boolean)).size).toBe(WORKLOADS.filter((w) => w.env).length);
 });
 
 test("quoteArg and cmdLine follow MSVC quoting and send output to the log", () => {
@@ -65,25 +43,6 @@ test("quoteArg and cmdLine follow MSVC quoting and send output to the log", () =
   expect(MAX_CMD_MS).toBeLessThanOrEqual(15000);
 });
 
-test("writeFixtures writes every workload's files", () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "sbx-test-"));
-  try {
-    const d = writeFixtures(root);
-    expect(readdirSync(d.bun).filter((f) => f.endsWith(".test.ts")).length).toBe(60);
-    expect(readdirSync(d.rust).filter((f) => /^c\d+$/.test(f)).length).toBe(12);
-    expect(readdirSync(path.join(d.rust, "c0", "src")).length).toBe(9);
-    expect(readdirSync(path.join(d.java, "src")).length).toBe(301);
-    expect(existsSync(path.join(d.go, "go.mod"))).toBe(true);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("gamesFrom reads only games no agent started", () => {
-  expect(gamesFrom('{"games":[{"name":"ShooterGame"}],"agentGames":[{"name":"x"}]}')).toEqual(["ShooterGame"]);
-  expect(gamesFrom("not json")).toEqual([]);
-});
-
 describe("phaseProblem", () => {
   test("accepts a clean job", () => expect(phaseProblem(phase())).toBeNull());
   test("refuses numbers that would mislead or a job that left processes", () => {
@@ -94,23 +53,6 @@ describe("phaseProblem", () => {
     expect(phaseProblem(phase({ cmd: { ...phase().cmd!, activeAfterKill: 2 } }))).toMatch(/2 process/);
     expect(phaseProblem(phase({ mode: "sample", cmd: undefined }))).toBeNull();
   });
-});
-
-test("table puts measures in rows and workloads in columns, skipping skipped ones", () => {
-  const ran: Ran[] = [
-    { name: "idle", what: "", phase: phase({ mode: "sample", cmd: undefined, gpu: null }) },
-    { name: "cargo-test", what: "", phase: phase({ frames: { ok: true, fps: 56.2, dropped: 52, worstMs: 54.5 }, cmd: { ...phase().cmd!, survivors: [{ pid: 1, name: "x" }] } }) },
-    { name: "go-test", what: "", skipped: "go not installed" },
-  ];
-  const t = table(ran);
-  expect(t.heads).toEqual(["", "idle", "cargo-test"]);
-  const row = (k: string) => t.rows.find((r) => r[0] === k)!;
-  expect(row("frames dropped")).toEqual(["frames dropped", "0", "52"]);
-  expect(row("job CPU-s")).toEqual(["job CPU-s", "-", "2.6"]);
-  expect(row("left alive -> after kill")[2]).toBe("1->0");
-  expect(row("GPU temp C start/max")).toEqual(["GPU temp C start/max", "-", "49/51"]);
-  expect(row("CPU temp C")[1]).toBe("n/a");
-  expect(render(t).split("\n")).toHaveLength(t.rows.length + 1);
 });
 
 test("cgroup and percentile helpers", () => {

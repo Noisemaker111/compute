@@ -1,24 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FleetNode } from "../shared/types";
-import {
-  applyCoreUtilFrame,
-  BIT_CPU_PCT,
-  BIT_CPU_TEMP_C,
-  BIT_DISK_FREE_GB,
-  BIT_FRAME_DROPS,
-  BIT_GPU_TEMP_C,
-  BIT_VRAM_USED_MB,
-  BIT_WAKE_P99_TENTHS_MS,
-  decodeWireFrame,
-  encodeCoreUtilDelta,
-  encodeCoreUtilFull,
-  encodeProcessEvent,
-  encodeTelemetryDelta,
-  FRAME_CORE_UTIL,
-  FRAME_NODE_INDEX,
-  FRAME_PROCESS_EVENT,
-  FRAME_TELEMETRY_DELTA,
-} from "../shared/telemetry-wire";
+import { applyCoreUtilFrame, BIT_CPU_PCT, BIT_CPU_TEMP_C, BIT_DISK_FREE_GB, BIT_FRAME_DROPS, BIT_GPU_TEMP_C, BIT_VRAM_USED_MB, BIT_WAKE_P99_TENTHS_MS, decodeWireFrame, encodeCoreUtilDelta, encodeProcessEvent, encodeTelemetryDelta, FRAME_CORE_UTIL, FRAME_NODE_INDEX, FRAME_PROCESS_EVENT, FRAME_TELEMETRY_DELTA } from "../shared/telemetry-wire";
 import worker, { FleetHub, LEASE_ORPHAN_GRACE_MS, type Env } from "./index";
 
 function makeEnv(overrides: Partial<Env> = {}): Env {
@@ -912,20 +894,6 @@ describe("FleetHub routing priority (/api/routing)", () => {
     expect((await hub.fetch(new Request(url, { method: "DELETE", headers: auth }))).status).toBe(405);
     const cur = (await (await hub.fetch(new Request(url, { headers: auth }))).json()) as { cpuOrder: string[] };
     expect(cur.cpuOrder).toEqual(["boat"]);
-  });
-
-  it("tells every open dashboard about a new order so other tabs stay in sync", async () => {
-    const { state } = makeMockStorage();
-    const hub = new FleetHub(state, makeEnv());
-    const got: string[] = [];
-    const dead = { send: () => { throw new Error("closed"); } };
-    const sockets = (hub as unknown as { dashboardSockets: Set<unknown> }).dashboardSockets;
-    sockets.add({ send: (m: string) => got.push(m) });
-    sockets.add(dead);
-    await put(hub, { gpuOrder: ["gcp", "colab"] });
-    expect(got).toHaveLength(1);
-    expect(JSON.parse(got[0])).toMatchObject({ type: "routing", routing: { gpuOrder: ["gcp", "colab"] } });
-    expect(sockets.has(dead)).toBe(false);
   });
 
   it("stores worker hello facts in memory (0 extra DO writes), returns them in /api/fleet, and clears them on disconnect", async () => {

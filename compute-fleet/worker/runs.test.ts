@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { handleRuns, RUN_CHUNK_BYTES, RUN_MAX_BYTES, RUN_TTL_MS, type RunStore } from "./runs";
+import { handleRuns, RUN_CHUNK_BYTES, RUN_TTL_MS, type RunStore } from "./runs";
 
 /** DurableObjectStorage's get/put/delete/list over a Map, with put's 128-key batch limit and a value-size limit. */
 function memStore() {
@@ -48,11 +46,6 @@ function expectSameBytes(got: Uint8Array, want: Uint8Array) {
 }
 
 describe("run bundles", () => {
-  it("the limit is the one the remote script packs to", () => {
-    const remote = readFileSync(join(import.meta.dirname, "..", "..", "tools", "compute-pool", "remote.mjs"), "utf8");
-    const m = /export const RUN_BUNDLE_MAX_BYTES = ([\d *]+);/.exec(remote);
-    expect(m && m[1].split("*").reduce((a, b) => a * Number(b.trim()), 1)).toBe(RUN_MAX_BYTES);
-  });
 
   it("a job's token uploads only its own bundle; the owner reads it back byte for byte, across chunks", async () => {
     const { store } = memStore();

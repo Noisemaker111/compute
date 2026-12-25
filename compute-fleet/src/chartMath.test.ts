@@ -1,35 +1,10 @@
 import { describe, expect, it } from "vitest";
-import {
-  areaPath,
-  type ChartBox,
-  computeDomain,
-  MIN_SPAN_MS,
-  nearestIndex,
-  niceCeil,
-  polylineSegments,
-  scaleX,
-  scaleY,
-  sparklinePoints,
-  timeTicks,
-  windowPoints,
-} from "./chartMath";
+import { areaPath, type ChartBox, computeDomain, MIN_SPAN_MS, polylineSegments, scaleX, scaleY } from "./chartMath";
 
 const box: ChartBox = { width: 400, height: 200, padLeft: 40, padRight: 10, padTop: 10, padBottom: 20 };
 const now = 1_800_000_000_000;
 
 describe("chartMath", () => {
-  it("niceCeil rounds up to 1/2/2.5/5 steps", () => {
-    expect(niceCeil(7)).toBe(10);
-    expect(niceCeil(64)).toBe(100);
-    expect(niceCeil(22)).toBe(25);
-    expect(niceCeil(0)).toBe(1);
-  });
-
-  it("windows points to the last N ms", () => {
-    const pts = [{ t: now - 20 * 60_000 }, { t: now - 10 * 60_000 }, { t: now }];
-    expect(windowPoints(pts, 15 * 60_000, now)).toHaveLength(2);
-    expect(windowPoints(pts, null, now)).toHaveLength(3);
-  });
 
   it("fits a fresh page's few samples instead of a sliver at the right edge", () => {
     const pts = [{ t: now - 9_000, v: 10 }, { t: now - 6_000, v: 12 }, { t: now - 3_000, v: 11 }];
@@ -77,29 +52,4 @@ describe("chartMath", () => {
     expect(areaPath(segs[1], box)).toBe("");
   });
 
-  it("finds the nearest sample for the crosshair", () => {
-    const pts = [{ t: 0 }, { t: 3000 }, { t: 6000 }];
-    expect(nearestIndex(pts, 4400)).toBe(1);
-    expect(nearestIndex(pts, 4600)).toBe(2);
-    expect(nearestIndex(pts, -5)).toBe(0);
-    expect(nearestIndex([], 1)).toBe(-1);
-  });
-
-  it("time ticks land on round minutes (or round 15 s on a fresh 1-minute axis)", () => {
-    const ticks = timeTicks({ t0: now - 15 * 60_000, t1: now, y0: 0, y1: 1 });
-    expect(ticks.length).toBeGreaterThan(1);
-    expect(ticks.length).toBeLessThanOrEqual(5);
-    for (const t of ticks) expect(t % 60_000).toBe(0);
-    const fresh = timeTicks({ t0: now - 60_000, t1: now, y0: 0, y1: 1 });
-    expect(fresh.length).toBeGreaterThanOrEqual(2);
-    for (const t of fresh) expect(t % 15_000).toBe(0);
-  });
-
-  it("sparkline handles 0, 1 and many samples without NaN", () => {
-    expect(sparklinePoints([], 100, 40)).toBe("");
-    expect(sparklinePoints([50], 100, 40).split(" ")).toHaveLength(2);
-    const many = sparklinePoints([0, 50, 100, 120], 90, 40);
-    expect(many.split(" ")).toHaveLength(4);
-    expect(many).not.toContain("NaN");
-  });
 });

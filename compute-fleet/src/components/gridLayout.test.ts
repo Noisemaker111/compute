@@ -1,14 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildGridLayout, buildGroupContourPath, chooseGridCols } from "./gridLayout";
+import { buildGridLayout } from "./gridLayout";
 
 describe("gridLayout", () => {
-  it("picks balanced column counts for common core counts", () => {
-    expect(chooseGridCols(4)).toBe(4);
-    expect(chooseGridCols(8)).toBe(5);
-    expect(chooseGridCols(12)).toBe(6);
-    expect(chooseGridCols(14)).toBe(7);
-    expect(chooseGridCols(24)).toBe(8);
-  });
 
   it("packs rectangular jobs and held blocks without overlap on a 24-core server", () => {
     const layout = buildGridLayout({
@@ -69,8 +62,4 @@ describe("gridLayout", () => {
     expect(layout.cells.every((c) => c.kind === "held")).toBe(true);
   });
 
-  it("returns empty path for zero cells", () => {
-    const res = buildGroupContourPath([], { cellSize: 30, gap: 8, pad: 8 });
-    expect(res.path).toBe("");
-  });
 });

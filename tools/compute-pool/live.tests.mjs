@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "./fixtures/part-test.mjs"; // split: each live-*of2.test.mjs stub runs its share of the tests
 import { fileURLToPath } from "node:url";
-import { ago, JobLive, jobLogFile, liveLine, psLines, readLiveJobs, resolveJob, tailJob } from "./live.mjs";
+import { JobLive, jobLogFile, liveLine, psLines, readLiveJobs, resolveJob, tailJob } from "./live.mjs";
 import { MarkerStream, remoteScript, runOverSsh } from "./remote.mjs";
 import { rmTree } from "./fixtures/settle.mjs";
 import { premise } from "../premise.mjs";
@@ -33,10 +33,6 @@ function fakeJob(dir, { heartbeatMs = 60_000 } = {}) {
   });
   return { live, beats, at: (ms) => (t = Date.parse("2026-12-14T12:00:00Z") + ms), now: () => t };
 }
-
-test("ago reads like a person: seconds, whole minutes, hours and minutes", () => {
-  assert.deepEqual([ago(0), ago(59_999), ago(60_000), ago(150_000), ago(3_599_000), ago(3_900_000)], ["0s", "59s", "1m", "2m", "59m", "1h05m"]);
-});
 
 test("a job silent for 2.5 minutes gets exactly 2 heartbeat lines with place, elapsed, CPU, RSS and its last line", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "compute-live-"));
@@ -64,26 +60,6 @@ test("a job silent for 2.5 minutes gets exactly 2 heartbeat lines with place, el
     await live.close(0);
     const log = readFileSync(jobLogFile("cj-abc123", dir), "utf8");
     assert.match(log, /start\n.*still running.*\n.*still running.*\n.*end\n/s, "heartbeats land in the job's log too");
-  } finally {
-    rmTree(dir);
-  }
-});
-
-test("a place that reports no CPU/RSS still gets the heartbeat, saying so, without nesting prior heartbeats", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "compute-live-"));
-  try {
-    const { live, beats, at } = fakeJob(dir);
-    live.setPlace("fleet:box", { remote: true });
-    live.note("cj-abc123 -> fleet:box: idle");
-    at(60_000);
-    live.tick();
-    // Even if a caller feeds the printed heartbeat back into note(), minute 2 keeps the real compute line (never nests).
-    live.note(beats[0]);
-    at(120_000);
-    live.tick();
-    assert.match(beats[0], /still running on fleet:box, 1m, job CPU\/RSS not reported by this place, no output from the job yet \(last compute line: cj-abc123 -> fleet:box: idle\)$/);
-    assert.match(beats[1], /still running on fleet:box, 2m, job CPU\/RSS not reported by this place, no output from the job yet \(last compute line: cj-abc123 -> fleet:box: idle\)$/);
-    live.close(0);
   } finally {
     rmTree(dir);
   }

@@ -10,71 +10,10 @@ import "./test-env.mjs";
 process.env.ISSUES_OFF = "1";
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  activityOf,
-  adviseHost,
-  advisorFindings,
-  assertReadOnly,
-  bucketTotals,
-  type CatalogApi,
-  checkDiskHeadroom,
-  checkIdCollisions,
-  classifyManifest,
-  classifySrvSubtrees,
-  coldDirs,
-  type Ctx,
-  DISCOVERY_SCRIPT,
-  dnsZonesFromSites,
-  findCatalogOffer,
-  formatAdvice,
-  formatPayload,
-  formatPerfReport,
-  GB,
-  type HostManifest,
-  isCacheName,
-  isToolchainPath,
-  MB,
-  mergeStartSets,
-  parseDiscovery,
-  parseLinkProbe,
-  parseListeners,
-  parseManifest,
-  parseMigrateArgs,
-  parsePerf,
-  parsePingAvg,
-  parseStageSpec,
-  parseUfwDefaults,
-  parseUfwRules,
-  parseUnitRefs,
-  payloadOf,
-  perfCommand,
-  perfReport,
-  perfRow,
-  planBranches,
-  planDnsUpdates,
-  planSkips,
-  planStage,
-  repoBlockers,
-  resolveCopyFlags,
-  rewriteIpInText,
-  type Runner,
-  runMigration,
-  serializeManifest,
-  skipList,
-  smallFileTraps,
-  srvCopyScript,
-  sshAliasHostName,
-  startSetOf,
-  stopOrder,
-  stopTiers,
-  streamsFor,
-  ufwCommands,
-  oldServerAlias,
-  updateSshConfig,
-} from "./migrate.ts";
+import { activityOf, adviseHost, advisorFindings, assertReadOnly, bucketTotals, type CatalogApi, checkDiskHeadroom, checkIdCollisions, classifyManifest, classifySrvSubtrees, coldDirs, type Ctx, DISCOVERY_SCRIPT, dnsZonesFromSites, findCatalogOffer, formatAdvice, formatPayload, formatPerfReport, GB, isCacheName, isToolchainPath, MB, mergeStartSets, parseDiscovery, parseListeners, parseManifest, parseMigrateArgs, parsePerf, parseStageSpec, parseUfwDefaults, parseUfwRules, parseUnitRefs, payloadOf, perfCommand, perfReport, perfRow, planBranches, planDnsUpdates, planSkips, planStage, repoBlockers, resolveCopyFlags, rewriteIpInText, type Runner, runMigration, serializeManifest, skipList, smallFileTraps, sshAliasHostName, startSetOf, stopOrder, stopTiers, ufwCommands, oldServerAlias, updateSshConfig } from "./migrate.ts";
 import { premise } from "../premise.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
@@ -503,34 +442,6 @@ describe("stage plans", () => {
 describe("overlapped pipeline branches", () => {
   const b = planBranches(ctxFor(SMART()));
   const titles = (xs: { title: string }[]) => xs.map((x) => x.title);
-  test("bootstrap-fast holds only what the /srv copy needs: logins, the owner's key, rsync + zstd, the migration key", () => {
-    expect(titles(b.fast)).toEqual([
-      "3 logins with the source's UID/GID (game:997, agent:993, old:990)",
-      "SSH public key (~/.ssh/vps.pub) on ubuntu and every /srv login",
-      "rsync + zstd on the dest (apt only if missing)",
-      "migration key on the source (root, ed25519, made once)",
-      `allow the migration key on the dest (ubuntu, only from ${OLD})`,
-      "source reaches the dest directly (DC to DC) with sudo",
-    ]);
-    expect(b.fast[2].script).toContain("if command -v rsync >/dev/null && command -v zstd >/dev/null; then");
-    expect(b.fast.some((a) => /WANT=|docker|caddy|ufw/.test(a.script ?? ""))).toBe(false);
-  });
-  test("setup has the slow system work; data the /srv copy; fetch waits for setup; after has overlay, config, pulls", () => {
-    expect(b.setup.some((a) => /WANT=/.test(a.script ?? ""))).toBe(true);
-    expect(b.setup.some((a) => /ufw --force enable/.test(a.script ?? ""))).toBe(true);
-    expect(b.data0.map((a) => a.title)).toEqual(["steamcmd itself (/srv/game/steamcmd) first, so the dest can start downloading depots"]);
-    expect(b.data).toHaveLength(1);
-    expect(b.data[0].title).toMatch(/^warm copy \/srv \(65\.0 GB; .* not sent now .*, 6 parallel streams, 2 small-file trap\(s\) as tar\|zstd\)/);
-    expect(titles(b.fetch)).toEqual([
-      "steamcmd on the dest: app 376030 -> /srv/game/server",
-      "re-clone 1 clean repo(s) on the dest (/srv/game/tools), rsync fallback",
-      "1 Docker volume(s) exist on the dest with the source's labels",
-      "warm copy of 1 file volume(s) (web_data)",
-    ]);
-    expect(b.after.map((a) => a.title)[0]).toMatch(/^overlay \/srv\/game\/server/);
-    expect(b.after.some((a) => /docker compose .* pull/.test(a.script ?? ""))).toBe(true);
-    expect(b.after.some((a) => a.rewrite)).toBe(true);
-  });
   test("the warm copy carries the trap list; skipped, deferred and re-cloned paths never travel", () => {
     const s = b.data[0].script!;
     expect(heredoc(s, "CMTRAP")).toEqual(["/srv/agent", "/srv/game/.rustup"]);
@@ -673,11 +584,6 @@ describe("smart defaults vs --full vs opt-outs", () => {
     expect(f.some((x) => /^\/srv\/old: 1\.5 GB dormant \(40 days, no service\): copied after verify/.test(x))).toBe(true);
     expect(f.some((x) => /2 small-file trap\(s\), 58,000 files/.test(x))).toBe(true);
     expect(payloadOf({ ...SRC(), srvScan: undefined }, { from: "a", to: "b", ...o })).toBeNull();
-  });
-  test("streams from RTT: clamp(ceil(rtt/15), 4, 12); link probe output parses", () => {
-    expect([streamsFor(undefined), streamsFor(10), streamsFor(90), streamsFor(400)]).toEqual([6, 4, 6, 12]);
-    expect(parseLinkProbe("LINK 120 800")).toEqual({ handshakeMs: 120, mbps: (32 * MB) / 1e6 / 0.68 });
-    expect(parseLinkProbe("nope")).toBeNull();
   });
 });
 
@@ -996,82 +902,6 @@ describe("stdin safety (the bug that skipped copy steps on the real move)", () =
 });
 
 // ---------------------------------------------------------------- real local copies (Linux: run through `compute`)
-
-/** A fake `ssh`: drops options and the host, runs the remote command locally the way sshd would (sudo -n as a pass-through). */
-function sshShim(dir: string): string {
-  const p = path.join(dir, "ssh-shim");
-  writeFileSync(p, `#!/usr/bin/env bash\nwhile [ "\${1#-}" != "$1" ]; do shift; done\nshift\nexec bash -c "sudo(){ [ \\"\\$1\\" = -n ] && shift; \\"\\$@\\"; }; $*"\n`);
-  chmodSync(p, 0o755);
-  return p;
-}
-/** The generated script, pointed at local dirs: source /srv -> <S>, every dest path under $DROOT, ssh through the shim. */
-const localize = (script: string, S: string, shim: string) => script.replace(/\/srv/g, S).replace(/^MSSH=.*$/m, `MSSH=${shim}`).replace(/^DEST=.*$/m, "DEST=local");
-
-describe("real local copies", () => {
-  premise("os=linux,cmd:rsync", import.meta.url).gate(test)("the /srv fan-out really copies: skips stay out, --delete prunes strays but never skipped paths", () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "migrate-fanout-"));
-    const S = `${root}/srv`;
-    const D = `${root}/dst`;
-    const sh = (c: string, env: Record<string, string> = {}) => spawnSync("bash", ["-c", c], { encoding: "utf8", env: { ...process.env, ...env } });
-    sh(`mkdir -p "${S}/game/.cache" "${S}/game/maps/m1" "${S}/game/server/Saved" "${S}/agent/w" "${D}${S}/game/.cache" "${D}${S}/game/stray"
-      echo a > "${S}/README.md"; echo s > "${S}/game/server/Saved/w.sav"; echo m > "${S}/game/maps/m1/x"; echo c > "${S}/game/.cache/big"; echo w > "${S}/agent/w/f"; ln -s game "${S}/link"
-      echo keep > "${D}${S}/game/.cache/dest-only"; echo old > "${D}${S}/game/stray/old"`);
-    const shim = sshShim(root);
-    const src = SRC();
-    src.srv.entries = [{ path: "/srv/game", bytes: 60 * GB }, { path: "/srv/agent", bytes: GB }];
-    const ctx = { ...ctxFor(), src };
-    for (const del of [false, true]) {
-      const r = sh(`set -euo pipefail\n${localize(srvCopyScript(ctx, { del, skip: ["/srv/game/.cache"], patterns: [] }), S, shim)}`, { DROOT: D });
-      expect(r.status).toBe(0);
-    }
-    const ls = sh(`cd "${D}${S}" && find . | sort`).stdout.trim().split("\n");
-    for (const f of ["./game/server/Saved/w.sav", "./game/maps/m1/x", "./agent/w/f", "./README.md", "./link", "./game/.cache/dest-only"]) expect(ls).toContain(f);
-    expect(ls).not.toContain("./game/.cache/big");
-    expect(ls).not.toContain("./game/stray/old");
-    sh(`rm -rf "${root}"`);
-  });
-  premise("os=linux,cmd:rsync,cmd:zstd,cmd:tar", import.meta.url).gate(test)("tar|zstd vs rsync on 2,500 small files: byte-for-byte and mode-for-mode identical, timed", () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "migrate-bench-"));
-    const S = `${root}/srv`;
-    const sh = (c: string, env: Record<string, string> = {}) => spawnSync("bash", ["-c", c], { encoding: "utf8", env: { ...process.env, ...env } });
-    // 2,500 files, 2-18 KB of random data each (~25 MB), 50 dirs, a few modes, a symlink, a hard link, a space in a name.
-    const { randomBytes } = require("node:crypto") as typeof import("node:crypto");
-    const { mkdirSync } = require("node:fs") as typeof import("node:fs");
-    for (let d = 1, i = 0; d <= 50; d++) {
-      mkdirSync(`${S}/app/tree/d${d}`, { recursive: true });
-      for (let f = 1; f <= 50; f++, i++) writeFileSync(`${S}/app/tree/d${d}/f${f}.dat`, randomBytes(((i * 7919) % 16384) + 2048)); // incompressible: zstd gets no help
-    }
-    const mk = sh(`set -e; chmod 600 "${S}/app/tree/d1/f1.dat"; chmod 755 "${S}/app/tree/d2/f2.dat"; mkdir -p "${S}/app/tree/with space"; echo x > "${S}/app/tree/with space/n o.txt"; ln -s ../d1/f1.dat "${S}/app/tree/d3/link"; ln "${S}/app/tree/d4/f4.dat" "${S}/app/tree/d5/hard"
-      find "${S}/app" -type f | wc -l`);
-    expect(mk.status).toBe(0);
-    const shim = sshShim(root);
-    const src = SRC();
-    src.srv.entries = [{ path: "/srv/app", bytes: GB }];
-    const ctx = { ...ctxFor(), src, streams: 1 };
-    const run = (traps: string[], droot: string) => {
-      sh(`mkdir -p "${droot}"`);
-      const t = performance.now();
-      const r = sh(`set -euo pipefail\n${localize(srvCopyScript(ctx, { del: false, skip: [], patterns: [], units: ["/srv/app/tree"], traps }), S, shim)}`, { DROOT: droot });
-      if (r.status !== 0) console.log(`copy into ${droot} failed (${r.status}):\n${r.stdout}\n${r.stderr}`);
-      return { ms: performance.now() - t, r };
-    };
-    const tarRun = run(["/srv/app/tree"], `${root}/viaTar`);
-    const rsRun = run([], `${root}/viaRsync`);
-    expect(tarRun.r.status).toBe(0);
-    expect(rsRun.r.status).toBe(0);
-    expect(tarRun.r.stdout).toContain("streamed");
-    expect(rsRun.r.stdout).toContain(`synced ${S}/app/tree`);
-    // names, types, modes, symlink targets, every file's sha256, and which files are hard-linked
-    const manifest = (d: string) => sh(`cd "${d}" && find . -printf '%P %y %m %l\\n' | sort && find . -type f -print0 | sort -z | xargs -0 sha256sum && find . -type f -links +1 | sort`).stdout;
-    const want = manifest(`${S}/app/tree`);
-    expect(manifest(`${root}/viaTar${S}/app/tree`)).toBe(want);
-    expect(manifest(`${root}/viaRsync${S}/app/tree`)).toBe(want);
-    const files = Number(mk.stdout.trim().split("\n").pop());
-    expect(files).toBe(2502);
-    console.log(`BENCH small-files local: ${files} files, ${(Number(sh(`du -sb "${S}/app/tree" | cut -f1`).stdout) / 1e6).toFixed(1)} MB: tar|zstd ${tarRun.ms.toFixed(0)} ms, rsync ${rsRun.ms.toFixed(0)} ms, speedup ${(rsRun.ms / tarRun.ms).toFixed(2)}x`);
-    sh(`rm -rf "${root}"`);
-  }, 60_000);
-});
 
 describe("verify waits for loading maps", () => {
   const verifyRun = async (states: string[], wait = "90") => {

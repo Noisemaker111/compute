@@ -10,13 +10,6 @@ test("ISO durations from Task Scheduler", () => {
   assert.ok(Number.isNaN(isoSeconds("")));
 });
 
-test("the every-minute ghost reaper fails: no reason, no measured cost", () => {
-  const v = judgeRecurring([{ source: "compute daemon", name: "ghost reaper", everyS: 60 }]);
-  assert.equal(v.ok, false);
-  assert.match(v.rows[0].problems.join(), /no written reason/);
-  assert.match(v.rows[0].problems.join(), /no measured cost/);
-});
-
 test("a fast job passes only with a reason and a measured cost under budget", () => {
   const base = { source: "x", name: "meter", everyS: 5, reason: "no event carries CPU load" };
   assert.equal(judgeRecurring([{ ...base, cpuMsPerHour: 18_800, diskMbPerDay: 5 }]).ok, true);

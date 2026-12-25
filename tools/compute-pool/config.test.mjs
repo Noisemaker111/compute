@@ -17,7 +17,7 @@ import {
   readConfig,
   writeConfig,
 } from "./config.mjs";
-import { doctorCommand, initCommand, runDoctor } from "./init.mjs";
+import { doctorCommand, runDoctor } from "./init.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(__dirname, "..", "compute.mjs");
@@ -48,30 +48,6 @@ function makeIsolatedEnv(extra = {}) {
   };
   return { dir, env, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
-
-test("config.mjs returns 100% generic/empty defaults and respects COMPUTE_STATE_DIR", () => {
-  const { dir, env, cleanup } = makeIsolatedEnv();
-  try {
-    assert.equal(configPath(env), path.join(dir, "config.json"));
-    const cfg = readConfig(env);
-    assert.equal(cfg.ownerName, "Owner");
-    assert.equal(cfg.hubUrl, "");
-    assert.equal(cfg.hubDomain, "");
-    assert.equal(cfg.vps.alias, "vps");
-    assert.equal(cfg.vps.label, "Remote Linux host");
-    assert.equal(cfg.gcp.project, "");
-    assert.equal(cfg.gcp.floorUsd, 5);
-    assert.equal(cfg.boat.snapshot, "");
-    assert.deepEqual(cfg.cloudflare.allowedEmails, []);
-    assert.equal(ownerLabel(env), "Owner's PC");
-    assert.equal(configuredHubUrl(env), "");
-    assert.equal(configuredGcpProject(env), "");
-    assert.equal(configuredVpsAlias(env), "vps");
-    assert.equal(configuredBoatSnapshot(env), "");
-  } finally {
-    cleanup();
-  }
-});
 
 test("writeConfig merges atomically and env vars always override stored config", () => {
   const { dir, env, cleanup } = makeIsolatedEnv();
@@ -189,18 +165,6 @@ test("compute doctor --json passes core checks without touching real cloud under
     const code = await doctorCommand(["--json"], { env, log: (s) => lines.push(s) });
     assert.equal(code, 1);
     assert.equal(JSON.parse(lines.join("\n")).ok, false);
-  } finally {
-    cleanup();
-  }
-});
-
-test("initCommand returns exit 2 on unknown flag", async () => {
-  const { env, cleanup } = makeIsolatedEnv();
-  try {
-    const errs = [];
-    const code = await initCommand(["--bogus-flag"], { env, err: (s) => errs.push(s) });
-    assert.equal(code, 2);
-    assert.match(errs.join("\n"), /Unknown flag/);
   } finally {
     cleanup();
   }

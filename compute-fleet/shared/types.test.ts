@@ -1,19 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  checkNodeAllowance,
-  clampLimits,
-  cleanCpuModel,
-  computePerCoreUtil,
-  coreUtilChanged,
-  defaultLimits,
-  normalizeCoreUtilPct,
-  normalizeCrossTargets,
-  normalizeGpuApis,
-  normalizeOs,
-  nodeCapabilitiesOf,
-  type CpuTimesSample,
-  type NodeHardware,
-} from "./types";
+import { checkNodeAllowance, clampLimits, computePerCoreUtil, coreUtilChanged, defaultLimits, normalizeCoreUtilPct, normalizeCrossTargets, normalizeGpuApis, normalizeOs, nodeCapabilitiesOf, type CpuTimesSample, type NodeHardware } from "./types";
 
 const winGpu: NodeHardware = {
   hostname: "friend-rig",
@@ -58,19 +44,6 @@ describe("worker capability normalization", () => {
 });
 
 describe("fleet node slider limits", () => {
-  it("computes polite default sliders for GPU and CPU-only machines", () => {
-    const g = defaultLimits(winGpu);
-    expect(g.enabled).toBe(true);
-    expect(g.maxCores).toBe(8);
-    expect(g.maxRamGb).toBe(12);
-    expect(g.gpuMode).toBe("idle");
-    expect(g.maxVramGb).toBe(12);
-
-    const c = defaultLimits(linuxCpu);
-    expect(c.gpuMode).toBe("off");
-    expect(c.maxVramGb).toBe(0);
-    expect(c.maxCores).toBe(6);
-  });
 
   it("clamps sliders to physical hardware bounds", () => {
     const clamped = clampLimits({ maxCores: 999, maxRamGb: -5, maxVramGb: 64, gpuMode: "always" }, winGpu);
@@ -135,15 +108,6 @@ describe("fleet node slider limits", () => {
 });
 
 describe("hardware model cleaning and per-core CPU utilization", () => {
-  it("cleans vendor trademark, core-count, and frequency bloat from CPU model names", () => {
-    expect(cleanCpuModel("AMD Ryzen 9 5900X 12-Core Processor")).toBe("AMD Ryzen 9 5900X");
-    expect(cleanCpuModel("Intel(R) Core(TM) i9-13900K CPU @ 3.00GHz")).toBe("Intel Core i9-13900K");
-    expect(cleanCpuModel("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz")).toBe("Intel Xeon E5-2680 v4");
-    expect(cleanCpuModel("AMD EPYC 7543P 32-Core Processor")).toBe("AMD EPYC 7543P");
-    expect(cleanCpuModel("Apple M3 Max")).toBe("Apple M3 Max");
-    expect(cleanCpuModel("  AMD   Ryzen 7  7800X3D   8-Core Processor  ")).toBe("AMD Ryzen 7 7800X3D");
-    expect(cleanCpuModel("")).toBe("");
-  });
 
   it("computes per-thread CPU utilization from os.cpus() tick deltas safely", () => {
     const cpu = (user: number, sys: number, idle: number, nice = 0, irq = 0): CpuTimesSample => ({

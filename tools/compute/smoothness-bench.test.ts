@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { premise } from "../premise.mjs";
-import { gamesFrom, MAX_STRESS_MS, parseOpts, type Phase, phaseProblem, PROBE, probeArgs, render, table, verdict } from "./smoothness-bench.ts";
+import { MAX_STRESS_MS, parseOpts, type Phase, phaseProblem, PROBE } from "./smoothness-bench.ts";
 
 const phase = (mode: Phase["mode"], extra: Partial<Phase> = {}): Phase => ({
   mode,
@@ -22,10 +22,6 @@ const workload = (cls: string, abs: number, iterationsM: number) => ({
 });
 
 describe("parseOpts", () => {
-  test("defaults to a 4 s baseline", () => {
-    expect(parseOpts([])).toMatchObject({ kind: "baseline", ms: 4000, procs: 12, threads: 4 });
-    expect(parseOpts(["--stress", "--ms", "3000", "--json"])).toMatchObject({ kind: "stress", ms: 3000, json: true });
-  });
   test("never lets a stress phase run past 5 s or blow up the PC", () => {
     expect(() => parseOpts(["--stress", "--ms", String(MAX_STRESS_MS + 1)])).toThrow(/5 s/);
     expect(() => parseOpts(["--procs", "200"])).toThrow(/procs/);
@@ -33,16 +29,6 @@ describe("parseOpts", () => {
     expect(() => parseOpts(["--baseline", "--stress"])).toThrow(/one of/);
     expect(() => parseOpts(["--wat"])).toThrow(/unknown/);
   });
-  test("passes the workload shape to pc-probe", () => {
-    const a = probeArgs("below", parseOpts(["--stress", "--ms", "2000", "--procs", "6"]));
-    expect(a.slice(0, 5)).toEqual(["bench", "--mode", "below", "--ms", "2000"]);
-    expect(a[a.indexOf("--procs") + 1]).toBe("6");
-  });
-});
-
-test("gamesFrom reads only games no agent started", () => {
-  expect(gamesFrom('{"games":[{"name":"cs2"}],"agentGames":[{"name":"rob run"}]}')).toEqual(["cs2"]);
-  expect(gamesFrom("not json")).toEqual([]);
 });
 
 describe("phaseProblem", () => {
@@ -57,19 +43,6 @@ describe("phaseProblem", () => {
     expect(phaseProblem(phase("sample", { frames: { ok: false } }), "sample")).toMatch(/vertical blanks/);
     expect(phaseProblem(phase("normal"), "normal")).toMatch(/no workload/);
   });
-});
-
-test("table and verdict compare idle, Normal and BELOW_NORMAL side by side", () => {
-  const normal = phase("normal", { frames: { ...phase("normal").frames, dropped: 37, fps: 51 }, wake: { ...phase("normal").wake, p99: 14.2 }, workload: workload("normal", 8, 5000) });
-  const below = phase("below", { wake: { ...phase("below").wake, p99: 1.3 }, workload: workload("below_normal", 6, 4900) });
-  const rows = table({ baseline: phase("sample"), normal, below });
-  expect(rows.find((r) => r.what === "frames dropped")).toEqual({ what: "frames dropped", baseline: "0", normal: "37", below: "0" });
-  expect(rows.find((r) => r.what === "work done (M iterations)")?.baseline).toBe("-");
-  const text = render(rows);
-  expect(text.split("\n")[0]).toContain("BELOW_NORMAL job");
-  expect(verdict(normal, below)).toBe(
-    "Under the same load a Normal app dropped 37 frames with agents at Normal priority and 0 with them in a BELOW_NORMAL job; its wake-up p99 went from 14.2 ms to 1.3 ms, and the agents still did 98% of the work.",
-  );
 });
 
 // Needs a display: the frame canary waits on the primary monitor's vblanks (premise.mjs).

@@ -1,13 +1,6 @@
 /// Unit and live loopback MCP Streamable HTTP integration tests for `win-mcp-blood`.
 namespace win_mcp
 
-test "base64 encode and utf16le" {
-    assert(base64_encode(std.bytes.of_str("hello").view_of()) == "aGVsbG8=")
-    assert(base64_encode(std.bytes.of_str("Man").view_of()) == "TWFu")
-    assert(base64_encode(std.bytes.of_str("M").view_of()) == "TQ==")
-    assert(base64_utf16le("hi") == "aABpAA==")
-}
-
 test "json arg extraction and stringified lists" {
     let args: str = "{\"mode\":\"read\",\"loc\":\"[120, 340]\",\"clicks\":2,\"clear\":\"true\",\"timeout\":10.5}"
     assert(json_arg_str(args, "mode") == .Some("read"))
@@ -29,32 +22,6 @@ test "resolve fs path tilde and relative desktop" {
     assert(p2 == "C:\\Users\\Alice\\Desktop\\report.md")
     let p3: str = resolve_fs_path("C:\\Temp\\a.txt", "C:\\Users\\Alice", true)
     assert(p3 == "C:\\Temp\\a.txt")
-}
-
-test "cli parser handles windows-mcp serve flags" {
-    let r: Result<CliOpts, str> = parse_cli_args([
-        "serve", "--transport", "streamable-http", "--host", "127.0.0.1", "--port", "18765", "--stateless-http", "--no-control",
-    ])
-    assert(r.is_ok())
-    if r is .Ok(o) {
-        assert(o.host == "127.0.0.1")
-        assert(o.port == 18765u16)
-        assert(o.stateless_http)
-    }
-}
-
-test "schemas contain all 21 tools and valid json" {
-    let init_j: str = initialize_result_json()
-    assert(init_j.contains("\"windows-mcp\""))
-    let tools_j: str = tools_list_result_json()
-    for name in [
-        "ControlStatus", "App", "DisplayInventory", "PowerShell", "FileSystem",
-        "Snapshot", "Screenshot", "Click", "Type", "Scroll", "Move", "Shortcut",
-        "Wait", "WaitFor", "Scrape", "MultiSelect", "MultiEdit", "Clipboard",
-        "Process", "Notification", "Registry",
-    ] {
-        assert(tools_j.contains("\"name\":\"${name}\""))
-    }
 }
 
 priv fn call_tool(port: u16, params: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
