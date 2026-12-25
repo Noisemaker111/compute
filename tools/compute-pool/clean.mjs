@@ -13,12 +13,14 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 export const AUTO_PCT = 80;
 const HOUR = 3600_000;
 const GIB = 2 ** 30;
 const BLOOD_CACHE_MAX_GB = 4;
+const BLOOD_STORE_MAX_GB = 2; // a cold build of the largest package writes 1.5 GB
 export const PREVIEW_MS = 8000;
 const NEVER = Number.POSITIVE_INFINITY;
 const OBJECT_DIRS = new Set(["k2-objects", "objs"]);
@@ -133,12 +135,11 @@ function slotHeld(p) {
   }
 }
 
-/** One walk of this user's folders: Blood object folders, Blood stores and cargo targets. `skip` holds folders left alone. */
-export async function scan(roots, { skip = new Set(), deadline = NEVER } = {}) {
+/** One walk of this user's folders: Blood object folders, Blood stores and cargo targets. */
+export async function scan(roots, { deadline = NEVER } = {}) {
   const found = { objects: [], stores: [], targets: [], whole: true };
   const queue = roots.map((dir) => [dir, 9]);
   await pool(queue, async ([dir, depth]) => {
-    if (skip.has(dir)) return;
     if (Date.now() > deadline) {
       found.whole = false;
       return;
@@ -223,6 +224,38 @@ function remove(p) {
   }
 }
 
+const REGENERABLE_DIR_NAMES = new Set(["node_modules", "target", "dist", "build", ".turbo", ".next", ".cache", "out", ".vite", ".parcel-cache"]);
+
+/** True when `dir` (no `.git`) is a detached/aborted worktree shell: either a `.removing-*` temp dir or a dir holding only
+ *  regenerable build/dep dirs (node_modules/, target/, dist/, ...) and empty wrapper folders, with zero real files outside them. */
+export function isGhostWorktreeDir(dir) {
+  if (fs.existsSync(path.join(dir, ".git"))) return false;
+  const base = path.basename(dir);
+  if (/\.removing-[A-Za-z0-9_-]+$/.test(base)) return true;
+  let sawRegenerable = false;
+  const check = (cur, depth) => {
+    let ents;
+    try {
+      ents = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const e of ents) {
+      if (e.name === ".git") return false;
+      const isDir = e.isDirectory() && !e.isSymbolicLink();
+      if (!isDir) return false; // any file outside regenerable dirs -> not a ghost shell
+      if (REGENERABLE_DIR_NAMES.has(e.name)) {
+        sawRegenerable = true;
+        continue;
+      }
+      if (depth >= 4) return false;
+      if (!check(path.join(cur, e.name), depth + 1)) return false;
+    }
+    return true;
+  };
+  return check(dir, 0) && sawRegenerable;
+}
+
 /** Rebuildable things idle long enough, as [why, path] rows. */
 export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
   const rows = [];
@@ -235,6 +268,9 @@ export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
       rows.push([why, p]);
     }
   };
+  const trees = path.join(home, ".t3/worktrees");
+  const shells = ls(trees).filter((e) => e.isDirectory() && !stat(path.join(trees, e.name, ".git"))).flatMap((e) => ls(path.join(trees, e.name)).filter((d) => d.isDirectory()).map((d) => path.join(trees, e.name, d.name)));
+  for (const d of shells) if (isGhostWorktreeDir(d)) add("dead worktree shell", d, 1);
   for (const t of found.targets) add("cargo target idle 1 d", t, 24);
   for (const s of found.stores) if (/\.slots[\\/]|[\\/]\.cache[\\/]/.test(s)) add("Blood store of a runner slot or scratch build idle 2 d", s, 48);
   for (const e of ls(path.join(home, ".cache/compute-pool/kept"))) add("kept job output older than 2 d", path.join(home, ".cache/compute-pool/kept", e.name), 48);
@@ -243,6 +279,36 @@ export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
   const keep = /^(claude|systemd-private|snap|tmux|ssh-|\.)/;
   for (const e of ls(tmp)) if ((e.isDirectory() || e.isFile()) && !keep.test(e.name)) add("temp file idle 6 h", path.join(tmp, e.name), process.platform === "win32" ? 48 : 6);
   return rows;
+}
+
+/** Cargo targets no build wrote for an hour and no process or door slot holds, coldest first. */
+export function coldTargets(targets, held, now = Date.now()) {
+  const built = (t) => Math.max(...[t, ...ls(t).map((e) => path.join(t, e.name))].map((p) => stat(p)?.mtimeMs ?? 0));
+  return targets.filter((t) => !writtenSince(t, now - HOUR) && !inUse(held, t) && !slotHeld(t)).sort((a, b) => built(a) - built(b));
+}
+
+/** What only Jon's PC piles up; each has its own keep rules in disk-hygiene.ts. */
+const PC_RETENTION = ["--prune-releases", "--prune-unpacked", "--prune-captures", "--capture-age-hours", "24", "--prune-mbx", "--prune-openark-accept", "--accept-age-hours", "24"];
+
+/**
+ * Trims each project's Blood store to its cap, oldest use first, active worktrees too: Blood never deletes an object it
+ * superseded. The home it is given does not exist, so the cap covers that store and not the user's shared cache. The
+ * `blood` launcher (tokens-and-context, tools/blood-test-watch) does the same hourly on Linux and holds the same lock
+ * while it builds. Small stores are not worth a line.
+ */
+async function trimStores(exe, stores, apply, deadline) {
+  const lines = [];
+  const nowhere = path.join(path.parse(os.homedir()).root, "nonexistent");
+  const env = { ...process.env, HOME: nowhere, USERPROFILE: nowhere, LOCALAPPDATA: nowhere };
+  for (const k of ["XDG_CACHE_HOME", "BLOOD_PKG_CACHE", "BLOOD_OBJ_CACHE"]) delete env[k];
+  await pool(stores.filter((s) => ls(path.join(s, "k2-objects")).length > 2000), async (store) => {
+    const args = ["cache", "prune", "--db", store, "--max-gb", String(BLOOD_STORE_MAX_GB), ...(apply ? [] : ["--dry-run"])];
+    const lock = path.join(path.dirname(store), "trim.lock");
+    const r = process.platform === "win32" || !apply ? await sh(exe, args, { env, timeout: apply ? 60_000 : Math.max(1000, deadline - Date.now()) }) : await sh("flock", ["-xn", lock, exe, ...args], { env });
+    if (r.ok && /removed? 0 entries/.test(r.out)) return;
+    lines.push(`Blood store ${r.ok ? r.out.split("\n").pop() : `not trimmed (${r.out.split("\n")[0] || "a build is using it"})`}  ${store}`);
+  });
+  return lines;
 }
 
 const key = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
@@ -313,30 +379,43 @@ async function holdsPrecious(dir, rel, deadline) {
 }
 
 /**
- * T3 worktrees safe to remove: no live thread, no process, not locked, nothing uncommitted, unpushed or precious.
+ * T3 worktrees safe to remove: no live thread, no process, not locked, nothing uncommitted, unlanded or precious, and
+ * no branch named in ~/.compute-fleet/worktree-protect.txt.
  * `idle` lists those whose threads are done (safe to look inside even when they stay); `whole` is false past `deadline`.
  */
 export async function settledWorktrees(home, held, states, deadline = NEVER) {
   const found = { remove: [], idle: [], whole: true };
   if (!states) return found;
+  let list = "";
+  try {
+    list = fs.readFileSync(path.join(home, ".compute-fleet/worktree-protect.txt"), "utf8");
+  } catch {}
+  const kept = new Set(list.split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean));
   await pool(worktrees(home), async (dir) => {
     const done = states.get(key(dir));
     if (done === false || (done === undefined && writtenSince(dir, Date.now() - 72 * HOUR, 2))) return;
     if (inUse(held, dir) || key(process.cwd()).startsWith(key(dir))) return;
     found.idle.push(dir);
     const git = (...a) => sh("git", ["--no-optional-locks", "-C", dir, ...a], { timeout: Math.max(1, Math.min(60_000, deadline - Date.now())) });
-    const [dirs, status, unpushed] = await Promise.all([
+    const [dirs, status, unpushed, branch] = await Promise.all([
       git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"),
       git("status", "--porcelain", "--ignored", "-z"),
-      git("log", "--oneline", "-1", "HEAD", "--not", "--remotes"),
+      // A landing rebases, so a landed commit is often on trunk under another hash: `-` marks those, `+` is unlanded work.
+      git("log", "--oneline", "-1", "HEAD", "--not", "--remotes").then(async (r) => {
+        if (!r.ok || !r.out) return r;
+        const cherry = await git("cherry", "origin/HEAD", "HEAD");
+        const merges = await git("log", "--oneline", "-1", "--merges", "HEAD", "--not", "--remotes");
+        return cherry.ok && merges.ok && !merges.out && !/^\+/m.test(cherry.out) ? merges : r;
+      }),
+      git("branch", "--show-current"),
     ]);
-    if (!dirs.ok || !status.ok || !unpushed.ok) {
+    if (!dirs.ok || !status.ok || !unpushed.ok || !branch.ok) {
       if (Date.now() >= deadline) found.whole = false;
       return;
     }
     const [gitDir, commonDir] = dirs.out.split("\n");
     const lines = status.out.split("\0").filter(Boolean);
-    if (unpushed.out || lines.some((l) => !l.startsWith("!! ")) || fs.existsSync(path.join(gitDir, "locked"))) return;
+    if (kept.has(branch.out) || unpushed.out || lines.some((l) => !l.startsWith("!! ")) || fs.existsSync(path.join(gitDir, "locked"))) return;
     for (const l of lines) {
       if (!(await holdsPrecious(dir, l.slice(3), deadline))) continue;
       if (Date.now() >= deadline) found.whole = false;
@@ -389,13 +468,16 @@ export async function clean({ home = os.homedir(), apply = false, log = console.
 
   const trees = await settledWorktrees(home, held, states, deadline);
   whole &&= trees.whole;
-  const going = new Set(trees.remove.map((t) => t.dir));
-  // Worktrees that are active stay unread; so are the ones about to go, which are counted as a whole.
-  const skip = new Set(worktrees(home).filter((d) => going.has(d) || !trees.idle.includes(d)));
+  const going = trees.remove.map((t) => t.dir);
+  // Nothing is deleted or relinked in an active worktree (its stores are only trimmed), nor in one about to go whole.
+  const apart = [...going, ...worktrees(home).filter((d) => !trees.idle.includes(d))];
+  const under = (dirs, p) => dirs.some((d) => p.startsWith(d + path.sep));
   const roots = ["Projects", ".t3/worktrees", "door", ".cache"].map((r) => path.join(home, r));
   // The preview keeps a third of its time for sizing what it finds.
-  const found = await scan(roots, { skip, deadline: apply ? NEVER : started + (PREVIEW_MS * 2) / 3 });
+  const found = await scan(roots, { deadline: apply ? NEVER : started + (PREVIEW_MS * 2) / 3 });
   whole &&= found.whole;
+  const live = found.stores.filter((s) => !under(going, s));
+  for (const k of ["objects", "stores", "targets"]) found[k] = found[k].filter((p) => !under(apart, p));
   held = heldPaths();
   const idle = stale(home, found, held, Date.now(), deadline);
   const rows = [...trees.remove.map((t) => ["settled worktree", t.dir, t]), ...idle];
@@ -411,15 +493,27 @@ export async function clean({ home = os.homedir(), apply = false, log = console.
   }
   log(`  ${gb(total, whole)}  settled worktrees, idle build output and temp files in all`);
 
-  const exe = [path.join(home, ".local/bin/blood"), path.join(home, ".blood/bin", process.platform === "win32" ? "blood.exe" : "blood")].find((p) => fs.existsSync(p));
+  // The compiler itself, not the launcher: on Linux that one trims too.
+  const exe = [".blood/default/blood", ".local/bin/blood.exe", ".blood/bin/blood.exe"].map((p) => path.join(home, p)).find((p) => fs.existsSync(p));
   if (exe) {
-    const r = await sh(exe, ["cache", "prune", "--max-gb", String(BLOOD_CACHE_MAX_GB), ...(apply ? [] : ["--dry-run"])], apply ? {} : { timeout: Math.max(1000, deadline - Date.now()) });
+    const r = await sh(exe, ["cache", "prune", "--max-gb", String(BLOOD_CACHE_MAX_GB), ...(apply ? [] : ["--dry-run"])], { cwd: home, ...(apply ? {} : { timeout: Math.max(1000, deadline - Date.now()) }) });
     log(`  Blood cache: ${r.out.split("\n").pop() || "not measured in time"}`);
+    for (const line of await trimStores(exe, live.filter((s) => stat(s)), apply, deadline)) log(`  ${line}`);
   }
 
   const shared = await dedupe(found.objects.filter((d) => stat(d)), apply, deadline);
   whole &&= shared.whole && Date.now() <= deadline;
   log(`  ${gb(shared.saved, shared.whole)}  ${shared.files} duplicate Blood object(s) ${apply ? "now" : "can be"} shared by hardlink`);
+
+  if (apply && process.platform === "win32") {
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "disk-hygiene.ts");
+    const r = await sh("bun", [script, ...PC_RETENTION, "--apply"], { timeout: 180_000 });
+    log(`  PC releases, captures, mbx cache and test rigs: ${r.ok ? r.out : `FAILED: ${r.out.split("\n")[0]}`}`);
+  }
+  if (apply) for (const p of coldTargets(found.targets.filter((t) => stat(t)), heldPaths())) {
+    if (diskPct(home) < AUTO_PCT) break;
+    log(`  ${remove(p) ? "still over " + AUTO_PCT + "%, coldest cargo target removed" : "IN USE"}  ${p}`);
+  }
 
   for (const line of await mainCheckouts(home, apply)) log(`  checkout ${line}`);
   if (apply) log(`compute clean: ${before.toFixed(1)} -> ${freeGb(home).toFixed(1)} GB free, disk ${diskPct(home)}% full`);

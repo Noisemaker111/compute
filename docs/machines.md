@@ -93,7 +93,14 @@ compute toolchains bake vps --apply
 
 ## Keeping disks clean
 
-`compute clean` lists, within seconds, what this machine can give back (it marks totals `>=` when cut off at 8 s); `compute clean --apply` does it. It removes only what rebuilds itself (idle Cargo targets and runner-slot Blood stores, temp files, kept job output, Blood cache over 4 GB), T3 worktrees whose threads are all settled and whose work is committed and pushed (locked ones and ones holding saves, a database or a model file git does not have, however deep in an ignored folder, stay), and it hardlinks identical Blood objects. Clean main checkouts are fast-forwarded; dirty or diverged ones are only named. Each user on a box cleans their own files, so run it as both the worker and the runner user. Over 80% full, the landing tool starts `compute clean --auto` after a run (once an hour).
+`compute clean` lists, within seconds, what this machine can give back (it marks totals `>=` when cut off at 8 s); `compute clean --apply` does it. It is the only cleaner; over 80% full, the landing tool starts `compute clean --auto` after a run (once an hour). Each user on a box cleans their own files, so run it as both the worker and the runner user.
+
+- **Blood stores** (`<package>/.blood`): Blood never deletes an object it superseded, so one worktree grew 9 GB in a night. Every store is trimmed to 2 GB, oldest use first, active worktrees included; a trimmed store builds the same bytes. On Linux the `blood` launcher also does this hourly during builds, so a store stays small on a disk that is not full. The shared cache that new worktrees start from is capped apart, at 4 GB, and identical objects are hardlinked.
+- **Rebuildable leftovers:** idle Cargo targets, runner-slot Blood stores idle 2 days, temp files, kept job output. If the disk is still over 80% after that, the coldest Cargo targets no build used for an hour go too.
+- **Worktrees:** T3 worktrees whose threads are all settled and whose work is committed and either pushed or on trunk after a rebase, plus dead worktree shells. Locked ones, branches in `~/.compute-fleet/worktree-protect.txt` and ones holding saves, a database or a model file git does not have, however deep in an ignored folder, stay.
+- **Windows PC:** also old app releases, unpacked frames, raw captures, the mbx cache and OpenARK test rigs, by the rules in `disk-hygiene.ts`.
+
+Clean main checkouts are fast-forwarded; dirty or diverged ones are only named.
 
 ## Keeping a Windows PC smooth
 

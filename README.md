@@ -92,7 +92,7 @@ blood build --release -o build/compute-give.exe
 | Connect your own server | [Register a Linux worker](docs/machines.md#remote-linux-server-bare-metal-or-vps) and set its limits. |
 | Know a Linux job's ceiling | Each job runs in its own cgroup with 16 GB and no swap; past that the kernel stops that job alone. |
 | Share a Windows PC | [Compute Give](apps/compute-give-blood/README.md) pairs a PC with a short-lived code. The owner controls access. |
-| Check costs or disk usage | `compute cost` shows estimated spending. `compute clean` shows within seconds what a full disk can give back and `compute clean --apply` does it; a finished worktree holding saves, a database or a model file git does not have is never removed; over 80% full it runs by itself. |
+| Check costs or disk usage | `compute cost` shows estimated spending. `compute clean` shows within seconds what a full disk can give back and `compute clean --apply` does it; it is the only disk cleaner, and it trims every project's Blood store to 2 GB; a finished worktree holding saves, a database or a model file git does not have is never removed; over 80% full it runs by itself. |
 | See what your PC is doing | `compute top` shows the last hour. [Host headroom](docs/machines.md#windows-host-headroom-guard-cap) explains the CPU ceiling. |
 | Run the native programs | [Native programs](docs/native-daemons.md) lists each binary, its source (`tools/*-blood/`) and rollback. |
 

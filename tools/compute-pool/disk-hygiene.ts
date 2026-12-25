@@ -1,7 +1,7 @@
 // disk-hygiene — finds regenerable build output, settled git worktrees and stale pool job dirs that are safe to reap, dry run by default; --apply deletes only those.
 //
 //   bun tools/compute-pool/disk-hygiene.ts [--dry-run | --apply] [--min-age-days 3] [--json] [--sizes] [path ...]
-//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--prune-captures] [--prune-worktrees] [--prune-mbx] [--prune-openark-accept] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--worktree-age-hours 24] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--dry-run | --apply] [--json]
+//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--prune-captures] [--prune-mbx] [--prune-openark-accept] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--dry-run | --apply] [--json]
 //   (--sizes also walks every skipped and protected path in full for its size; without it a blocked path stops at the first blocker)
 //   compute disk [same flags]
 //
@@ -31,6 +31,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameS
 import os from "node:os";
 import path from "node:path";
 import { main, step, verify } from "../cli-kit/run.ts";
+// @ts-ignore plain .mjs module
+import { isGhostWorktreeDir } from "./clean.mjs";
 import { removeTree } from "./trash.mjs";
 
 const IS_WIN = process.platform === "win32";
@@ -42,7 +44,6 @@ export const CAPTURE_ACTIVE_GUARD_HOURS = 6;
 export const DEFAULT_KEEP_CAPTURES = 3;
 export const DEFAULT_CAPTURE_AGE_HOURS = 48;
 export const CAPTURE_BLOAT_WARN_BYTES = 10 * GB;
-export const DEFAULT_WORKTREE_AGE_HOURS = 24;
 export const DEFAULT_MBX_AGE_HOURS = 48;
 export const DEFAULT_MBX_BUDGET_GB = 10;
 export const MBX_ACTIVE_GUARD_HOURS = 1;
@@ -85,22 +86,15 @@ export type AcceptPlan = {
   blockedBy?: string;
 };
 export type AcceptResult = { removed: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
-export type WorktreePlan = {
-  root: string;
-  minAgeHours: number;
-  candidates: Item[];
-  skipped: Item[];
-  reclaimableBytes: number;
-};
 export type Protected = { path: string; why: string; bytes: number };
 export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?: number; gc?: string };
 export type ProcSnap = { cwds: string[]; held: { pid: number; path: string; how: string }[]; cmdlines: { pid: number; cmd: string }[]; units: string[]; checked: number; unreadable: number; method: string };
 export type Opts = {
   apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean;
   pruneReleases?: boolean; pruneUnpacked?: boolean; pruneCaptures?: boolean;
-  pruneWorktrees?: boolean; pruneMbx?: boolean; pruneAccept?: boolean;
+  pruneMbx?: boolean; pruneAccept?: boolean;
   keepReleases: number; keepCaptures: number; unpackAgeHours: number; captureAgeHours: number;
-  worktreeAgeHours: number; mbxAgeHours: number; mbxBudgetGb: number; acceptAgeHours: number;
+  mbxAgeHours: number; mbxBudgetGb: number; acceptAgeHours: number;
   explicitRoots: boolean;
 };
 export type ReleaseEntry = { app: "CustomT3"; path: string; bytes: number; reasons?: string[] };
@@ -116,7 +110,6 @@ export type Report = {
   releases?: { keep: ReleaseEntry[]; remove: ReleaseEntry[]; result?: ReleaseResult };
   unpacked?: { candidates: Item[]; result?: UnpackedResult };
   captures?: CapturePlan & { result?: CaptureResult };
-  worktrees?: WorktreePlan & { result?: Applied };
   mbx?: MbxPlan & { result?: MbxResult };
   openarkAccept?: AcceptPlan & { result?: AcceptResult };
 };
@@ -133,7 +126,6 @@ export function parseArgs(argv: string[]): Opts {
     keepCaptures: DEFAULT_KEEP_CAPTURES,
     unpackAgeHours: 2,
     captureAgeHours: DEFAULT_CAPTURE_AGE_HOURS,
-    worktreeAgeHours: DEFAULT_WORKTREE_AGE_HOURS,
     mbxAgeHours: DEFAULT_MBX_AGE_HOURS,
     mbxBudgetGb: DEFAULT_MBX_BUDGET_GB,
     acceptAgeHours: DEFAULT_ACCEPT_AGE_HOURS,
@@ -150,7 +142,6 @@ export function parseArgs(argv: string[]): Opts {
     else if (a === "--prune-releases") o.pruneReleases = true;
     else if (a === "--prune-unpacked") o.pruneUnpacked = true;
     else if (a === "--prune-captures") o.pruneCaptures = true;
-    else if (a === "--prune-worktrees") o.pruneWorktrees = true;
     else if (a === "--prune-mbx") o.pruneMbx = true;
     else if (a === "--prune-openark-accept") o.pruneAccept = true;
     else if (a === "--keep" || a.startsWith("--keep=")) {
@@ -175,11 +166,6 @@ export function parseArgs(argv: string[]): Opts {
         throw new Error(`--capture-age-hours needs a number >= ${CAPTURE_ACTIVE_GUARD_HOURS} to protect active perf-loop runs (got ${v})`);
       }
       o.captureAgeHours = n;
-    } else if (a === "--worktree-age-hours" || a.startsWith("--worktree-age-hours=")) {
-      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
-      const n = Number(v);
-      if (!Number.isFinite(n) || n < 1) throw new Error(`--worktree-age-hours needs a number >= 1 (got ${v})`);
-      o.worktreeAgeHours = n;
     } else if (a === "--mbx-age-hours" || a.startsWith("--mbx-age-hours=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
@@ -203,13 +189,13 @@ export function parseArgs(argv: string[]): Opts {
       if (!Number.isFinite(n) || n < 1) throw new Error(`--min-age-days needs a number of days >= 1 (got ${v})`);
       o.minAgeDays = n;
     } else if (a.startsWith("--")) {
-      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --prune-captures, --prune-worktrees, --prune-mbx, --prune-openark-accept, --keep N, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --worktree-age-hours H, --mbx-age-hours H, --mbx-budget-gb G, --accept-age-hours H, --json, --sizes)`);
+      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --prune-captures, --prune-mbx, --prune-openark-accept, --keep N, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --mbx-age-hours H, --mbx-budget-gb G, --accept-age-hours H, --json, --sizes)`);
     } else o.roots.push(path.resolve(a));
   }
   if (o.apply && dry) throw new Error("--apply and --dry-run together; pick one");
   o.explicitRoots = o.roots.length > 0;
   // When only targeted retention flags are passed (no explicit paths), skip the broad project/worktree walk so lifecycle calls finish fast.
-  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked && !o.pruneCaptures && !o.pruneWorktrees && !o.pruneMbx && !o.pruneAccept) {
+  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked && !o.pruneCaptures && !o.pruneMbx && !o.pruneAccept) {
     const h = os.homedir();
     o.roots = [path.join(h, "Projects"), path.join(h, ".t3", "worktrees"), path.join(h, ".compute-worker", "work")].filter((p) => existsSync(p));
   }
@@ -522,37 +508,6 @@ export function loadProtectedBranches(file = path.join(os.homedir(), ".compute-f
   } catch {
     return new Set();
   }
-}
-
-const REGENERABLE_SHELL_DIRS = new Set(["node_modules", "target", "dist", "build", ".turbo", ".next", ".cache", "out", ".vite", ".parcel-cache"]);
-
-/** True when `dir` (no `.git`) is a detached/aborted worktree shell: a `.removing-*` dir or a dir holding only
- *  regenerable build/dep subdirs and empty wrapper dirs, with zero real files outside them. */
-export function isGhostWorktreeDir(dir: string): boolean {
-  if (existsSync(path.join(dir, ".git"))) return false;
-  if (/\.removing-[A-Za-z0-9_-]+$/.test(path.basename(dir))) return true;
-  let sawRegenerable = false;
-  const check = (cur: string, depth: number): boolean => {
-    let ents: Dirent[];
-    try {
-      ents = readdirSync(cur, { withFileTypes: true });
-    } catch {
-      return false;
-    }
-    for (const e of ents) {
-      if (e.name === ".git") return false;
-      const isDir = e.isDirectory() && !e.isSymbolicLink();
-      if (!isDir) return false;
-      if (REGENERABLE_SHELL_DIRS.has(e.name)) {
-        sawRegenerable = true;
-        continue;
-      }
-      if (depth >= 4) return false;
-      if (!check(path.join(cur, e.name), depth + 1)) return false;
-    }
-    return true;
-  };
-  return check(dir, 0) && sawRegenerable;
 }
 
 /** Unlinks nested symlinks/junctions inside `dir` before recursive removal so deletion never follows links outside `dir`. */
@@ -1435,301 +1390,6 @@ export function applyRawCaptures(
   return res;
 }
 
-// ---------- targeted worktree retention (~/.t3/worktrees) ----------
-
-export type ThreadWorktreeInfo = {
-  path: string;
-  branch: string | null;
-  archived: boolean;
-  settled: boolean;
-  snoozed: boolean;
-  pinned: boolean;
-  quietMs: number;
-  settledMs: number | null;
-};
-
-/** Reads T3 thread states for worktrees (read-only); null when unreadable so callers stay fail-closed. */
-export function readT3ThreadStates(
-  db = path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite"),
-  now = Date.now(),
-): ThreadWorktreeInfo[] | null {
-  if (!existsSync(db)) return null;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string, o?: { readOnly?: boolean }) => { prepare(sql: string): { all(): Record<string, unknown>[] }; close(): void } };
-    const h = new DatabaseSync(db, { readOnly: true });
-    try {
-      const rows = h.prepare("select payload_json, archived_at, deleted_at from orchestration_v2_projection_threads").all();
-      const out: ThreadWorktreeInfo[] = [];
-      for (const r of rows) {
-        const t = JSON.parse(String(r.payload_json)) as Record<string, unknown>;
-        if (typeof t.worktreePath !== "string" || !t.worktreePath) continue;
-        const updatedMs = Date.parse(String(t.updatedAt ?? "")) || 0;
-        const settledMs = Date.parse(String(t.settledAt ?? "")) || 0;
-        const snoozedUntil = Date.parse(String(t.snoozedUntil ?? "")) || 0;
-        out.push({
-          path: t.worktreePath,
-          branch: typeof t.branch === "string" ? t.branch : null,
-          archived: !!(t.archivedAt || r.archived_at || r.deleted_at || t.deletedAt),
-          settled: !!t.settledAt,
-          snoozed: snoozedUntil > now,
-          pinned: !!t.pinnedAt,
-          quietMs: now - updatedMs,
-          settledMs: settledMs ? now - settledMs : null,
-        });
-      }
-      return out;
-    } finally {
-      h.close();
-    }
-  } catch {
-    return null;
-  }
-}
-
-function listLinkedAndGhostWorktrees(wtRoot: string): { linked: string[]; ghosts: string[] } {
-  const linked: string[] = [];
-  const ghosts: string[] = [];
-  if (!existsSync(wtRoot)) return { linked, ghosts };
-  const walk = (dir: string, depth: number) => {
-    let ents: Dirent[];
-    try {
-      ents = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    const dotgit = ents.find((e) => e.name === ".git");
-    if (dotgit) {
-      if (dotgit.isFile()) linked.push(dir);
-      return;
-    }
-    if (depth >= 1 && isGhostWorktreeDir(dir)) {
-      ghosts.push(dir);
-      return;
-    }
-    if (depth >= 3) return;
-    for (const e of ents) {
-      if (!e.isDirectory() || e.isSymbolicLink() || e.name === "node_modules") continue;
-      walk(path.join(dir, e.name), depth + 1);
-    }
-  };
-  walk(wtRoot, 0);
-  return { linked, ghosts };
-}
-
-/**
- * Plans targeted worktree reaping under `wtRoot` (default `~/.t3/worktrees`):
- * - Reaps linked worktrees that are clean, on trunk (including patch-equivalent door landings), not protected,
- *   not in use, and whose owning T3 thread(s) are archived (>1 h) or settled (>minAgeHours, default 24 h), or
- *   unowned orphans older than max(minAgeHours, 72 h).
- * - Reaps detached ghost worktree shells (no `.git`, only leftover node_modules/target or `.removing-*`) older than 1 h.
- */
-export function planWorktreePrune(
-  wtRoot = path.join(os.homedir(), ".t3", "worktrees"),
-  {
-    now = Date.now(),
-    minAgeHours = DEFAULT_WORKTREE_AGE_HOURS,
-    snap,
-    threads,
-    protect,
-    sizes = false,
-  }: {
-    now?: number;
-    minAgeHours?: number;
-    snap: ProcSnap;
-    threads?: ThreadWorktreeInfo[] | null;
-    protect?: Set<string>;
-    sizes?: boolean;
-  },
-): WorktreePlan {
-  const candidates: Item[] = [];
-  const skipped: Item[] = [];
-  if (!existsSync(wtRoot)) return { root: wtRoot, minAgeHours, candidates, skipped, reclaimableBytes: 0 };
-  const resolvedThreads = threads !== undefined ? threads : readT3ThreadStates(undefined, now);
-  const prot = protect ?? loadProtectedBranches();
-  const settledQuietMs = Math.max(1, minAgeHours) * 3_600_000;
-  const archiveQuietMs = 3_600_000;
-  const orphanQuietMs = Math.max(settledQuietMs, 72 * 3_600_000);
-  const { linked, ghosts } = listLinkedAndGhostWorktrees(wtRoot);
-
-  for (const dir of linked) {
-    const it: Item = { path: dir, kind: "worktree", bytes: 0, newestMs: 0 };
-    const st = repoState(dir);
-    it.repo = st.commonDir;
-    const useWhy = inUse(it, snap);
-    if (useWhy) {
-      skipped.push({ ...it, reason: useWhy, measured: false });
-      continue;
-    }
-    if (st.branch && prot.has(st.branch)) {
-      skipped.push({ ...it, reason: `branch ${st.branch} is protected`, measured: false });
-      continue;
-    }
-    const gitWhy = repoBlock(st);
-    if (gitWhy) {
-      skipped.push({ ...it, reason: gitWhy, measured: false });
-      continue;
-    }
-    if (!resolvedThreads) {
-      skipped.push({ ...it, reason: "T3 thread state unreadable", measured: false });
-      continue;
-    }
-    const me = norm(dir);
-    const folder = path.posix.dirname(me);
-    const mine = resolvedThreads.filter((t) => {
-      const tp = norm(t.path);
-      return tp === me || (path.posix.dirname(tp) === folder && /\/\.t3\/worktrees\/projects\//.test(me));
-    });
-    let threadWhy: string | null = null;
-    if (!mine.length) {
-      let ageMs = 0;
-      try {
-        const ds = statSync(dir);
-        ageMs = now - (ds.birthtimeMs || ds.ctimeMs || ds.mtimeMs);
-      } catch {}
-      if (ageMs < orphanQuietMs) threadWhy = `no T3 thread owns it (under ${(orphanQuietMs / 3_600_000).toFixed(0)} h old)`;
-    } else {
-      const protHit = mine.find((t) => t.branch && prot.has(t.branch));
-      if (protHit) threadWhy = `its thread's branch ${protHit.branch} is protected`;
-      else {
-        for (const t of mine) {
-          if (t.archived) {
-            if (t.quietMs < archiveQuietMs) {
-              threadWhy = "its T3 thread was archived under 1 h ago";
-              break;
-            }
-            continue;
-          }
-          if (t.settled && !t.snoozed && !t.pinned) {
-            const elapsed = Math.min(t.quietMs, t.settledMs ?? t.quietMs);
-            if (elapsed < settledQuietMs) {
-              threadWhy = `its T3 thread was settled under ${minAgeHours} h ago`;
-              break;
-            }
-            continue;
-          }
-          threadWhy = "its T3 thread is active/snoozed/pinned";
-          break;
-        }
-      }
-    }
-    if (threadWhy) {
-      skipped.push({ ...it, reason: threadWhy, measured: false });
-      continue;
-    }
-    const tracked = trackedFiles(dir);
-    if (!tracked) {
-      skipped.push({ ...it, reason: "could not list tracked files", measured: false });
-      continue;
-    }
-    // Only a protected file may end the walk early: a recent file says nothing about what is in the folders after it.
-    const m = measure(dir, { tracked: new Set(tracked), stopAfterMs: sizes ? undefined : Infinity });
-    it.bytes = m.bytes;
-    it.newestMs = m.newestMs;
-    it.newestPath = m.newestPath;
-    it.measured = sizes || !m.protectedHit;
-    if (m.protectedHit) {
-      skipped.push({ ...it, reason: `contains protected ${m.protectedHit}` });
-      continue;
-    }
-    candidates.push(it);
-  }
-
-  for (const g of ghosts) {
-    const it: Item = { path: g, kind: "ghost-worktree", bytes: 0, newestMs: 0 };
-    const useWhy = inUse(it, snap);
-    if (useWhy) {
-      skipped.push({ ...it, reason: useWhy, measured: false });
-      continue;
-    }
-    let mtimeMs = now;
-    try {
-      mtimeMs = statSync(g).mtimeMs;
-    } catch {}
-    if (now - mtimeMs < archiveQuietMs) {
-      skipped.push({ ...it, reason: "ghost worktree modified under 1 h ago", newestMs: mtimeMs, measured: false });
-      continue;
-    }
-    it.bytes = measureNoJunctions(g);
-    it.newestMs = mtimeMs;
-    it.measured = true;
-    candidates.push(it);
-  }
-
-  candidates.sort((a, b) => b.bytes - a.bytes);
-  return {
-    root: wtRoot,
-    minAgeHours,
-    candidates,
-    skipped,
-    reclaimableBytes: candidates.reduce((sum, c) => sum + c.bytes, 0),
-  };
-}
-
-export function applyWorktreePrune(
-  plan: WorktreePlan,
-  {
-    apply = false,
-    now = Date.now(),
-    snap = snapshotProcs(),
-    threads,
-    protect,
-  }: { apply?: boolean; now?: number; snap?: ProcSnap; threads?: ThreadWorktreeInfo[] | null; protect?: Set<string> } = {},
-): Applied {
-  const res: Applied = { deleted: [], failed: [], expectedBytes: 0, freedBytes: 0 };
-  if (!apply || !plan.candidates.length) return res;
-  const fresh = planWorktreePrune(plan.root, { now, minAgeHours: plan.minAgeHours, snap, threads, protect });
-  const eligible = new Set(fresh.candidates.map((c) => norm(c.path)));
-  const pruneRepos = new Set<string>();
-  for (const c of plan.candidates) {
-    if (!eligible.has(norm(c.path))) {
-      res.failed.push({ ...c, reason: "no longer eligible on re-check" });
-      continue;
-    }
-    const before = freeBytes(path.dirname(c.path));
-    const aside = `${c.path}.disk-hygiene-${process.pid}`;
-    try {
-      renameSync(c.path, aside);
-    } catch (e) {
-      res.failed.push({ ...c, reason: `in use (rename refused: ${(e as NodeJS.ErrnoException).code ?? e})` });
-      continue;
-    }
-    if (c.kind === "worktree") {
-      renameSync(aside, c.path);
-      const st = repoState(c.path);
-      const mainRepo = st.commonDir ? path.dirname(st.commonDir) : "";
-      unlinkReparsePoints(c.path);
-      const r = mainRepo ? sh(["git", "-C", mainRepo, "worktree", "remove", "--force", c.path]) : { code: 1, out: "", err: "missing commonDir" };
-      if (existsSync(c.path)) {
-        try {
-          removeTree(c.path);
-        } catch (e) {
-          res.failed.push({ ...c, reason: `${r.code !== 0 ? r.err.trim().split("\n")[0] : "leftovers remained"}: ${(e as Error).message}` });
-          continue;
-        }
-      }
-      if (mainRepo) pruneRepos.add(mainRepo);
-    } else {
-      unlinkReparsePoints(aside);
-      try {
-        removeTree(aside);
-      } catch (e) {
-        res.failed.push({ ...c, reason: `ghost delete failed at ${aside}: ${(e as Error).message}` });
-        continue;
-      }
-    }
-    if (existsSync(c.path) || existsSync(aside)) {
-      res.failed.push({ ...c, reason: "still on disk after delete" });
-      continue;
-    }
-    res.deleted.push(c);
-    res.expectedBytes += c.bytes;
-    res.freedBytes += Math.max(0, freeBytes(path.dirname(c.path)) - before);
-  }
-  for (const mainRepo of pruneRepos) sh(["git", "-C", mainRepo, "worktree", "prune"]);
-  return res;
-}
-
 // ---------- mbx Cargo build cache retention ----------
 
 const MBX_CACHE_SUBDIRS = ["targets", "actions", "incremental", "out-dirs"] as const;
@@ -2239,15 +1899,6 @@ export function formatReport(r: Report): string {
       for (const f of cp.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
     }
   }
-  if (r.worktrees) {
-    const wt = r.worktrees;
-    L.push(`Worktrees (${wt.root}, settled >${wt.minAgeHours} h + detached ghosts): ${wt.candidates.length} reclaimable (${gb(wt.reclaimableBytes)}), ${wt.skipped.length} kept`);
-    for (const c of wt.candidates) L.push(row(c.bytes, c.kind, c.path));
-    if (wt.result) {
-      L.push(`Worktrees applied: removed ${wt.result.deleted.length}, ${gb(wt.result.expectedBytes)} measured before delete, free space grew ${gb(wt.result.freedBytes)}; ${wt.result.failed.length} left alone`);
-      for (const f of wt.result.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
-    }
-  }
   if (r.mbx) {
     const mb = r.mbx;
     L.push(`mbx build cache (${mb.root}): ${gb(mb.totalCacheBytes)} total (budget ${gb(mb.budgetBytes)}, >${mb.minAgeHours} h); reclaimable ${mb.remove.length} entry(s) (${gb(mb.reclaimableBytes)})${mb.blockedBy ? ` [blocked: ${mb.blockedBy}]` : ""}`);
@@ -2270,7 +1921,7 @@ export function formatReport(r: Report): string {
     const a = r.applied;
     L.push(`Applied: deleted ${a.deleted.length} path(s), ${gb(a.expectedBytes)} measured before delete, free space grew ${gb(a.freedBytes)}; ${a.failed.length} left alone`);
     for (const f of a.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
-  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length || r.captures?.remove.length || r.worktrees?.candidates.length || r.mbx?.remove.length || r.openarkAccept?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
+  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length || r.captures?.remove.length || r.mbx?.remove.length || r.openarkAccept?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
   return L.join("\n");
 }
 
@@ -2297,27 +1948,13 @@ if (import.meta.main) {
       const ctx = o.roots.length
         ? await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap))
         : { cutoffMs: (o.now ?? Date.now()) - o.minAgeDays * DAY, now: o.now ?? Date.now(), sizes: !!o.sizes, snap, candidates: [], skipped: [], protected: [], roots: [] };
-      const targeted = !!(o.pruneReleases || o.pruneUnpacked || o.pruneCaptures || o.pruneWorktrees || o.pruneMbx || o.pruneAccept);
+      const targeted = !!(o.pruneReleases || o.pruneUnpacked || o.pruneCaptures || o.pruneMbx || o.pruneAccept);
       const caches = o.noCaches || (!o.roots.length && targeted) ? [] : await step("read kache/sccache/pool/agent storage state", () => cacheReport(undefined, !!o.sizes));
       let applied: Applied | undefined;
       if (o.apply && ctx.candidates.length) {
         applied = await step(`re-check and delete ${ctx.candidates.length} path(s)`, () => applyCandidates(ctx.candidates, o));
         await verify("every deleted path is gone", () => applied!.deleted.every((d) => !existsSync(d.path)) || "a deleted path is still on disk");
         await verify("every candidate was deleted or left alone with a reason", () => applied!.deleted.length + applied!.failed.length === ctx.candidates.length);
-      }
-      let worktrees: Report["worktrees"];
-      if (o.pruneWorktrees) {
-        const now = o.now ?? Date.now();
-        const plan = await step("plan settled/ghost worktree pruning", () =>
-          planWorktreePrune(undefined, { now, minAgeHours: o.worktreeAgeHours, snap, sizes: !!o.sizes }),
-        );
-        worktrees = { ...plan };
-        if (o.apply && plan.candidates.length) {
-          worktrees.result = await step(`remove ${plan.candidates.length} settled/ghost worktree(s)`, () =>
-            applyWorktreePrune(plan, { apply: true, now, snap }),
-          );
-          await verify("every removed worktree is gone", () => worktrees!.result!.deleted.every((d) => !existsSync(d.path)) || "a removed worktree is still on disk");
-        }
       }
       let mbx: Report["mbx"];
       if (o.pruneMbx || (!o.explicitRoots && !targeted && IS_WIN)) {
@@ -2385,7 +2022,6 @@ if (import.meta.main) {
         }
       }
       const r = buildReport(o, ctx, caches, applied);
-      if (worktrees) r.worktrees = worktrees;
       if (mbx) r.mbx = mbx;
       if (openarkAccept) r.openarkAccept = openarkAccept;
       if (releases) r.releases = releases;

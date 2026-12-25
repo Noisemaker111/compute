@@ -8,10 +8,10 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, applyWorktreePrune, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isGhostWorktreeDir, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, planWorktreePrune, poolCacheReport, protectedWhy, repoState, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // @ts-ignore plain .mjs module
-import { removeWorktree, settledWorktrees } from "./clean.mjs";
+import { coldTargets, isGhostWorktreeDir, removeWorktree, settledWorktrees } from "./clean.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
 const IS_WIN = process.platform === "win32";
@@ -31,7 +31,6 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--keep-captures", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--unpack-age-hours", "0.1"])).toThrow(/>= 0.25/);
     expect(() => parseArgs(["--capture-age-hours", "5.9"])).toThrow(/>= 6/);
-    expect(() => parseArgs(["--worktree-age-hours", "0.5"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--mbx-age-hours", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--mbx-budget-gb", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--accept-age-hours", "5"])).toThrow(/>= 6/);
@@ -552,94 +551,7 @@ describe("release retention and unpacked perf-loop frames", () => {
   });
 });
 
-describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
-  test("worktree prune: recognizes patch-equivalent door landings, reaps settled (>24h) and ghost shells, keeps active/fresh/protected/dirty", () => {
-    const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-wt-"));
-    try {
-      const bare = path.join(base, "remote.git");
-      const mainRepo = path.join(base, "repo");
-      const wtRoot = path.join(base, "worktrees", "repo");
-      git(base, "init", "-q", "--bare", "-b", "main", bare);
-      git(base, "clone", "-q", bare, mainRepo);
-      file(path.join(mainRepo, ".gitignore"), "target/\nnode_modules/\ndata/\n");
-      file(path.join(mainRepo, "a.txt"), "v1\n");
-      git(mainRepo, "add", "-A");
-      git(mainRepo, "commit", "-qm", "init");
-      git(mainRepo, "push", "-q", "origin", "main");
-
-      // wt-rebased: unpushed branch whose commit was cherry-picked onto origin/main (door rebase landing!). The others are clean on
-      // trunk: wt-active has an active thread, wt-protected's branch is in the protect set, wt-fresh-settled was settled 2h ago
-      // (<24h), and wt-database holds a just-written database in an ignored folder.
-      const wRebased = path.join(wtRoot, "wt-rebased");
-      const wActive = path.join(wtRoot, "wt-active");
-      const wProt = path.join(wtRoot, "wt-protected");
-      const wFresh = path.join(wtRoot, "wt-fresh-settled");
-      const wData = path.join(wtRoot, "wt-database");
-      for (const [br, dir] of [["t3/rebased", wRebased], ["t3/active", wActive], ["hq/parked", wProt], ["t3/fresh", wFresh], ["t3/data", wData]]) {
-        git(mainRepo, "worktree", "add", "-q", "-b", br, dir);
-        file(path.join(dir, "node_modules", "pkg", "index.js"), "x".repeat(2048));
-      }
-      file(path.join(wData, "data", "deep", "app.sqlite"), "d");
-      // Make a commit on wt-rebased, then land a patch-equivalent commit on origin/main (different SHA, local branch NOT pushed!)
-      file(path.join(wRebased, "feat.txt"), "hello\n");
-      git(wRebased, "add", "-A");
-      git(wRebased, "commit", "-qm", "feat");
-      file(path.join(mainRepo, "other.txt"), "trunk moved\n");
-      git(mainRepo, "add", "-A");
-      git(mainRepo, "commit", "-qm", "trunk moved");
-      file(path.join(mainRepo, "feat.txt"), "hello\n");
-      git(mainRepo, "add", "-A");
-      git(mainRepo, "commit", "-qm", "feat (rebased by door)");
-      git(mainRepo, "push", "-q", "origin", "main");
-      git(mainRepo, "fetch", "-q", "origin");
-
-      // Patch-equivalent check must clear unpushed!
-      const stRebased = repoState(wRebased);
-      expect(stRebased.unpushed).toBe(0);
-      expect(stRebased.onTrunk).toBe(true);
-
-      // Detached ghost shell (no .git, only node_modules + target) and an aborted .removing-* dir
-      const ghost = path.join(wtRoot, "t3-ghost-shell");
-      file(path.join(ghost, "node_modules", "x", "a.js"), "g".repeat(1024));
-      file(path.join(ghost, "target", "debug", "a.rlib"), "t".repeat(1024));
-      const removing = path.join(wtRoot, "t3-dead.removing-abc123");
-      file(path.join(removing, "README.md"), "aborted");
-      // Non-ghost scratch folder must NOT be flagged
-      const scratch = path.join(wtRoot, "ettin-page-shots");
-      file(path.join(scratch, "shot.png"), "png");
-      expect(isGhostWorktreeDir(ghost)).toBe(true);
-      expect(isGhostWorktreeDir(removing)).toBe(true);
-      expect(isGhostWorktreeDir(scratch)).toBe(false);
-
-      const now = Date.now();
-      const H = 3_600_000;
-      const oldDate = new Date(now - 5 * H);
-      for (const p of [ghost, removing, wRebased]) utimesSync(p, oldDate, oldDate);
-
-      const threads = [
-        { path: wRebased, branch: "t3/rebased", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 30 * H, settledMs: 30 * H },
-        { path: wActive, branch: "t3/active", archived: false, settled: false, snoozed: false, pinned: false, quietMs: 50 * H, settledMs: null },
-        { path: wProt, branch: "hq/parked", archived: true, settled: true, snoozed: false, pinned: false, quietMs: 50 * H, settledMs: 50 * H },
-        { path: wFresh, branch: "t3/fresh", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 2 * H, settledMs: 2 * H },
-        { path: wData, branch: "t3/data", archived: false, settled: true, snoozed: false, pinned: false, quietMs: 30 * H, settledMs: 30 * H },
-      ];
-      const snap = { cwds: [], held: [], cmdlines: [], units: [], checked: 0, unreadable: 0, method: "test" };
-      const plan = planWorktreePrune(wtRoot, { now, minAgeHours: 24, snap, threads, protect: new Set(["hq/parked"]) });
-      expect(plan.candidates.map((c) => path.basename(c.path)).sort()).toEqual(["t3-dead.removing-abc123", "t3-ghost-shell", "wt-rebased"]);
-      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-active")?.reason).toMatch(/active/);
-      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-protected")?.reason).toMatch(/protected/);
-      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-fresh-settled")?.reason).toMatch(/settled under 24 h/);
-      expect(plan.skipped.find((s) => path.basename(s.path) === "wt-database")?.reason).toMatch(/database/);
-
-      const res = applyWorktreePrune(plan, { apply: true, now, snap, threads, protect: new Set(["hq/parked"]) });
-      expect([res.deleted.length, res.failed]).toEqual([3, []]);
-      for (const gone of [wRebased, ghost, removing]) expect(existsSync(gone), gone).toBe(false);
-      for (const keep of [wActive, wProt, wFresh, wData, scratch]) expect(existsSync(keep), keep).toBe(true);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  }, 60_000);
-
+describe("mbx and OpenARK-accept targeted retention", () => {
   test("mbx prune: preserves bin/shims/fresh entries, skips while cargo runs, reaps stale and over-budget cache units", () => {
     const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-mbx-"));
     try {
@@ -750,7 +662,7 @@ describe("worktree, mbx, and OpenARK-accept targeted retention", () => {
 });
 
 describe("compute clean worktrees", () => {
-  test("one and two levels deep are each one worktree; subfolders, clones, active and precious ones stay", async () => {
+  test("one and two levels deep are each one worktree; subfolders, clones, active, protected, unlanded and precious ones stay; landed after a rebase goes", async () => {
     const home = mkdtempSync(path.join(os.tmpdir(), "clean-wt-"));
     try {
       const git = (cwd: string, ...a: string[]) => {
@@ -770,17 +682,62 @@ describe("compute clean worktrees", () => {
       file(path.join(model, "my models", "a.gguf"), "m");
       file(path.join(nested, "node_modules", ".vite", "cache.db"), "c");
       file(path.join(nested, "data", "log.txt"), "l");
+      // Work that landed under another hash is on trunk; work that did not land, and a protected branch, stay.
+      const [landed, unlanded, parked] = ["landed", "unlanded", "parked"].map((n) => path.join(root, "proj", n));
+      for (const dir of [landed, unlanded, parked]) {
+        git(main, "worktree", "add", "-q", "-b", path.basename(dir), dir);
+        if (dir === parked) continue;
+        file(path.join(dir, `${path.basename(dir)}.txt`), "work");
+        git(dir, "add", "-A");
+        git(dir, "commit", "-qm", "work");
+      }
+      file(path.join(main, "other.txt"), "trunk moved");
+      git(main, "add", "-A");
+      git(main, "commit", "-qm", "trunk moved");
+      git(main, "cherry-pick", "landed");
+      git(main, "update-ref", "refs/remotes/origin/main", "HEAD");
+      git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+      file(path.join(home, ".compute-fleet", "worktree-protect.txt"), "parked # kept\n");
       mkdirSync(path.join(root, "a-clone", ".git"), { recursive: true });
-      const states = new Map([solo, nested, active, saves, database, model].map((d) => [IS_WIN ? d.toLowerCase() : d, d !== active] as const));
+      const states = new Map([solo, nested, active, saves, database, model, landed, unlanded, parked].map((d) => [IS_WIN ? d.toLowerCase() : d, d !== active] as const));
       const found = await settledWorktrees(home, [], states);
-      expect(found.remove.map((t: { dir: string }) => t.dir).sort()).toEqual([nested, solo].sort());
+      expect(found.remove.map((t: { dir: string }) => t.dir).sort()).toEqual([landed, nested, solo].sort());
       expect(found.idle).not.toContain(active);
       for (const tree of found.remove) expect(await removeWorktree(tree)).toBe(true);
-      expect([solo, nested, active, saves, database, model].map((d) => existsSync(d))).toEqual([false, false, true, true, true, true]);
+      expect([solo, nested, landed, active, saves, database, model, unlanded, parked].map((d) => existsSync(d))).toEqual([false, false, false, true, true, true, true, true, true]);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);
+});
+
+test("compute clean: a dead worktree shell holds only build folders; real files make it someone's folder", () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "clean-shell-"));
+  try {
+    file(path.join(home, "shell", "node_modules", "x", "a.js"));
+    file(path.join(home, "dead.removing-abc123", "README.md"));
+    file(path.join(home, "shots", "shot.png"));
+    expect(["shell", "dead.removing-abc123", "shots"].map((d) => isGhostWorktreeDir(path.join(home, d)))).toEqual([true, true, false]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("compute clean: cold cargo targets go coldest first; one just built, held or in a held door slot stays", () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "clean-cold-"));
+  try {
+    const target = (rel: string, hours: number) => {
+      const t = path.join(home, rel);
+      file(path.join(t, "debug", "app"));
+      age(t, hours / 24);
+      return t;
+    };
+    const [warm, cold, fresh, held, slot] = [target("r.slots/2/target", 3), target("r.slots/3/target", 9), target("r.slots/4/target", 0.1), target("p/target", 20), target("r.slots/1/target", 30)];
+    file(path.join(home, "r.slots", "1.lock", "pid"), String(process.pid));
+    expect(coldTargets([warm, cold, fresh, held, slot], [path.join(held, "debug", "app")])).toEqual([cold, warm]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 describe("live process snapshot", () => {
