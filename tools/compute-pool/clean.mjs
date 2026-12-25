@@ -3,6 +3,7 @@
 //
 //   compute clean             what would go (nothing is changed)
 //   compute clean --apply     do it
+//   compute clean <machine> [--apply]   the same on a Linux box, from here (clean-server.mjs)
 //   compute clean --auto      apply only when the disk is over 80% (what `door` starts after a run; once an hour)
 //
 // It only ever removes things that rebuild themselves, plus T3 worktrees whose threads are all settled and whose work is
@@ -16,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { trashReaper } from "./trash.mjs";
+import { DOWNLOAD_CACHES, idleRunnerCopies, remoteClean, spareBuilds, vet } from "./clean-server.mjs";
 import { promisify } from "node:util";
 
 export const AUTO_PCT = 80;
@@ -271,14 +273,13 @@ function setAside(p) {
 async function discard(asides, deadline) {
   const reaper = asides.length ? trashReaper() : null;
   if (reaper) return Promise.all(asides.map((p) => sh(reaper, ["toss", "--", p])));
-  const kids = asides.map((p) => {
-    const kid = spawn(process.execPath, ["-e", "require('node:fs').rmSync(process.argv[1],{recursive:true,force:true})", p], { stdio: "ignore", windowsHide: true, detached: process.platform === "win32" });
-    return { kid, gone: new Promise((done) => kid.on("close", done).on("error", done)) };
-  });
+  if (!asides.length) return;
+  // One process, one folder after another: a thousand temp folders were a thousand node processes.
+  const kid = spawn(process.execPath, ["-e", "for (const p of process.argv.slice(1)) try { require('node:fs').rmSync(p,{recursive:true,force:true}) } catch {}", "--", ...asides], { stdio: "ignore", windowsHide: true, detached: process.platform === "win32" });
   let timer;
-  await Promise.race([Promise.all(kids.map((k) => k.gone)), new Promise((done) => (timer = setTimeout(done, Math.max(0, deadline - Date.now()))))]);
+  await Promise.race([new Promise((done) => kid.on("close", done).on("error", done)), new Promise((done) => (timer = setTimeout(done, Math.max(0, deadline - Date.now()))))]);
   clearTimeout(timer);
-  for (const { kid } of kids) kid.unref();
+  kid.unref();
 }
 
 const REGENERABLE_DIR_NAMES = new Set(["node_modules", "target", "dist", "build", ".turbo", ".next", ".cache", "out", ".vite", ".parcel-cache"]);
@@ -314,7 +315,7 @@ export function isGhostWorktreeDir(dir) {
 }
 
 /** Rebuildable things idle long enough, as [why, path] rows. */
-export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
+export function stale(home, found, held, now = Date.now(), deadline = NEVER, server = false) {
   const rows = [];
   const listed = new Set();
   const add = (why, p, hours) => {
@@ -340,7 +341,8 @@ export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
   for (const d of [path.join(home, ".cache/sccache"), ...ls(path.join(home, ".cache")).map((e) => path.join(home, ".cache", e.name, "sccache"))]) add("sccache idle 2 d", d, 48);
   const tmp = os.tmpdir();
   const keep = /^(claude|systemd-private|snap|tmux|ssh-|\.)/;
-  for (const e of ls(tmp)) if ((e.isDirectory() || e.isFile()) && !keep.test(e.name)) add("temp file idle 6 h", path.join(tmp, e.name), process.platform === "win32" ? 48 : 6);
+  for (const e of ls(tmp)) if ((e.isDirectory() || e.isFile()) && !keep.test(e.name)) add(server ? "temp file idle 1 d" : "temp file idle 6 h", path.join(tmp, e.name), server ? 24 : process.platform === "win32" ? 48 : 6);
+  if (server) for (const c of DOWNLOAD_CACHES) add("download cache idle 2 d", path.join(home, c), 48);
   return rows;
 }
 
@@ -534,7 +536,7 @@ function startPcRetention(home) {
   return `started, results in ${log}`;
 }
 
-export async function clean({ home = os.homedir(), apply = false, budget = apply ? APPLY_MS : PREVIEW_MS, log = console.log } = {}) {
+export async function clean({ home = os.homedir(), apply = false, server = false, budget = apply ? APPLY_MS : PREVIEW_MS, log = console.log } = {}) {
   const started = Date.now();
   const deadline = started + budget;
   const by = (share) => started + budget * share;
@@ -542,7 +544,8 @@ export async function clean({ home = os.homedir(), apply = false, budget = apply
   const gb = (n, all = true) => `${all ? "" : ">="}${(n / GIB).toFixed(1)} GB`;
   const before = freeGb(home);
   log(`compute clean${apply ? "" : " (dry run, add --apply)"}: ${os.hostname()} ${os.userInfo().username}, disk ${diskPct(home)}% full, ${before.toFixed(1)} GB free`);
-  const checkouts = mainCheckouts(home, apply, deadline);
+  // On a server this only removes: nobody asked it to move a checkout.
+  const checkouts = server ? [] : mainCheckouts(home, apply, deadline);
   const states = await threadStates(home);
   if (!states && fs.existsSync(path.join(home, ".t3/userdata"))) log("  T3 state could not be read: no worktree is removed");
   const held = heldPaths();
@@ -561,8 +564,10 @@ export async function clean({ home = os.homedir(), apply = false, budget = apply
   const live = [...found.stores, ...quiet].filter((s) => !under(going, s)).concat(other.stores);
   for (const k of ["objects", "stores", "scratch", "targets"]) found[k] = found[k].filter((p) => !under(apart, p));
 
-  const rows = [...trees.remove.map((t) => ["settled worktree", t.dir, t]), ...found.leftovers.map((p) => ["left by an earlier clean", p]), ...stale(home, found, held, Date.now(), by(0.6))];
+  let rows = [...trees.remove.map((t) => ["settled worktree", t.dir, t]), ...found.leftovers.map((p) => ["left by an earlier clean", p]), ...stale(home, found, held, Date.now(), by(0.6), server)];
   const asides = [];
+  if (server) rows = await vetted(home, rows, held, by(0.8), log);
+  if (server && !apply) listRows(rows, gb, log);
   if (apply) {
     for (const [reason, p, tree] of rows) {
       const aside = tree ? await removeWorktree(tree) : setAside(p);
@@ -570,7 +575,7 @@ export async function clean({ home = os.homedir(), apply = false, budget = apply
       if (tree || !aside || !p.startsWith(os.tmpdir())) log(`  ${aside ? "removed" : "IN USE"}  ${reason}  ${p}`);
     }
     log(`  ${asides.length} settled worktree(s), idle build output(s) and temp file(s) removed`);
-  } else {
+  } else if (!server) {
     let total = 0;
     for (const [reason, p, tree] of rows) {
       const n = await size(p, by(0.8));
@@ -597,7 +602,8 @@ export async function clean({ home = os.homedir(), apply = false, budget = apply
   log(`  ${gb(same.saved, same.whole)}  ${same.files} duplicate Blood object(s) ${apply ? "now" : "can be"} shared by hardlink`);
   await deleting;
 
-  if (apply) {
+  // Cold build output is not in a server's preview, so a server's apply leaves it.
+  if (apply && !server) {
     if (process.platform === "win32") log(`  PC releases, captures, mbx cache and test rigs: ${startPcRetention(home)}`);
     for (const p of coldTargets([...found.targets, ...found.scratch].filter((t) => stat(t)), heldPaths(), Date.now(), deadline, diskPct(home) >= FULL_PCT ? 1 : 12)) {
       if (diskPct(home) < AUTO_PCT || Date.now() > deadline) break;
@@ -613,6 +619,41 @@ export async function clean({ home = os.homedir(), apply = false, budget = apply
   if (cut) log(`  CUT OFF at ${budget / 1000} s: ${apply ? "not everything was reached or deleted yet; run it again to carry on" : "totals are floors and some rows are missing"}`);
 }
 
+/** A server's rows plus its idle runner copies, each walked once: what must stay is said and dropped from the list. */
+async function vetted(home, rows, held, deadline, log) {
+  const recent = (p, cutoff) => writtenSince(p, cutoff, 3, deadline) || inUse(held, p);
+  const runners = idleRunnerCopies(home, { recent });
+  if (diskPct(home) >= FULL_PCT) runners.rows.push(...spareBuilds(home, { recent }).filter(([, p]) => !runners.rows.some(([, r]) => p.startsWith(r + path.sep))));
+  // A runner copy goes whole, so what is inside one is not listed twice.
+  const all = [...runners.rows, ...rows.filter(([, p]) => !runners.rows.some(([, r]) => p === r || p.startsWith(r + path.sep)))];
+  const keep = [];
+  const left = new Map(runners.left.map(([why_, p]) => [p, why_]));
+  for (const [reason, p, tree, runnerCopy] of all) {
+    // A settled worktree was already asked about its work and its saves.
+    const got = await vet(p, { deadline, runnerCopy: Boolean(runnerCopy || tree) });
+    const day = reason.startsWith("temp file") && got.newest > Date.now() - 24 * HOUR;
+    if (tree ? got.keep === "not checked in time" : got.keep || day) left.set(p, got.keep ?? "written inside the last day");
+    else keep.push([reason, p, tree, got.bytes]);
+  }
+  const byWhy = Map.groupBy(left, ([, why_]) => why_);
+  for (const [why_, list] of byWhy) {
+    log(`  left alone (${list.length}): ${why_}`);
+    for (const [p] of list.slice(0, 12)) log(`    ${p}`);
+    if (list.length > 12) log(`    and ${list.length - 12} more`);
+  }
+  return keep;
+}
+
+/** Everything a server's apply would remove: each folder over 100 MB by name, and every kind's count and total. */
+function listRows(rows, gb, log) {
+  for (const [reason, list] of Map.groupBy(rows, (r) => r[0])) {
+    const sum = list.reduce((n, r) => n + r[3], 0);
+    log(`  ${gb(sum)}  ${list.length} x ${reason}`);
+    for (const r of list.sort((a, b) => b[3] - a[3]).filter((r) => r[3] > GIB / 10 || !reason.startsWith("temp"))) log(`    ${gb(r[3])}  ${r[1]}`);
+  }
+  log(`  ${gb(rows.reduce((n, r) => n + r[3], 0))}  in all, plus the Blood stores below`);
+}
+
 /** `--auto`: only over AUTO_PCT, once an hour. */
 export function autoDue(home = os.homedir(), now = Date.now()) {
   if (diskPct(home) < AUTO_PCT) return false;
@@ -624,10 +665,16 @@ export function autoDue(home = os.homedir(), now = Date.now()) {
 }
 
 export async function main(argv) {
-  const unknown = argv.filter((a) => !["--apply", "--auto", "--dry-run"].includes(a));
+  const [host, ...more] = argv.filter((a) => !a.startsWith("-"));
+  const unknown = [...more, ...argv.filter((a) => a.startsWith("-") && !["--apply", "--auto", "--dry-run", "--server"].includes(a))];
   if (unknown.length) {
-    console.error(`compute clean [--apply | --auto]: unknown ${unknown.join(" ")}`);
+    console.error(`compute clean [<machine>] [--apply | --auto]: unknown ${unknown.join(" ")}`);
     return 2;
+  }
+  if (host) return remoteClean(host, { apply: argv.includes("--apply") });
+  if (argv.includes("--server")) {
+    await clean({ apply: argv.includes("--apply"), server: true, budget: Number(process.env.COMPUTE_CLEAN_BUDGET_MS) || PREVIEW_MS });
+    return 0;
   }
   if (argv.includes("--auto") && !autoDue()) return 0;
   await clean(argv.includes("--auto") ? { apply: true, budget: AUTO_MS } : { apply: argv.includes("--apply") });
