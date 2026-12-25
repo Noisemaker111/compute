@@ -57,6 +57,10 @@ test "schemas contain all 21 tools and valid json" {
     }
 }
 
+priv fn call_tool(port: u16, params: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":$params}", "application/json")?
+}
+
 priv fn raw_http_post(port: u16, path: str, body: str, accept: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     raw_http_post_as(port, path, body, accept, "Host: 127.0.0.1:${port}\r\n")?
 }
@@ -162,6 +166,27 @@ test "loopback mcp initialize tools list and core tools" {
             assert(r_fw.contains("Written to"))
             let r_fr: str = raw_http_post(port, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"FileSystem\",\"arguments\":{\"mode\":\"read\",\"path\":${json_quote(fpath)},\"offset\":2,\"limit\":1}}}", "application/json")?
             assert(r_fr.contains("line2"))
+
+            // 7. No tool call destroys what it was not pointed at.
+            let ansi: str = std.path.join(td.path(), "ansi.txt")
+            std.sys.Fs.write(ansi, [0x63u8, 0x61u8, 0x66u8, 0xE9u8])?
+            let _ = call_tool(port, "{\"name\":\"FileSystem\",\"arguments\":{\"mode\":\"write\",\"append\":true,\"path\":${json_quote(ansi)},\"content\":\"!\"}}")?
+            assert(std.sys.Fs.read(ansi)? == [0x63u8, 0x61u8, 0x66u8, 0xE9u8, 0x21u8])
+            if os_is_windows() {
+                // Asked only, never deleted: these paths are the ones a delete must refuse.
+                for hive in ["HKCU:", "HKCU:\\", "HKEY_LOCAL_MACHINE/", "HKLM:\\ \\"] { assert(names_whole_hive(hive)) }
+                assert(!names_whole_hive("HKCU:\\Software\\Example"))
+                let keep: str = "${td.path()}\\keep"
+                let gone: str = "${td.path()}\\gone"
+                std.sys.Fs.make_dir_all(keep)?
+                std.sys.Fs.make_dir_all(gone)?
+                std.sys.Fs.write("$keep\\mine.txt", std.bytes.of_str("mine"))?
+                let _ = os_run_powershell(base64_utf16le("New-Item -ItemType Junction -Path '$gone\\link' -Target '$keep'"), 15_000u32)
+                assert(std.sys.Fs.exists("$gone\\link\\mine.txt")?)
+                let _ = call_tool(port, "{\"name\":\"FileSystem\",\"arguments\":{\"mode\":\"delete\",\"recursive\":true,\"path\":${json_quote(gone)}}}")?
+                assert(!std.sys.Fs.exists(gone)?)
+                assert(std.sys.Fs.exists("$keep\\mine.txt")?)
+            }
         }
     }
 }

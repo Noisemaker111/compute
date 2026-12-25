@@ -22,7 +22,6 @@ pub shareable extern service SysShim {
     fn cw_chmod_600(path: std.ffi.CStr) -> i32 = "cw_chmod_600";
     fn cw_path_kind(path: std.ffi.CStr) -> i32 = "cw_path_kind";
     fn cw_rename(old_p: std.ffi.CStr, new_p: std.ffi.CStr) -> i32 = "cw_rename";
-    fn cw_remove_tree(path: std.ffi.CStr) -> i32 = "cw_remove_tree";
     fn cw_pid_alive(pid: u32) -> i32 = "cw_pid_alive";
     fn cw_proc_spawn(
         exe: std.ffi.CStr,
@@ -221,11 +220,10 @@ pub fn os_rename(old_p: str, new_p: str) -> bool needs { SysShim } {
     }
 }
 
-pub fn os_remove_tree(path: str) -> bool needs { SysShim } {
-    provide { std.mem.Arena } {
-        let c_p: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
-        SysShim.cw_remove_tree(c_p) != 0i32
-    }
+/// Removes a file or a whole folder. A link inside it goes, what the link points at stays. Already gone counts as done.
+pub fn os_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(path)? }
+    r.is_ok()
 }
 
 pub fn os_pid_alive(pid: u64) -> bool needs { SysShim } {

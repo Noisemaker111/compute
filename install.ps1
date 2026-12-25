@@ -68,6 +68,11 @@ $customBin = [bool]$BinDir
 $installDir = [System.IO.Path]::GetFullPath($(if ($Dir) { $Dir } else { $defaultDir }))
 $binTarget = [System.IO.Path]::GetFullPath($(if ($BinDir) { $BinDir } else { $defaultBinDir }))
 
+# Installing replaces what is in the folder, so one that holds anything but Compute is left alone.
+if ((Test-Path -LiteralPath $installDir) -and -not (Test-Path -LiteralPath (Join-Path $installDir "tools\compute.mjs")) -and
+    @(Get-ChildItem -LiteralPath $installDir -Force | Where-Object { $_.Name -ne "bin" }).Count -gt 0) {
+  Fail "$installDir already holds other files. Pass -Dir with a new or empty folder."
+}
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 New-Item -ItemType Directory -Force -Path $binTarget | Out-Null
 
@@ -211,7 +216,8 @@ if ($shouldEditPath) {
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   $entries = @()
   if ($userPath) {
-    $entries = $userPath -split ';' | Where-Object { $_.Trim() -ne '' }
+    # @(): one entry alone would be a string, and + would glue the new one onto it.
+    $entries = @($userPath -split ';' | Where-Object { $_.Trim() -ne '' })
   }
   $alreadyPresent = $entries | Where-Object { $_.TrimEnd('\') -ieq $binTarget.TrimEnd('\') }
   if (-not $alreadyPresent) {

@@ -426,63 +426,6 @@ int32_t cw_rename(const char *old_p, const char *new_p) {
 #endif
 }
 
-static int remove_tree_rec(const char *path, int depth) {
-    if (!path || !*path || depth > 64) return 0;
-#ifdef _WIN32
-    DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES) return 1;
-    if (attr & FILE_ATTRIBUTE_READONLY) {
-        SetFileAttributesA(path, attr & ~FILE_ATTRIBUTE_READONLY);
-    }
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        return DeleteFileA(path) ? 1 : 0;
-    }
-    char pattern[4096];
-    int n = snprintf(pattern, sizeof(pattern), "%s\\*", path);
-    if (n <= 0 || (size_t)n >= sizeof(pattern)) return 0;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-            char child[4096];
-            int cn = snprintf(child, sizeof(child), "%s\\%s", path, fd.cFileName);
-            if (cn > 0 && (size_t)cn < sizeof(child)) {
-                remove_tree_rec(child, depth + 1);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-    return RemoveDirectoryA(path) ? 1 : 0;
-#else
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        return errno == ENOENT ? 1 : 0;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        return unlink(path) == 0 ? 1 : 0;
-    }
-    DIR *d = opendir(path);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-            char child[4096];
-            int cn = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-            if (cn > 0 && (size_t)cn < sizeof(child)) {
-                remove_tree_rec(child, depth + 1);
-            }
-        }
-        closedir(d);
-    }
-    return rmdir(path) == 0 ? 1 : 0;
-#endif
-}
-
-int32_t cw_remove_tree(const char *path) {
-    return remove_tree_rec(path, 0);
-}
-
 int32_t cw_pid_alive(uint32_t pid) {
     if (pid == 0) return 0;
 #ifdef _WIN32

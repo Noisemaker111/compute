@@ -449,7 +449,7 @@ export const RUN_USAGE = [
   "compute <cmd...>                   Run it wherever is best now (history, hardware, local PC smoothness); output streams, changed files come back",
   "compute --here <cmd...>            Run it on this machine, still logged and timed; on the Windows PC a heavy build or test queues for a PC slot and runs under the Job Object ceiling",
   "compute --gpu[=<GB>|=<tier>|=3070!] <cmd...>   A GPU (any, with GB of VRAM, a Colab tier like h100); 3070! pins the local GPU",
-  "compute --out <glob> <cmd...>      Also bring back files git ignores (build output); repeatable; compute.json `artifacts` saves typing it",
+  "compute --out <glob> <cmd...>      Also bring back files git ignores (build output), from inside the job's folder only; repeatable; compute.json `artifacts` saves typing it",
   "compute --inputs <json> <cmd...>   Cache pinned files by SHA-256 under $COMPUTE_INPUTS on a configured Linux SSH host",
   "compute --until-log <re> | --until-port <port> | --until-http <url> [--detach <log>] [--fail-on <re>] [--stall <s>] <cmd...>",
   "                                    End on the OS event, never a guessed timeout (tools/compute-pool/supervise.mjs): a local job",

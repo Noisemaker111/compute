@@ -134,7 +134,7 @@ describe("rewriteIpInText / updateSshConfig / planDnsUpdates", () => {
     expect(r.count).toBe(2);
     expect(r.text).toContain(`ark.${NEW.replace(/\./g, "-")}.sslip.io`);
     expect(r.text).toContain(`# not: 1${OLD} ${OLD}0 ${OLD}.5 203.0.113.1 2${OLD.replace(/\./g, "-")}`);
-    expect(rewriteIpInText(OLD, OLD, OLD).count).toBe(0);
+    expect([rewriteIpInText(OLD, OLD, OLD).count, rewriteIpInText(`SQLite format 3\0 ${OLD}`, OLD, NEW).count]).toEqual([0, 0]); // a binary is left alone
   });
   const cfg = `# box\nHost vps ark t3\n    HostName ${OLD}\n    IdentityFile ~/.ssh/vps\n    IdentitiesOnly yes\n\nHost vps\n    User ubuntu\n\nHost other\n    HostName 192.0.2.7\n\nHost *\n    ConnectTimeout 15\n`;
   test("ssh config: HostName rewritten, Host <from>-old appended once, CRLF kept, idempotent", () => {

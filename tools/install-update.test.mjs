@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +50,27 @@ onUnix.gate(test)("an install cloned before a history rewrite follows the rewrit
     writeFileSync(path.join(dir, "tools", "compute.mjs"), "// edited by hand\n");
     assert.notEqual(install().status, 0);
     assert.equal(git(dir, "rev-parse", "HEAD"), nu);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Both installers, each on its own system.
+test("installing into a folder that holds someone's files changes nothing in it", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "install-taken-"));
+  try {
+    const dir = path.join(root, "mine");
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    writeFileSync(path.join(dir, "docs", "notes.txt"), "mine");
+    const from = path.join(root, "from");
+    mkdirSync(path.join(from, "tools"), { recursive: true });
+    writeFileSync(path.join(from, "tools", "compute.mjs"), "// compute\n");
+    const bin = path.join(root, "bin");
+    const r = process.platform === "win32"
+      ? spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(repoRoot, "install.ps1"), "-From", from, "-Dir", dir, "-BinDir", bin, "-NoPath"], { encoding: "utf8" })
+      : spawnSync("bash", [path.join(repoRoot, "install.sh"), "--from", from, "--dir", dir, "--bin-dir", bin, "--no-path"], { env, encoding: "utf8" });
+    assert.ok(existsSync(path.join(dir, "docs", "notes.txt")), r.stdout + r.stderr);
+    assert.notEqual(r.status, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

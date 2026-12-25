@@ -45,7 +45,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, watch, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1515,8 +1515,16 @@ function walkFiles(root, rel = "", out = []) {
   return out;
 }
 
-/** Files under cwd matching the --out globs (a matched folder brings its files), each once. Returns [paths, unmatched globs]. */
+/**
+ * Files under cwd matching the --out globs (a matched folder brings its files), each once. Returns [paths, unmatched globs].
+ * A path whose real location is outside cwd (`..`, or through a link) never matches: this runs outside the wall.
+ */
 export function matchOuts(cwd, outs) {
+  const real = existsSync(cwd) ? realpathSync(cwd) : cwd;
+  const inside = (p) => {
+    const rel = path.relative(real, realpathSync(p));
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  };
   const files = new Set();
   const missed = [];
   let all = null;
@@ -1525,7 +1533,7 @@ export function matchOuts(cwd, outs) {
     const plain = !/[*?[]/.test(g);
     if (plain) {
       const p = path.join(cwd, g);
-      if (existsSync(p)) {
+      if (existsSync(p) && inside(p)) {
         hit = true;
         const rel = g.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
         if (statSync(p).isDirectory()) walkFiles(cwd, rel).forEach((x) => files.add(x));

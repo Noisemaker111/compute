@@ -163,21 +163,22 @@ priv fn handle_filesystem(args_json: str, home_dir: str) -> ToolResult needs { s
         if parent_dir_os(path) is .Some(pd) {
             let _mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(pd)? }
         }
-        let final_txt: str = if append {
-            let ex_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
-            let existing: str = ex_opt ?? ""
-            "${existing}${content}"
-        } else {
-            content
-        }
+        // Appending keeps the file's bytes as they are, whatever its encoding, and never replaces one it cannot read.
+        let all: Vec<u8> = []
         let wres: Result<(), std.sys.IoError> = try {
-            std.sys.Fs.write(path, std.bytes.of_str(final_txt))?
+            if append && std.sys.Fs.exists(path)? {
+                all = std.sys.Fs.read(path)?
+            }
+            for i in 0u64..content.len() {
+                all.push(content.byte(i))
+            }
+            std.sys.Fs.write(path, all)?
         }
         if wres.is_err() {
             return ok_text("Error writing file: ${path}")
         }
         let action: str = if append { "Appended to" } else { "Written to" }
-        return ok_text("${action} ${path} (${final_txt.len()} bytes)")
+        return ok_text("${action} ${path} (${all.len()} bytes)")
     }
 
     if m == "copy" || m == "move" {
@@ -197,7 +198,20 @@ priv fn handle_filesystem(args_json: str, home_dir: str) -> ToolResult needs { s
         }))
     }
 
-    if m == "delete" || m == "list" || m == "search" || m == "info" {
+    if m == "delete" {
+        let there: bool = try { std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { .. } => false }
+        if !there { return ok_text("Error: Path not found: ${path}") }
+        let is_dir: bool = try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir && !json_arg_bool(args_json, "recursive", false) {
+            let empty: bool = try { std.sys.Fs.list(path)?.is_empty() } catch { std.sys.IoError { .. } => false }
+            if !empty { return ok_text("Error: Directory not empty (set recursive=true to delete): ${path}") }
+        }
+        // A link inside the folder goes, what it points at stays.
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(path)? }
+        return ok_text(if r.is_ok() { "Deleted: ${path}" } else { "Error: Failed to delete: ${path}" })
+    }
+
+    if m == "list" || m == "search" || m == "info" {
         let pat: str = json_arg_str(args_json, "pattern") ?? ""
         if m == "search" && pat.is_empty() {
             return ok_text("Error: pattern parameter is required for search mode.")
@@ -216,6 +230,33 @@ priv fn handle_filesystem(args_json: str, home_dir: str) -> ToolResult needs { s
     }
 
     ok_text("Error: Unknown mode \"${mode}\". Use: read, write, copy, move, delete, list, search, info.")
+}
+
+// ---------- Registry ----------
+
+/// Whether `path` names a whole hive (`HKCU:\`) and no key in it: Windows would then delete everything in the hive.
+pub fn names_whole_hive(path: str) -> bool {
+    let p: str = path.replace("/", "\\")
+    let cut: u64 = p.find(":") ?? p.find("\\") ?? (p.len() - 1u64)
+    let tail: str = p[(cut + 1u64)..p.len()].clone()
+    let rest: str = tail.replace("\\", "")
+    rest.trim().is_empty()
+}
+
+fn handle_registry(args_json: str) -> ToolResult needs { WinShim } {
+    let .Some(mode) = json_arg_str(args_json, "mode") else {
+        return ok_text("Error: mode must be \"get\", \"set\", \"delete\", or \"list\".")
+    }
+    let .Some(path) = json_arg_str(args_json, "path") else {
+        return ok_text("Error: path parameter is required.")
+    }
+    let name: str = json_arg_str(args_json, "name") ?? ""
+    if to_lower_ascii(mode) == "delete" && name.is_empty() && (path.is_empty() || names_whole_hive(path)) {
+        return ok_text("Error: name a key to delete; deleting a whole registry hive is refused.")
+    }
+    let val: str = json_arg_str(args_json, "value") ?? ""
+    let rtype: str = json_arg_str(args_json, "type") ?? "String"
+    ok_text(os_registry_op(RegOpReq { mode, path, name, value: val, reg_type: rtype }))
 }
 
 // ---------- Display Geometry & Screenshot / Snapshot ----------
@@ -652,16 +693,7 @@ pub fn dispatch_tool_call(
     }
 
     if tool_name == "Registry" {
-        let .Some(mode) = json_arg_str(args_json, "mode") else {
-            return ok_text("Error: mode must be \"get\", \"set\", \"delete\", or \"list\".")
-        }
-        let .Some(path) = json_arg_str(args_json, "path") else {
-            return ok_text("Error: path parameter is required.")
-        }
-        let name: str = json_arg_str(args_json, "name") ?? ""
-        let val: str = json_arg_str(args_json, "value") ?? ""
-        let rtype: str = json_arg_str(args_json, "type") ?? "String"
-        return ok_text(os_registry_op(RegOpReq { mode, path, name, value: val, reg_type: rtype }))
+        return handle_registry(args_json)
     }
 
     if tool_name == "PowerShell" {

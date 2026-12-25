@@ -863,6 +863,9 @@ priv fn walk_files_rec(root: str, rel: str, mut out: Vec<str>) needs { std.sys.F
     for ent in entries {
         let next_rel: str = if rel.is_empty() { ent.name.clone() } else { "${rel}/${ent.name}" }
         let full: str = std.path.join(dir, ent.name)
+        if is_link(full) && os_is_dir(full) {
+            continue
+        }
         if os_is_dir(full) {
             walk_files_rec(root, next_rel, mut out)
         } else if os_is_file(full) {
@@ -875,7 +878,25 @@ priv fn has_glob_meta(g: str) -> bool {
     g.contains("*") || g.contains("?") || g.contains("[")
 }
 
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Symlink } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `rel` stays inside `cwd`: no `..`, no absolute path, no folder on the way that is a link. A last part that
+/// links to a file is fine, tar packs the link itself.
+priv fn stays_inside(cwd: str, rel: str) -> bool needs { std.sys.Fs, SysShim } {
+    if rel.starts_with("/") || rel.contains(":") { return false }
+    let at: str = cwd.clone()
+    for part in rel.split("/") {
+        if part == ".." { return false }
+        at = std.path.join(at, part)
+        if is_link(at) && os_is_dir(at) { return false }
+    }
+    true
+}
+
 /// Returns `(matched_relative_files, unmatched_globs)` matching `compute-worker.mjs matchOuts`.
+/// Nothing outside `cwd` ever matches: this runs outside the wall.
 pub fn match_outs(cwd: str, outs: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, SysShim } {
     let seen: Set<str> = Set.new<str>()
     let matched: Vec<str> = []
@@ -885,9 +906,9 @@ pub fn match_outs(cwd: str, outs: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.
         let hit: bool = false
         if !has_glob_meta(g) {
             let p: str = std.path.join(cwd, g)
-            if fs_exists(p) {
+            let rel: str = normalize_rel_path(g)
+            if stays_inside(cwd, rel) && fs_exists(p) {
                 hit = true
-                let rel: str = normalize_rel_path(g)
                 if os_is_dir(p) {
                     let sub: Vec<str> = []
                     walk_files_rec(cwd, rel, mut sub)

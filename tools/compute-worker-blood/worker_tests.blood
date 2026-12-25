@@ -202,22 +202,14 @@ test "linux scope argv, cpu quota, and overlayfs paths" {
     let (bin, args): (str, Vec<str>) = linux_job_argv(LinuxJobSpec {
         unit: "cw-abcd1234-job-j1.scope",
         cmd: "echo hi",
-        cpu_quota_pct: .Some(400u64),
-        mem_max_mb: 4096u64,
-        mem_high_pct: 75u64,
-        io_weight: 50u64,
+        cpu_quota_pct: .Some(400u64), mem_max_mb: 4096u64, mem_high_pct: 75u64, io_weight: 50u64,
         has_systemd: true,
         bind_to: .Some("compute-worker.service"),
         cwd: .Some("/tmp/w"),
-        has_cpu_ctl: true,
-        has_mem_ctl: true,
-        has_io_ctl: true,
+        has_cpu_ctl: true, has_mem_ctl: true, has_io_ctl: true,
     })
     assert(bin == "systemd-run")
-    assert(args.contains("--unit=cw-abcd1234-job-j1.scope"))
-    assert(args.contains("CPUQuota=400%"))
-    assert(args.contains("MemoryMax=4096M"))
-    assert(args.contains("BindsTo=compute-worker.service"))
+    for a in ["--unit=cw-abcd1234-job-j1.scope", "CPUQuota=400%", "MemoryMax=4096M", "BindsTo=compute-worker.service"] { assert(args.contains(a)) }
 
     assert(overlay_mount_argv("fuse", OverlayPaths { lower: "/a/l", upper: "/a/u", work: "/a/w", merged: "/a/m" }).is_ok())
     assert(overlay_mount_argv("fuse", OverlayPaths { lower: "/a,bad/l", upper: "/a/u", work: "/a/w", merged: "/a/m" }).is_err())
@@ -238,10 +230,7 @@ test "hardware, dmi memory, gpu, verify json, and facts parsers" {
     let gpu: Option<GpuSample> = parse_gpu_sample("NVIDIA GeForce RTX 3070, 41, 1740, 8192, 46")
     assert(gpu.is_some())
     if gpu is .Some(g) {
-        assert(g.name == "NVIDIA GeForce RTX 3070")
-        assert(g.util_pct == 41u64)
-        assert(g.vram_used_mb == 1740u64)
-        assert(g.temp_c is .Some(46u64))
+        assert(g.name == "NVIDIA GeForce RTX 3070" && g.util_pct == 41u64 && g.vram_used_mb == 1740u64 && g.temp_c is .Some(46u64))
     }
 
     let ev_ok: EnvVerifyResult = parse_verify_json("{\"ok\":true,\"passed\":3,\"total\":3,\"results\":[{\"name\":\"node\",\"ok\":true}]}", 0i32, "2026-12-23T00:00:00.000Z", .Some("sha256:0123456789abcdef"))
@@ -252,10 +241,7 @@ test "hardware, dmi memory, gpu, verify json, and facts parsers" {
     let facts_opt: Option<str> = parse_probe_facts_json("os linux\nhost worker-host\nthreads 8\nramGb 62.5\ndiskFreeGb 280\nrootfs ext4\nsystemdUser 1\ntool cargo 1.85.0\ntool docker -\n", true, "worker hello (worker-host)", "2026-12-23T00:00:00.000Z")
     assert(facts_opt.is_some())
     if facts_opt is .Some(fj) {
-        assert(fj.contains("\"os\":\"linux\""))
-        assert(fj.contains("\"systemdUser\":true"))
-        assert(fj.contains("\"cargo\":\"1.85.0\""))
-        assert(fj.contains("\"docker\":null"))
+        for x in ["\"os\":\"linux\"", "\"systemdUser\":true", "\"cargo\":\"1.85.0\"", "\"docker\":null"] { assert(fj.contains(x)) }
     }
 }
 
@@ -274,10 +260,24 @@ test "glob matching and match_outs on temp directory" {
         assert(write_text_ok(std.path.join(root, "out/a.txt"), "a"))
         assert(write_text_ok(std.path.join(root, "out/sub/b.log"), "b"))
         let (matched, missed): (Vec<str>, Vec<str>) = match_outs(root, ["out/**/*.log", "out/a.txt", "nope/*.xyz"])
-        assert(matched.len() == 2u64)
-        assert(matched.contains("out/sub/b.log"))
-        assert(matched.contains("out/a.txt"))
+        assert(matched.len() == 2u64 && matched.contains("out/sub/b.log") && matched.contains("out/a.txt"))
         assert(missed.len() == 1u64 && missed[0u64] == "nope/*.xyz")
+
+        // Nothing outside the job folder is sent back, and removing the folder removes a link, never what it points at.
+        let kept: str = "cw-keep-${random_hex(6u64)}"
+        let keep: str = std.path.join(tmp_dir(), kept)
+        make_dir_quiet(keep)
+        defer { let _ = os_remove_tree(keep) }
+        assert(write_text_ok(std.path.join(keep, "mine.txt"), "mine"))
+        let link: str = std.path.join(root, "link")
+        let (exe, args): (str, Vec<str>) = if os_is_windows() { ("cmd", ["/c", "mklink", "/J", link.replace("/", "\\"), keep.replace("/", "\\")]) } else { ("ln", ["-s", keep.clone(), link.clone()]) }
+        let _ = run_capture(exe, args, "", "", 5000u64)
+        assert(fs_exists(std.path.join(link, "mine.txt")))
+        let up: str = "../$kept"
+        let (leaked, _refused): (Vec<str>, Vec<str>) = match_outs(root, ["$up/mine.txt", up, "link", "link/mine.txt", "link/*", "**/mine.txt"])
+        let _ = os_remove_tree(root)
+        assert(fs_exists(std.path.join(keep, "mine.txt")))
+        assert(leaked.is_empty())
     }
 }
 

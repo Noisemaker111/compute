@@ -98,6 +98,10 @@ if [ "${NODE_MAJOR}" -eq 22 ] && [ "${NODE_MINOR}" -lt 18 ]; then
 fi
 
 # 2. Resolve destination paths cleanly
+# Installing replaces what is in the folder, so one that holds anything but Compute is left alone.
+if [ ! -f "${INSTALL_DIR}/tools/compute.mjs" ] && [ -n "$(ls -A "${INSTALL_DIR}" 2>/dev/null | grep -vx bin)" ]; then
+  die "${INSTALL_DIR} already holds other files. Pass --dir with a new or empty folder."
+fi
 mkdir -p "${INSTALL_DIR}" "${BIN_DIR}"
 INSTALL_DIR="$(cd "${INSTALL_DIR}" && pwd -P)"
 BIN_DIR="$(cd "${BIN_DIR}" && pwd -P)"

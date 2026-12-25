@@ -1268,7 +1268,8 @@ export function checkIdCollisions(src: HostManifest, dest: HostManifest): string
 
 /** Replaces the old IPv4 (dotted, and dashed as in 77-216-152-253.sslip.io) with the new one; never touches a longer number. */
 export function rewriteIpInText(text: string, fromIp: string, toIp: string): { text: string; count: number } {
-  if (!fromIp || !toIp || fromIp === toIp) return { text, count: 0 };
+  // A NUL means a database or other binary: a longer or shorter address would break it.
+  if (!fromIp || !toIp || fromIp === toIp || text.includes("\0")) return { text, count: 0 };
   let count = 0;
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const dotted = new RegExp(`(?<![\\d.])${esc(fromIp)}(?!\\d|\\.\\d)`, "g");
@@ -2204,10 +2205,10 @@ async function runAction(rt: Runtime, a: Action) {
       const read = `[ -f ${shq(f)} ] && base64 -w0 ${shq(f)} || true`;
       const r = await rt.runner("to", read, { mutating: false });
       if (!r.out.trim()) continue;
-      const before = Buffer.from(r.out.trim(), "base64").toString("utf8");
+      const before = Buffer.from(r.out.trim(), "base64").toString("latin1"); // every byte survives, whatever the encoding
       const { text, count } = rewriteIpInText(before, rt.ctx.fromIp, rt.ctx.toIp);
       if (!count) continue;
-      const b64 = Buffer.from(text, "utf8").toString("base64");
+      const b64 = Buffer.from(text, "latin1").toString("base64");
       await rt.runner("to", `base64 -d > ${shq(f)} <<'CMEOF'\n${b64.replace(/(.{76})/g, "$1\n")}\nCMEOF\necho rewrote ${shq(f)}`, { mutating: true });
       rt.log(`  rewrote ${count} IP reference(s) in ${f}`);
       n += count;

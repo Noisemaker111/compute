@@ -2,7 +2,7 @@ import "./compute-pool/test-env.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "./compute-pool/fixtures/part-test.mjs"; // split: each compute-*of3.test.mjs stub runs its share of the tests
@@ -71,12 +71,10 @@ test("ten simultaneous takes of one GPU yield one lease (the hub applies them on
   const held = [];
   let refused = 0;
   for (let i = 0; i < 10; i++) {
-    const r = choosePlace(held, [{ place: "pc:gpu", exclusive: true }]);
-    if (r.chosen) held.push(lease(`j${i}`, r.chosen.place));
-    else refused++;
+    const { chosen } = choosePlace(held, [{ place: "pc:gpu", exclusive: true }]);
+    chosen ? held.push(lease(`j${i}`, chosen.place)) : refused++;
   }
-  assert.equal(held.length, 1);
-  assert.equal(refused, 9);
+  assert.deepEqual([held.length, refused], [1, 9]);
 });
 
 test("a shared CPU box takes leases until their RAM reaches its capacity, then overflows", () => {
@@ -2040,8 +2038,11 @@ test("the fleet worker unpacks a sent workspace, runs in its folder, returns --o
     assert.equal(readFileSync(path.join(dest, "o", "r.txt"), "utf8"), "from the caller!");
     rmSync(dest, { recursive: true, force: true });
     assert.deepEqual(readdirSync(path.join(dir, "work")), [], "the job dir is gone");
-    const [files, missed] = matchOuts(path.join(dir, "work"), ["*.none"]);
-    assert.deepEqual([files, missed], [[], ["*.none"]]);
+    assert.deepEqual(matchOuts(path.join(dir, "work"), ["*.none"]), [[], ["*.none"]]);
+    writeFileSync(path.join(dir, "mine.txt"), "mine");
+    symlinkSync(dir, path.join(dir, "work", "link"), "junction");
+    const outside = ["../mine.txt", "..", "link", "link/mine.txt"];
+    assert.deepEqual(matchOuts(path.join(dir, "work"), outside), [[], outside], "nothing outside the job folder is sent back");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

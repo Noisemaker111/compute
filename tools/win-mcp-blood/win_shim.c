@@ -1778,36 +1778,6 @@ static void fmt_size_human(uint64_t sz, char *out, size_t cap) {
     else snprintf(out, cap, "%llu B (%llu bytes)", (unsigned long long)sz, (unsigned long long)sz);
 }
 
-static int delete_recursive_w(const wchar_t *wpath) {
-    DWORD attr = GetFileAttributesW(wpath);
-    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
-    if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(wpath, attr & ~FILE_ATTRIBUTE_READONLY);
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        return DeleteFileW(wpath) ? 1 : 0;
-    }
-    size_t plen = wcslen(wpath);
-    wchar_t *pat = (wchar_t *)malloc((plen + 4) * sizeof(wchar_t));
-    if (!pat) return 0;
-    swprintf(pat, plen + 4, L"%ls\\*", wpath);
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pat, &fd);
-    free(pat);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-            size_t clen = plen + 2 + wcslen(fd.cFileName);
-            wchar_t *child = (wchar_t *)malloc(clen * sizeof(wchar_t));
-            if (child) {
-                swprintf(child, clen, L"%ls\\%ls", wpath, fd.cFileName);
-                delete_recursive_w(child);
-                free(child);
-            }
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
-    return RemoveDirectoryW(wpath) ? 1 : 0;
-}
-
 static int copy_recursive_w(const wchar_t *src, const wchar_t *dst, int overwrite) {
     DWORD attr = GetFileAttributesW(src);
     if (attr == INVALID_FILE_ATTRIBUTES) return 0;
@@ -1974,17 +1944,6 @@ int64_t wm_fs_op(
                 sb_str(&sb, "Error: Failed to move "); sb_str(&sb, path); sb_str(&sb, " to "); sb_str(&sb, dest);
             }
             free(wd);
-        }
-    } else if (_stricmp(mode, "delete") == 0) {
-        DWORD attr = GetFileAttributesW(wp);
-        if (attr == INVALID_FILE_ATTRIBUTES) {
-            sb_str(&sb, "Error: Path not found: "); sb_str(&sb, path);
-        } else if ((attr & FILE_ATTRIBUTE_DIRECTORY) && !recursive) {
-            if (RemoveDirectoryW(wp)) { sb_str(&sb, "Deleted directory: "); sb_str(&sb, path); }
-            else { sb_str(&sb, "Error: Directory not empty (set recursive=true to delete): "); sb_str(&sb, path); }
-        } else {
-            if (delete_recursive_w(wp)) { sb_str(&sb, "Deleted: "); sb_str(&sb, path); }
-            else { sb_str(&sb, "Error: Failed to delete: "); sb_str(&sb, path); }
         }
     }
     free(wp);
