@@ -1239,6 +1239,16 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
   });
   assert.deepEqual(winOnly.candidates.map((c) => c.place), ["pc"]);
   assert.ok(winOnly.notes.some((n) => /vps:.*Windows-only/.test(n)), winOnly.notes.join("\n"));
+  // printStatus renders a reachable VPS with an active linked T3 tunnel without throwing.
+  const origLog = console.log;
+  const lines = [];
+  console.log = (...a) => lines.push(a.join(" "));
+  try {
+    printStatus({ pc: pc(), vps: vps({ t3Active: true }), colab: { available: false }, t3: { tunnelUp: true }, fleet: { configured: false, nodes: [], leases: [] } }, 12);
+  } finally {
+    console.log = origLog;
+  }
+  assert.ok(lines.some((l) => /T3 linked \(.* UP\)/.test(l)), lines.join("\n"));
 });
 
 test("placement shares a door runner with pool jobs while reserving 1 door seat + after-land cores (unless doorOnly)", () => {

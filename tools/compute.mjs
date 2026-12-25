@@ -643,7 +643,7 @@ export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
   if (vps && vps.reachable) {
     const games = `ASE ${vps.arkMapsRunning || "off"} | ASA ${vps.asaServersRunning || "off"}`;
     const cpu = vps.cpuPct == null ? "" : `CPU ${vps.cpuPct}% | `;
-    const t3Str = vps.t3Active ? (t3.tunnelUp ? `T3 linked (${gameHostName()} UP)` : "T3 up (PC tunnel down)") : "T3 off";
+    const t3Str = vps.t3Active ? (t3.tunnelUp ? `T3 linked (${machineName(GAME_HOST)} UP)` : "T3 up (PC tunnel down)") : "T3 off";
     const idle = Math.max(0, vps.cores - vps.load1).toFixed(1);
     const slider = snap.vpsNode?.limits;
     const limits = vpsLimits(vps, slider);
