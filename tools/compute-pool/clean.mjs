@@ -8,8 +8,8 @@
 // It only ever removes things that rebuild themselves, plus T3 worktrees whose threads are all settled and whose work is
 // clean and pushed. It works as the user it runs as, so a box with two users (runner and worker) runs it as each.
 // Never entered: anything outside this user's folders, ShooterGame/Saved, /srv/ark, worktrees that stay.
-// Both answer in time: the preview in PREVIEW_MS, --apply in APPLY_MS. Every step stops at the deadline, what was not
-// reached is said, and the next run carries on (what is already clean costs it nothing).
+// Each has its time: the preview PREVIEW_MS, --apply APPLY_MS, and --auto, which nobody waits for, AUTO_MS. Every step
+// stops at the deadline, what was not reached is said, and the next run carries on (what is already clean costs nothing).
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,12 +19,22 @@ import { trashReaper } from "./trash.mjs";
 import { promisify } from "node:util";
 
 export const AUTO_PCT = 80;
+const FULL_PCT = 90; // from here build output idle an hour goes; under it only what sat half a day, or the next landing builds cold
 const HOUR = 3600_000;
 const GIB = 2 ** 30;
 const BLOOD_CACHE_MAX_GB = 4;
 const BLOOD_STORE_MAX_GB = 2; // a cold build of the largest package writes 1.5 GB
 export const PREVIEW_MS = 8000;
 export const APPLY_MS = 12_000;
+export const AUTO_MS = 240_000; // 12 s never got past the first look at a busy box of 80 GB: it filled to 91% that way
+/** Results kept by the hash of what made them, one more per change, that nothing else drops: [folder, name, how many stay]. */
+const KEEP_NEWEST = [
+  [".cache/mc-hyper/truth/servers", /^[0-9a-f]{16}$/, 40],
+  [".cache/mc-hyper/truth", /^client-[0-9a-f]+\.jsa$/, 6],
+];
+/** What Blood writes at the top of a store. A folder with `k2-objects` and nothing else is a build's `--db`, wherever it is; one more name in it and it may hold a program's own data. */
+const STORE_ENTRY = /^(k2|k2[-.].+|ffi-symbols|test-runs|trim\.lock)$/;
+export const isScratchStore = (names) => names.includes("k2-objects") && names.every((n) => STORE_ENTRY.test(n));
 const NEVER = Number.POSITIVE_INFINITY;
 const OBJECT_DIRS = new Set(["k2-objects", "objs"]);
 const run = promisify(execFile);
@@ -151,7 +161,7 @@ const LEFTOVER = /\.cleaning-\d+$/;
 
 /** One walk of this user's folders: Blood object folders, Blood stores and cargo targets. */
 export async function scan(roots, { deadline = NEVER } = {}) {
-  const found = { objects: [], stores: [], targets: [], leftovers: [], whole: true };
+  const found = { objects: [], stores: [], scratch: [], targets: [], leftovers: [], whole: true };
   const queue = roots.map((dir) => [dir, 9]);
   await pool(queue, async ([dir, depth]) => {
     if (Date.now() > deadline) {
@@ -169,6 +179,10 @@ export async function scan(roots, { deadline = NEVER } = {}) {
     if (OBJECT_DIRS.has(base) && /[\\/](\.blood|blood)[\\/]|[\\/]s\d-db[\\/]|[\\/]db[^\\/]*[\\/]/.test(dir)) return void found.objects.push(dir);
     // Cargo's own marks only. CACHEDIR.TAG alone is any tool's cache (uv, Hugging Face): those are never ours to delete.
     if (names.has(".rustc_info.json") || (names.has("CACHEDIR.TAG") && cargoTag(dir))) return void found.targets.push(dir);
+    if (!base.startsWith("store") && isScratchStore([...names])) {
+      found.objects.push(path.join(dir, "k2-objects"));
+      return void found.scratch.push(dir);
+    }
     if (depth <= 0) return;
     // In a checkout git names the packages from its index; walking 50,000 source folders took the whole time limit.
     if (names.has(".git")) {
@@ -316,6 +330,12 @@ export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
   for (const d of shells) if (isGhostWorktreeDir(d)) add("dead worktree shell", d, 1);
   for (const t of found.targets) add("cargo target idle 1 d", t, 24);
   for (const s of found.stores) if (/\.slots[\\/]|[\\/]\.cache[\\/]/.test(s)) add("Blood store of a runner slot or scratch build idle 2 d", s, 48);
+  for (const s of found.scratch ?? []) add("Blood scratch store idle 2 d", s, 48);
+  for (const [folder, name, keep] of KEEP_NEWEST) {
+    const dir = path.join(home, folder);
+    const kept = ls(dir).filter((e) => e.isFile() && name.test(e.name)).map((e) => [path.join(dir, e.name), stat(path.join(dir, e.name))?.mtimeMs ?? 0]).sort((a, b) => b[1] - a[1]);
+    for (const [p] of kept.slice(keep)) add(`older than the newest ${keep}`, p, 1);
+  }
   for (const e of ls(path.join(home, ".cache/compute-pool/kept"))) add("kept job output older than 2 d", path.join(home, ".cache/compute-pool/kept", e.name), 48);
   for (const d of [path.join(home, ".cache/sccache"), ...ls(path.join(home, ".cache")).map((e) => path.join(home, ".cache", e.name, "sccache"))]) add("sccache idle 2 d", d, 48);
   const tmp = os.tmpdir();
@@ -324,10 +344,10 @@ export function stale(home, found, held, now = Date.now(), deadline = NEVER) {
   return rows;
 }
 
-/** Cargo targets no build wrote for an hour and no process or door slot holds, coldest first. */
-export function coldTargets(targets, held, now = Date.now(), deadline = NEVER) {
+/** Cargo targets (and Blood scratch stores) no build wrote for `hours` and no process or door slot holds, coldest first. */
+export function coldTargets(targets, held, now = Date.now(), deadline = NEVER, hours = 1) {
   const built = (t) => Math.max(...[t, ...ls(t).map((e) => path.join(t, e.name))].map((p) => stat(p)?.mtimeMs ?? 0));
-  return targets.filter((t) => !writtenSince(t, now - HOUR, 3, deadline) && !inUse(held, t) && !slotHeld(t)).sort((a, b) => built(a) - built(b));
+  return targets.filter((t) => !writtenSince(t, now - hours * HOUR, 3, deadline) && !inUse(held, t) && !slotHeld(t)).sort((a, b) => built(a) - built(b));
 }
 
 /** What only Jon's PC piles up; each has its own keep rules in disk-hygiene.ts. */
@@ -346,7 +366,7 @@ async function trimStores(exe, stores, apply, deadline) {
   for (const k of ["XDG_CACHE_HOME", "BLOOD_PKG_CACHE", "BLOOD_OBJ_CACHE"]) delete env[k];
   await pool(stores.filter((s) => ls(path.join(s, "k2-objects")).length > 2000), async (store) => {
     const args = ["cache", "prune", "--db", store, "--max-gb", String(BLOOD_STORE_MAX_GB), ...(apply ? [] : ["--dry-run"])];
-    const lock = path.join(path.dirname(store), "trim.lock");
+    const lock = path.join(path.basename(path.dirname(store)) === ".blood" ? path.dirname(store) : store, "trim.lock");
     const opts = { env, timeout: Math.max(1000, deadline - Date.now()) };
     const r = process.platform === "win32" || !apply ? await sh(exe, args, opts) : await sh("flock", ["-xn", lock, exe, ...args], opts);
     if (r.ok && /removed? 0 entries/.test(r.out)) return;
@@ -514,9 +534,8 @@ function startPcRetention(home) {
   return `started, results in ${log}`;
 }
 
-export async function clean({ home = os.homedir(), apply = false, log = console.log } = {}) {
+export async function clean({ home = os.homedir(), apply = false, budget = apply ? APPLY_MS : PREVIEW_MS, log = console.log } = {}) {
   const started = Date.now();
-  const budget = apply ? APPLY_MS : PREVIEW_MS;
   const deadline = started + budget;
   const by = (share) => started + budget * share;
   let whole = true;
@@ -537,8 +556,10 @@ export async function clean({ home = os.homedir(), apply = false, log = console.
   // Nothing is deleted or relinked in an active worktree (its stores are only trimmed), nor in one about to go whole.
   const apart = [...going, ...worktrees(home).filter((d) => !trees.idle.includes(d))];
   const under = (dirs, p) => dirs.some((d) => p.startsWith(d + path.sep));
-  const live = [...found.stores.filter((s) => !under(going, s)), ...other.stores];
-  for (const k of ["objects", "stores", "targets"]) found[k] = found[k].filter((p) => !under(apart, p));
+  // No lock guards a build in a scratch store, so one in use or written these two minutes is not trimmed.
+  const quiet = [...found.scratch, ...other.scratch].filter((s) => !inUse(held, s) && !writtenSince(s, Date.now() - 120_000, 1, deadline));
+  const live = [...found.stores, ...quiet].filter((s) => !under(going, s)).concat(other.stores);
+  for (const k of ["objects", "stores", "scratch", "targets"]) found[k] = found[k].filter((p) => !under(apart, p));
 
   const rows = [...trees.remove.map((t) => ["settled worktree", t.dir, t]), ...found.leftovers.map((p) => ["left by an earlier clean", p]), ...stale(home, found, held, Date.now(), by(0.6))];
   const asides = [];
@@ -578,11 +599,11 @@ export async function clean({ home = os.homedir(), apply = false, log = console.
 
   if (apply) {
     if (process.platform === "win32") log(`  PC releases, captures, mbx cache and test rigs: ${startPcRetention(home)}`);
-    for (const p of coldTargets(found.targets.filter((t) => stat(t)), heldPaths(), Date.now(), deadline)) {
+    for (const p of coldTargets([...found.targets, ...found.scratch].filter((t) => stat(t)), heldPaths(), Date.now(), deadline, diskPct(home) >= FULL_PCT ? 1 : 12)) {
       if (diskPct(home) < AUTO_PCT || Date.now() > deadline) break;
       const aside = setAside(p);
       if (aside) await discard([aside], deadline);
-      log(`  ${aside ? `still over ${AUTO_PCT}%, coldest cargo target removed` : "IN USE"}  ${p}`);
+      log(`  ${aside ? `still over ${AUTO_PCT}%, coldest build output removed` : "IN USE"}  ${p}`);
     }
   }
 
@@ -609,7 +630,7 @@ export async function main(argv) {
     return 2;
   }
   if (argv.includes("--auto") && !autoDue()) return 0;
-  await clean({ apply: argv.includes("--auto") || argv.includes("--apply") });
+  await clean(argv.includes("--auto") ? { apply: true, budget: AUTO_MS } : { apply: argv.includes("--apply") });
   return 0;
 }
 

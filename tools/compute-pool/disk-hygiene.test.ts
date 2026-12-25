@@ -726,10 +726,10 @@ test("compute clean: only Cargo's own folders count as targets; cold ones go col
     // uv, Hugging Face and others write the same CACHEDIR.TAG: a clean once deleted their caches as "cargo targets".
     const tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
     file(path.join(home, "c", "uv", "CACHEDIR.TAG"), tag);
-    file(path.join(home, "c", "target-notes", "debug", "log.txt"));
     file(path.join(home, "c", "tagged", "CACHEDIR.TAG"), `${tag}# This file is a cache directory tag created by cargo.\n`);
-    file(path.join(home, "c", "odd-name", ".rustc_info.json"), "{}");
-    expect((await scanClean([path.join(home, "c")])).targets.sort()).toEqual(["odd-name", "tagged"].map((n) => path.join(home, "c", n)));
+    for (const f of ["target-notes/debug/log.txt", "odd-name/.rustc_info.json", "db-app/k2-objects/a.o", "db-app/k2.init.lock", "game/k2-objects/a.o", "game/players.table"]) file(path.join(home, "c", f));
+    const { targets, scratch } = await scanClean([path.join(home, "c")]);
+    expect([targets.sort(), scratch]).toEqual([["odd-name", "tagged"], ["db-app"]].map((names) => names.map((n) => path.join(home, "c", n))));
     file(path.join(home, "r.slots", "1.lock", "pid"), String(process.pid));
     expect(coldTargets([warm, cold, fresh, held, slot], [path.join(held, "debug", "app")])).toEqual([cold, warm]);
   } finally {
