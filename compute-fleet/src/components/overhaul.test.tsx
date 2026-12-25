@@ -1,3 +1,4 @@
+import { formatLocalTime } from "../format";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -228,7 +229,7 @@ describe("TopCommandChrome", () => {
     expect(html).toContain("1 run · 1 queued");
     expect(html).toContain("1 CPU · 1 GPU");
     expect(html).toContain("$0.00/hr");
-    expect(html).toContain("3:38 PM");
+    expect(html).toContain(formatLocalTime("2026-12-10T20:38:00.000Z"));
 
     // Redundant Overview QueueSummaryBar is NOT rendered in top chrome
     expect(html).not.toContain('data-testid="overview-queue-bar"');

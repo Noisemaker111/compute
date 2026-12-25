@@ -981,7 +981,8 @@ read -r pid < "$R/p"
 # TERM waits for a running awk (a trap runs after the foreground command) and cuts the sleep short, so no STAT line
 # can land after the EXIT marker and nothing holds stdout once the job is over.
 ( exec 5>&- 6>&-
-  sl=; trap 'kill $sl 2>/dev/null; exit 0' TERM
+  # $! and not a variable set after it: a TERM between the two left the sleep running.
+  before=$!; trap '[ "$!" = "$before" ] || kill "$!" 2>/dev/null; exit 0' TERM
   tk=$(getconf CLK_TCK 2>/dev/null || echo 100); pg=$(getconf PAGESIZE 2>/dev/null || echo 4096)
   while kill -0 "$pid" 2>/dev/null; do
     # cat, not awk's own file list: a process that exits between the glob and the read is skipped (gawk aborts on it).
@@ -990,7 +991,7 @@ read -r pid < "$R/p"
     # One subshell for both: the trap runs between commands, so it would end the loop after cat and lose the sample.
     ( cat /proc/[0-9]*/stat > "/tmp/cw-$J.stat" 2>/dev/null
       awk -v g="$pid" -v tk="$tk" -v pg="$pg" -v m="__CW_\${N}_STAT" '{ s=$0; q=s; sub(/ .*/,"",q); sub(/^.*\\) /,"",s); split(s,f," "); if (f[3]==g) { t+=f[12]+f[13]+f[14]+f[15]; r+=f[22]; p="/proc/" q "/io"; while ((getline l < p) > 0) if (l ~ /^(rchar|wchar):/) { split(l,a," "); io+=a[2] } close(p) } } END { printf "%s %.0f %.0f %.0f\\n", m, t*1000/tk, io, r*pg }' "/tmp/cw-$J.stat" )
-    sleep ${stat ? 0.5 : 5} </dev/null >/dev/null 2>&1 & sl=$!; wait $sl
+    sleep ${stat ? 0.5 : 5} </dev/null >/dev/null 2>&1 & wait "$!"
   done ) &
 statp=$!
 wait "$sup"
