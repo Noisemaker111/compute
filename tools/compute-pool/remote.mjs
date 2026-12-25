@@ -26,7 +26,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { boxLeaseAcquireSnippet } from "./box-lease.mjs";
 import { RUNNER_SEAT_PIN, RUNNER_SEAT_RELEASE, RUNNER_SEAT_TAKEOVER, runnerSeatSnippet } from "./runner-seats.mjs";
-import { LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT } from "./host-guard.mjs";
+import { JOB_MEMORY_PROPS, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT } from "./host-guard.mjs";
 import { poolSystemdArgs, slicePath, USER_CGROUP } from "./vps-guard.mjs";
 import { extractPlainSshHost, spawnViaMux } from "./ssh-mux.mjs";
 import { assertCloudAllowed } from "./state-dir.mjs";
@@ -325,7 +325,7 @@ if [ "\${COMPUTE_LINUX_UNCAP:-0}" != "1" ] && command -v systemd-run >/dev/null 
   # No CPU cap and no thread cap: on a door runner the seats (runner-seats.mjs) and placement are the only throttle.
   _cw_p=()
   if grep -qw memory "$_cw_sc" 2>/dev/null; then
-    _cw_p+=(-p "MemoryHigh=${LINUX_MEM_HIGH_PCT}%")
+    _cw_p+=(-p "MemoryHigh=${LINUX_MEM_HIGH_PCT}%" ${JOB_MEMORY_PROPS.map((p) => `-p ${p}`).join(" ")})
   fi
   if grep -qw io "$_cw_sc" 2>/dev/null; then
     _cw_p+=(-p "IOWeight=${LINUX_IO_WEIGHT}")
@@ -350,7 +350,7 @@ if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >
     printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"
     exit 69
   fi
-  RUN=(systemd-run --user --scope --quiet --unit="$UNIT" ${args(pool.scope)} -- bash -o pipefail -c "$CMD")
+  RUN=(systemd-run --user --scope --quiet --unit="$UNIT" ${args([...pool.scope, ...JOB_MEMORY_PROPS.flatMap((p) => ["-p", p])])} -- bash -o pipefail -c "$CMD")
 else
   echo "compute: user systemd unavailable; could not use the shared pool slice" >&2
   printf '\\n%s 69 0 0m0s 0m0s pool\\n' "__CW_\${N}_EXIT"

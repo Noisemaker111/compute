@@ -20,6 +20,9 @@ export const WIN_CPU_CAP_PCT = 70;
 export const WIN_RAM_CAP_PCT = 60;
 export const LINUX_CPU_CAP_PCT = 70;
 export const LINUX_MEM_HIGH_PCT = 75;
+// Every Linux job scope's own hard ceiling: a runaway is OOM-killed alone, whole tree, before it pushes the box into
+// swap. A pool or slice limit is shared, so one job could eat all of it.
+export const JOB_MEMORY_PROPS = ["MemoryMax=16G", "MemorySwapMax=0", "OOMPolicy=kill"];
 export const LINUX_IO_WEIGHT = 50;
 export const PARALLELISM_CORE_RATIO = 0.6;
 export const SPILL_CPU_PCT = 70;

@@ -34,6 +34,8 @@ const js = (code: string) => `"${NODE}" -e ${JSON.stringify(code).replace(/\$/g,
 test("Linux supervisor launches inside the fluid pool slice with no CPU cap on that slice (RAM only)", () => {
   const limits = { cores: null, ramGb: null, slice: "compute-pool.slice", ioWeight: 10 };
   const cmd = ["node", "-v"];
+  // Each job's own memory ceiling, so a runaway is OOM-killed alone.
+  const cage = ["-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill"];
   const r = linuxScopeCommand("compute-sup-test", cmd, limits, true);
   expect(r.cgroup.replace(/\\/g, "/")).toEndWith("/compute.slice/compute-pool.slice/compute-sup-test.scope");
   expect(r.setup).toEqual([
@@ -42,7 +44,7 @@ test("Linux supervisor launches inside the fluid pool slice with no CPU cap on t
   ]);
   expect(r.argv).toEqual([
     "systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=compute-sup-test",
-    "--slice=compute-pool.slice", "--", ...cmd,
+    "--slice=compute-pool.slice", ...cage, "--", ...cmd,
   ]);
   const noIo = linuxScopeCommand("compute-sup-test", cmd, limits);
   expect(noIo.setup[1]).toEqual(r.setup[1].slice(0, -1));
@@ -54,7 +56,7 @@ test("Linux supervisor launches inside the fluid pool slice with no CPU cap on t
   // No limits still names the slice (systemd's default app.slice), so the scope's cgroup path is known before it exists.
   const plain = linuxScopeCommand("compute-sup-test", cmd, null);
   expect(plain.setup).toEqual([]);
-  expect(plain.argv).toEqual([...r.argv.slice(0, 6), "--slice=app.slice", "--", ...cmd]);
+  expect(plain.argv).toEqual([...r.argv.slice(0, 6), "--slice=app.slice", ...cage, "--", ...cmd]);
   expect(plain.cgroup.replace(/\\/g, "/")).toEndWith("/app.slice/compute-sup-test.scope");
 });
 /** Whether `pid` still runs. A zombie does not: a killed grandchild is reparented to init (PID 1), which reaps it on its

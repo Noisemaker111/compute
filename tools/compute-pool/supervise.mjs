@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { nativeExe } from "../native.mjs";
 import { lineSplitter, windowsBash } from "./remote.mjs";
 import { cgroupPaths, ioDelegated, poolSliceIsSet, poolSystemdArgs, slicePath } from "./vps-guard.mjs";
+import { JOB_MEMORY_PROPS } from "./host-guard.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const WIN_SUPERVISE = path.join(HERE, "win-supervise.exe");
@@ -579,7 +580,7 @@ export function linuxScopeCommand(unit, argv, limits, io = false) {
   const pool = limits && poolSystemdArgs(limits, io);
   return {
     setup: pool ? [pool.start, pool.set] : [],
-    argv: ["systemd-run", "--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, `--slice=${limits?.slice ?? DEFAULT_SLICE}`, "--", ...argv],
+    argv: ["systemd-run", "--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, `--slice=${limits?.slice ?? DEFAULT_SLICE}`, ...JOB_MEMORY_PROPS.flatMap((p) => ["-p", p]), "--", ...argv],
     cgroup: path.join(cgroupPaths().manager, slicePath(limits?.slice ?? DEFAULT_SLICE), `${unit}.scope`),
   };
 }

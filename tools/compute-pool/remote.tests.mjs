@@ -535,6 +535,7 @@ systemd-run() {
     assert.match(scopeLine, /--working-directory=/);
     assert.doesNotMatch(scopeLine, /CPUQuota=/);
     assert.match(scopeLine, /MemoryHigh=/);
+    assert.match(scopeLine, /MemoryMax=16G/);
     assert.doesNotMatch(scopeLine, /IOWeight=/);
 
     // 3. Silent scope crash (exit 1 with 0 bytes stdout/stderr) pulls journalctl diagnostic instead of dying silently.

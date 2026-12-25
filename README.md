@@ -89,6 +89,7 @@ blood build --release -o build/compute-give.exe
 | Run a script or send a dataset | [Use a Bash script or pinned inputs](docs/cli.md#scripts-and-pinned-inputs). |
 | Understand a placement | `compute why last` explains the decision. `compute guard status` shows the host policy. |
 | Connect your own server | [Register a Linux worker](docs/machines.md#remote-linux-server-bare-metal-or-vps) and set its limits. |
+| Know a Linux job's ceiling | Each job runs in its own cgroup with 16 GB and no swap; past that the kernel stops that job alone. |
 | Share a Windows PC | [Compute Give](apps/compute-give-blood/README.md) pairs a PC with a short-lived code. The owner controls access. |
 | Check costs or disk usage | `compute cost` shows estimated spending. `compute disk --dry-run` previews cleanup. |
 | See what your PC is doing | `compute top` shows the last hour. [Host headroom](docs/machines.md#windows-host-headroom-guard-cap) explains the CPU ceiling. |
