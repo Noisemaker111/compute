@@ -107,8 +107,7 @@
       "okExit": [
         0,
         3
-      ],
-      "maxMinutes": 30
+      ]
     }
   ],
   "live": "~/Projects/compute"
