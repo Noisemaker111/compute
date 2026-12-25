@@ -113,7 +113,7 @@ kill -0 $! 2>/dev/null || { cat /tmp/door-tunnel.log; exit 1; }
 /** Runs `script` with bash over ssh with these arguments; resolves { code, out }. */
 function sshRun(args, script) {
   return new Promise((resolve) => {
-    const child = spawn("ssh", [...args, "bash -s"], { env: colabEnv(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn("ssh", ["-T", ...args, "bash -s"], { env: colabEnv(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     child.stdout.on("data", (c) => (out += c));
     child.stderr.on("data", (c) => (out += c));
@@ -152,8 +152,8 @@ const answers = async (ssh) => (await sshRun(["-o", "BatchMode=yes", "-o", "Conn
 /** Brings the session up when it does not answer. One at a time; a second caller leaves at once. */
 export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}) {
   assertCloudAllowed("colab", "door runner");
-  const release = await tryLocalLock("colab-door-up");
-  if (!release) return log("colab-runner: already starting"), 0;
+  const lock = await tryLocalLock("colab-door-up");
+  if (!lock) return log("colab-runner: already starting"), 0;
   try {
     const st = readColabDoor();
     if (st.notBefore > now) return log(`colab-runner: ${st.why}; next try in ${Math.ceil((st.notBefore - now) / 1000)} s`), 0;
@@ -187,7 +187,7 @@ export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}
     log(`colab-runner: ${e.message}`);
     return 1;
   } finally {
-    await release();
+    lock.release();
   }
 }
 

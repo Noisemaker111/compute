@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// compute clean — take this box from full to clean, safely. Same file on the PC, dev-box and every Linux box.
+// compute clean — take this box from full to clean, safely. Same file on the PC, the game host and every Linux box.
 //
 //   compute clean             what would go (nothing is changed)
 //   compute clean --apply     do it
