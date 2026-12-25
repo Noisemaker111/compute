@@ -11,7 +11,7 @@ import path from "node:path";
 import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // @ts-ignore plain .mjs module
-import { coldTargets, isGhostWorktreeDir, removeWorktree, settledWorktrees } from "./clean.mjs";
+import { coldTargets, isGhostWorktreeDir, removeWorktree, scan as scanClean, settledWorktrees } from "./clean.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
 const IS_WIN = process.platform === "win32";
@@ -703,7 +703,7 @@ describe("compute clean worktrees", () => {
       const found = await settledWorktrees(home, [], states);
       expect(found.remove.map((t: { dir: string }) => t.dir).sort()).toEqual([landed, nested, solo].sort());
       expect(found.idle).not.toContain(active);
-      for (const tree of found.remove) expect(await removeWorktree(tree)).toBe(true);
+      for (const tree of found.remove) expect(await removeWorktree(tree)).toBe(`${tree.dir}.cleaning-${process.pid}`);
       expect([solo, nested, landed, active, saves, database, model, unlanded, parked].map((d) => existsSync(d))).toEqual([false, false, false, true, true, true, true, true, true]);
     } finally {
       rmSync(home, { recursive: true, force: true });
@@ -711,19 +711,7 @@ describe("compute clean worktrees", () => {
   }, 60_000);
 });
 
-test("compute clean: a dead worktree shell holds only build folders; real files make it someone's folder", () => {
-  const home = mkdtempSync(path.join(os.tmpdir(), "clean-shell-"));
-  try {
-    file(path.join(home, "shell", "node_modules", "x", "a.js"));
-    file(path.join(home, "dead.removing-abc123", "README.md"));
-    file(path.join(home, "shots", "shot.png"));
-    expect(["shell", "dead.removing-abc123", "shots"].map((d) => isGhostWorktreeDir(path.join(home, d)))).toEqual([true, true, false]);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("compute clean: cold cargo targets go coldest first; one just built, held or in a held door slot stays", () => {
+test("compute clean: only Cargo's own folders count as targets; cold ones go coldest first, one just built, held or in a held door slot stays; a shell with real files is no dead shell", async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "clean-cold-"));
   try {
     const target = (rel: string, hours: number) => {
@@ -733,6 +721,15 @@ test("compute clean: cold cargo targets go coldest first; one just built, held o
       return t;
     };
     const [warm, cold, fresh, held, slot] = [target("r.slots/2/target", 3), target("r.slots/3/target", 9), target("r.slots/4/target", 0.1), target("p/target", 20), target("r.slots/1/target", 30)];
+    for (const f of ["shell/node_modules/x/a.js", "dead.removing-abc123/README.md", "shots/shot.png"]) file(path.join(home, "g", f));
+    expect(["shell", "dead.removing-abc123", "shots"].map((d) => isGhostWorktreeDir(path.join(home, "g", d)))).toEqual([true, true, false]);
+    // uv, Hugging Face and others write the same CACHEDIR.TAG: a clean once deleted their caches as "cargo targets".
+    const tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+    file(path.join(home, "c", "uv", "CACHEDIR.TAG"), tag);
+    file(path.join(home, "c", "target-notes", "debug", "log.txt"));
+    file(path.join(home, "c", "tagged", "CACHEDIR.TAG"), `${tag}# This file is a cache directory tag created by cargo.\n`);
+    file(path.join(home, "c", "odd-name", ".rustc_info.json"), "{}");
+    expect((await scanClean([path.join(home, "c")])).targets.sort()).toEqual(["odd-name", "tagged"].map((n) => path.join(home, "c", n)));
     file(path.join(home, "r.slots", "1.lock", "pid"), String(process.pid));
     expect(coldTargets([warm, cold, fresh, held, slot], [path.join(held, "debug", "app")])).toEqual([cold, warm]);
   } finally {
