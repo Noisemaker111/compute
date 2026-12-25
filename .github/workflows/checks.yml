@@ -31,8 +31,11 @@ jobs:
         run: |
           bun install --frozen-lockfile
           cd compute-fleet && bun install --frozen-lockfile
+      - name: No Java: the tests build a machine without it
+        run: |
+          sudo rm -rf /usr/lib/jvm
       - run: |
-          node --test --test-concurrency=4 --test-timeout=60000 $(git ls-files '*.test.mjs')
+          timeout -s INT 240 node --test --test-concurrency=4 --test-timeout=60000 $(git ls-files '*.test.mjs')
   bun:
     if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest

@@ -4,7 +4,7 @@
 import "./test-env.mjs";
 import { beforeEach, afterEach, afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 // @ts-ignore plain .mjs module
@@ -253,6 +253,15 @@ describe("bake script", () => {
     for (const t of ["apt-get", "curl", "sudo"]) put(t, `echo "${t} $*" >> '${log}'; exit 1`);
     return { dir, log };
   }
+  // The machine's own bash directory without its toolchains: some machines keep a real Go or Node there.
+  let core: string | undefined;
+  const coreDir = () => {
+    if (core) return core;
+    core = mkdtempSync(path.join(tmp, "core-"));
+    const from = path.dirname(bash!);
+    for (const name of readdirSync(from)) if (!(name in ALL_PRESENT)) symlinkSync(path.join(from, name), path.join(core, name));
+    return core;
+  };
   const run = (script: string, dir: string) => {
     const file = path.join(dir, "bake.sh");
     writeFileSync(file, script);
@@ -260,8 +269,7 @@ describe("bake script", () => {
     const env: Record<string, string | undefined> = { ...process.env };
     delete env.Path;
     delete env.PATH;
-    const coreDir = path.dirname(bash!);
-    env.PATH = process.platform === "win32" ? `${dir};${coreDir}` : `${dir}:${coreDir}:/bin`;
+    env.PATH = process.platform === "win32" ? `${dir};${path.dirname(bash!)}` : `${dir}:${coreDir()}`;
     env.COMPUTE_RUST_PREFIX = dir.replace(/\\/g, "/"); // not the machine's /usr/local (its rust wrappers)
     return spawnSync(bash!, [file.replace(/\\/g, "/")], { encoding: "utf8", env });
   };
