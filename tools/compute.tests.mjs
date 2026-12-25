@@ -1207,7 +1207,8 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
     vps: vps({ t3Active: true, ramAvailGb: 9.8 }),
     t3: { tunnelUp: true, vpsEnvironmentId: "env-test-1234", vpsWorkspaceProjectId: "p" },
   });
-  assert.equal(d.target, "vps-t3");
+  assert.equal(d.ready, true);
+  assert.equal(d.place, "vps");
   assert.match(d.how, /env-test-1234/);
   const poolBox = {
     id: "worker-east", label: "pool-box", online: true, caps: ["workspace"],
@@ -1220,18 +1221,17 @@ test("threads go to the linked VPS T3 host when it is up, and spill to Linux fle
     fleetNodes: [poolBox],
     t3: { tunnelUp: true, vpsEnvironmentId: "env-test-1234", vpsWorkspaceProjectId: "p" },
   });
-  assert.equal(dBusy.target, "linux-pool");
-  assert.match(dBusy.reason, /game-host protected.*pool-box/i);
-  // pickEnv also respects routing priority (boat > pool-box > vps) and the game host's protection.
+  assert.equal(dBusy.target, "pool-box");
+  assert.equal(dBusy.place, "fleet:worker-east");
+  // pickEnv delegates to the same unified live-load placer (coolest eligible Linux host wins).
   const e = pickEnv({ os: "linux", gpu: null, envVerified: false, needs: [] }, {
-    vps: vps({ t3Active: true, cpuPct: 25, ramAvailGb: 40 }),
+    vps: vps({ t3Active: true, cpuPct: 50, ramAvailGb: 40 }),
     t3: { tunnelUp: true, vpsEnvironmentId: "env-test-1234", vpsWorkspaceProjectId: "p" },
     fleetNodes: [poolBox],
-    routing: { cpuOrder: ["boat", "fleet:worker-east", "colab", "gcp", "vps", "pc"], gpuOrder: [], disabled: [] },
   });
-  assert.equal(e.target, "linux-pool");
+  assert.equal(e.target, "pool-box");
+  assert.equal(e.place, "fleet:worker-east");
   assert.equal(e.ready, true);
-  assert.match(e.reason, /fleet:worker-east/);
   // Explicit Windows-only commands skip Linux places before running.
   const winOnly = buildCandidates(parseNeed("cpu"), {
     vps: vps({ ramAvailGb: 40 }),

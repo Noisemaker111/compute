@@ -43,7 +43,7 @@ pub fn run_cli(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                     }
                     cmd_status(s_args)
                 },
-                "pick" | "place" => cmd_pick(slice_tail(argv, 1u64)),
+                "pick" | "place" => exec_node_fallback(),
                 "exec" => cmd_run(argv),
                 "run" => cmd_run(slice_tail(argv, 1u64)),
                 "queue" => cmd_queue(slice_tail(argv, 1u64)),

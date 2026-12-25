@@ -577,112 +577,25 @@ async function probeT3Link(vps) {
 }
 
 /** The game host's name as the owner knows it (machines.json), else the role name "game-host". */
-const gameHostName = () => machineName(GAME_HOST);
+import { placeCommand, placeThread } from "./compute-pool/place-unified.mjs";
 
-/** Why the game host must be kept clear for live game servers right now, or null when it has room. */
-function vpsGameProtected(vps) {
-  const share = hostShareVerdict(vps?.hostSplit, 1);
-  if (share?.full) return share.reason;
-  if (vps?.cpuPct != null && vps.cpuPct >= 85) return `${gameHostName()} busy (CPU ${vps.cpuPct}% >= 85%)`;
-  return null;
-}
-
-/** Where a T3 sub-thread should run: idle Linux pool/fleet when the game host is protected, else the game host, else PC. */
+/** Where a T3 thread should run: delegates directly to the single unified placer (`placeThread`). */
 export function pickThread(snap) {
-  const { pc, vps, t3 } = snap;
-  const pcGaming = Boolean(pc.activeGames?.length);
-  const vpsBusy = vpsGameProtected(vps);
-  const linuxFleet = (snap.fleetNodes ?? []).find(
-    (n) => n.online && n.id !== snap.vpsNode?.id && n.id !== "pc-sandbox" && !n.caps?.includes("pc-sandbox") && nodeOs(n) === "linux" && n.limits?.enabled !== false && !n.telemetry?.activeGame,
-  );
-  if (vpsBusy && linuxFleet) {
-    return {
-      kind: "thread",
-      target: "linux-pool",
-      ready: true,
-      reason: `${gameHostName()} protected for live games (${vpsBusy}); Linux fleet node ${linuxFleet.label} (${linuxFleet.hardware?.cores ?? "?"}c, ${linuxFleet.telemetry?.ramFreeGb ?? "?"} GB RAM free) is idle.`,
-      how: `Select the linked Linux environment (${linuxFleet.label}) or run via compute on fleet:${linuxFleet.id}`,
-    };
-  }
-  if (t3.tunnelUp && vps.reachable && vps.t3Active && !vpsBusy) {
-    return {
-      kind: "thread",
-      target: "vps-t3",
-      ready: true,
-      reason: `Linked remote Linux host is reachable (${vps.ramAvailGb} GB RAM free, ${vps.diskFreeGb} GB disk free); keeps the local PC quiet.`,
-      how: `delegate_task target={ environmentId: "${t3.vpsEnvironmentId}", projectId: "${t3.vpsWorkspaceProjectId}" }`,
-    };
-  }
-  return {
-    kind: "thread",
-    target: "pc-t3",
-    ready: pc.local && !pcGaming,
-    reason: vpsBusy ? `${gameHostName()} protected for live games (${vpsBusy}); local T3 is fallback.` : "VPS T3 host or tunnel is down; local T3 is fallback.",
-    how: 'Start scheduled task "vps T3 tunnel" or delegate locally when not gaming.',
-  };
+  return placeThread("cpu", snap);
 }
 
-/** Pick the T3 boundary independently of the current shell's platform. */
+/** Pick the T3 boundary for a repo profile: delegates directly to the single unified placer (`placeThread`). */
 export function pickEnv(profile, snap) {
-  const need = parseNeed(profileNeedTokens(profile).join(","));
-  const fields = { os: profile.os === "any" ? "linux" : profile.os, gpuApi: need.gpuApi ?? null };
-  if (profile.os === "windows") {
-    const node = snap.fleetNodes?.find((n) => n.id === "pc-sandbox" || n.caps?.includes("pc-sandbox"));
-    const mismatch = node && capabilitySkip(need, node);
-    const gpuOk = !need.gpu || Boolean(node?.hardware?.gpuName && node.hardware.vramTotalGb >= (need.vramGb || 1));
-    const ready = Boolean(node?.online && node.limits?.enabled !== false && !node.telemetry?.activeGame && !mismatch && gpuOk);
-    return { target: "pc-sandbox", ...fields, ready,
-      reason: ready ? "Windows T3 sandbox is online and matches the repo profile" : mismatch ?? (!node?.online ? "Windows T3 sandbox is offline" : !gpuOk ? "Windows T3 sandbox lacks the requested GPU capacity" : "Windows T3 sandbox is paused or gaming"),
-      how: "Select the linked pc-sandbox T3 environment" };
-  }
-  const { candidates, notes } = buildCandidates({ ...need, os: "linux" }, {
-    ...snap, pc: null, vps: null, fleetNodes: snap.fleetNodes?.filter((node) => nodeOs(node) === "linux"),
-  });
-  const firstPool = candidates[0];
-  const devBox = snap.vpsNode ?? snap.vps;
-  const mismatch = capabilitySkip(need, devBox, "linux");
-  const vpsBusy = vpsGameProtected(snap.vps);
-  const devBoxReady = Boolean(
-    snap.vps?.reachable && snap.vps.t3Active && snap.t3?.tunnelUp && devBox?.limits?.enabled !== false && !mismatch && !vpsBusy &&
-    (!need.gpu || (devBox?.hardware?.gpuName && devBox.hardware.vramTotalGb >= (need.vramGb || 1))),
-  );
-  // Respect owner routing priority (e.g. boat > pool-box > colab > gcp > vps): keep the game host reserved for live games
-  // when a higher-priority Linux pool/fleet machine (the pool box 12c/42G, Boat, GCP) is ready, or when it is protected/busy.
-  const order = snap.routing?.cpuOrder ?? [];
-  const vpsRank = order.indexOf("vps");
-  const poolKey = firstPool ? routingKeyOf(firstPool.place) : null;
-  const poolRank = poolKey ? order.indexOf(poolKey) : -1;
-  const poolPreferred = Boolean(firstPool && poolRank >= 0 && (vpsRank < 0 || poolRank < vpsRank));
-  if (firstPool && (!devBoxReady || poolPreferred)) {
-    return { target: "linux-pool", ...fields, ready: true,
-      reason: `${firstPool.place}: ${firstPool.why}${vpsBusy ? ` (${gameHostName()} protected: ${vpsBusy})` : ""}`,
-      how: "Select a matching linked Linux T3 environment" };
-  }
-  if (devBoxReady) {
-    const name = gameHostName();
-    return { target: name, ...fields, ready: true, reason: `Linked ${name} T3 environment matches the repo profile`,
-      how: `Select the linked ${name} T3 environment` };
-  }
-  const allNotes = [...(vpsBusy ? [`${gameHostName()} protected (${vpsBusy})`] : []), ...notes];
-  return { target: "linux-pool", ...fields, ready: false,
-    reason: `No matching Linux pool place is ready${allNotes.length ? ` (${allNotes.join("; ")})` : ""}`,
-    how: "Select a matching linked Linux T3 environment" };
+  const tokens = profileNeedTokens(profile);
+  const need = parseNeed(tokens.join(",") || "cpu");
+  const d = placeThread(need, snap);
+  return { ...d, gpuApi: need.gpuApi ?? null };
 }
 
 async function pickEnvCommand(argv) {
-  try {
-    const { values } = parseArgs({ args: argv, options: { cwd: { type: "string" }, json: { type: "boolean" } } });
-    const profile = loadRepoProfile(values.cwd ?? process.cwd());
-    const [fleet, vps] = await Promise.all([probeFleetHub(), profile.os === "windows" ? null : probeVps()]);
-    const t3 = vps?.reachable && vps.t3Active ? await probeT3Link(vps) : null;
-    const decision = pickEnv(profile, { fleetNodes: fleet.nodes, vpsNode: findVpsNode(fleet.nodes), routing: fleet.routing, vps, t3 });
-    if (values.json) console.log(JSON.stringify(decision, null, 2));
-    else console.log(`${decision.target} (${decision.ready ? "ready" : "hold"})\n${decision.reason}\n${decision.how}`);
-    return decision.ready ? 0 : 2;
-  } catch (error) {
-    console.error(`compute pick env: ${error.message}`);
-    return 2;
-  }
+  return placeCommand(["--kind", "thread", ...argv], {
+    placementSnapshot, buildCandidates, probePc, probeVps, probeFleetHub, probeT3Link, findVpsNode, loadRepoProfile, profileNeedTokens,
+  });
 }
 
 export const PC_DISK_WARN_GB = 200;

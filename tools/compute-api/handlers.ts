@@ -455,8 +455,15 @@ export const handlers: Handlers = {
       const c = await cli();
       const need = i.need ?? "cpu";
       if (need === "thread") {
-        const d = c.pickThread(await c.gatherSnapshot({ fast: true }));
-        return { need, place: String(d.target), ready: Boolean(d.ready), lines: [`Why: ${d.reason}`, `How: ${d.how}`], decision: d };
+        const { placeThread, readT3EnvironmentLinks } = await pool("place-unified.mjs");
+        const snap = await c.gatherSnapshot({ fast: true });
+        const d = placeThread("cpu", {
+          ...snap,
+          fleetNodes: snap.fleet?.nodes ?? snap.fleetNodes ?? [],
+          vpsNode: c.findVpsNode(snap.fleet?.nodes ?? snap.fleetNodes ?? []),
+          t3Links: readT3EnvironmentLinks(),
+        });
+        return { need, place: String(d.target ?? "none"), ready: Boolean(d.ready), lines: [`Why: ${d.reason}`, `How: ${d.how}`], decision: d };
       }
       const legacy: Record<string, string> = { "local-gpu": "rtx3070" };
       const lines: string[] = [];
