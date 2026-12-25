@@ -1372,7 +1372,8 @@ export function initSandbox() {
       hasUserSystemd = false;
     }
     try {
-      ownUnit = /\/([^/]+\.service)$/m.exec(readFileSync("/proc/self/cgroup", "utf8").trim())?.[1] ?? null;
+      // Only a user service: a job's scope belongs to the user manager, which cannot bind it to a system service.
+      ownUnit = /\/user@\d+\.service\/(?:.*\/)?([^/]+\.service)$/m.exec(readFileSync("/proc/self/cgroup", "utf8").trim())?.[1] ?? null;
       if (ownUnit?.startsWith("user@")) ownUnit = null; // a login shell, not a worker service
     } catch {}
     mkdirSync(STATE_DIR, { recursive: true });
