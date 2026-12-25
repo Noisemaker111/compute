@@ -2141,6 +2141,7 @@ export const LEGACY_RUN = {
   place: async (argv) => (await import("./compute-pool/place-unified.mjs")).placeCommand(argv.slice(1), {
     placementSnapshot, buildCandidates, probePc, probeVps, probeFleetHub, probeT3Link, findVpsNode, loadRepoProfile, profileNeedTokens,
   }),
+  "colab-runner": async (argv) => (await import("./compute-pool/colab-runner.mjs")).colabRunnerCommand(argv.slice(1)),
   disk: (argv) => diskCommand(argv.slice(1)),
   clean: async (argv) => (await import("./compute-pool/clean.mjs")).main(argv.slice(1)),
   "pc-sandbox": (argv) => pcSandboxCommand(argv.slice(1)),

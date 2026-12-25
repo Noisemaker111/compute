@@ -849,8 +849,8 @@ function buildRaw(need, snap) {
             exclusive: false,
             kind: "colab",
             tiers: readyTiers,
-            highMem: needHighMem,
-            why: need.gpu ? `new Colab session, tries ${readyTiers.join(" > ")}` : needHighMem ? "new Colab high-RAM CPU session" : "new Colab CPU session",
+            highMem: !need.gpu,
+            why: need.gpu ? `new Colab session, tries ${readyTiers.join(" > ")}` : "new Colab high-RAM CPU session",
           });
         }
       }

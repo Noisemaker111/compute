@@ -1133,14 +1133,14 @@ async function runJobLive(opts, snap, id, live) {
     cleanExit = true;
   } finally {
     closeStart = performance.now();
-    // 6. Close: keep FREE CPU Colab runtimes warm (up to COLAB_MAX_WARM, 10m idle reap); stop paid GPU runtimes immediately unless --keep.
+    // 6. Close: keep CPU Colab runtimes warm (up to COLAB_MAX_WARM, 10m idle reap); stop paid GPU runtimes immediately unless --keep.
     if (session) {
       clearColabBusy(session, id);
-      const isFreeCpuColab = !opts.need.gpu && (tier === "CPU" || (!tier && colabReused));
-      const keepColabWarm = isFreeCpuColab && cleanExit && !ac.signal.aborted && !colabDead && !opts.noWarm && process.env.COMPUTE_COLAB_WARM !== "0";
+      const isCpuColab = !opts.need.gpu && (tier === "CPU" || (!tier && colabReused));
+      const keepColabWarm = isCpuColab && cleanExit && !ac.signal.aborted && !colabDead && !opts.noWarm && process.env.COMPUTE_COLAB_WARM !== "0";
       if (keepColabWarm) {
         touchColabWarm(session, { tier: "CPU", highMem: Boolean(chosen.highMem) });
-        p.info(`kept Colab CPU session ${session} warm (0 CU/h; reused by next job, auto-reaped after 10m idle)`);
+        p.info(`kept Colab CPU session ${session} warm (0.26 CU/h; reused by next job, auto-reaped after 10m idle)`);
         if (!opts.colab?.transport) await reapIdleColabWarm({ keepSession: session, log: p.info }).catch(() => {});
       } else if (ownSession) {
         if (opts.keep) p.info(`kept Colab session ${session} warm (--keep); the next --need job reuses it, \`colab stop -s ${session}\` ends it`);

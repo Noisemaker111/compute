@@ -30,6 +30,8 @@ Compute supports Boat.dev sandboxes for fast burst CPU workloads:
 
 Compute can route `--gpu` jobs to Google Colab sessions (`L4`, `T4`, `A100`, `H100`, `G4`) when the local Colab CLI is installed and authenticated (`COMPUTE_COLAB_EXE` if not on `PATH`).
 
+The account runs two sessions at once. The pool keeps one high-RAM CPU session warm (8 cores, 50 GB, 0.26 units an hour) and `door` has the other: `compute colab-runner` starts it, gives it an sshd and a reverse tunnel to the first ssh runner in `~/.door/config.json` (Colab's own ssh takes one connection at a time), and `door` prepares it. The tunnel's key is new with every session and may only open that one port and read the workshop mods the tests need. `compute colab-runner status` says where it is; `~/.door/colab-runner.log` has the last start.
+
 - Reuses warm pool sessions before opening new ones.
 - Reports live Compute Unit (CU) balance and estimated hours remaining in `compute status` and `compute cost`.
 - Never purchases compute units automatically.

@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { colabDoorFirst } from "./colab-runner.mjs";
 import { hostShareVerdict } from "./host-share.mjs";
 import { HARD_CPU_PCT, SPILL_CPU_PCT } from "./host-guard.mjs";
 import { GAME_HOST, machineName } from "./machines.mjs";
@@ -48,8 +49,14 @@ export function freeDoorCores(row) {
  * Orders `runners` by free door cores (highest first) using a fresh fleet-load.json.
  * Falls back to config order when explicit (DOOR_RUNNER), missing, corrupt, or stale (> maxAgeMs).
  * Ties and unknown rows preserve config order; unreachable rows sort behind known reachable ones.
+ * A ready Colab session goes before all of them: its 8 cores do nothing else (`colab` is its state, a test seam).
  */
-export function rankDoorRunners(runners, { file = fleetLoadFile(), now = Date.now(), maxAgeMs = FLEET_LOAD_MAX_AGE_MS, explicit = false } = {}) {
+export function rankDoorRunners(runners, { colab, ...opts } = {}) {
+  const r = rankByLoad(runners, opts);
+  return opts.explicit ? r : { ...r, ordered: colabDoorFirst(r.ordered, colab) };
+}
+
+function rankByLoad(runners, { file = fleetLoadFile(), now = Date.now(), maxAgeMs = FLEET_LOAD_MAX_AGE_MS, explicit = false } = {}) {
   const list = Array.isArray(runners) ? runners.map(String).filter(Boolean) : [];
   if (explicit || list.length < 2) {
     return { ordered: [...list], runners: list.map((name) => ({ name, freeCores: null, state: "explicit" })), fresh: false };

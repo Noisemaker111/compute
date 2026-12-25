@@ -248,4 +248,6 @@ test("placeThread and rankDoorRunners balance across PC, game host, and fleet no
   for (const n of ["os=windows", "gpu", "rtx3070", "local"]) assert.equal(placeThread(n, mkSnap({ pcCpu: 35, poolCpu: 2 })).target, "pc");
   assert.equal(freeDoorCores({ cores: 16, doorBusyPct: 95, state: "up" }), 0);
   assert.deepEqual(rankDoorRunners(["a", "b"], { file: "/nonexistent/fleet-load.json", now: 1 }).ordered, ["a", "b"]);
+  const colab = (state) => rankDoorRunners(["a", "colab:door", "b"], { file: "/nonexistent/fleet-load.json", now: 1, colab: state }).ordered;
+  assert.deepEqual([colab("ready"), colab("starting")], [["colab:door", "a", "b"], ["a", "b", "colab:door"]]);
 });
