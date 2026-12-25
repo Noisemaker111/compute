@@ -12,7 +12,7 @@
 // means reachable; which repos the session may check is on the session itself (~/door/.passed/<repo>, written once that
 // repo's own trunk has passed there: `door setup-runner`).
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { colabEnv, colabSshArgs, ensurePoolKey, localSessions, POOL_KEY, reapIdleColabWarm, startSession, stopSession } from "./colab.mjs";
@@ -161,7 +161,7 @@ async function connect(hub, log) {
 const answers = async (ssh) => (await sshRun(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ...ssh, "colab-door"], "true\n")).code === 0;
 
 /** Brings the session up when it does not answer. One at a time; a second caller leaves at once. */
-export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}) {
+export async function colabRunnerUp({ log = console.log, now = Date.now(), output = "inherit" } = {}) {
   assertCloudAllowed("colab", "door runner");
   const lock = await tryLocalLock("colab-door-up");
   if (!lock) return log("colab-runner: already starting"), 0;
@@ -192,7 +192,7 @@ export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}
     // door's own setup: its tools, then each repo's content, clone and build, which go on in the session by themselves.
     const door = path.join(os.homedir(), "Projects", "tokens-and-context", "tools", "door", "door.mjs");
     if (!existsSync(door)) throw new Error("no door checkout to set the runner up from");
-    return await new Promise((resolve) => spawn(process.execPath, [door, "setup-runner", COLAB_DOOR], { stdio: "inherit", windowsHide: true }).on("close", (code) => resolve(code ?? 1)));
+    return await new Promise((resolve) => spawn(process.execPath, [door, "setup-runner", COLAB_DOOR], { stdio: ["ignore", output, output], windowsHide: true }).on("close", (code) => resolve(code ?? 1)));
   } catch (e) {
     writeColabDoor({ state: "down", why: e.message.slice(0, 300), notBefore: Date.now() + REFUSED_MS });
     log(`colab-runner: ${e.message}`);
@@ -202,8 +202,13 @@ export async function colabRunnerUp({ log = console.log, now = Date.now() } = {}
   }
 }
 
-/** `compute colab-runner [status]` */
+/** `compute colab-runner [status]`; door starts it detached with `--log <file>`, where there is no terminal to write to. */
 export async function colabRunnerCommand(argv) {
+  const at = argv.indexOf("--log");
+  if (at >= 0) {
+    const fd = openSync(argv[at + 1], "a");
+    return colabRunnerUp({ output: fd, log: (t) => writeSync(fd, `${new Date().toISOString()} ${t}\n`) });
+  }
   if (argv[0] !== "status") return colabRunnerUp();
   const st = readColabDoor();
   const died = st.state === "starting" && Date.now() - st.at > STARTING_MS;
