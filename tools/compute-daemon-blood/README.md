@@ -8,7 +8,7 @@ Runs piggybacked on the existing 5-second Windows tick inside `win_tick_loop` (z
 
 - **Fast path:** reuses `PcMeter.procs` (already collected every 5 s by `pc-probe cpu` via `NtQuerySystemInformation`) with a reused `Vec<u64>` and allowlist cache — zero extra OS snapshots, zero `OpenProcess` calls on healthy ticks. If `pc-probe` is disabled or has exited, falls back to `cd_proc_check_fast` (reusable C open-addressed hash tables over `CreateToolhelp32Snapshot`).
 - **Triggers:**
-  - **Identical-binary storm:** `>= 150` simultaneous non-allowlisted processes with the same normalized basename.
+  - **Identical-binary storm:** `>= 150` simultaneous non-allowlisted processes with the same normalized basename. Only those started by the runaway are stopped (the deepest process holding more than half of them); with no single source, all of them.
   - **Recursive cycle (`A -> B -> A` or `A -> A`):** period `1..=4` repeating chain of depth `>= 8`, verified against full executable paths via `cd_proc_info` before killing (so distinct full paths never trigger).
 - **Allowlist & safety:** never targets or walks past OS core (`svchost`, `conhost`, `explorer`, ...), browsers/Electron/T3 (`chrome`, `msedge`, `electron`, `t3code`, ...), games/JVM (`ShooterGame`, `factorio`, `java`, ...), compute daemons (`compute-daemon`, `pc-watch`, `pc-probe`), PID `<= 4`, `self_pid`, or `supervisor_pid`.
 - **Containment:** `cd_suspend_and_kill_list` verifies `expected_start_ms` (on cycle chains), suspends every pinned offending handle first via `NtSuspendProcess` to stop spawning immediately, then terminates deepest/leaf children first (root last), with up to 2 follow-up 50 ms sweeps for newborns.

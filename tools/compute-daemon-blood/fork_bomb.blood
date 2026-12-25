@@ -294,6 +294,16 @@ priv fn compute_proc_depth(
     depth
 }
 
+priv fn descends_from(pid: u64, top: u64, procs: Vec<ProcEntry>, pid_idx: Map<u64, u64>) -> bool {
+    let cur: u64 = pid
+    for _hop in 0u64..FORK_BOMB_MAX_CHAIN_WALK {
+        if cur == top { return true }
+        let .Some(idx) = pid_idx.lookup(cur) else { return false }
+        cur = procs[idx].ppid
+    }
+    false
+}
+
 priv fn format_chain_from_pairs(pairs_leaf_first: Vec<(u64, str)>, max_shown: u64) -> str {
     let n: u64 = pairs_leaf_first.len()
     if n == 0u64 { return "" }
@@ -320,8 +330,38 @@ priv fn format_chain_from_pairs(pairs_leaf_first: Vec<(u64, str)>, max_shown: u6
     try { b.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
+/// The deepest process whose descendants (itself included) are more than half of `hits`, or none when the storm has no
+/// single source. Other people's processes of the same name live outside it.
+priv fn storm_source(procs: Vec<ProcEntry>, pid_idx: Map<u64, u64>, hits: Vec<(u64, u64)>) -> Option<u64> {
+    let under: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..hits.len() {
+        let cur: u64 = hits[i].1
+        let seen: Set<u64> = Set.new<u64>()
+        while seen.len() < FORK_BOMB_MAX_CHAIN_WALK && !seen.contains(cur) {
+            seen.insert(cur)
+            let .Some(idx) = pid_idx.lookup(cur) else { break }
+            under.insert(cur, (under.lookup(cur) ?? 0u64) + 1u64)
+            cur = procs[idx].ppid
+        }
+    }
+    let best: Option<u64> = .None
+    let best_depth: u64 = 0u64
+    let pids: [u64] = under.keys_view()
+    for i in 0..pids.len() {
+        let pid: u64 = pids[i]
+        if (under.lookup(pid) ?? 0u64) * 2u64 <= hits.len() { continue }
+        let d: u64 = compute_proc_depth(pid, procs, pid_idx)
+        if best.is_none() || d > best_depth {
+            best = .Some(pid)
+            best_depth = d
+        }
+    }
+    best
+}
+
 /// Fast storm detection: finds any non-allowlisted basename with `>= threshold` processes.
-/// Returns `ForkBombTrigger` ordered deepest/newest-first, or `.None` if healthy.
+/// Returns `ForkBombTrigger` ordered deepest/newest-first, or `.None` if healthy. Only the processes the runaway
+/// started are listed: one busy script must not take down every agent on the PC.
 pub fn detect_storm_trigger(
     procs: Vec<ProcEntry>,
     self_pid: u64,
@@ -373,8 +413,11 @@ pub fn detect_storm_trigger(
         else { Ordering.Equal }
     }
     let kill_pids: Vec<u64> = []
+    let source: Option<u64> = storm_source(procs, pid_idx, matched)
     for i in 0..matched.len() {
-        kill_pids.push(matched[i].1)
+        let pid: u64 = matched[i].1
+        if source is .Some(top) && !descends_from(pid, top, procs, pid_idx) { continue }
+        kill_pids.push(pid)
     }
 
     let chain_pairs: Vec<(u64, str)> = []

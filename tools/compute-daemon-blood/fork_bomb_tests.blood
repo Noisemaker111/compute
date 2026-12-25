@@ -136,6 +136,20 @@ test "fork-bomb detects 150-proc storm, ignores 149-proc, and respects allowlist
     assert(!trig.kill_pids.contains(5000u64))
     assert(!trig.kill_pids.contains(5001u64))
 
+    // 2026-12-25: one script's 135 claude sessions tripped this and 19 unrelated ones died with them. Only the script's go.
+    let shared: Vec<ProcEntry> = [
+        ProcEntry { pid: 100u64, ppid: 4u64, name: "electron.exe", norm_name: "electron" },
+        ProcEntry { pid: 200u64, ppid: 100u64, name: "bun.exe", norm_name: "bun" },
+    ]
+    for i in 0u64..19u64 { shared.push(ProcEntry { pid: 300u64 + i, ppid: 100u64, name: "claude.exe", norm_name: "claude" }) }
+    for i in 0u64..135u64 { shared.push(ProcEntry { pid: 1000u64 + i, ppid: 200u64, name: "claude.exe", norm_name: "claude" }) }
+    let .Some(one) = detect_storm_trigger(shared, 5000u64, 5001u64, 150u64) else {
+        assert(false)
+        return
+    }
+    assert(one.count == 154u64 && one.kill_pids.len() == 135u64)
+    for i in 0u64..19u64 { assert(!one.kill_pids.contains(300u64 + i)) }
+
     // 200 processes of every key allowlisted OS/browser/T3/game binary -> NEVER trigger.
     let allowed: Vec<str> = [
         "svchost.exe", "chrome.exe", "msedge.exe", "electron.exe",
