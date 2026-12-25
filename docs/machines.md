@@ -116,6 +116,8 @@ powershell -ExecutionPolicy Bypass -File tools\compute\setup-dev-drive.ps1
 
 It creates `C:\DevDrive.vhdx` (grows as used, up to 300 GB) as `V:`, trusts it, mounts it at every start, and reads every setting back. `-DryRun` prints the plan, `-Check` verifies, `-Undo` removes the exclusions and the mount task. With no workers running, `-Migrate` moves worktrees and caches to `V:` and leaves junctions; each original is kept as `<folder>.pre-devdrive` until you delete it.
 
+**Windows' own reaction to agent churn.** `tools\compute\quiet-windows.ps1` turns off the compatibility inventory service and Windows Search indexing (Explorer file search gets slower) and stops Defender scanning `AppData\Local\blood` and `kache`, after asking for administrator rights once. It records what Defender scans before and after into `~\.compute-fleet\quiet-windows.log`; `-Undo` puts back exactly what it changed. `quiet-windows.test.ps1` runs apply and undo against a fake machine.
+
 ## Windows Local Sandbox (`compute pc-sandbox`)
 
 This optional feature needs a compatible T3 installation. It starts a separate T3 server with its own `T3CODE_HOME`. The default Windows Job Object manages process lifetime and limits. For file access restrictions, review the dedicated account option below.
