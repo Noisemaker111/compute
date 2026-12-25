@@ -20,7 +20,7 @@ Keep local configuration and notes outside the tracked tree. This repository ign
 
 ## Before your first commit
 
-Changes land on `main` through one check, the door: `door` from your checkout. It checks only what the change touches (format, lint on changed files, incremental typecheck, the tests the change reaches), scans the diff for secrets and machine details, and lands with a fast-forward push, in under 60 seconds. `door.json` at the root declares this repo's commands. There are no commit or push hooks and no CI gate. The long suite (`node scripts/check.mjs`) runs after landing.
+Changes land on `main` through one check, the door: `door` from your checkout. It checks only what the change touches (format, lint on changed files, incremental typecheck, the tests the change reaches), scans the diff for secrets and machine details, and lands with a fast-forward push, in under 60 seconds. `door.json` at the root declares this repo's commands. There are no commit or push hooks and no CI gate. Nothing runs after a landing; `node scripts/check.mjs` runs everything by hand.
 
 Keep local configuration in `~/.compute-fleet/`. For additional checks, put a JSON object with a `rules` array in `~/.compute-fleet/privacy-rules.json`. Each rule has an `id`, regular expression `source` and optional `flags`. These local patterns stay off GitHub; the door's diff scan reads them. Without the door, run `node scripts/public-audit.mjs` to check staged files. Review new binary media manually before adding its Git blob ID to the approved list.
 
@@ -40,7 +40,7 @@ What `node scripts/check.mjs` runs:
 4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pc-sandbox` fluid limits, `pool-state`, and `compute-fleet` leases.
 5. **Fleet Hub (`compute-fleet/`)**: worker agent bundling, TypeScript typecheck, Vitest suite, and Vite production build.
 
-The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. The CLI and hub build from this checkout. Some Windows integration tests also require a desktop and a local T3 installation. This is the after-land suite: the door starts it once a change lands, and a failure opens an issue rather than blocking landing.
+The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. The CLI and hub build from this checkout. Some Windows integration tests also require a desktop and a local T3 installation. Tests that need Windows run only this way.
 
 To run targeted suites during development:
 

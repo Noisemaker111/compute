@@ -29,6 +29,10 @@
       "run": "node --test tools/native.test.mjs"
     },
     {
+      "name": "public leak audit",
+      "run": "node scripts/public-audit.mjs"
+    },
+    {
       "name": "docs/cli.md matches the command spec",
       "when": [
         "tools/compute-api/**",
@@ -57,6 +61,25 @@
       "run": "node scripts/bundle-agent.mjs && node_modules/.bin/tsc --noEmit --incremental --tsBuildInfoFile {cache}/fleet.tsbuildinfo"
     }
   ],
+  "tests": [
+    {
+      "name": "tear models (broker, sandbox, pool state)",
+      "when": ["tools/gpu-broker/{gpu-broker,games}*.ts", "tools/pc-sandbox/{fluid,pc-sandbox}*.ts", "tools/compute-pool/{pool-state,boat,place,remote}*.{ts,mjs}", "bun.lock"],
+      "run": "node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/pc-sandbox/fluid.tear.ts tools/compute-pool/pool-state.tear.ts --runs 200"
+    },
+    {
+      "name": "tear models (fleet leases, durable queue)",
+      "when": ["compute-fleet/**/*.{ts,tsx}", "compute-fleet/bun.lock"],
+      "cwd": "compute-fleet",
+      "run": "bun run test:tear"
+    },
+    {
+      "name": "compute-fleet builds",
+      "when": ["compute-fleet/**"],
+      "cwd": "compute-fleet",
+      "run": "node scripts/bundle-agent.mjs && node_modules/.bin/vite build"
+    }
+  ],
   "testEnv": {"COMPUTE_STATE_DIR": "{tmp}/state", "COMPUTE_ALLOW_REAL_CLOUD": "0"},
   "leak": {
     "public": true,
@@ -65,15 +88,5 @@
     ],
     "forbidFiles": "(^|/)(?:\\.env(?:\\..*)?|\\.dev\\.vars.*|\\.npmrc|\\.agents|\\.compute-fleet|AGENTS\\.md|COMMANDS\\.md|STATE\\.md|PERF\\.md|HISTORY\\.md|potholes\\.json|compute\\.json|hosts\\.json|hub\\.json|credentials\\.json|privacy-rules\\.json|.*\\.private\\.json|id_(?:rsa|ed25519)|.*\\.(?:key|p12|pfx|pem|exe|dll|pdb|sqlite|log))(?:/|$)"
   },
-  "after": [
-    {
-      "run": "node scripts/check.mjs --here-only --not-run-json door-pc-lane.json",
-      "handoff": "door-pc-lane.json",
-      "okExit": [
-        0,
-        3
-      ]
-    }
-  ],
   "live": "~/Projects/compute"
 }

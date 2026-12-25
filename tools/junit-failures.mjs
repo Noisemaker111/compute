@@ -1,6 +1,6 @@
 // The failing tests in a JUnit report (bun test --reporter=junit, node --test --test-reporter=junit), each as its
 // "file > suite > name" and why it failed: the failure's message on one line and the test file line it threw at.
-// check.mjs lists them under its FAILED summary: the door keeps only an after-land run's last 80 lines. Its Bun stage
+// check.mjs lists them under its FAILED summary: one long run's output buries them. Its Bun stage
 // failed four times on 2026-12-21 with no test name left in that tail; once names were kept, the stall perf test's
 // failures were taken for a false --stall fire for a day, when every one was `expect(r.io).toBeGreaterThan(3e6)`.
 import { readFileSync } from "node:fs";
