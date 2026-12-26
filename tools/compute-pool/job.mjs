@@ -995,6 +995,7 @@ async function runJobLive(opts, snap, id, live) {
       const script = remoteScript({
         upload,
         startAck: true,
+        graceS: chosen.kind === "door" ? 20 : 0,
         id,
         nonce,
         tarBytes: ws?.tgz.length ?? 0,

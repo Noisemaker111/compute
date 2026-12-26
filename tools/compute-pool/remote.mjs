@@ -394,7 +394,7 @@ export function normalizeRemoteShellCmd(cmd) {
   );
 }
 
-export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, boxLeaseHeld = false, startAck = false }) {
+export function remoteScript({ id, nonce, tarBytes, cmd, rel = "", outs = [], env = {}, limits = null, git = null, back = true, stat = false, builds = [], inputs = null, reportCwd = false, trace = false, base = "$HOME/.compute-pool/jobs", cache = "$HOME/.cache/compute-pool", endHost = "", preemptUrl = "", upload = null, boxLease = null, boxLeaseHeld = false, startAck = false, graceS = 0 }) {
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shQuote(v)}`)
     .join("\n");
@@ -685,7 +685,9 @@ set -m
   done
   # Without flock (Git Bash) there is no detached run: the caller is gone, so is the command.
   [ $FLOCK = 1 ] || [ -n "$got" ] || stop_job
-  if [ $FLOCK = 1 ]; then
+${graceS ? `  # No daemon looks after this place: a caller that is not back by now is dead, and its job ends too.
+  [ -n "$got" ] || { sleep ${graceS}; flock -n "$R/collect.lock" true && stop_job; }
+` : ""}  if [ $FLOCK = 1 ]; then
     flock 4
     # Not collected: wait for the supervisor to finish the command and pack it (its lock frees when it exits).
     [ -n "$got" ] || [ ! -e "$R/run.lock" ] || flock "$R/run.lock" true
