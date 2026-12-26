@@ -7,16 +7,18 @@
 // Colab lets one `colab ssh` in at a time, so each session runs an sshd of its own and holds a reverse tunnel to every
 // server (the ssh runners in ~/.door/config.json). Colab empties ~/.ssh/authorized_keys after each of its own connections
 // and has its sshd on port 2222, so ours has another key file and port. The tunnel's key is made in the session, replaces
-// the one before it, and may only open that one port on a server, say how loaded the session is, and read the game mods
-// Steam does not serve and the pinned build inputs (contentScript). Colab's sign-in stays on the PC: an account on a server
+// the one before it, and may only open its two ports on a server, and read the game mods Steam does not serve and the
+// pinned build inputs (contentScript). Colab's sign-in stays on the PC: an account on a server
 // gets only a way in to the session, with a key of its own.
 //
 // The state file is what `door` and placement read: { state: "starting" | "ready" | "down", ssh: [options], notBefore, why }.
 // "ready" means reachable; which repos door may check there is on the session (~/door/.passed/<repo>, written once that
-// repo's own trunk has passed there: `door setup-runner`). Beside it lies the session's load, written every 3 s while it
-// lives and has its tools: no fresh load, no jobs (readColabRunners).
+// repo's own trunk has passed there: `door setup-runner`). A job goes only to a session that says its load just then
+// (readColabRunners), which it does once it has its tools: on a server through the tunnel's second port, here from the
+// file its keeper writes every 3 s.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,8 +43,8 @@ const slash = (p) => p.replace(/\\/g, "/");
 const KEY = path.basename(POOL_KEY);
 
 export const stateFile = (runner = RUNNERS[0]) => statePath(`${runner.host}.json`);
-/** On a server the tunnel's login writes it for every account there; it holds a number and nothing else. */
-export const loadFile = (runner) => (process.platform === "linux" ? `/dev/shm/compute-${runner.host}` : statePath(`${runner.host}.load`));
+/** Where the keeper here writes the session's load. */
+export const loadFile = (runner) => statePath(`${runner.host}.load`);
 
 export function readColabDoor(file = stateFile()) {
   try {
@@ -67,11 +69,24 @@ export function readLoad(file, now = Date.now()) {
   }
 }
 
+/** The session's load by its own word, through the tunnel; null when there is no tunnel here, or no tools there yet. */
+export function askLoad(port, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let said = "";
+    const sock = net.connect({ host: "127.0.0.1", port, timeout: timeoutMs });
+    sock.on("data", (d) => (said += d)).on("timeout", () => sock.destroy()).on("error", () => {});
+    sock.on("close", () => resolve(/^[\d.]+\s*$/.test(said) ? Number.parseFloat(said) : null));
+  });
+}
+
 /** The runners a job can go to from here, idlest first: [{ name, host, ssh, load, cores }]. */
-export function readColabRunners() {
-  return RUNNERS.map((r) => ({ name: r.name, host: r.host, cores: CORES, ssh: readColabDoor(stateFile(r)).ssh, load: readLoad(loadFile(r)) }))
-    .filter((r) => r.ssh && r.load != null)
-    .sort((a, b) => a.load - b.load);
+export async function readColabRunners() {
+  const all = await Promise.all(RUNNERS.map(async (r) => {
+    const { ssh } = readColabDoor(stateFile(r));
+    const load = !ssh || isRealCloudBlocked() ? null : findColabExe() ? readLoad(loadFile(r)) : await askLoad(r.port + 10);
+    return { name: r.name, host: r.host, cores: CORES, ssh, load };
+  }));
+  return all.filter((r) => r.load != null).sort((a, b) => a.load - b.load);
 }
 
 /** `runners` with the Colab one first when it is ready, last when it is not (door still names it, which starts it). */
@@ -140,16 +155,6 @@ export const contentScript = `#!/usr/bin/env bash
 # What a Colab session may do here (compute tools/compute-pool/colab-runner.mjs). The rest of the game server is on Steam.
 set -- \${SSH_ORIGINAL_COMMAND:-}
 case "\${1:-}" in
-  hold) # the session's load, for as long as it lives: with this gone, no job goes there
-    [[ "\${2:-}" =~ ^colab-door(-[0-9])?$ ]] || exit 1
-    f=/dev/shm/compute-$2
-    trap 'rm -f "$f" "$f.$$"' EXIT
-    while read -r -t 30 load; do
-      [[ "$load" =~ ^[0-9.]+$ ]] || continue
-      echo "$load" > "$f.$$"; chmod 644 "$f.$$"; mv -f "$f.$$" "$f"
-    done
-    exit 0
-    ;;
   mods)
     cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
     mods=()
@@ -172,13 +177,24 @@ chmod 755 ~/.local/share/compute/colab-content.sh.new
 mv -f ~/.local/share/compute/colab-content.sh.new ~/.local/share/compute/colab-content.sh
 f=~/.ssh/authorized_keys
 grep -v ' ${runner.host}$' "$f" > "$f.colab" || true
-echo 'restrict,port-forwarding,permitlisten="localhost:${runner.port}",permitopen="localhost:1",command="'"$HOME"'/.local/share/compute/colab-content.sh" ${tunnelKey}' >> "$f.colab"
+echo 'restrict,port-forwarding,permitlisten="localhost:${runner.port}",permitlisten="localhost:${runner.port + 10}",permitopen="localhost:1",command="'"$HOME"'/.local/share/compute/colab-content.sh" ${tunnelKey}' >> "$f.colab"
 chmod 600 "$f.colab"; mv "$f.colab" "$f"
 old=$(ss -ltnpH "sport = :${runner.port}" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); [ -z "$old" ] || kill $old
 `;
 
-/** In the session: says its load every 3 s, and only that it is preparing until its tools are in. */
+/** In the session, for its keeper: its load every 3 s, and only that it is preparing until its tools are in. */
 export const LOAD_LOOP = "while :; do if [ -e ~/.runner-tools ]; then cut -d' ' -f1 /proc/loadavg; else echo preparing; fi; sleep 3; done";
+
+/** In the session: answers each connection with its load, or closes it wordless until its tools are in. */
+const LOAD_SERVER = `import os, socket
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 2023)); s.listen(64)
+while True:
+    c, _ = s.accept()
+    try:
+        if os.path.exists("/root/.runner-tools"): c.sendall(open("/proc/loadavg").read().split()[0].encode() + b"\\n")
+        c.close()
+    except OSError: pass
+`;
 
 /** In the session: our sshd, then a tunnel to each server, opened again whenever it drops. Fails when the first is refused. */
 export const tunnelScript = (runner, servers) => `set -e
@@ -186,10 +202,14 @@ export const tunnelScript = (runner, servers) => `set -e
 for f in /run/door-tunnel*.pid; do [ ! -f $f ] || kill -- -$(cat $f) 2>/dev/null || kill $(cat $f) 2>/dev/null || true; rm -f $f; done
 printf 'DOOR_HUB=%s\\nDOOR_HUB_PORT=%s\\n' '${servers[0].user}@${servers[0].host}' '${servers[0].port}' > ~/.ssh/door_hub
 /usr/sbin/sshd -f /dev/null -h ~/.ssh/door_host -E /tmp/door-sshd.log -p 2022 -o ListenAddress=127.0.0.1 -o AuthorizedKeysFile=/root/.ssh/door_keys -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o MaxSessions=100 -o MaxStartups=100 -o PidFile=/run/door-sshd.pid
+cat > ~/.ssh/load.py <<'LOAD'
+${LOAD_SERVER}LOAD
+[ ! -f /run/door-load.pid ] || kill $(cat /run/door-load.pid) 2>/dev/null || true
+setsid nohup python3 -I ~/.ssh/load.py </dev/null >/tmp/door-load.log 2>&1 &
+echo $! > /run/door-load.pid
 cat > ~/.ssh/tunnel.sh <<'TUNNEL'
-load() { ${LOAD_LOOP}; }
 while :; do
-  load | ssh -T -i ~/.ssh/tunnel -p "$2" -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -R localhost:${runner.port}:127.0.0.1:2022 "$1" hold ${runner.host}
+  ssh -N -i ~/.ssh/tunnel -p "$2" -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -R localhost:${runner.port}:127.0.0.1:2022 -R localhost:${runner.port + 10}:127.0.0.1:2023 "$1"
   sleep 5
 done
 TUNNEL
@@ -228,12 +248,18 @@ const QUIET = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"];
  * reach it from here. A server that does not answer is left out; the first is this machine's own way and must.
  */
 async function connect(runner, log) {
-  const colab = colabSshArgs(runner.name, statePath("colab-known-hosts"), { force: true });
   ensurePoolKey();
   const servers = serverAliases().map(sshTarget);
   const accounts = await Promise.all(servers.map((s) => sshRun([...QUIET, s.alias], accountKeysScript)));
   const accountKeys = accounts.flatMap((a) => a.out.split("\n").map((l) => l.trim()).filter((l) => /^ssh-ed25519 \S+ compute-pool$/.test(l)));
-  const keys = await sshRun(colab, keysScript(runner, [readFileSync(`${POOL_KEY}.pub`, "utf8").trim(), ...accountKeys]));
+  // Colab's own ssh now and then lets a first connection hang; only a session that fails three is gone.
+  const colab = async (script) => {
+    for (let i = 0; ; i++) {
+      const r = await sshRun(colabSshArgs(runner.name, statePath("colab-known-hosts"), { force: i > 0 }), script);
+      if (r.code !== 255 || i === 2) return r;
+    }
+  };
+  const keys = await colab(keysScript(runner, [readFileSync(`${POOL_KEY}.pub`, "utf8").trim(), ...accountKeys]));
   const [tunnel, host] = [publicKeyOf(keys.out, runner.host), publicKeyOf(keys.out, "door-host")];
   if (keys.code !== 0 || !tunnel || !host) throw new Error(`the session made no keys: ${keys.out.trim().slice(-300)}`);
   const took = await Promise.all(servers.map(async (s, i) => {
@@ -244,7 +270,7 @@ async function connect(runner, log) {
     return null;
   }));
   const open = took.filter(Boolean);
-  const up = await sshRun(colab, tunnelScript(runner, open));
+  const up = await colab(tunnelScript(runner, open));
   if (up.code !== 0) throw new Error(`the tunnel did not open: ${up.out.trim().slice(-300)}`);
   const knownHosts = statePath(`${runner.host}-known-hosts`);
   writeFileSync(knownHosts, `${runner.host} ${host}\n`);

@@ -106,7 +106,7 @@ const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
 // "door" is a Colab runner (colab-runner.mjs): plain ssh through its tunnel; its keeper starts it, no job does.
 // The runner keeps its tools under its own home, and a plain ssh shell does not look there. A new session also
 // lacks the Blood packages a checkout names.
-const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"\n[ ! -f package.lock ] || blood pkg fetch >/dev/null\n';
+const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/door/.bin:$HOME/.local/bin:$PATH"\n[ ! -f package.lock ] || blood pkg fetch >/dev/null\n';
 const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat", "door"]);
 export const timedGitSnapshot = (cwd, ts = performance.now()) => gitSnapshot(cwd).then((ws) => ({ ws, ms: performance.now() - ts }));
 const predictText = (c) => (c.predict ? ` (~${c.predict.s.toFixed(1)} s, ${c.predict.from})` : "");

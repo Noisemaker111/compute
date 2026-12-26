@@ -40,7 +40,7 @@ import { pcOverTarget } from "./pc-budget.mjs";
 import { dialsForHost, HARD_CPU_PCT, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
 import { hostsLiveGames, liveHostOverloaded, readClosedPlaces } from "./game-host.mjs";
-import { readColabRunners, RUNNERS } from "./colab-runner.mjs";
+import { RUNNERS } from "./colab-runner.mjs";
 import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
 
 // Colab accelerators, cheapest first, with the VRAM each one has.
@@ -695,7 +695,7 @@ function buildRaw(need, snap) {
     // The Colab runners (colab-runner.mjs), already paid for, idlest first: ahead of any box that is over its core count,
     // and passed over like one when over their own.
     const runnerSkip = capabilitySkip(need, crossCapable({}), "linux");
-    for (const r of runnerSkip || need.quiet || need.ramGb > 40 ? [] : snap.colabRunners ?? readColabRunners()) {
+    for (const r of runnerSkip || need.quiet || need.ramGb > 40 ? [] : snap.colabRunners ?? []) {
       if (r.load > r.cores) {
         notes.push(`colab:${r.name}: busy (load ${r.load.toFixed(1)} > ${r.cores} cores)`);
         continue;
