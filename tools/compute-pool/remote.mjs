@@ -605,7 +605,7 @@ if [ -n "$H" ]; then
   # first jobs racing (no flock: Git Bash) never init into the same dir; the loser drops its copy and uses the winner's.
   S="$C/git/$KEY.git"
   [ -f "$S/HEAD" ] || { mkdir -p "$C/git" && { [ $FLOCK = 1 ] && flock 9; [ -f "$S/HEAD" ] || { T="$S.init.$$"; rm -rf "$T"; git init -q --bare --template= "$T" && git --git-dir="$T" config gc.auto 0 && { mv -T "$T" "$S" 2>/dev/null || rm -rf "$T"; } && [ -f "$S/HEAD" ]; }; } 9>"$C/git/$KEY.lock"; } || exit 70
-  if git --git-dir="$S" cat-file -e "$H^{commit}" 2>/dev/null; then printf '%s\\n' "__CW_\${N}_HAVE"
+  if ${[...new Set(["$H", ...(git?.named ?? []).map((n) => n.sha)])].map((c) => `git --git-dir="$S" cat-file -e "${c}^{commit}" 2>/dev/null`).join(" && ")}; then printf '%s\\n' "__CW_\${N}_HAVE"
   else NEED=1; printf '%s %s\\n' "__CW_\${N}_NEED" "$(git --git-dir="$S" for-each-ref --sort=-committerdate --count=8 --format='%(objectname)' refs/cw/ | tr '\\n' ' ')"; fi
 fi
 st store
@@ -616,7 +616,7 @@ if [ $NEED = 1 ]; then
   us; t=$US
   read -r PLEN <&3 && [ "\${PLEN:-0}" -gt 0 ] || { echo "compute: the caller sent no git objects" >&2; exit 70; }
   head -c "$PLEN" <&3 | git --git-dir="$S" index-pack --stdin >/dev/null || { echo "compute: git objects unpack failed" >&2; exit 70; }
-  git --git-dir="$S" update-ref "refs/cw/$H" "$H"
+  for c in "$H" ${(git?.named ?? []).map((n) => n.sha).join(" ")}; do git --git-dir="$S" update-ref "refs/cw/$c" "$c"; done
   echo "compute: git: stored $PLEN bytes of new objects in $(ms $t) ms" >&2
 fi
 st pack
@@ -647,6 +647,10 @@ else
     echo "compute: git: checked out \${H:0:9}\${BR:+ on $BR} in $(ms $t) ms" >&2
   fi
 fi
+${git?.head ? `# The other commits the command names, each without its history, as HEAD is; no name of an earlier job's stays.
+rm -rf .git/refs/remotes
+printf '%s\\n' ${["\"$H\"", ...(git.named ?? []).map((n) => n.sha)].join(" ")} | sort -u > .git/shallow
+${(git.named ?? []).filter((n) => n.ref).map((n) => `git update-ref ${shQuote(n.ref)} ${n.sha}`).join("\n")}` : ""}
 st checkout
 # The job's run dir: its log, its exit and its packed outputs live here, written by the supervisor below whatever
 # happens to the connection, until the caller has them (D on stdin, or a later collect: collectScript).

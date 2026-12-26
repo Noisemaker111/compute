@@ -335,6 +335,7 @@ const PATHSPEC_ARG_BUDGET = 24000;
 /**
  * HEAD plus the files that differ from it, or null when the full snapshot must be used.
  * Resolves { root, rel, git: true, head, branch, origin, key, user, deleted, files, bytes, tgz, packFor(tips) }.
+ * name(cmd) finds the other commits a command names (`--against origin/main`, a hash), which packFor then sends too.
  * packFor(tips) is a git pack of HEAD's commit, trees and blobs minus every tree and blob in the tree of each tip the
  * local repo knows: the remote's store holds those tips' trees, not their parents.
  */
@@ -377,6 +378,7 @@ export async function gitSnapshot(cwd) {
   const { vanished, ...pack } = packFiles(root, changed);
   deleted.push(...vanished);
   const packs = new Map();
+  let named = [];
   return {
     root,
     rel,
@@ -388,14 +390,23 @@ export async function gitSnapshot(cwd) {
     user: { name: cfg.get("user.name") ?? "", email: cfg.get("user.email") ?? "" },
     deleted,
     ...pack,
+    /** [{ ref, sha }]: `ref` is null for a bare hash. Words that are no commit here are not listed. */
+    name(cmd) {
+      const words = [...new Set(String(cmd).match(/[\w.-]+(?:\/[\w.-]+)+|\b[0-9a-f]{7,40}\b/g) ?? [])].slice(0, 40);
+      const asked = words.map((w) => (w.includes("/") ? `refs/remotes/${w}` : w));
+      const found = asked.length ? git(root, ["cat-file", "--batch-check=%(objecttype) %(objectname)"], `${asked.map((a) => `${a}^{commit}`).join("\n")}\n`).toString("utf8").split("\n") : [];
+      named = asked.map((a, i) => ({ ref: a.startsWith("refs/") ? a : null, sha: /^commit ([0-9a-f]{40,64})$/.exec(found[i] ?? "")?.[1] })).filter((n) => n.sha);
+      return named;
+    },
     packFor(tips = []) {
       const known = [...new Set(tips.filter((t) => /^[0-9a-f]{40,64}$/.test(t)))].sort();
       const cacheKey = known.join(",");
       if (!packs.has(cacheKey)) {
         // HEAD alone (--max-count=1: its parents are not on the remote), minus each tip's whole tree, never its history.
         // A tip this repo lacks is skipped (--ignore-missing), as is one that is not a commit (^{commit} fails).
-        const revs = [head, ...known.map((t) => `^${t}^{commit}^{tree}`)];
-        const list = git(root, ["rev-list", "--objects", "--max-count=1", "--ignore-missing", "--stdin"], `${revs.join("\n")}\n`);
+        const lacks = known.map((t) => `^${t}^{commit}^{tree}`);
+        const list = Buffer.concat([...new Set([head, ...named.map((n) => n.sha)])].map((c) =>
+          git(root, ["rev-list", "--objects", "--max-count=1", "--ignore-missing", "--stdin"], `${[c, ...lacks].join("\n")}\n`)));
         const objects = list.toString("utf8").split("\n").filter(Boolean).length;
         // --window=0: no delta search, so packing never loads the local PC; stored deltas are still reused.
         packs.set(cacheKey, { objects, pack: git(root, ["pack-objects", "--stdout", "-q", "--window=0"], list) });
