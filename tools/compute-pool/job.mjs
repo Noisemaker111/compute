@@ -57,7 +57,7 @@ import { buildCandidates, nodeOs, PC_CORES_PER_JOB, pcPressure, quietMissing } f
 import { PC_TARGET_PCT, pcOverTarget } from "./pc-budget.mjs";
 import { readFleetPc } from "./fleet-load.mjs";
 import { localSlot, tryLocalSlot } from "./local-lock.mjs";
-import { RUNNERS, startKeepers } from "./colab-runner.mjs";
+import { giveBack, lendSecondRunner, startKeepers } from "./colab-runner.mjs";
 import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
 import { logGuardEvent, normalizerMode, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
@@ -320,11 +320,12 @@ async function runJobLive(opts, snap, id, live) {
     ready,
   });
   let queueTargets = [];
+  let waiting = [];
   const degraded = (why, failedPlace = null, waitable = true, { record = true } = {}) => {
     hop?.drop();
     p.info(`degraded: ${why}`);
     if (!opts.dryRun && record) logDecision({ ...decision, exit: EXIT_POOL, exitWhy: why, ms: Math.round(performance.now() - t0) }, logTo);
-    return { id, code: EXIT_POOL, poolFailure: true, place: null, tried: failedPlace, ms: performance.now() - t0, files: [], kept: [], queueTargets: waitable ? queueTargets : [], queueNeed: need };
+    return { id, code: EXIT_POOL, poolFailure: true, place: null, tried: failedPlace, ms: performance.now() - t0, files: [], kept: [], waiting, queueTargets: waitable ? queueTargets : [], queueNeed: need };
   };
 
   // History: the RAM and cores this command used before, where it ran ok, and which toolchains it needs.
@@ -358,7 +359,9 @@ async function runJobLive(opts, snap, id, live) {
   if (cross) decision.cross = { target: cross.target, linuxCmd: cross.cmd.slice(0, 300) };
   decision.overflow = [];
   for (const n of notes) p.info(`passed over ${n}`);
-  if (!candidates.length) return degraded(`no place can take need "${need.text}"${quietMissing(need, notes)}`, null, true, { record: !snap.deferredPlaces?.length });
+  // Busy, not unable: the CLI asks again until one has room (compute.mjs runWithRetry).
+  if (!candidates.length) waiting = placement.waiting;
+  if (!candidates.length) return degraded(`no place can take need "${need.text}"${quietMissing(need, notes)}`, null, true, { record: !snap.deferredPlaces?.length && (!waiting.length || Boolean(opts.noWait)) });
   // Only vps was looked at (Boat, the PC and fleet machines were deferred because vps comes first): if vps cannot take
   // it, nothing tried, so the CLI probes every place in order instead of falling to whatever else was in this snapshot.
   // The same when vps is first only because nothing else was looked at and the job does not fit it (fit.mjs), or when it
@@ -597,6 +600,7 @@ async function runJobLive(opts, snap, id, live) {
   let session = null;
   let tier = null;
   let ownSession = false;
+  let borrowed = false; // the second Colab runner gave its place to this job
   let colabReused = false;
   let colabDead = false;
   let colabExtras = null;
@@ -707,9 +711,14 @@ async function runJobLive(opts, snap, id, live) {
       }
       else {
         const ts = Date.now();
-        // The account has two sessions at most: the second runner gives its own up, and its keeper brings it back later.
-        if (!opts.colabStart && localSessions().some((s) => s.name === RUNNERS[1].name)) await stopSession(RUNNERS[1].name);
-        const st = await (opts.colabStart ?? startSession)(`pool-${id.slice(3)}`, chosen.tiers, { highMem: chosen.highMem, signal: ac.signal, log: p.info });
+        borrowed = !opts.colabStart && (await lendSecondRunner());
+        const start = () => (opts.colabStart ?? startSession)(`pool-${id.slice(3)}`, chosen.tiers, { highMem: chosen.highMem, signal: ac.signal, log: p.info });
+        let st = await start();
+        // Colab counts a session that just ended for up to a minute more.
+        for (let i = 0; borrowed && !st.ok && i < 6 && !ac.signal.aborted; i++) {
+          await new Promise((ok) => setTimeout(ok, 15_000));
+          st = await start();
+        }
         colabExtras = st.settled; // the tiers that lost the race are stopped as their answers come in
         if (!st.ok) {
           if (!opts.colabStart) {
@@ -995,7 +1004,8 @@ async function runJobLive(opts, snap, id, live) {
       const script = remoteScript({
         upload,
         startAck: true,
-        graceS: chosen.kind === "door" ? 20 : 0,
+        // Boat, Colab and GCP machines end with their job; anywhere else its caller has this long to come back after a dropped connection.
+        graceS: ["door", "ssh", "fleet"].includes(chosen.kind) ? 10 : 0,
         id,
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
@@ -1151,7 +1161,7 @@ async function runJobLive(opts, snap, id, live) {
     if (session) {
       clearColabBusy(session, id);
       const isCpuColab = !opts.need.gpu && (tier === "CPU" || (!tier && colabReused));
-      const keepColabWarm = isCpuColab && cleanExit && !ac.signal.aborted && !colabDead && !opts.noWarm && process.env.COMPUTE_COLAB_WARM !== "0";
+      const keepColabWarm = isCpuColab && cleanExit && !ac.signal.aborted && !colabDead && !borrowed && !opts.noWarm && process.env.COMPUTE_COLAB_WARM !== "0";
       if (keepColabWarm) {
         touchColabWarm(session, { tier: "CPU", highMem: Boolean(chosen.highMem) });
         p.info(`kept Colab CPU session ${session} warm (0.26 CU/h; reused by next job, auto-reaped after 10m idle)`);
@@ -1166,6 +1176,7 @@ async function runJobLive(opts, snap, id, live) {
         }
       }
     }
+    if (borrowed) giveBack();
     // Keep at most GCP_MAX_WARM=1 healthy CPU Spot VM warm for 7m idle (with VM-side self-poweroff + client reap);
     // paid GPU VMs, aborted/preempted/dead runs, and mock unit tests always delete immediately.
     const gcpRun = opts.gcp?.run ?? gcloudRun;

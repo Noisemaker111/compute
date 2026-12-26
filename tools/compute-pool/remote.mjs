@@ -690,7 +690,7 @@ set -m
   done
   # Without flock (Git Bash) there is no detached run: the caller is gone, so is the command.
   [ $FLOCK = 1 ] || [ -n "$got" ] || stop_job
-${graceS ? `  # No daemon looks after this place: a caller that is not back by now is dead, and its job ends too.
+${graceS ? `  # A caller that is not back by now is dead, and its job ends too.
   [ -n "$got" ] || { sleep ${graceS}; flock -n "$R/collect.lock" true && stop_job; }
 ` : ""}  if [ $FLOCK = 1 ]; then
     flock 4

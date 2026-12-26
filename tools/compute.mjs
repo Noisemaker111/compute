@@ -129,8 +129,10 @@ export const parseColabSessionsFile = parseColabSessionsFileImpl;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
 const IS_WIN = process.platform === "win32";
-export const VPS_HOSTNAME = readConfig().vps.hostname || configuredVpsAlias();
-const IS_VPS = !IS_WIN && (os.hostname() === VPS_HOSTNAME || existsSync("/srv/README.md"));
+// On the box itself its own name is the one: its fleet entry is then known as this box, not taken for another machine.
+const ON_BOX = !IS_WIN && existsSync("/srv/README.md");
+export const VPS_HOSTNAME = readConfig().vps.hostname || (ON_BOX ? os.hostname() : configuredVpsAlias());
+const IS_VPS = !IS_WIN && (os.hostname() === VPS_HOSTNAME || ON_BOX);
 
 const PC_PROBE_EXE = path.join(__dirname, "compute", "pc-probe.exe");
 /** pc-probe.exe rebuilt first when stale (tools/native.mjs); a build that fails leaves the probe out, as a missing exe did. */
@@ -1319,6 +1321,7 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
   let retryOf;
   let result;
   let lastAttempt;
+  let saidWait = 0;
   // A VPS-only probe would just be discarded when placement reads this history.
   const hist = extra.history === false || o.here ? null : historyFor({
     cmd: commandLine(o.cmdParts), cwd: o.cwd, sig: extra.task?.sig, rows: extra.history?.rows,
@@ -1410,6 +1413,14 @@ export async function runWithRetry(o, extra, snapshot = placementSnapshot) {
       // not counted against the four place attempts.
       fullTierDone = true;
       say("compute: vps cannot take it now; checking the other places\n");
+      continue;
+    }
+    if (result.poolFailure && !result.tried && result.waiting?.length && !o.noWait && !o.dryRun) {
+      if (Date.now() - saidWait >= 30_000) {
+        saidWait = Date.now();
+        process.stderr.write(`compute: waiting for room: ${result.waiting.map((w) => `${w.place} ${w.why}`).join("; ")}\n`);
+      }
+      await new Promise((ok) => setTimeout(ok, extra.waitMs ?? 5000));
       continue;
     }
     const plan = retryPlan(result, o);
