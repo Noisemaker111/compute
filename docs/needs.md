@@ -29,7 +29,7 @@ For example, `compute --need java=17,systemd=user -- java -version` requests a J
 | `ramGb`, `diskGb` | RAM and free disk | `ram=16`, `disk=20` |
 | `gpu` | `true` or `{ "api": "cuda", "vramGb": 12 }` | `gpu`, `gpu=cuda`, `vram=12` |
 | `tools` | programs on PATH, `"1.4.5"` minimum or `""` for any | `tool=bun@1.4.5`, `tool=cargo` |
-| `data` | files or folders that must exist after setup | `data=~/datasets/sample` |
+| `data` | files or folders that must exist after setup; an absolute path keeps the job off rented machines | `data=~/datasets/sample` |
 | `quiet` | a machine to itself (Boat or Colab) | `quiet` |
 
 An unknown key or token is an error. Task-only keys: `setup` is a script in the repo (never an inline `curl | bash`) that runs on the target before the preflight; `out` is a glob or list of globs brought back like `--out`. The history key of `compute do <task>` is the task name.

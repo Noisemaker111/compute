@@ -440,6 +440,12 @@ export function buildCandidates(need, snap) {
       notes.push(`${c.place}: shared with other work (need quiet takes a machine to itself: a Boat VM, a Colab session or a GCP VM)`);
       continue;
     }
+    // A rented machine starts empty, so it never has a file the job needs from its host (data=/srv/...).
+    const hostFiles = c.kind === "door" || QUIET_KINDS.has(c.kind) ? (need.data ?? []).filter((p) => p.startsWith("/")) : [];
+    if (hostFiles.length) {
+      notes.push(`${c.place}: lacks data ${hostFiles.join(", ")} (a rented machine starts without the owner's files)`);
+      continue;
+    }
     if (snap.exclude?.some((x) => x === c.place || x === cls)) {
       notes.push(`${c.place}: an earlier try failed there`);
       continue;
