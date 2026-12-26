@@ -40,7 +40,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute credits [--fast] [--json]` | Every plan, grant and paid machine: what is left, when it lapses, use-it-or-lose-it, and the cost order placement uses | `credits.list` |
 | `compute credits set <id> --json <json>` | Save what only a person knows about one row (remaining, expiresAt, cancelAt, note ...) | `credits.set` |
 | `compute credits import <file>` | Save many rows from a JSON file (an array of rows, or { rows, gcpAnchors }) | `credits.import` |
-| `compute status [--fast] [--local] [--json]` | Every place, its live load, prices and 24 h / 30 d usage | `status` |
+| `compute status [--fast] [--local] [--json]` | Every place, its live load, prices, 24 h / 30 d usage, and agent processes nothing owns per machine | `status` |
 | `compute top [<host>] [--window <n>] [--units <n>] [--check] [--json]` | What is using a Linux box: per login and systemd unit (cores, RAM, swap, IO, CPU wait) from cgroup accounting, the busiest processes, and the last hour from compute-daemon. On the Windows PC, bare `compute top` is the PC's last hour (CPU, agent work vs the rest, top process families) from its meter (compute-daemon :3779) | `top` |
 | `compute pick [<need>] [--json]` | Where a job with that need would go now (a dry run); `thread`: where a T3 sub-thread goes | `pick` |
 | `compute why [<job>] [--json]` | Why a job went where it did: history, candidates, places passed over, how it ended | `why` |
@@ -173,6 +173,21 @@ Declared needs: `java=17` (repeat, or `java=8+17`), `systemd=user`, `tool=bun@1.
 | `126` | Process exited before the requested `--until-*` event occurred. |
 | `127` | Command/executable not found (missing tool is recorded in history; tried elsewhere). |
 | `130` | Stopped by signal (`Ctrl-C` or `compute stop`). |
+
+## What agent threads leave running
+
+`tools/compute-pool/ghosts.ts` ends a process an agent started once nothing that owns it is running. Ownership is the `T3CODE_THREAD_ID` every agent process inherits, so it holds after the parents have exited.
+
+| Owner | Ended after |
+|---|---|
+| Thread settled, archived, snoozed or deleted | 1 minute, everything it owns |
+| Thread between turns, nothing pending: what a command left behind | 5 minutes |
+| Thread between turns: the idle agent session itself | 35 minutes (T3 normally closes it at 30) |
+| Linux: a remote login that has closed, with processes left in its scope | 5 minutes |
+
+Never ended: shared services, hq's scorer and long jobs, games, browsers, anything started from Explorer or a game launcher, the `ark` user, and threads this machine's T3 does not know.
+
+On the Windows PC the compute daemon runs it every minute. On a Linux server, `sudo bun tools/compute-pool/ghosts.ts --install` adds a root timer that does the same (run it again after the file changes). `compute status` prints the last count for each machine; the PC reads the servers listed as `"sweptServers": [{ "name": "game-host", "ssh": "<alias>", "until": "<date>" }]` in `~/.compute-fleet/machines.json`. `bun tools/compute-pool/ghosts.ts` lists without ending anything.
 
 ## `compute.json` Repo Task Format
 

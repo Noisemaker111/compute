@@ -677,6 +677,11 @@ export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
     const diskWarn = pcDiskWarning(pc.diskFreeGb);
     console.log(`PC (${pc.host}): CPU ${cpuPct == null ? "unknown" : `${cpuPct}%`}${overload ? " (overloaded)" : ""}${guardStr}${gameStr} | ${gpuStr} | RAM ${pc.ramFreeGb}/${pc.ramTotalGb} GB free | C: ${pc.diskFreeGb ?? "?"} GB free${diskWarn ? diskWarn.tag : ""}`);
     if (diskWarn) console.log(diskWarn.line);
+    // The last per-machine count of agent processes nothing owns (compute-pool/ghosts.ts).
+    try {
+      const rows = JSON.parse(readFileSync(path.join(fleetStateDir(), "ghosts.json"), "utf8")).machines;
+      console.log(`Ownerless agent processes: ${rows.map((m) => `${m.name} ${m.error ? `? (${m.error})` : m.ownerless}`).join(" | ")}`);
+    } catch {}
     if (pc.gpuApps?.length) console.log(`  PC GPU held by: ${pc.gpuApps.map((a) => `${a.name}(pid ${a.pid}, ${(a.usedMb / 1024).toFixed(1)}G)`).join(", ")}`);
     if (pc.agentGames?.length) console.log(`  PC agent game tests: ${pc.agentGames.map((g) => `${g.name}(pid ${g.pid}, ${g.ramGb}G, headless/agent)`).join(", ")}`);
     if (pc.heavyLocal?.length) console.log(`  PC heavy jobs: ${pc.heavyLocal.map((h) => `${h.name}(${h.ramGb}G)`).join(", ")}`);

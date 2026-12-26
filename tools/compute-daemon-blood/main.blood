@@ -334,6 +334,7 @@ priv fn win_runner_sampler_loop(
             st.runners_json = rjson.clone()
             st.runners_at = .Some(rat)
         })
+        sweep_ghosts()
         sleep_interruptible(60_000u64, ctx.stopped)
     }
 }

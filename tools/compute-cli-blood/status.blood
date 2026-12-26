@@ -522,6 +522,33 @@ priv fn print_vps_from_daemon(
 }
 
 /// CLI handler for `compute status [--fast] [--local] [--json]` (and bare `compute`).
+/// The last per-machine count of agent processes nothing owns (tools/compute-pool/ghosts.ts).
+priv fn ownerless_line() -> Option<str> needs { std.sys.Fs, std.sys.Env, SysShim } {
+    let .Some(txt) = read_text_opt(state_path("ghosts.json")) else { return .None }
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(list) = j_field(c, "machines") else { return .None }
+    let parts: Vec<str> = []
+    try {
+        let rows: std.json.Cursor = list
+        loop {
+            let next: Option<std.json.Cursor> = rows.next_elem()?
+            let .Some(m) = next else { break }
+            let name: str = j_opt_str(m.clone(), "name") ?? "?"
+            match j_opt_str(m.clone(), "error") {
+                .Some(e) => parts.push("${name} ? (${e})"),
+                .None => {
+                    let n: u64 = j_opt_u64(m, "ownerless") ?? 0u64
+                    parts.push("${name} ${n}")
+                },
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some("Ownerless agent processes: ${std.text.join(parts, " | ")}")
+}
+
 pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SysShim } {
     let fast: bool = false
     let local_only: bool = false
@@ -641,6 +668,7 @@ pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
                 println_out("  PC disk ${lvl} (${fmt_fixed(gb, 1u64)} GB free < ${thr} GB threshold): run `compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply` (or `compute disk` to inspect).")
             }
         }
+        if ownerless_line() is .Some(l) { println_out(l) }
         if gpu_apps.len() > 0u64 {
             let apps: Vec<str> = []
             for a in gpu_apps { apps.push("${a.name}(pid ${a.pid}, ${fmt_fixed(a.used_mb / 1024.0, 1u64)}G)") }

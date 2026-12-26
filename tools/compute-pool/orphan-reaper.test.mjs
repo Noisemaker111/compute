@@ -89,7 +89,7 @@ test("classifyOrphanProcess reaps inactive cw-* and >2h /tmp/*.sh or sleep infin
     "/usr/local/bin/ark-stream",
     "/opt/actions-runner/bin/Runner.Listener run",
     "bun run prober.ts",
-    "ssh -M -S /tmp/ssh-mux-dev-box dev-box",
+    "ssh -M -S /tmp/ssh-mux-box box",
   ]) {
     assert.equal(isProtectedProcessCmd(cmd), true, `expected protected: ${cmd}`);
     assert.equal(classifyOrphanProcess({ ppid: 1, uid: 1000, selfUid: 1000, ageMs: ORPHAN_STUCK_MIN_AGE_MS * 10, cmd, activeWorkerJobs: active }), null);
