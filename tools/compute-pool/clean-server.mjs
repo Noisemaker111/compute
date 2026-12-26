@@ -100,6 +100,19 @@ export function spareBuilds(home, { now = Date.now(), recent }) {
     for (const n of ls(slots).filter((d) => d.isDirectory() && /^([2-9]|\d\d+)$/.test(d.name)))
       if (!alive(path.join(slots, `${n.name}.lock`)) && idle(path.join(slots, n.name))) rows.push(["spare runner slot idle 1 d", path.join(slots, n.name), null, true]);
   }
+  // Legacy build slots are linked worktrees. Keep the checkout itself and
+  // only consider the generated pnpm installation when the whole slot is idle.
+  for (const e of ls(door).filter((d) => d.isDirectory() && d.name.endsWith(".build"))) {
+    const dir = path.join(door, e.name);
+    const modules = path.join(dir, "node_modules");
+    const gitdir = path.join(door, e.name.slice(0, -6), ".git", "worktrees", e.name);
+    try {
+      if (fs.readFileSync(path.join(dir, ".git"), "utf8").trim() !== "gitdir: " + gitdir) continue;
+      if (!fs.lstatSync(modules).isDirectory() || !fs.existsSync(path.join(modules, ".modules.yaml")) ||
+          !fs.existsSync(path.join(dir, "pnpm-lock.yaml")) || !idle(dir)) continue;
+      rows.push(["dependencies of idle runner build", modules]);
+    } catch { /* No intact runner installation. */ }
+  }
   const copies = path.join(home, ".cache/blood-t3");
   for (const e of ls(copies)) if (e.isDirectory() && e.name !== "load" && idle(path.join(copies, e.name))) rows.push(["Linux Blood build copy idle 1 d", path.join(copies, e.name)]);
   return rows;

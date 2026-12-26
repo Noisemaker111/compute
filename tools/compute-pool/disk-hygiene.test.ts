@@ -11,6 +11,8 @@ import path from "node:path";
 import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // @ts-ignore plain .mjs module
+import { spareBuilds } from "./clean-server.mjs";
+// @ts-ignore plain .mjs module
 import { coldTargets, isGhostWorktreeDir, removeWorktree, scan as scanClean, settledWorktrees } from "./clean.mjs";
 // Test timeouts in this file are hang backstops only: every wait inside ends on an event (exit, line, port, file), and pass/fail comes from those events, never from the clock.
 
@@ -744,4 +746,21 @@ describe("live process snapshot", () => {
     expect(snap.units.length).toBeGreaterThan(0);
     expect(snap.units.some((u) => u.startsWith("/usr/") || u.startsWith("/lib/") || u.startsWith("/bin/"))).toBe(true);
   });
+});
+
+test("an idle linked runner build gives back only its pnpm install", () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "clean-build-"));
+  try {
+    const root = path.join(home, "door", "app.build");
+    const modules = path.join(root, "node_modules");
+    file(path.join(modules, ".modules.yaml"));
+    file(path.join(root, "pnpm-lock.yaml"));
+    const rows = (busy: boolean) => spareBuilds(home, { recent: () => busy });
+    expect(rows(false)).toEqual([]);
+    file(path.join(root, ".git"), "gitdir: " + path.join(home, "door", "app", ".git", "worktrees", "app.build"));
+    expect(rows(true)).toEqual([]);
+    expect(rows(false)).toEqual([["dependencies of idle runner build", modules]]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
