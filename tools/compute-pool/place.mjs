@@ -39,7 +39,8 @@ import { hostShareVerdict } from "./host-share.mjs";
 import { pcOverTarget } from "./pc-budget.mjs";
 import { dialsForHost, HARD_CPU_PCT, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
-import { readClosedPlaces } from "./game-host.mjs";
+import { hostsLiveGames, liveHostOverloaded, readClosedPlaces } from "./game-host.mjs";
+import { readColabDoor, SESSION as DOOR_SESSION } from "./colab-runner.mjs";
 import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
 
 // Colab accelerators, cheapest first, with the VRAM each one has.
@@ -359,6 +360,11 @@ export function capabilitySkip(need, node, os = nodeOs(node)) {
   return null;
 }
 
+const COLAB_ACCOUNT_SESSIONS = 2;
+const WINDOWS_CROSS = "x86_64-pc-windows-msvc";
+/** A box that links Windows programs (it keeps the SDK its own Windows builds use). */
+const crossCapable = (node) => node && { ...node, capabilities: { ...node.capabilities, crossTargets: [...(node.capabilities?.crossTargets ?? []), WINDOWS_CROSS] } };
+
 function pcCapabilities(pc) {
   return { ...pc, capabilities: { gpuApis: pc?.gpu?.name?.match(/NVIDIA|RTX|GTX/i) ? ["cuda"] : [], ...pc?.capabilities } };
 }
@@ -408,10 +414,20 @@ export function buildCandidates(need, snap) {
     s = { ...s, pc: null, vps: snap.onVps ? null : snap.vps, fleetNodes: (snap.fleetNodes || []).filter((n) => !isMe(n)) };
     pre.push("pc: --cloud never uses the local PC");
   }
+  // The Linux-hosted cross build of a Windows program: the landing session and the box both hold the Windows SDK.
+  const overloaded = liveHostOverloaded(s.vps);
   const raw = buildRaw(need, s);
   const notes = raw.notes;
   // A place the owner disabled is never a candidate, however many tries ran out first (the PC is his first).
-  const candidates = need.local ? raw.candidates : applyRouting(need, s, raw.candidates, notes);
+  let candidates = need.local ? raw.candidates : applyRouting(need, s, raw.candidates, notes);
+  // A cross build goes to the prepaid Colab runner first.
+  if (need.crossTarget) candidates = [...candidates.filter((c) => c.kind === "door"), ...candidates.filter((c) => c.kind !== "door")];
+  // A box serving live games is the last choice for any job, and no choice at all while it is overloaded.
+  if (!need.local && hostsLiveGames(s.vps)) {
+    const box = candidates.filter((c) => c.place === "vps");
+    if (overloaded && box.length) notes.push(`vps: ${overloaded}`);
+    candidates = [...candidates.filter((c) => c.place !== "vps"), ...(overloaded ? [] : box)];
+  }
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   const out = [];
   for (const c of [...candidates.filter((c) => !c.pressureFallback), ...candidates.filter((c) => c.pressureFallback)]) {
@@ -440,7 +456,8 @@ export function buildCandidates(need, snap) {
     }
     const prov = hasDeclaredNeeds(need) ? needsProvision(need, facts ?? null, { cls, history: snap.provisionHistory }) : { items: [], totalSeconds: 0, families: new Set() };
     const candOs = candidateOs(c, s);
-    const winOnly = candOs !== "windows" ? commands.map((cmd) => classifyOsCapability(cmd)).find((x) => x.scope === "windows-only") : null;
+    // A job that says it cross-builds names Windows as its target, not as its host.
+    const winOnly = candOs !== "windows" && !need.crossTarget ? commands.map((cmd) => classifyOsCapability(cmd)).find((x) => x.scope === "windows-only") : null;
     if (winOnly) {
       notes.push(`${c.place}: ${winOnly.reason} (Windows-only)`);
       continue;
@@ -450,7 +467,8 @@ export function buildCandidates(need, snap) {
       notes.push(`${c.place}: ${linuxOnly.reason} (Linux-only)`);
       continue;
     }
-    const miss = commands.map((cmd) => missingTool(cmd, cls, snap.caps, facts, { ignoreFamilies: prov.families.size ? prov.families : null })).find(Boolean);
+    // The landing runner is prepared with this repo's tools; what a bare Colab session lacked says nothing about it.
+    const miss = c.kind !== "door" && commands.map((cmd) => missingTool(cmd, cls, snap.caps, facts, { ignoreFamilies: prov.families.size ? prov.families : null })).find(Boolean);
     if (miss) {
       notes.push(`${c.place}: ${miss}`);
       continue;
@@ -669,7 +687,23 @@ function buildRaw(need, snap) {
 
     const vps = snap.vps;
     const reqCores = jobCores(need);
-    const vpsSkip = capabilitySkip(need, snap.vpsNode ?? vps, "linux");
+    // The landing runner on Colab (colab-runner.mjs), already paid for and mostly idle. It takes cross builds, and
+    // what would otherwise land on a game host.
+    const door = need.crossTarget === WINDOWS_CROSS || hostsLiveGames(vps) ? (snap.colabDoor !== undefined ? snap.colabDoor : readColabDoor()) : null;
+    if (door?.state === "ready" && !need.gpu && !need.quiet && need.ramGb <= 40) {
+      out.push({
+        place: `colab:${DOOR_SESSION}`,
+        exclusive: false,
+        ramGb: need.ramGb,
+        capacityGb: 40,
+        cores: reqCores,
+        capacityCores: 8,
+        kind: "door",
+        sshArgs: [...door.ssh, "colab-door"],
+        why: "the Colab landing runner (8 cores, 50 GB), prepaid and shared with landings",
+      });
+    }
+    const vpsSkip = capabilitySkip(need, crossCapable(snap.vpsNode ?? vps), "linux");
     if (vpsSkip) notes.push(`vps: ${vpsSkip}`);
     else if (snap.closedPlaces?.vps) notes.push(`vps: ${snap.closedPlaces.vps}`);
     else if (vps?.reachable) {
@@ -841,7 +875,9 @@ function buildRaw(need, snap) {
           if (bo) cooled.push(`${t} (${bo.remainingS}s left)`);
           else readyTiers.push(t);
         }
-        if (!readyTiers.length) {
+        if ((colab.sessions?.length ?? 0) >= COLAB_ACCOUNT_SESSIONS) {
+          notes.push(`colab:new: both of the account's ${COLAB_ACCOUNT_SESSIONS} sessions are up`);
+        } else if (!readyTiers.length) {
           notes.push(`colab:new: in capacity backoff for ${cooled.join(", ")}`);
         } else {
           out.push({

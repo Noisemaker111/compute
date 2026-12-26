@@ -16,6 +16,18 @@ import { pathToFileURL } from "node:url";
 import { readConfig } from "./config.mjs";
 import { statePath } from "./state-dir.mjs";
 
+/** Whether a probed box is serving live game servers now (compute-daemon /status, or the direct probe). */
+export const hostsLiveGames = (box) =>
+  Number(box?.gameServersRunning ?? (Number(box?.arkMapsRunning ?? 0) + Number(box?.asaServersRunning ?? 0))) > 0 ||
+  // The box's one-hop view (/box) carries no server count, only what its game units use.
+  Number(box?.hostSplit?.gameCores ?? 0) > 0;
+
+/** Why such a box takes no job at all right now: more runnable work than cores, so more would reach the players. */
+export function liveHostOverloaded(box) {
+  if (!hostsLiveGames(box) || !(Number(box.load1) > Number(box.cores))) return null;
+  return `hosts live game servers and its load ${Number(box.load1).toFixed(1)} is above its ${box.cores} cores`;
+}
+
 /** A place's routing key ("vps", "fleet:<id>", "boat", ...), as place.mjs routingKeyOf (not imported: place.mjs imports this). */
 const routingKeyOf = (place) => {
   const cls = String(place).split(":")[0];

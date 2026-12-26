@@ -80,7 +80,7 @@ const [
   { EXIT_PREFLIGHT, hasDeclaredNeeds, preflightMissing },
   { resolve: resolveEntry, SUBCOMMAND_WORDS },
   { hostShareLines, hostShareVerdict, hostSplitBetween, movedOff, passwdLogins, readHostUsage },
-  { readClosedPlaces },
+  { hostsLiveGames, readClosedPlaces },
   { fetchOfficialGcpCredits, officialCreditSummary },
   { readFleetPc },
 ] = await Promise.all([
@@ -998,7 +998,7 @@ export async function placementSnapshot(need, opts = {}) {
     if ((routing?.cpuOrder ?? []).some((k) => k.startsWith("fleet:") && !off.has(k))) return true;
     return Object.keys(readHostSshByNode()).some((id) => !off.has(`fleet:${id}`));
   };
-  if (fleetFacts && tier !== "full" && !shareFull(view) && view?.reachable && !excluded.has("vps") && !hasOtherFleetNode(fleetFacts.routing) && vpsFirstIn(fleetFacts.routing, early ? rankKeys(["vps", "boat", "colab", "pc", "gcp"], early.cpu).keys : null)) {
+  if (fleetFacts && tier !== "full" && !shareFull(view) && view?.reachable && !hostsLiveGames(view) && !excluded.has("vps") && !hasOtherFleetNode(fleetFacts.routing) && vpsFirstIn(fleetFacts.routing, early ? rankKeys(["vps", "boat", "colab", "pc", "gcp"], early.cpu).keys : null)) {
     const { colab, gcp } = cold();
     return { vps: view, vpsNode: fleetFacts.vpsNode, fleetNodes: [], leases: [], colab, gcp, onVps: IS_VPS, routing: fleetFacts.routing, costOrder: early, ...deferred("vps is first and answered for itself"), boxHop: hop };
   }
@@ -1013,7 +1013,7 @@ export async function placementSnapshot(need, opts = {}) {
   const base = { vps, fleetNodes, vpsNode, hostSshByNode, doorRunnerNodeIds, leases: fleet?.leases ?? [], colab, gcp, onVps: IS_VPS, routing: fleet?.routing ?? null, boxHop: hop, costOrder: orderFor(fleetNodes), closedPlaces };
   if (opts.inputFile) return { ...base, boat: noInputTransport, pc: null };
   const first = cpuRoutingOrder({ routing: base.routing, fleetNodes, vpsNode, costOrder: base.costOrder, closedPlaces })[0];
-  if (tier !== "full" && !shareFull(vps) && first === "vps" && vps?.reachable && !excluded.has("vps")) {
+  if (tier !== "full" && !shareFull(vps) && !hostsLiveGames(vps) && first === "vps" && vps?.reachable && !excluded.has("vps")) {
     return {
       ...base,
       boat: { available: false, deferred: true, error: "not probed: vps is first and reachable" },
