@@ -424,7 +424,7 @@ export function buildCandidates(need, snap) {
   // A box serving live games is the last choice for any job, and no choice at all while it is overloaded.
   if (!need.local && hostsLiveGames(s.vps)) {
     const box = candidates.filter((c) => c.place === "vps");
-    candidates = [...candidates.filter((c) => c.place !== "vps"), ...box.map((c) => (overloaded ? { ...c, busy: overloaded } : c))];
+    candidates = [...candidates.filter((c) => c.place !== "vps"), ...box.map((c) => (overloaded ? { ...c, busy: c.busy ?? overloaded } : c))];
   }
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   const out = [];
@@ -491,7 +491,7 @@ export function buildCandidates(need, snap) {
       continue;
     }
     if (c.busy) {
-      notes.push(`${c.place}: ${c.busy}`);
+      notes.push(`${c.label ?? c.place}: ${c.busy}`);
       waiting.push({ place: c.place, why: c.busy });
       continue;
     }
@@ -801,11 +801,11 @@ function buildRaw(need, snap) {
       const nodeDials = dialsForHost(`fleet:${n.id}`, snap.guardPolicy ?? null);
       const nodeCpuPct = n.telemetry?.cpuPct;
       if (nodeCpuPct != null && nodeCpuPct >= HARD_CPU_PCT) {
-        out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, busy: `busy (CPU ${nodeCpuPct}% >= ${HARD_CPU_PCT}% hard ceiling, spilling to next coolest node)` });
+        out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, label: `fleet ${n.label}`, busy: `busy (CPU ${nodeCpuPct}% >= ${HARD_CPU_PCT}% hard ceiling, spilling to next coolest node)` });
         continue;
       }
       if (nodeDials.spillCpuPct < 100 && nodeCpuPct != null && nodeCpuPct >= nodeDials.spillCpuPct) {
-        out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, busy: `busy (CPU ${nodeCpuPct}% >= ${nodeDials.spillCpuPct}%, spilling to next coolest node)` });
+        out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, label: `fleet ${n.label}`, busy: `busy (CPU ${nodeCpuPct}% >= ${nodeDials.spillCpuPct}%, spilling to next coolest node)` });
         continue;
       }
       const nodeRamTotal = n.hardware?.ramTotalGb ?? n.telemetry?.ramTotalGb;
@@ -813,7 +813,7 @@ function buildRaw(need, snap) {
       if (nodeDials.spillRamPct < 100 && nodeRamTotal > 0 && nodeRamFree != null) {
         const nodeRamUsedPct = Math.round(((nodeRamTotal - nodeRamFree) / nodeRamTotal) * 100);
         if (nodeRamUsedPct >= nodeDials.spillRamPct) {
-          notes.push(`fleet ${n.label}: busy (RAM ${nodeRamUsedPct}% >= ${nodeDials.spillRamPct}%, spilling to next coolest node)`);
+          out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, label: `fleet ${n.label}`, busy: `busy (RAM ${nodeRamUsedPct}% >= ${nodeDials.spillRamPct}%, spilling to next coolest node)` });
           continue;
         }
       }
