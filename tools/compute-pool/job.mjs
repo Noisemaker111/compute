@@ -46,7 +46,7 @@ import {
   openGcp, readyCommand, reapIdleGcpWarm, touchGcpWarm, wasPreempted, writeGcpStatus,
 } from "./gcp.mjs";
 import { decisionsFile, logDecision } from "./decisions.mjs";
-import { commandPrograms, placeFactsNow, historyFor, needWithHistory, readCaps } from "./history.mjs";
+import { prepareBlood, commandPrograms, placeFactsNow, historyFor, needWithHistory, readCaps } from "./history.mjs";
 import { commandLineTools, EXIT_PREFLIGHT, hasDeclaredNeeds, withPreflight } from "./needs.mjs";
 import { parseProvisionTimings, recordProvisionTiming } from "./provision.mjs";
 import { hubDownRecently, hubFetch, listLeases, markHubDown, openLease, reportLease, serviceTokenHeaders } from "./hub.mjs";
@@ -104,9 +104,8 @@ export function yieldReason(pc, maxTempC = PC_GPU_MAX_TEMP_C, { gpu = true, core
 const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
 /** Places that get the caller's tree as git HEAD plus changed files (a fleet machine gets every file instead). */
 // "door" is a Colab runner (colab-runner.mjs): plain ssh through its tunnel; its keeper starts it, no job does.
-// The runner keeps its tools under its own home, and a plain ssh shell does not look there. A new session also
-// lacks the Blood packages a checkout names.
-const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/door/.bin:$HOME/.local/bin:$PATH"\n[ ! -f package.lock ] || blood pkg fetch >/dev/null\n';
+// The runner keeps its tools under its own home, and a plain ssh shell does not look there.
+const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/door/.bin:$HOME/.local/bin:$PATH"\n';
 const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat", "door"]);
 export const timedGitSnapshot = (cwd, ts = performance.now()) => gitSnapshot(cwd).then((ws) => ({ ws, ms: performance.now() - ts }));
 const predictText = (c) => (c.predict ? ` (~${c.predict.s.toFixed(1)} s, ${c.predict.from})` : "");
@@ -831,6 +830,12 @@ async function runJobLive(opts, snap, id, live) {
       if (ws.tgz.length > FLEET_MAX_WORKSPACE) return degraded(`workspace is ${(ws.tgz.length / 1e6).toFixed(0)} MB gz, over the ${FLEET_MAX_WORKSPACE / 1e6} MB a fleet machine takes through the hub`, chosen.place, false);
     }
     remoteCmd = inputs?.cmd ?? remoteCmd;
+    // A fresh runner also needs the packages when a project script invokes Blood indirectly.
+    const workerCommand = (line) => {
+      recordCommand(line);
+      if (chosen.kind === "door") return prepareBlood(line, true);
+      return ws ? prepareBlood(line) : line;
+    };
     const remoteOuts = [...new Set([...opts.outs, ...(inputs?.outs ?? [])])];
     if (inputs?.count) p.info(`command inputs: ${inputs.count} file(s)${inputs.siblings ? " including sibling working files" : ""}`);
 
@@ -919,7 +924,7 @@ async function runJobLive(opts, snap, id, live) {
       if (fleetBash && cross?.builds.length) return degraded("this worker cannot return Windows build products without SSH", chosen.place);
       if (fleetBash && linuxNorm.changes.length) p.info(`os-normalize [${normMode}] (${linuxNorm.changes.join(", ")}): ${linuxNorm.cmd.slice(0, 200)}`);
       const fleetCmd = fleetBash ? remoteCmd : windowsCommandLine(opts.cmdParts);
-      const launch = preflighted(recordCommand(fleetCmd), fleetBash);
+      const launch = preflighted(fleetBash ? workerCommand(fleetCmd) : recordCommand(fleetCmd), fleetBash, fleetCmd);
       const binPath = fleetBash && inputs?.bin.length ? `export PATH="$PWD"/${shQuote(path.posix.relative(ws.remoteRel, ".compute-bin"))}:"$PATH"\n` : "";
       result = await runOnFleetNode(opts.hubCfg, chosen.nodeId, id, binPath + launch, { ...p, out: remoteWatch.out(p.out), err: remoteWatch.out(p.err) }, ac.signal, { ws, outs: remoteOuts, fetchImpl: opts.fetchImpl, kind: chosen.gpu ? "gpu" : "cpu" });
     } else {
@@ -1015,7 +1020,7 @@ async function runJobLive(opts, snap, id, live) {
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
         cmd: (chosen.kind === "door" ? DOOR_PATH : "") + (opts.inputFile ? 'export COMPUTE_INPUTS="$HOME/.cache/compute-pool/inputs-v1"\n' : "") +
-          preflighted(recordCommand(remoteCmd), true, crossUsed ? linuxCmd : remoteCmd, `printf '%s\\n' ${shQuote(startMarker)} >&2`),
+          preflighted(workerCommand(remoteCmd), true, crossUsed ? linuxCmd : remoteCmd, `printf '%s\\n' ${shQuote(startMarker)} >&2`),
         builds: crossUsed?.builds ?? [],
         inputs,
         reportCwd: Boolean(ws),
