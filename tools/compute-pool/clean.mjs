@@ -554,6 +554,10 @@ export async function clean({ home = os.homedir(), apply = false, server = false
   const roots = [".t3/worktrees", "door", ".cache", "Projects"].map((r) => path.join(home, r));
   // Checkouts someone made elsewhere in their home: only their stores are trimmed, nothing there is deleted.
   const elsewhere = process.platform === "win32" ? [] : ls(home).filter((e) => e.isDirectory() && !/^(\.|door$|Projects$)/.test(e.name)).map((e) => path.join(home, e.name));
+  // Queue worktrees keep compiler output between combinations. Only trim their
+  // compiler stores, never treat the checkout or its target as a deletion candidate.
+  const queueRoot = path.join(home, ".queue");
+  if (stat(queueRoot)?.isDirectory()) elsewhere.unshift(queueRoot);
   const [trees, found, other] = await Promise.all([settledWorktrees(home, held, states, by(0.5)), scan(roots, { deadline: by(0.5) }), scan(elsewhere, { deadline: by(0.5) })]);
   whole = trees.whole && found.whole && other.whole;
   const going = trees.remove.map((t) => t.dir);
@@ -562,7 +566,11 @@ export async function clean({ home = os.homedir(), apply = false, server = false
   const under = (dirs, p) => dirs.some((d) => p.startsWith(d + path.sep));
   // No lock guards a build in a scratch store, so one in use or written these two minutes is not trimmed.
   const quiet = [...found.scratch, ...other.scratch].filter((s) => !inUse(held, s) && !writtenSince(s, Date.now() - 120_000, 1, deadline));
-  const live = [...found.stores, ...quiet].filter((s) => !under(going, s)).concat(other.stores);
+  const live = [...found.stores, ...quiet].filter((s) => !under(going, s)).concat(other.stores.filter((s) => {
+    if (!s.startsWith(queueRoot + path.sep)) return true;
+    const checkout = path.join(queueRoot, path.relative(queueRoot, s).split(path.sep)[0]);
+    return !inUse(held, checkout) && !writtenSince(s, Date.now() - 120_000, 1, deadline);
+  }));
   for (const k of ["objects", "stores", "scratch", "targets"]) found[k] = found[k].filter((p) => !under(apart, p));
 
   let rows = [...trees.remove.map((t) => ["settled worktree", t.dir, t]), ...found.leftovers.map((p) => ["left by an earlier clean", p]), ...stale(home, found, held, Date.now(), by(0.6), server)];
@@ -632,7 +640,12 @@ async function vetted(home, rows, held, deadline, log) {
   for (const [reason, p, tree, runnerCopy] of all) {
     // A settled worktree was already asked about its work and its saves.
     const got = await vet(p, { deadline, runnerCopy: Boolean(runnerCopy || tree) });
-    const day = reason.startsWith("temp file") && got.newest > Date.now() - 24 * HOUR;
+    const install = reason === "dependencies of idle runner build";
+    if (install && !got.keep) {
+      const tracked = await sh("git", ["-C", path.dirname(p), "ls-files", "--", "node_modules"], { timeout: Math.max(1, deadline - Date.now()) });
+      if (!tracked.ok || tracked.out || inUse(held, path.dirname(p))) got.keep = "cannot verify an unused, untracked install";
+    }
+    const day = (install || reason.startsWith("temp file")) && got.newest > Date.now() - 24 * HOUR;
     if (tree ? got.keep === "not checked in time" : got.keep || day) left.set(p, got.keep ?? "written inside the last day");
     else keep.push([reason, p, tree, got.bytes]);
   }
