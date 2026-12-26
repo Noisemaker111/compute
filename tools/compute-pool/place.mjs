@@ -40,7 +40,7 @@ import { pcOverTarget } from "./pc-budget.mjs";
 import { dialsForHost, HARD_CPU_PCT, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
 import { hostsLiveGames, liveHostOverloaded, readClosedPlaces } from "./game-host.mjs";
-import { RUNNERS } from "./colab-runner.mjs";
+import { readColabDoor, RUNNERS, stateFile } from "./colab-runner.mjs";
 import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
 
 // Colab accelerators, cheapest first, with the VRAM each one has.
@@ -880,7 +880,8 @@ function buildRaw(need, snap) {
       }
       if (need.gpu && !tiers.length) notes.push(`colab: no GPU has ${need.vramGb} GB VRAM`);
       else {
-        const full = RUNNERS.every((r) => (colab.sessions || []).some((s) => s.name === r.name));
+        // Where the runners are kept, both of the account's sessions are theirs, also while one of them is starting again.
+        const full = RUNNERS.every((r) => readColabDoor(stateFile(r)).at);
         const reqTiers = need.gpu ? tiers : full && !need.quiet ? [] : ["CPU"];
         const readyTiers = [];
         const cooled = [];
