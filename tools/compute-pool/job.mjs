@@ -364,7 +364,7 @@ async function runJobLive(opts, snap, id, live) {
   decision.overflow = [];
   for (const n of notes) p.info(`passed over ${n}`);
   // Busy, not unable: the CLI asks again until one has room (compute.mjs runWithRetry).
-  if (!candidates.length) waiting = placement.waiting;
+  if (!candidates.length) waiting = placement.waiting ?? [];
   if (!candidates.length) return degraded(`no place can take need "${need.text}"${quietMissing(need, notes)}`, null, true, { record: !snap.deferredPlaces?.length && (!waiting.length || Boolean(opts.noWait)) });
   // Only vps was looked at (Boat, the PC and fleet machines were deferred because vps comes first): if vps cannot take
   // it, nothing tried, so the CLI probes every place in order instead of falling to whatever else was in this snapshot.

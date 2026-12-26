@@ -167,3 +167,9 @@ test("a job that needs a file from its host goes to a rented machine only when t
   assert.deepEqual(ask(9, { load: 9 }).waiting.map((w) => w.place), ["vps"]);
   assert.deepEqual(ask(9, { load: 9, ...holds }).waiting.map((w) => w.place), ["colab:door-runner", "vps"]);
 });
+
+test("a --here job on a PC too busy beside a game waits for it", () => {
+  const pc = { local: true, activeGames: [{ name: "Game" }], ramTotalGb: 64, ramFreeGb: 40, cpuPct: 99, cores: 16 };
+  const r = buildCandidates(parseNeed("cpu"), { here: true, pc });
+  assert.deepEqual([r.candidates.length, r.waiting?.[0]?.place], [0, "pc"]);
+});
