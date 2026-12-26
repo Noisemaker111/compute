@@ -52,7 +52,7 @@ function shellScript(words, i) {
   return word.startsWith('"') ? unquote(word).replace(/\\(["\\$`])/g, "$1") : unquote(word);
 }
 
-function* commandTools(words) {
+function* commandTools(words, visit) {
   for (let i = 0; i < words.length;) {
     const word = words[i++];
     if (ASSIGNMENT.test(word)) continue;
@@ -73,9 +73,10 @@ function* commandTools(words) {
     }
     if (SHELLS.has(name)) {
       const script = shellScript(words, i);
-      if (script != null) yield* toolRequirements(script);
+      if (script != null) yield* toolRequirements(script, visit);
       return;
     }
+    visit?.(program, words[i]);
     const family = toolFamily(name);
     if (family) yield { name, family, bare: !/[\\/]/.test(program) };
     if (name !== "watch-run" || words[i] !== "run") return;
@@ -85,7 +86,7 @@ function* commandTools(words) {
   }
 }
 
-function* toolRequirements(cmd) {
+function* toolRequirements(cmd, visit) {
   let words = [];
   let nested = 0;
   for (const word of unwrap(String(cmd).trim()).match(SHELL_WORD) ?? []) {
@@ -93,11 +94,23 @@ function* toolRequirements(cmd) {
     if (word === ")") nested--;
     if (nested || word === ")" || word.startsWith("#")) continue;
     if (SEPARATOR.test(word)) {
-      yield* commandTools(words);
+      yield* commandTools(words, visit);
       words = [];
     } else words.push(word);
   }
-  yield* commandTools(words);
+  yield* commandTools(words, visit);
+}
+
+/** Only the worker has the package cache the compiler will read. Reuse the shell walk so
+ * arguments, quoted messages and explicit package management stay untouched. */
+export function prepareBlood(cmd, freshRunner = false) {
+  if (!freshRunner && !cmd.includes("blood")) return cmd;
+  let first;
+  Array.from(toolRequirements(cmd, (program, verb) => {
+    if (program === "blood") first ??= unquote(verb ?? "");
+  }));
+  if (first === "pkg" || (!freshRunner && !["check", "test", "build", "bench", "lint", "run", "verify"].includes(first))) return cmd;
+  return "if [ -f package.lock ]; then blood pkg fetch >/dev/null || exit $?; fi\n" + cmd;
 }
 
 /** Toolchains required by every segment, including commands wrapped by env, timeout, nice, time, watch-run or `sh -c`. */

@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildBakeScript, declaredToolchains, scanRepoToolchains } from "./toolchains.ts";
 import { describeFacts, factsFor, factsKey, parseProbe, PROBE_PS1, PROBE_SH, probePs1Args, readSeeds, recordPreflight, saveProbe } from "./facts.mjs";
-import { commandPrograms } from "./history.mjs";
+import { commandPrograms, prepareBlood } from "./history.mjs";
 import { commandLineTools, EXIT_PREFLIGHT, LIBRARY_TOOLS, manifestNeedTokens, needsMissing, preflightMissing, preflightScript, withPreflight } from "./needs.mjs";
 import { canRepairCommand, missingDependency, recoverableInputs } from "./workspace-inputs.mjs";
 import { ALLOWED_TOOLS, isAllowedJava, isAllowedTool, needsProvision, parseProvisionTimings, provisionScript, recordProvisionTiming } from "./provision.mjs";
@@ -517,4 +517,13 @@ test("compute --file loads a CRLF script file cleanly and rejects trailing comma
   const parsed = parseRunArgs(["--need", "quiet,os=linux,tool=cargo", "--file", file]);
   assert.deepEqual(parsed.cmdParts, ["set -euo pipefail\ncargo check\ncargo clippy -- -D warnings\n"]);
   assert.throws(() => parseRunArgs(["--file", file, "--", "echo", "hi"]), /--file cannot be combined/);
+});
+
+test("remote Blood work fetches locked packages on the worker before invoking the compiler", () => {
+  for (const cmd of ["blood check", "timeout 280 blood test", "time blood build -o bin", "blood lint && blood test"]) {
+    assert.equal(prepareBlood(cmd), "if [ -f package.lock ]; then blood pkg fetch >/dev/null || exit $?; fi\n" + cmd);
+  }
+  for (const cmd of ["echo blood check", "blood --version", "blood pkg fetch && blood test", "bun test"]) {
+    assert.equal(prepareBlood(cmd), cmd);
+  }
 });
