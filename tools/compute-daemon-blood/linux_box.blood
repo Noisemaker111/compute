@@ -14,6 +14,8 @@ pub const HISTORY_SNAPSHOTS: u64 = 61u64
 pub const HOST_SHARE_WINDOW_MS: u64 = 10_000u64
 pub const HOST_SHARE_HEADROOM_CORES: f64 = 1.0
 pub const ABANDONED_ZOMBIE_MIN_AGE_MS: u64 = 300_000u64
+pub const ORPHAN_CW_MIN_AGE_MS: u64 = 120_000u64
+pub const ORPHAN_STUCK_MIN_AGE_MS: u64 = 7_200_000u64
 
 priv fn read_text_trimmed(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text(path)?.trim() } catch { _ => "" }
@@ -997,6 +999,190 @@ pub fn reap_abandoned_zombies(now_ms: u64) needs { std.sys.Fs, std.sys.Process, 
             let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { _ => continue }
             let clip: str = if cmd_s.len() > 140u64 { cmd_s[0u64..cmd_s.floor_char_boundary(140u64)].clone() } else { cmd_s }
             std.sys.Stdio.eprintln("compute-daemon: reaped abandoned zombie pid=${pid} scope=${d} (${clip})")
+        }
+    }
+}
+
+// ---------- Orphan process reaper (`reap_orphan_processes`) ----------
+
+priv fn path_basename(s: str) -> str {
+    let parts: Vec<str> = s.split("/")
+    if parts.is_empty() { s } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn is_shell_name(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "dash" || name == "zsh"
+}
+
+/// Never touch real daemons, agent hosts, game servers, or fleet infrastructure.
+pub fn is_protected_process_cmd(cmd: str) -> bool {
+    let lo: str = to_lower_ascii(cmd)
+    if lo.contains("systemd") || lo.contains("t3.service") || lo.contains("t3-code") || lo.contains("t3-server") ||
+        lo.contains("claude") || lo.contains("codex") || lo.contains("shootergameserver") ||
+        lo.contains("arkascendedserver") || lo.contains("ark-server") || lo.contains("ark-map") ||
+        lo.contains("mchyper-server") || lo.contains("openark-panel") || lo.contains("kache-engine") ||
+        lo.contains("deadbolt") || lo.contains("compute-daemon") || lo.contains("compute-worker") ||
+        lo.contains("vigild") || lo.contains("ark-stream") || lo.contains("runner.") ||
+        lo.contains("prober.ts") || lo.contains("ssh-mux") {
+        return true
+    }
+    let toks: Vec<str> = split_ws(lo)
+    if !toks.is_empty() {
+        let base0: str = path_basename(toks[0u64])
+        if base0 == "t3" || base0 == "ark" { return true }
+    }
+    false
+}
+
+/// Extracts the job ID `<id>` from an orphaned `bash /tmp/cw-<id>.sh` or `flock .../tmp/cw-<id>.*` process.
+pub fn extract_cw_job_id(cmd: str) -> Option<str> {
+    let toks: Vec<str> = split_ws(cmd)
+    if toks.len() < 2u64 { return .None }
+    let base0: str = to_lower_ascii(path_basename(toks[0u64]))
+    let is_sh: bool = is_shell_name(base0)
+    let is_fl: bool = base0 == "flock"
+    if !is_sh && !is_fl { return .None }
+    for i in 1u64..toks.len() {
+        let tok: str = toks[i]
+        if tok.starts_with("/tmp/cw-") {
+            let rest: str = tok[8u64..tok.len()].clone()
+            if is_sh && rest.ends_with(".sh") && rest.len() > 3u64 {
+                return .Some(rest[0u64..(rest.len() - 3u64)].clone())
+            }
+            if is_fl {
+                let dot_opt: Option<u64> = try { .Some(rest.find(".")?) } catch { NotFound {} => .None }
+                if dot_opt is .Some(dot) {
+                    if dot > 0u64 { return .Some(rest[0u64..dot].clone()) }
+                } else if !rest.is_empty() {
+                    return .Some(rest)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// True for long-stuck one-off `/tmp/*.sh` scripts or `sleep infinity`.
+pub fn is_stuck_tmp_or_sleep_cmd(cmd: str) -> bool {
+    let toks: Vec<str> = split_ws(cmd)
+    if toks.is_empty() { return false }
+    let base0: str = to_lower_ascii(path_basename(toks[0u64]))
+    if base0 == "sleep" && toks.len() >= 2u64 && toks[1u64] == "infinity" {
+        return true
+    }
+    if toks[0u64].starts_with("/tmp/") && toks[0u64].ends_with(".sh") {
+        return true
+    }
+    if is_shell_name(base0) {
+        for i in 1u64..toks.len() {
+            let tok: str = toks[i]
+            if tok.starts_with("/tmp/") && tok.ends_with(".sh") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Decides whether a process is a safe orphan to reap, returning the reason or `.None`.
+pub fn classify_orphan_proc(
+    ppid: u64,
+    uid: u64,
+    self_uid: u64,
+    age_ms: u64,
+    cmd: str,
+    active_worker_jobs: Option<Set<str>>,
+) -> Option<str> {
+    if ppid != 1u64 || self_uid == 0u64 || uid != self_uid { return .None }
+    let trimmed: str = cmd.trim()
+    if trimmed.is_empty() || is_protected_process_cmd(trimmed) { return .None }
+    if extract_cw_job_id(trimmed) is .Some(job_id) {
+        match active_worker_jobs {
+            .Some(active) => {
+                if !active.contains(job_id) && age_ms >= ORPHAN_CW_MIN_AGE_MS {
+                    return .Some("orphaned compute job ${job_id}")
+                }
+                return .None
+            },
+            .None => {
+                if age_ms >= ORPHAN_STUCK_MIN_AGE_MS {
+                    return .Some("stale compute job ${job_id}")
+                }
+                return .None
+            },
+        }
+    }
+    if is_stuck_tmp_or_sleep_cmd(trimmed) && age_ms >= ORPHAN_STUCK_MIN_AGE_MS {
+        return .Some("stuck orphan >2h")
+    }
+    .None
+}
+
+priv fn parse_proc_status_ppid_uid(txt: str) -> (u64, u64) {
+    let ppid: u64 = 0u64
+    let uid: u64 = 0u64
+    let saw_uid: bool = false
+    for line in txt.lines() {
+        if line.starts_with("PPid:") {
+            let parts: Vec<str> = split_ws(line)
+            if parts.len() >= 2u64 {
+                ppid = try { std.num.parse_u64(parts[1u64])? } catch { _ => 0u64 }
+            }
+        } else if line.starts_with("Uid:") {
+            let parts: Vec<str> = split_ws(line)
+            if parts.len() >= 2u64 {
+                uid = try { std.num.parse_u64(parts[1u64])? } catch { _ => 0u64 }
+                saw_uid = true
+            }
+        }
+    }
+    (ppid, if saw_uid { uid } else { 0u64 })
+}
+
+pub fn reap_orphan_processes(now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, SysShim } {
+    if !(std.os.target() is std.os.Os.Linux) { return }
+    let self_uid: u64 = os_uid()
+    if self_uid == 0u64 { return }
+    let self_pid: u64 = std.sys.Process.pid().to_u64()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc")? } catch { _ => return }
+    let worker_checked: bool = false
+    let active_jobs: Option<Set<str>> = .None
+    for e in entries {
+        if !(e.kind is std.sys.FileKind.Dir) || !is_all_digits(e.name) { continue }
+        let pid: u64 = try { std.num.parse_u64(e.name)? } catch { _ => continue }
+        if pid <= 1u64 || pid == self_pid { continue }
+        let status_txt: str = read_text_raw("/proc/${pid}/status")
+        if status_txt.is_empty() { continue }
+        let (ppid, uid): (u64, u64) = parse_proc_status_ppid_uid(status_txt)
+        if ppid != 1u64 || uid != self_uid { continue }
+        let raw_cmd: Vec<u8> = try { std.sys.Fs.read("/proc/${pid}/cmdline")? } catch { _ => continue }
+        let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_cmd.len())
+        for k in 0..raw_cmd.len() {
+            clean.push_byte(if raw_cmd[k] == 0u8 { 32u8 } else { raw_cmd[k] })
+        }
+        let cmd_s: str = try { clean.to_str()?.trim() } catch { _ => "" }
+        if cmd_s.is_empty() { continue }
+        if extract_cw_job_id(cmd_s).is_some() && !worker_checked {
+            active_jobs = read_worker_active_jobs()
+            worker_checked = true
+        }
+        let age_ms: u64 = match os_file_stat("/proc/${pid}") {
+            .Some(st) if now_ms >= st.mtime_ms => now_ms - st.mtime_ms,
+            _ => 0u64,
+        }
+        let active_copy: Option<Set<str>> = match active_jobs {
+            .Some(s) => {
+                let cp: Set<str> = Set.new<str>()
+                let iv: [str] = s.items_view()
+                for idx in 0..iv.len() { let _ = cp.insert(iv[idx].clone()) }
+                .Some(cp)
+            },
+            .None => .None,
+        }
+        if classify_orphan_proc(ppid, uid, self_uid, age_ms, cmd_s, active_copy) is .Some(why) {
+            let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { _ => continue }
+            let clip: str = if cmd_s.len() > 140u64 { cmd_s[0u64..cmd_s.floor_char_boundary(140u64)].clone() } else { cmd_s }
+            std.sys.Stdio.eprintln("compute-daemon: reaped ${why} pid=${pid} age=${age_ms / 1000u64}s (${clip})")
         }
     }
 }

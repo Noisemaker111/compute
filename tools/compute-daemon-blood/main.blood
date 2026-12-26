@@ -343,7 +343,7 @@ priv fn win_runner_sampler_loop(
 priv fn linux_tick_loop(
     ctx: DaemonContext,
     tick_ms: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, SysShim } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, SysShim } {
     let cores: u64 = std.sync.Shared.with_mutex<LinuxShared, u64>(ctx.linux, { st => st.cores })
     let t3_uid: u64 = std.sync.Shared.with_mutex<LinuxShared, u64>(ctx.linux, { st => st.t3_uid })
     let logins: Map<str, str> = read_passwd_logins()
@@ -421,7 +421,9 @@ priv fn linux_tick_loop(
                     st.top_ring = trimmed
                 }
             })
-            reap_abandoned_zombies(os_unix_ms())
+            let reap_now: u64 = os_unix_ms()
+            reap_abandoned_zombies(reap_now)
+            reap_orphan_processes(reap_now)
         }
     }
 }

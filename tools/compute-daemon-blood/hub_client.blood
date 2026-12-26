@@ -411,3 +411,72 @@ pub fn read_worker_limits() -> WorkerLimitsResult needs { std.sys.Fs, std.sys.En
         std.json.Bad { .. } => WorkerLimitsResult { limits_raw: .None, live: false, node_id: .None, why: .Some("fleet worker returned invalid json") },
     }
 }
+
+/// Parses `activeJobs[].jobId` from compute-worker's `GET /status` JSON.
+pub fn parse_worker_active_jobs_json(body: str) -> Option<Set<str>> {
+    try {
+        let sc: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+        let out: Set<str> = Set.new<str>()
+        if sc.get_field("activeJobs")? is .Some(arr) {
+            let arr = arr
+            if arr.kind()? is std.json.Kind.Array {
+                loop {
+                    let elem_opt: Option<std.json.Cursor> = arr.next_elem()?
+                    let .Some(elem) = elem_opt else { break }
+                    if elem.opt_str("jobId")? is .Some(jid) {
+                        if !jid.is_empty() { let _ = out.insert(jid) }
+                    }
+                }
+            }
+        }
+        .Some(out)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Queries local compute-worker `GET /status` for active job IDs.
+/// Returns `.Some(empty)` when no worker config exists on this host, `.Some(ids)` when answered,
+/// or `.None` when a worker is configured but unreachable/unparseable.
+pub fn read_worker_active_jobs() -> Option<Set<str>> needs { std.sys.Fs, std.sys.Env, http.Client } {
+    let cfg_path: str = match std.sys.Env.var("COMPUTE_WORKER_CONFIG") {
+        .Some(p) if !p.is_empty() => p,
+        _ => std.path.join(std.path.join(user_home(), ".compute-worker"), "config.json"),
+    }
+    let txt: str = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        _ => return .Some(Set.new<str>()),
+    }
+    let port: u64 = 0u64
+    let token: str = ""
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        port = c.opt_u64("controlPort")? ?? 0u64
+        token = c.opt_str("controlToken")? ?? ""
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if port == 0u64 || token.is_empty() {
+        return .None
+    }
+    let url: str = "http://127.0.0.1:${port}/status"
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 1_000u64,
+            headers_ms: 1_000u64,
+            total_ms: 1_000u64,
+            idle_ms: 1_000u64,
+        })
+    req = try { req.with_bearer(token)? } catch { _ => return .None }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return .None,
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    let body: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { std.Malformed { .. } => return .None }
+    parse_worker_active_jobs_json(body)
+}
