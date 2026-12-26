@@ -678,6 +678,69 @@ export function autoDue(home = os.homedir(), now = Date.now()) {
   return true;
 }
 
+/** Scheduled passes only touch build caches. Never settle checkouts, reap processes or expire /tmp. */
+export async function workerCaches(home, apply, log = console.log, usage = diskPct) {
+  const before = freeGb(home);
+  if (usage(home) < AUTO_PCT) return;
+  const deadline = Date.now() + AUTO_MS;
+  const roots = ["door", "door2", ".cache", ".queue", ".t3/worktrees", "Projects"]
+    .map((r) => path.join(home, r)).filter((r) => stat(r)?.isDirectory());
+  const found = await scan(roots, { deadline });
+  const held = heldPaths();
+  const exe = path.join(home, ".blood/default/blood");
+  const cutoff = Date.now() - (usage(home) >= FULL_PCT ? 1 : 12) * HOUR;
+  const candidates = [];
+  // Keep checkouts and queue output. Only remove recognised builds in disposable runner/cache locations.
+  for (const p of [...found.targets, ...found.scratch, ...found.stores]) {
+    const rel = path.relative(home, p);
+    if (!/^(door\/(?:\.cache\/|[^/]+\.slots\/\d+\/)|door2\/wt\/|\.cache\/mc-hyper\/(?:c|wt|truth\/build)\/)/.test(rel)) continue;
+    if (!found.targets.includes(p) && !isScratchStore(ls(p).map(e => e.name))) continue;
+    if (!writtenSince(p, cutoff, 1, deadline)) candidates.push([p, cutoff]);
+  }
+  const door = path.join(home, "door");
+  const depCutoff = Date.now() - 12 * HOUR;
+  for (const e of (roots.includes(door) ? ls(door) : []).filter(e => e.isDirectory() && e.name.endsWith(".slots"))) {
+    const slots = path.join(door, e.name);
+    for (const n of ls(slots).filter(n => n.isDirectory() && /^\d+$/.test(n.name))) {
+      const dir = path.join(slots, n.name);
+      const modules = path.join(dir, "node_modules");
+      if (!stat(modules)?.isDirectory() || !stat(path.join(modules, ".modules.yaml"))?.isFile() ||
+          !stat(path.join(dir, "pnpm-lock.yaml"))?.isFile() || writtenSince(dir, depCutoff, 2, deadline)) continue;
+      const gitdir = path.join(door, e.name.slice(0, -6), ".git", "worktrees", n.name);
+      try {
+        if (fs.readFileSync(path.join(dir, ".git"), "utf8").trim() !== "gitdir: " + gitdir) continue;
+      } catch { continue; }
+      const tracked = await sh("git", ["-C", dir, "ls-files", "--", "node_modules"]);
+      if (tracked.ok && !tracked.out) candidates.push([modules, depCutoff]);
+    }
+  }
+  for (const [p, since] of candidates) {
+    if (Date.now() >= deadline || usage(home) < AUTO_PCT) break;
+    const owner = p.match(/^.*\.slots\/\d+(?=\/)/)?.[0] ?? path.dirname(p);
+    if (slotHeld(p) || inUse(held, owner)) continue;
+    const got = await vet(p, { deadline });
+    if (got.keep || got.newest > since || inUse(heldPaths(), owner) || slotHeld(p) || writtenSince(p, since, 1, deadline)) continue;
+    if (apply) {
+      const aside = setAside(p);
+      if (!aside) continue;
+      await discard([aside], deadline);
+      if (stat(aside)) { log("unfinished " + aside); continue; }
+    }
+    log((apply ? "removed " : "idle ") + (got.bytes / GIB).toFixed(2) + " GiB " + p);
+  }
+  if (stat(exe) && Date.now() < deadline) {
+    const quiet = [...found.stores, ...found.scratch].filter(p => {
+      const [root, repo] = path.relative(home, p).split(path.sep);
+      const owner = root === ".queue" ? path.join(home, root, repo) : path.dirname(p);
+      return stat(p)?.isDirectory() && !inUse(held, owner) && !writtenSince(p, Date.now() - 120000, 1, deadline);
+    });
+    for (const line of await trimStores(exe, quiet, apply, deadline)) log(line);
+    const r = await sh(exe, ["cache", "prune", "--max-gb", String(BLOOD_CACHE_MAX_GB), ...(apply ? [] : ["--dry-run"])], { cwd: home });
+    log("Blood cache " + (r.ok ? r.out.split("\n").pop() : why(r)));
+  }
+  log("worker caches " + before.toFixed(1) + " -> " + freeGb(home).toFixed(1) + " GiB free");
+}
+
 export async function main(argv) {
   const [host, ...more] = argv.filter((a) => !a.startsWith("-"));
   const unknown = [...more, ...argv.filter((a) => a.startsWith("-") && !["--apply", "--auto", "--dry-run", "--server"].includes(a))];
@@ -687,6 +750,7 @@ export async function main(argv) {
   }
   if (host) return remoteClean(host, { apply: argv.includes("--apply") });
   if (argv.includes("--server")) {
+    if (argv.includes("--auto")) return workerCaches(os.homedir(), argv.includes("--apply"));
     await clean({ apply: argv.includes("--apply"), server: true, budget: Number(process.env.COMPUTE_CLEAN_BUDGET_MS) || PREVIEW_MS });
     return 0;
   }

@@ -1,0 +1,10 @@
+[Unit]
+Description=Trim idle build caches for %i
+[Service]
+Type=oneshot
+User=%i
+Environment=HOME=/home/%i PATH=/home/%i/.blood/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/node /opt/checks/compute/tools/compute-pool/clean.mjs --server --auto --apply
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes

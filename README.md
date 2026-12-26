@@ -127,3 +127,5 @@ For hosting on Cloudflare, follow [the deployment guide](docs/quickstart.md#6-se
 - [Contributing](CONTRIBUTING.md) — Running `node scripts/check.mjs`, hermetic test rules, and Tear concurrent model tests.
 - [Security Policy](SECURITY.md) — Responsible vulnerability disclosure and scope.
 - [License](LICENSE) — MIT License.
+
+On Linux workers with the compute checkout under `/opt/checks`, install the two `tools/compute-pool/compute-clean@.*` units under `/etc/systemd/system` and enable `compute-clean@USER.timer` for each agent account under `/home` without its own cleaner. Every 15 minutes it checks disk use as that user. At 80% it trims compiler caches and removes recognized runner builds idle 12 hours. At 90% it shortens build retention to one hour. Runner pnpm installs still need 12 hours idle. This pass leaves checkouts, temporary files and processes alone. Preview with `node tools/compute-pool/clean.mjs --server --auto`.
