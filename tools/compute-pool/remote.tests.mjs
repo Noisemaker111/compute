@@ -36,7 +36,7 @@ on_bash.gate(test)("the remote sees sibling working files and ignored inputs and
   const cmd = `cat ../../${path.basename(sibling)}/helper.js ../.runs/input.txt; test ! -e ../../${path.basename(sibling)}/.env && printf output > ../.runs/new.txt`;
   const result = await run(remoteScript, ws, cmd, { cache, inputs: plan });
   assert.equal(result.code, 0, result.err.join("\n"));
-  assert.match(result.out.join("\n"), /sibling sourceignored input/);
+  assert.match(result.out.join(""), /sibling sourceignored input/);
   const outputs = await applyOutputs(result.outTgz, { root: dir, dest: path.join(dir, "src") });
   assert.deepEqual(outputs.auto, [".runs/new.txt"]);
   assert.equal(readFileSync(path.join(dir, ".runs/new.txt"), "utf8"), "output");
