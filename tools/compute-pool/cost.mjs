@@ -176,7 +176,7 @@ export function costLines({ vps, colab, gcp, boat, cloudflare, pc, gcpPrices, ro
   L.push(`${vpsLabel}: $${vpsMonthly}/mo flat, $0 per job${vps?.reachable ? ` | now ${Math.max(0, vps.cores - vps.load1).toFixed(1)}/${vps.cores} cores idle, ${vps.ramAvailGb}/${vps.ramTotalGb} GB RAM free, ${vps.diskFreeGb} GB disk free` : ""}`);
   L.push(`  ${use("vps")}`);
   const rates = Object.entries(COLAB_CU_PER_HOUR).map(([k, v]) => `${k} ${v.cu}${v.measured ? "" : "?"}`).join(", ");
-  const bal = colab?.balanceCu != null ? `${colab.balanceCu.toFixed(1)} CU left, burning ${colab.rateCuPerHour.toFixed(2)} CU/h${colab.hoursLeft != null ? ` (${colab.hoursLeft} h at this rate)` : ""}` : colab?.available ? "balance not read (--fast)" : `unavailable${colab?.error ? ` (${colab.error})` : ""}`;
+  const bal = colab?.balanceCu != null ? `${colab.balanceCu.toFixed(1)} CU left, burning ${colab.rateCuPerHour.toFixed(2)} CU/h${colab.hoursLeft != null ? ` (${Math.floor(colab.hoursLeft / 24)} days at this rate)` : ""}` : colab?.available ? "balance not read (--fast)" : `unavailable${colab?.error ? ` (${colab.error})` : ""}`;
   L.push(`Colab: ${bal} | CU/h ${rates} (? = estimate)`);
   if (colab?.balanceCu != null) {
     const p = expiringPace({ left: colab.balanceCu, deadline: new Date(now + COLAB_CU_EXPIRY_DAYS * 864e5).toISOString(), used7d: d7.colab?.cu ?? 0, now });

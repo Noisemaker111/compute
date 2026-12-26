@@ -580,10 +580,36 @@ export async function probeColab({ fast = false } = {}) {
   if (!exe) return { available: false, error: IS_VPS ? "run from the PC for Colab CU" : "colab CLI not found", sessions };
   if (fast) return { available: true, balanceCu: null, rateCuPerHour: null, hoursLeft: null, sessions, fast: true };
   if (isRealCloudBlocked()) return { available: false, error: "disabled (COMPUTE_ALLOW_REAL_CLOUD=0)", sessions };
-  const uRes = await runAsync(exe, ["usage"], { timeout: 10000, env: { COLAB_CLI_ASSIGN_RETRIES: "0" } });
+  // The read takes 4 to 15 s on a busy PC, so a fresh one is reused and a failed one shows the last with its age.
+  const last = lastColabUsage();
+  if (last && last.ageMs < COLAB_USAGE_FRESH_MS) return { available: true, ...last.usage, readAt: last.readAt, sessions };
+  const uRes = await runAsync(exe, ["usage"], { timeout: 40_000, env: { COLAB_CLI_ASSIGN_RETRIES: "0" } });
   const usage = parseColabUsage(`${uRes.stdout}\n${uRes.stderr}`);
-  if (!usage && !uRes.ok) return { available: false, error: (uRes.stderr || uRes.stdout || "colab usage failed").slice(0, 160), sessions };
-  return { available: true, ...(usage || { balanceCu: null, rateCuPerHour: null, hoursLeft: null }), sessions };
+  if (usage) {
+    const readAt = new Date().toISOString();
+    try {
+      mkdirSync(path.dirname(colabUsageFile()), { recursive: true });
+      writeFileSync(colabUsageFile(), `${JSON.stringify({ readAt, usage })}\n`);
+    } catch {}
+    return { available: true, ...usage, readAt, sessions };
+  }
+  const error = (uRes.stderr || uRes.stdout || "colab usage gave no answer in 40 s").slice(0, 160);
+  if (last) return { available: true, ...last.usage, readAt: last.readAt, error, sessions };
+  return { available: false, error, sessions };
+}
+
+const COLAB_USAGE_FRESH_MS = 5 * 60_000;
+const colabUsageFile = () => path.join(fleetStateDir(), "colab-usage.json");
+
+/** The last balance Colab gave, with its age, or null. */
+export function lastColabUsage(now = Date.now()) {
+  try {
+    const { readAt, usage } = JSON.parse(readFileSync(colabUsageFile(), "utf8"));
+    const ageMs = now - Date.parse(readAt);
+    return usage?.balanceCu != null && ageMs >= 0 ? { readAt, usage, ageMs } : null;
+  } catch {
+    return null;
+  }
 }
 
 async function probeT3Link(vps) {
@@ -683,7 +709,7 @@ export function printStatus(snap, elapsedMs, hostLoad = readHostLoad()) {
       const sess = colab.sessions.length ? colab.sessions.map((s) => `${s.name}(${s.hardware})`).join(", ") : "none";
       const cuStr = colab.fast
         ? "CU skipped (--fast)"
-        : `${colab.balanceCu != null ? colab.balanceCu.toFixed(2) : "?"} CU${colab.rateCuPerHour != null ? ` burning ${colab.rateCuPerHour.toFixed(2)} CU/h` : ""}`;
+        : `${colab.balanceCu != null ? colab.balanceCu.toFixed(2) : "?"} CU${colab.rateCuPerHour != null ? ` burning ${colab.rateCuPerHour.toFixed(2)} CU/h` : ""}${colab.hoursLeft != null ? `, ${Math.floor(colab.hoursLeft / 24)} days at this rate` : ""}${colab.error ? ` (read ${Math.round((Date.now() - Date.parse(colab.readAt)) / 60_000)} min ago; now: ${colab.error})` : ""}`;
       console.log(`Colab CU: ${cuStr} | live sessions: ${sess}`);
     } else if (!IS_VPS) {
       console.log(`Colab CU: unavailable (${colab.error || "not configured"})`);
