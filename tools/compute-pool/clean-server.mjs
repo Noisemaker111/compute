@@ -159,6 +159,197 @@ export function idleRunnerCopies(home, { now = Date.now(), recent }) {
 /** Download caches: each tool fetches again what it lacks. */
 export const DOWNLOAD_CACHES = [".npm/_cacache", ".cache/pip", ".cache/go-build"];
 
+export const ORPHAN_CW_MIN_AGE_MS = 120_000;
+export const ORPHAN_STUCK_MIN_AGE_MS = 2 * HOUR;
+
+const PROTECTED_SUBSTRINGS = [
+  "systemd",
+  "t3.service",
+  "t3-code",
+  "t3-server",
+  "claude",
+  "codex",
+  "shootergameserver",
+  "arkascendedserver",
+  "ark-server",
+  "ark-map",
+  "mchyper-server",
+  "openark-panel",
+  "kache-engine",
+  "deadbolt",
+  "compute-daemon",
+  "compute-worker",
+  "vigild",
+  "ark-stream",
+  "runner.",
+  "prober.ts",
+  "ssh-mux",
+];
+const SHELL_NAMES = new Set(["sh", "bash", "dash", "zsh"]);
+
+/** Never touch real daemons, agent hosts, game servers, or fleet infrastructure. */
+export function isProtectedProcessCmd(cmd) {
+  const lo = String(cmd || "").toLowerCase();
+  if (PROTECTED_SUBSTRINGS.some((s) => lo.includes(s))) return true;
+  const first = lo.trim().split(/\s+/)[0] || "";
+  const base0 = first.split("/").pop();
+  return base0 === "t3" || base0 === "ark";
+}
+
+/** Extracts `<id>` from an orphaned `bash /tmp/cw-<id>.sh` or `flock .../tmp/cw-<id>.*` process. */
+export function extractCwJobId(cmd) {
+  const toks = String(cmd || "").trim().split(/\s+/).filter(Boolean);
+  if (toks.length < 2) return null;
+  const base0 = toks[0].split("/").pop().toLowerCase();
+  const isSh = SHELL_NAMES.has(base0);
+  const isFlock = base0 === "flock";
+  if (!isSh && !isFlock) return null;
+  for (let i = 1; i < toks.length; i++) {
+    const tok = toks[i];
+    if (!tok.startsWith("/tmp/cw-")) continue;
+    const rest = tok.slice(8);
+    if (isSh && rest.endsWith(".sh") && rest.length > 3) return rest.slice(0, -3);
+    if (isFlock) {
+      const dot = rest.indexOf(".");
+      if (dot > 0) return rest.slice(0, dot);
+      if (dot < 0 && rest) return rest;
+    }
+  }
+  return null;
+}
+
+/** True for long-stuck one-off `/tmp/*.sh` scripts or `sleep infinity`. */
+export function isStuckTmpOrSleepCmd(cmd) {
+  const toks = String(cmd || "").trim().split(/\s+/).filter(Boolean);
+  if (!toks.length) return false;
+  const base0 = toks[0].split("/").pop().toLowerCase();
+  if (base0 === "sleep" && toks[1] === "infinity") return true;
+  if (toks[0].startsWith("/tmp/") && toks[0].endsWith(".sh")) return true;
+  if (SHELL_NAMES.has(base0)) return toks.slice(1).some((t) => t.startsWith("/tmp/") && t.endsWith(".sh"));
+  return false;
+}
+
+/** Decides whether a Linux process is a safe orphan to reap, returning the reason or null. */
+export function classifyOrphanProcess({ ppid, uid, selfUid, ageMs, cmd, activeWorkerJobs }) {
+  if (ppid !== 1 || !selfUid || uid !== selfUid) return null;
+  const trimmed = String(cmd || "").trim();
+  if (!trimmed || isProtectedProcessCmd(trimmed)) return null;
+  const cwId = extractCwJobId(trimmed);
+  if (cwId) {
+    if (activeWorkerJobs instanceof Set) {
+      return !activeWorkerJobs.has(cwId) && ageMs >= ORPHAN_CW_MIN_AGE_MS ? `orphaned compute job ${cwId}` : null;
+    }
+    return ageMs >= ORPHAN_STUCK_MIN_AGE_MS ? `stale compute job ${cwId}` : null;
+  }
+  if (isStuckTmpOrSleepCmd(trimmed) && ageMs >= ORPHAN_STUCK_MIN_AGE_MS) return "stuck orphan >2h";
+  return null;
+}
+
+/** Queries local compute-worker `GET /status` for active job IDs. Empty Set if no worker config, null if unreachable. */
+export async function readWorkerActiveJobs(home) {
+  const cfgPath = process.env.COMPUTE_WORKER_CONFIG || path.join(home, ".compute-worker/config.json");
+  let cfg;
+  try {
+    cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  } catch (e) {
+    return e?.code === "ENOENT" ? new Set() : null;
+  }
+  if (!cfg?.controlPort || !cfg?.controlToken) return null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${cfg.controlPort}/status`, {
+      headers: { Authorization: `Bearer ${cfg.controlToken}` },
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const ids = new Set();
+    for (const j of data?.activeJobs ?? []) if (j?.jobId) ids.add(String(j.jobId));
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+/** Scans `/proc` on Linux for safe orphaned processes owned by `selfUid`. */
+export async function findOrphanProcesses({
+  home,
+  selfUid = process.getuid?.() ?? 0,
+  selfPid = process.pid,
+  now = Date.now(),
+  procRoot = "/proc",
+  activeWorkerJobs,
+} = {}) {
+  if (!selfUid) return [];
+  let workerChecked = activeWorkerJobs !== undefined;
+  let active = activeWorkerJobs;
+  const found = [];
+  for (const e of ls(procRoot)) {
+    if (!e.isDirectory() || !/^\d+$/.test(e.name)) continue;
+    const pid = Number(e.name);
+    if (pid <= 1 || pid === selfPid) continue;
+    const pdir = path.join(procRoot, e.name);
+    let statusTxt;
+    try {
+      statusTxt = fs.readFileSync(path.join(pdir, "status"), "utf8");
+    } catch {
+      continue;
+    }
+    const ppidM = /^PPid:\s+(\d+)/m.exec(statusTxt);
+    const uidM = /^Uid:\s+(\d+)/m.exec(statusTxt);
+    const ppid = ppidM ? Number(ppidM[1]) : 0;
+    const uid = uidM ? Number(uidM[1]) : -1;
+    if (ppid !== 1 || uid !== selfUid) continue;
+    let cmd = "";
+    try {
+      cmd = fs.readFileSync(path.join(pdir, "cmdline")).toString("utf8").replace(/\0/g, " ").trim();
+    } catch {
+      continue;
+    }
+    if (!cmd) continue;
+    if (extractCwJobId(cmd) && !workerChecked) {
+      active = await readWorkerActiveJobs(home);
+      workerChecked = true;
+    }
+    let ageMs = 0;
+    try {
+      const st = fs.statSync(pdir);
+      ageMs = Math.max(0, now - st.mtimeMs);
+    } catch {}
+    const why = classifyOrphanProcess({ ppid, uid, selfUid, ageMs, cmd, activeWorkerJobs: active });
+    if (why) found.push({ pid, ageMs, why, cmd });
+  }
+  return found;
+}
+
+/** Reports (dry-run) or reaps (`apply: true`) orphaned agent processes on Linux. */
+export async function reapOrphanProcesses({
+  home,
+  apply = false,
+  log = () => {},
+  selfUid = process.getuid?.() ?? 0,
+  selfPid = process.pid,
+  now = Date.now(),
+  procRoot = "/proc",
+  activeWorkerJobs,
+  kill = (pid, sig) => process.kill(pid, sig),
+} = {}) {
+  const orphans = await findOrphanProcesses({ home, selfUid, selfPid, now, procRoot, activeWorkerJobs });
+  const reaped = [];
+  for (const o of orphans) {
+    const clip = o.cmd.length > 120 ? `${o.cmd.slice(0, 120)}...` : o.cmd;
+    if (apply) {
+      try {
+        kill(o.pid, "SIGTERM");
+        reaped.push(o);
+        log(`  reaped orphan  pid=${o.pid} (${o.why}, ${Math.round(o.ageMs / 60_000)}m)  ${clip}`);
+      } catch {}
+    } else {
+      log(`  would reap orphan  pid=${o.pid} (${o.why}, ${Math.round(o.ageMs / 60_000)}m)  ${clip}`);
+    }
+  }
+  return { found: orphans, reaped };
+}
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** The files the far box needs, as they sit under tools/. */
 const SENT = ["native.mjs", "compute-pool/clean.mjs", "compute-pool/clean-server.mjs", "compute-pool/trash.mjs"];

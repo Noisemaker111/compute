@@ -160,6 +160,45 @@ test "Linux cgroup, PSI, /proc/stat, game services, and zombie filter parsers ma
     assert(!is_abandoned_zombie_cmd("./ShooterGameServer TheIsland"))
 }
 
+test "orphan process classifier reaps inactive cw-* jobs and >2h /tmp/*.sh or sleep infinity while protecting daemons" {
+    assert(extract_cw_job_id("bash /tmp/cw-cj-223ec7.sh") == .Some("cj-223ec7"))
+    assert(extract_cw_job_id("/usr/bin/flock /tmp/cw-cj-223ec7.main true") == .Some("cj-223ec7"))
+    assert(extract_cw_job_id("bash /tmp/bench_v2.sh").is_none())
+
+    let active: Set<str> = Set.new<str>()
+    let _ = active.insert("cj-active")
+    // Inactive cw-* orphan past grace period is reaped; active cw-* job is kept.
+    let active_cp1: Set<str> = Set.new<str>()
+    let _ = active_cp1.insert("cj-active")
+    assert(classify_orphan_proc(1u64, 1000u64, 1000u64, 180_000u64, "bash /tmp/cw-cj-223ec7.sh", .Some(active_cp1)).is_some())
+    let active_cp2: Set<str> = Set.new<str>()
+    let _ = active_cp2.insert("cj-active")
+    assert(classify_orphan_proc(1u64, 1000u64, 1000u64, 180_000u64, "bash /tmp/cw-cj-active.sh", .Some(active_cp2)).is_none())
+    // Non-orphan (ppid != 1) or different user is never reaped.
+    assert(classify_orphan_proc(4242u64, 1000u64, 1000u64, 10_000_000u64, "bash /tmp/cw-cj-223ec7.sh", .Some(Set.new<str>())).is_none())
+    assert(classify_orphan_proc(1u64, 1001u64, 1000u64, 10_000_000u64, "sleep infinity", .Some(Set.new<str>())).is_none())
+    // Long-stuck (>2h) /tmp/*.sh and sleep infinity are reaped; under 2h are kept.
+    assert(classify_orphan_proc(1u64, 1000u64, 1000u64, 7_200_000u64, "bash /tmp/bench_v2.sh", .Some(Set.new<str>())).is_some())
+    assert(classify_orphan_proc(1u64, 1000u64, 1000u64, 7_200_000u64, "/usr/bin/sleep infinity", .Some(Set.new<str>())).is_some())
+    assert(classify_orphan_proc(1u64, 1000u64, 1000u64, 3_600_000u64, "sleep infinity", .Some(Set.new<str>())).is_none())
+    // Protected daemons are never reaped.
+    assert(is_protected_process_cmd("/srv/t3/.local/bin/compute-daemon"))
+    assert(is_protected_process_cmd("/srv/t3/.cache/blood-bins/compute-worker --hub https://x"))
+    assert(is_protected_process_cmd("/usr/local/bin/openark-panel --port 8080"))
+    assert(is_protected_process_cmd("/usr/bin/claude --headless"))
+    assert(is_protected_process_cmd("bun run prober.ts"))
+    assert(is_protected_process_cmd("ssh -M -S ssh-mux-1 host"))
+    assert(is_protected_process_cmd("/opt/Runner.Listener run"))
+    assert(is_protected_process_cmd("/usr/bin/vigild"))
+    assert(is_protected_process_cmd("/usr/bin/ark-stream"))
+    assert(!is_protected_process_cmd("bash /tmp/bench_v2.sh"))
+    assert(!is_protected_process_cmd("sleep infinity"))
+
+    // Active jobs JSON parser matches compute-worker GET /status.
+    let parsed: Option<Set<str>> = parse_worker_active_jobs_json("{\"connected\":true,\"activeJobs\":[{\"jobId\":\"cj-111\"},{\"jobId\":\"cj-222\"}]}")
+    assert(parsed is .Some(s) && s.contains("cj-111") && s.contains("cj-222") && !s.contains("cj-333"))
+}
+
 test "host-load builder and guard-policy parser match host-guard.mjs" {
     let roles: Map<str, str> = Map.new<str, str>()
     let pol: GuardPolicy = default_guard_policy()

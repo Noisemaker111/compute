@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { trashReaper } from "./trash.mjs";
-import { DOWNLOAD_CACHES, idleRunnerCopies, remoteClean, spareBuilds, vet } from "./clean-server.mjs";
+import { DOWNLOAD_CACHES, idleRunnerCopies, reapOrphanProcesses, remoteClean, spareBuilds, vet } from "./clean-server.mjs";
 import { promisify } from "node:util";
 
 export const AUTO_PCT = 80;
@@ -544,6 +544,7 @@ export async function clean({ home = os.homedir(), apply = false, server = false
   const gb = (n, all = true) => `${all ? "" : ">="}${(n / GIB).toFixed(1)} GB`;
   const before = freeGb(home);
   log(`compute clean${apply ? "" : " (dry run, add --apply)"}: ${os.hostname()} ${os.userInfo().username}, disk ${diskPct(home)}% full, ${before.toFixed(1)} GB free`);
+  if (process.platform === "linux") await reapOrphanProcesses({ home, apply, log });
   // On a server this only removes: nobody asked it to move a checkout.
   const checkouts = server ? [] : mainCheckouts(home, apply, deadline);
   const states = await threadStates(home);
