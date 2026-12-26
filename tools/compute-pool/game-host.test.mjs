@@ -116,3 +116,12 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   assert.deepEqual(places(cross, 9, { colabDoor: { state: "down" } }), []);
   assert.deepEqual(places(cross, 1, { cmd: "blood build --target x86_64-pc-windows-msvc" }), ["colab:door-runner", "vps"]);
 });
+
+test("a job that needs a file from its host is never offered to a rented machine", () => {
+  const got = buildCandidates(parseNeed("os=linux,data=/srv/ark/server"), {
+    vps: { ...reachableVps, cores: 8, load1: 1, gameServersRunning: 7 }, vpsNode, fleetNodes: [linuxFriend], closedPlaces: {},
+    colabDoor: { state: "ready", ssh: ["-o", "User=root"] }, colab: { available: true, sessions: [] }, gcp: { available: false }, boat: { available: false }, pc: null,
+  });
+  assert.deepEqual(got.candidates.map((c) => c.place), ["fleet:friend-1", "vps"]);
+  assert.ok(got.notes.some((n) => n.startsWith("colab:door-runner: lacks data /srv/ark/server")), got.notes.join("\n"));
+});
