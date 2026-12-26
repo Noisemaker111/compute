@@ -27,6 +27,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   clearColabBackoff, clearColabBusy, colabEnv, colabSshArgs, ensurePoolKey, forgetColabWarm,
   isCapacityError, markColabBusy, POOL_KEY, reapIdleColabWarm, recordColabBackoff, startSession,
@@ -102,7 +103,8 @@ export function yieldReason(pc, maxTempC = PC_GPU_MAX_TEMP_C, { gpu = true, core
 
 const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
 /** Places that get the caller's tree as git HEAD plus changed files (a fleet machine gets every file instead). */
-const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat"]);
+// "door" is the Colab landing runner: plain ssh through its tunnel; compute never starts, warms or stops it.
+const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat", "door"]);
 export const timedGitSnapshot = (cwd, ts = performance.now()) => gitSnapshot(cwd).then((ws) => ({ ws, ms: performance.now() - ts }));
 const predictText = (c) => (c.predict ? ` (~${c.predict.s.toFixed(1)} s, ${c.predict.from})` : "");
 
@@ -960,7 +962,8 @@ async function runJobLive(opts, snap, id, live) {
         } else {
           readyMs = 0;
         }
-      } else sshArgs = ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", chosen.ssh];
+      } else if (chosen.kind === "door") sshArgs = chosen.sshArgs;
+      else sshArgs = ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", chosen.ssh];
       if (linuxNorm.changes.length) p.info(`os-normalize [${normMode}] (${linuxNorm.changes.join(", ")}): ${linuxNorm.cmd.slice(0, 200)}`);
       if (cross) {
         crossUsed = cross;
@@ -1050,7 +1053,7 @@ async function runJobLive(opts, snap, id, live) {
       // A test transport is a place the daemon cannot reach, so it is held only through the opts.owner seam.
       const faked = Boolean(opts.gcp?.transport || opts.boat?.transport || opts.colab?.transport);
       let hold = null;
-      if (opts.owner || (!faked && !isRealCloudBlocked())) {
+      if (chosen.kind !== "door" && (opts.owner || (!faked && !isRealCloudBlocked()))) {
         const ownerPlace = chosen.kind === "gcp" ? { kind: "gcp", ip: vm.ip } : chosen.kind === "boat" ? { kind: "boat", sbx: sbx.id, del: !boatWarm } : chosen.kind === "colab" ? { kind: "colab", session } : { kind: "vps", host: chosen.ssh };
         const cache = script.match(/^C="([^"]*)"$/m)?.[1];
         hold = await holdOwnership({ id, nonce, cache, place: opts.owner?.place ?? ownerPlace, label: `${chosen.place}: ${cmd.slice(0, 80)}` }, opts.owner?.port ? { port: opts.owner.port } : {});
@@ -1089,6 +1092,11 @@ async function runJobLive(opts, snap, id, live) {
       if (chosen.kind === "boat" && boatReused && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
         boatDead = true;
         return degraded(`warm Boat VM ${sbx.id} unreachable (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
+      }
+      if (chosen.kind === "door" && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
+        // The session died: start its replacement (colab-runner.mjs waits out a refusal by itself) and place this job elsewhere.
+        if (!isRealCloudBlocked()) spawn(process.execPath, [fileURLToPath(new URL("../compute.mjs", import.meta.url)), "colab-runner"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        return degraded(`the Colab runner did not answer (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
       }
       if (chosen.kind === "colab" && colabReused && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
         colabDead = true;

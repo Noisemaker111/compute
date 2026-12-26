@@ -99,3 +99,20 @@ test("the live check fails on any pool job that landed on a closed host in the w
   assert.equal(closedVerdict([], closed, 24).ok, true);
   assert.match(closedVerdict([], {}, 24).lines[0], /nothing to check/);
 });
+
+test("a box serving live games is last, gets nothing while overloaded, and cross builds go to the Colab runner", () => {
+  const colabDoor = { state: "ready", ssh: ["-o", "User=root"] };
+  const places = (need, load1, extra = {}) => buildCandidates(parseNeed(need), {
+    vps: { ...reachableVps, cores: 8, load1, gameServersRunning: 7 }, vpsNode, fleetNodes: [linuxFriend], closedPlaces: {},
+    colabDoor, colab: { available: false }, gcp: { available: false }, boat: { available: false }, pc: null, ...extra,
+  }).candidates.map((c) => c.place);
+  assert.deepEqual(places("cpu", 1), ["fleet:friend-1", "colab:door-runner", "vps"]);
+  assert.deepEqual(places("cpu", 9), ["fleet:friend-1", "colab:door-runner"]);
+  const cross = "cross=x86_64-pc-windows-msvc";
+  assert.deepEqual(places(cross, 1), ["colab:door-runner", "vps"]);
+  const boxFriend = { ...linuxFriend, capabilities: { crossTargets: ["x86_64-pc-windows-msvc"] } };
+  assert.deepEqual(places(cross, 1, { fleetNodes: [boxFriend] }), ["colab:door-runner", "fleet:friend-1", "vps"]);
+  assert.deepEqual(places(cross, 9), ["colab:door-runner"]);
+  assert.deepEqual(places(cross, 9, { colabDoor: { state: "down" } }), []);
+  assert.deepEqual(places(cross, 1, { cmd: "blood build --target x86_64-pc-windows-msvc" }), ["colab:door-runner", "vps"]);
+});

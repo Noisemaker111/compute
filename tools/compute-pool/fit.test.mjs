@@ -167,10 +167,11 @@ test("buildCandidates: game-host under tonight's load sends a release build to B
   assert.ok(!full.candidates.some((c) => c.place === "vps"), full.candidates.map((c) => c.place).join(","));
   assert.equal(full.candidates[0].place, "boat:new");
   assert.ok(full.notes.some((n) => /^vps: game host share full: /.test(n)), full.notes.join(" | "));
-  // Maps at 1 core and tonight's other work gone (8 - 1 - 0.1 - 1 kept = 5.9 free): the build fits and vps stays first.
+  // Maps at 1 core and tonight's other work gone (8 - 1 - 0.1 - 1 kept = 5.9 free): the build fits, but a box with
+  // live games is still the last choice.
   const quiet = buildCandidates(parseNeed("cpu"), { ...snap, vps: gameHost({ gameCores: 1, idleCores: 0, measureCores: 0 }, { cpuPct: 25, load1: 2 }) });
-  assert.equal(quiet.candidates[0].place, "vps");
-  assert.match(quiet.candidates[0].why, /fits: needs 5\.2 cores/);
+  assert.equal(quiet.candidates.at(-1).place, "vps");
+  assert.match(quiet.candidates.at(-1).why, /fits: needs 5\.2 cores/);
 });
 
 test("first-seen compiler fits on a dedicated fleet node (the pool box) with normal background CPU instead of bouncing to Boat", () => {

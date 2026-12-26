@@ -32,6 +32,8 @@ Compute can route `--gpu` jobs to Google Colab sessions (`L4`, `T4`, `A100`, `H1
 
 The account runs two sessions at once. The pool keeps one high-RAM CPU session warm (8 cores, 50 GB, 0.26 units an hour) and `door` has the other: `compute colab-runner` starts it, gives it an sshd and a reverse tunnel to the first ssh runner in `~/.door/config.json` (Colab's own ssh takes one connection at a time), and `door` prepares it. The tunnel's key is new with every session and may only open that one port and read the workshop mods and pinned build inputs the tests need. `compute colab-runner status` says where it is; `~/.door/colab-runner.log` has the last start.
 
+That runner also takes `--need cross=x86_64-pc-windows-msvc` builds, first, and CPU jobs ahead of any live-game box. A box running live game servers is the last choice for every job and no choice while its load is above its core count.
+
 - Reuses warm pool sessions before opening new ones.
 - Reports live Compute Unit (CU) balance and estimated hours remaining in `compute status` and `compute cost`.
 - Never purchases compute units automatically.
