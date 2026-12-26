@@ -27,10 +27,9 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   clearColabBackoff, clearColabBusy, colabEnv, colabSshArgs, ensurePoolKey, forgetColabWarm,
-  isCapacityError, markColabBusy, POOL_KEY, reapIdleColabWarm, recordColabBackoff, startSession,
+  isCapacityError, localSessions, markColabBusy, POOL_KEY, reapIdleColabWarm, recordColabBackoff, startSession,
   stopSession, touchColabWarm,
 } from "./colab.mjs";
 import {
@@ -58,6 +57,7 @@ import { buildCandidates, nodeOs, PC_CORES_PER_JOB, pcPressure, quietMissing } f
 import { PC_TARGET_PCT, pcOverTarget } from "./pc-budget.mjs";
 import { readFleetPc } from "./fleet-load.mjs";
 import { localSlot, tryLocalSlot } from "./local-lock.mjs";
+import { RUNNERS, startKeepers } from "./colab-runner.mjs";
 import { cargoForPlace, hostTriple } from "./cargo-target.mjs";
 import { logGuardEvent, normalizerMode, readHostLoad, winJobLimits } from "./host-guard.mjs";
 import { normalizeForLinux } from "./os-abstraction.mjs";
@@ -103,7 +103,7 @@ export function yieldReason(pc, maxTempC = PC_GPU_MAX_TEMP_C, { gpu = true, core
 
 const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
 /** Places that get the caller's tree as git HEAD plus changed files (a fleet machine gets every file instead). */
-// "door" is the Colab landing runner: plain ssh through its tunnel; compute never starts, warms or stops it.
+// "door" is a Colab runner (colab-runner.mjs): plain ssh through its tunnel; its keeper starts it, no job does.
 // The runner keeps its tools under its own home, and a plain ssh shell does not look there. A new session also
 // lacks the Blood packages a checkout names.
 const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"\n[ ! -f package.lock ] || blood pkg fetch >/dev/null\n';
@@ -378,6 +378,7 @@ async function runJobLive(opts, snap, id, live) {
     return { id, code: 0, place: candidates[0].place, tried: candidates[0].place, ms: performance.now() - t0, files: [], kept: [] };
   }
 
+  startKeepers(); // a Colab runner nobody keeps (this machine restarted) starts beside this job
   // The git snapshot only reads the caller's tree, so when a place that takes one is in the running it starts now (or
   // already started beside placement: opts.gitSnap) and its git calls overlap taking and opening the place. The full
   // snapshot (no git) stays at step 3: it is real work.
@@ -706,6 +707,8 @@ async function runJobLive(opts, snap, id, live) {
       }
       else {
         const ts = Date.now();
+        // The account has two sessions at most: the second runner gives its own up, and its keeper brings it back later.
+        if (!opts.colabStart && localSessions().some((s) => s.name === RUNNERS[1].name)) await stopSession(RUNNERS[1].name);
         const st = await (opts.colabStart ?? startSession)(`pool-${id.slice(3)}`, chosen.tiers, { highMem: chosen.highMem, signal: ac.signal, log: p.info });
         colabExtras = st.settled; // the tiers that lost the race are stopped as their answers come in
         if (!st.ok) {
@@ -1096,10 +1099,9 @@ async function runJobLive(opts, snap, id, live) {
         boatDead = true;
         return degraded(`warm Boat VM ${sbx.id} unreachable (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
       }
-      if (chosen.kind === "door" && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
-        // The session died: start its replacement (colab-runner.mjs waits out a refusal by itself) and place this job elsewhere.
-        if (!isRealCloudBlocked()) spawn(process.execPath, [fileURLToPath(new URL("../compute.mjs", import.meta.url)), "colab-runner"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-        return degraded(`the Colab runner did not answer (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
+      if (chosen.kind === "door" && !ac.signal.aborted && !result.exited && result.code !== 0) {
+        // The session died, before the job or under it: this job starts over elsewhere.
+        return degraded(`the Colab session went away ${result.syncMs == null ? "before the job started" : `${secs(performance.now() - t0)} into the job`} (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
       }
       if (chosen.kind === "colab" && colabReused && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
         colabDead = true;

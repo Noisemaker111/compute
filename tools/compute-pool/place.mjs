@@ -40,7 +40,7 @@ import { pcOverTarget } from "./pc-budget.mjs";
 import { dialsForHost, HARD_CPU_PCT, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
 import { hostsLiveGames, liveHostOverloaded, readClosedPlaces } from "./game-host.mjs";
-import { readColabDoor, SESSION as DOOR_SESSION } from "./colab-runner.mjs";
+import { readColabRunners, RUNNERS } from "./colab-runner.mjs";
 import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
 
 // Colab accelerators, cheapest first, with the VRAM each one has.
@@ -692,20 +692,24 @@ function buildRaw(need, snap) {
 
     const vps = snap.vps;
     const reqCores = jobCores(need);
-    // The landing runner on Colab (colab-runner.mjs), already paid for and mostly idle. It takes cross builds, and
-    // what would otherwise land on a game host.
-    const door = need.crossTarget === WINDOWS_CROSS || hostsLiveGames(vps) ? (snap.colabDoor !== undefined ? snap.colabDoor : readColabDoor()) : null;
-    if (door?.state === "ready" && !need.gpu && !need.quiet && need.ramGb <= 40) {
+    // The Colab runners (colab-runner.mjs), already paid for, idlest first: ahead of any box that is over its core count,
+    // and passed over like one when over their own.
+    const runnerSkip = capabilitySkip(need, crossCapable({}), "linux");
+    for (const r of runnerSkip || need.quiet || need.ramGb > 40 ? [] : snap.colabRunners ?? readColabRunners()) {
+      if (r.load > r.cores) {
+        notes.push(`colab:${r.name}: busy (load ${r.load.toFixed(1)} > ${r.cores} cores)`);
+        continue;
+      }
       out.push({
-        place: `colab:${DOOR_SESSION}`,
+        place: `colab:${r.name}`,
         exclusive: false,
         ramGb: need.ramGb,
         capacityGb: 40,
         cores: reqCores,
-        capacityCores: 8,
+        capacityCores: r.cores,
         kind: "door",
-        sshArgs: [...door.ssh, "colab-door"],
-        why: "the Colab landing runner (8 cores, 50 GB), prepaid and shared with landings",
+        sshArgs: [...r.ssh, r.host],
+        why: `Colab runner (${r.cores} cores, 50 GB, load ${r.load.toFixed(1)}), prepaid`,
       });
     }
     const vpsSkip = capabilitySkip(need, crossCapable(snap.vpsNode ?? vps), "linux");
@@ -742,17 +746,18 @@ function buildRaw(need, snap) {
       const ramBusy = vpsDials.spillRamPct < 100 && ramUsedPct != null && ramUsedPct >= vpsRamLimit ? `busy (RAM ${ramUsedPct}% >= ${vpsRamLimit}%)` : null;
       const pressure = stalled ? `busy (PSI ${stalled.slice(0, -2)} ${vps.psi[stalled]}% >= ${VPS_PSI_MAX[stalled]}%)`
         : ramBusy ?? cpuBusy ?? (leased + reqCores > capacityCores ? `${leased} cores leased + ${reqCores} requested > ${capacityCores} pool cores` : null);
-      const pressureFallback = Boolean(snap.onVps && pressure && stalled !== "mem10" && stalled !== "io10");
+      const lowDisk = (vps.diskFreeGb ?? 0) < 20 ? `only ${vps.diskFreeGb} GB disk free` : null;
+      const pressureFallback = Boolean(snap.onVps && (pressure || lowDisk) && stalled !== "mem10" && stalled !== "io10");
       if (slider?.enabled === false) notes.push("vps: paused by its owner slider");
       else if (freeGb < need.ramGb) notes.push(`vps: ${vps.ramAvailGb} GB free < ${need.ramGb} GB needed + ${VPS_HEADROOM_GB} GB kept for other programs`);
       else if (limits.ramGb != null && poolUsedGb + need.ramGb > limits.ramGb) notes.push(`vps: ${poolUsedGb} GB pool RAM used + ${need.ramGb} GB needed > ${limits.ramGb} GB slider cap`);
       else if (need.diskGb > 0 && (vps.diskFreeGb ?? 0) < need.diskGb) notes.push(`vps: only ${vps.diskFreeGb ?? 0} GB disk free, need ${need.diskGb} GB`);
-      else if ((vps.diskFreeGb ?? 0) < 20) notes.push(`vps: only ${vps.diskFreeGb} GB disk free`);
+      else if (lowDisk && !pressureFallback) notes.push(`vps: ${lowDisk}`);
       else if (pressure && !pressureFallback) notes.push(`vps: ${pressure}`);
       else {
         // On the box itself a full host is still the last fallback, but every other place is tried first and the note
         // says why (`compute status` lists jobs moved off by it).
-        if (pressureFallback) notes.push(`vps: ${pressure}`);
+        if (pressureFallback) notes.push(`vps: ${pressure ?? lowDisk}`);
         out.push({
           place: "vps",
           exclusive: false,
@@ -763,7 +768,7 @@ function buildRaw(need, snap) {
           kind: snap.onVps ? "local" : "ssh",
           ssh: VPS_SSH,
           limits,
-          why: pressureFallback ? `local fallback in ${limits.slice} (CPUWeight=${limits.cpuWeight}); ${pressure}` : `${vps.ramAvailGb} GB RAM free, ~${freeCores.toFixed(1)} of ${vps.cores} cores ${share ? "left by games" : "idle"}, pool has room for ${capacityCores} leased cores`, // self-throttle: ok (reason text naming the slice's weight; sets nothing)
+          why: pressureFallback ? `local fallback in ${limits.slice} (CPUWeight=${limits.cpuWeight}); ${pressure ?? lowDisk}` : `${vps.ramAvailGb} GB RAM free, ~${freeCores.toFixed(1)} of ${vps.cores} cores ${share ? "left by games" : "idle"}, pool has room for ${capacityCores} leased cores`, // self-throttle: ok (reason text naming the slice's weight; sets nothing)
         });
       }
     } else notes.push(`vps: unreachable${vps?.error ? ` (${vps.error})` : ""}`);
@@ -872,7 +877,8 @@ function buildRaw(need, snap) {
       }
       if (need.gpu && !tiers.length) notes.push(`colab: no GPU has ${need.vramGb} GB VRAM`);
       else {
-        const reqTiers = need.gpu ? tiers : ["CPU"];
+        const full = RUNNERS.every((r) => (colab.sessions || []).some((s) => s.name === r.name));
+        const reqTiers = need.gpu ? tiers : full ? [] : ["CPU"];
         const readyTiers = [];
         const cooled = [];
         for (const t of reqTiers) {
@@ -881,7 +887,7 @@ function buildRaw(need, snap) {
           else readyTiers.push(t);
         }
         if (!readyTiers.length) {
-          notes.push(`colab:new: in capacity backoff for ${cooled.join(", ")}`);
+          notes.push(cooled.length ? `colab:new: in capacity backoff for ${cooled.join(", ")}` : "colab:new: the account's two sessions are the runners");
         } else {
           out.push({
             place: "colab:new",

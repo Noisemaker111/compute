@@ -101,10 +101,11 @@ test("the live check fails on any pool job that landed on a closed host in the w
 });
 
 test("a box serving live games is last, gets nothing while overloaded, and cross builds go to the Colab runner", () => {
-  const colabDoor = { state: "ready", ssh: ["-o", "User=root"] };
+  const runner = (name, load) => ({ name, host: name, ssh: [], load, cores: 8 });
+  const colabRunners = [runner("door-runner", 2)];
   const places = (need, load1, extra = {}) => buildCandidates(parseNeed(need), {
     vps: { ...reachableVps, cores: 8, load1, gameServersRunning: 7 }, vpsNode, fleetNodes: [linuxFriend], closedPlaces: {},
-    colabDoor, colab: { available: false }, gcp: { available: false }, boat: { available: false }, pc: null, ...extra,
+    colabRunners, colab: { available: false }, gcp: { available: false }, boat: { available: false }, pc: null, ...extra,
   }).candidates.map((c) => c.place);
   assert.deepEqual(places("cpu", 1), ["fleet:friend-1", "colab:door-runner", "vps"]);
   assert.deepEqual(places("cpu", 9), ["fleet:friend-1", "colab:door-runner"]);
@@ -113,14 +114,21 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   const boxFriend = { ...linuxFriend, capabilities: { crossTargets: ["x86_64-pc-windows-msvc"] } };
   assert.deepEqual(places(cross, 1, { fleetNodes: [boxFriend] }), ["colab:door-runner", "fleet:friend-1", "vps"]);
   assert.deepEqual(places(cross, 9), ["colab:door-runner"]);
-  assert.deepEqual(places(cross, 9, { colabDoor: { state: "down" } }), []);
+  assert.deepEqual(places(cross, 9, { colabRunners: [] }), []);
   assert.deepEqual(places(cross, 1, { cmd: "blood build --target x86_64-pc-windows-msvc" }), ["colab:door-runner", "vps"]);
+  assert.deepEqual(places("cpu", 9, { colabRunners: [runner("a", 1), runner("b", 8.1)] }), ["fleet:friend-1", "colab:a"]);
+  assert.deepEqual(places("os=windows", 1), []);
+  // On a server over its core count, or with a full disk, the runners come first and the box itself stays the fallback.
+  const own = { onVps: true, fleetNodes: [], vps: { ...reachableVps, cores: 12, load1: 40 } };
+  assert.deepEqual(places("cpu", 0, own), ["colab:door-runner", "vps"]);
+  assert.deepEqual(places("cpu", 0, { ...own, vps: { ...own.vps, load1: 1, diskFreeGb: 16 } }), ["colab:door-runner", "vps"]);
+  assert.equal(places("cpu", 0, { ...own, vps: { ...own.vps, load1: 1 } })[0], "vps");
 });
 
 test("a job that needs a file from its host is never offered to a rented machine", () => {
   const got = buildCandidates(parseNeed("os=linux,data=/srv/ark/server"), {
     vps: { ...reachableVps, cores: 8, load1: 1, gameServersRunning: 7 }, vpsNode, fleetNodes: [linuxFriend], closedPlaces: {},
-    colabDoor: { state: "ready", ssh: ["-o", "User=root"] }, colab: { available: true, sessions: [] }, gcp: { available: false }, boat: { available: false }, pc: null,
+    colabRunners: [{ name: "door-runner", host: "colab-door", ssh: [], load: 1, cores: 8 }], colab: { available: true, sessions: [] }, gcp: { available: false }, boat: { available: false }, pc: null,
   });
   assert.deepEqual(got.candidates.map((c) => c.place), ["fleet:friend-1", "vps"]);
   assert.ok(got.notes.some((n) => n.startsWith("colab:door-runner: lacks data /srv/ark/server")), got.notes.join("\n"));
