@@ -927,7 +927,7 @@ keep() {
 # only the live copy), then reaps what is left, packs --out, build products and changed files into $R/out.tgz, and
 # writes $R/exit last. It holds $R/run.lock from before it starts until it exits, so a watcher or a collect waits on
 # that lock: the command's end is an event, never a poll.
-mkfifo "$R/o" "$R/e" "$R/p" || exit 70
+mkfifo "$R/o" "$R/e" "$R/p" "$R/s" || exit 70
 : > "$R/pack.log"
 if [ $FLOCK = 1 ]; then exec 9>"$R/run.lock"; flock 9; fi
 printf '%s\\n' "__CW_\${N}_RUN" >&2
@@ -986,11 +986,13 @@ sup=$!
 set +m
 [ $FLOCK = 0 ] || exec 9>&-
 read -r pid < "$R/p"
-# TERM waits for a running awk (a trap runs after the foreground command) and cuts the sleep short, so no STAT line
-# can land after the EXIT marker and nothing holds stdout once the job is over.
+# TERM waits for a running awk (a trap runs after the foreground command) and the fifo wakes read -t immediately, so
+# no STAT line can land after the EXIT marker, nothing holds stdout once the job is over, and no child sleep is ever
+# forked (a child forked while TERM is trapped inherits bash's trap handler until execve, swallowing TERM and leaving
+# sleep 5 running after settle).
+exec 8<>"$R/s"
 ( exec 5>&- 6>&-
-  # $! and not a variable set after it: a TERM between the two left the sleep running.
-  before=$!; trap '[ "$!" = "$before" ] || kill "$!" 2>/dev/null; exit 0' TERM
+  trap 'exit 0' TERM
   tk=$(getconf CLK_TCK 2>/dev/null || echo 100); pg=$(getconf PAGESIZE 2>/dev/null || echo 4096)
   while kill -0 "$pid" 2>/dev/null; do
     # cat, not awk's own file list: a process that exits between the glob and the read is skipped (gawk aborts on it).
@@ -999,10 +1001,11 @@ read -r pid < "$R/p"
     # One subshell for both: the trap runs between commands, so it would end the loop after cat and lose the sample.
     ( cat /proc/[0-9]*/stat > "/tmp/cw-$J.stat" 2>/dev/null
       awk -v g="$pid" -v tk="$tk" -v pg="$pg" -v m="__CW_\${N}_STAT" '{ s=$0; q=s; sub(/ .*/,"",q); sub(/^.*\\) /,"",s); split(s,f," "); if (f[3]==g) { t+=f[12]+f[13]+f[14]+f[15]; r+=f[22]; p="/proc/" q "/io"; while ((getline l < p) > 0) if (l ~ /^(rchar|wchar):/) { split(l,a," "); io+=a[2] } close(p) } } END { printf "%s %.0f %.0f %.0f\\n", m, t*1000/tk, io, r*pg }' "/tmp/cw-$J.stat" )
-    sleep ${stat ? 0.5 : 5} </dev/null >/dev/null 2>&1 & wait "$!"
+    read -r -t ${stat ? 0.5 : 5} -u 8 && break
   done ) &
 statp=$!
 wait "$sup"
+printf '\\n' >&8 2>/dev/null; exec 8>&-
 kill "$statp" 2>/dev/null; wait "$statp" 2>/dev/null
 # The command is over: no PREEMPTED marker may land in the --out bytes after EXIT (a reclaim from here on breaks the
 # connection instead, and the caller asks GCP what happened).
