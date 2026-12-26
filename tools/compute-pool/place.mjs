@@ -600,7 +600,7 @@ function hereCandidate(need, snap) {
       }
       const pressure = pcPressure(pc, null, need.cores || 1);
       if (pressure) {
-        return { candidates: [], notes: [`pc: ${pressure}; drop --here to run it elsewhere now`] };
+        return { candidates: [], waiting: [{ place: "pc", why: pressure }], notes: [`pc: ${pressure}; drop --here to run it elsewhere now`] };
       }
     }
     return { candidates: [{ place: need.gpu ? "pc:gpu" : "pc", exclusive: Boolean(need.gpu), ramGb: need.ramGb, kind: "local", why: "--here" }], notes: [] };
