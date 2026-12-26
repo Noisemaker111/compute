@@ -115,5 +115,4 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   assert.deepEqual(places(cross, 9), ["colab:door-runner"]);
   assert.deepEqual(places(cross, 9, { colabDoor: { state: "down" } }), []);
   assert.deepEqual(places(cross, 1, { cmd: "blood build --target x86_64-pc-windows-msvc" }), ["colab:door-runner", "vps"]);
-  assert.ok(!places("cpu", 1, { colab: { available: true, sessions: [{ name: "door-runner" }, { name: "pool-a", hardware: "CPU" }] } }).includes("colab:new"));
 });

@@ -360,7 +360,6 @@ export function capabilitySkip(need, node, os = nodeOs(node)) {
   return null;
 }
 
-const COLAB_ACCOUNT_SESSIONS = 2;
 const WINDOWS_CROSS = "x86_64-pc-windows-msvc";
 /** A box that links Windows programs (it keeps the SDK its own Windows builds use). */
 const crossCapable = (node) => node && { ...node, capabilities: { ...node.capabilities, crossTargets: [...(node.capabilities?.crossTargets ?? []), WINDOWS_CROSS] } };
@@ -875,9 +874,7 @@ function buildRaw(need, snap) {
           if (bo) cooled.push(`${t} (${bo.remainingS}s left)`);
           else readyTiers.push(t);
         }
-        if ((colab.sessions?.length ?? 0) >= COLAB_ACCOUNT_SESSIONS) {
-          notes.push(`colab:new: both of the account's ${COLAB_ACCOUNT_SESSIONS} sessions are up`);
-        } else if (!readyTiers.length) {
+        if (!readyTiers.length) {
           notes.push(`colab:new: in capacity backoff for ${cooled.join(", ")}`);
         } else {
           out.push({

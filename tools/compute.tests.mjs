@@ -46,7 +46,7 @@ const pc = (extra = {}) => ({
   gpu: { name: "RTX 3070", utilPct: 2, vramUsedMb: 400, vramTotalMb: 8192, tempC: 42 },
   ...extra,
 });
-const vps = (extra = {}) => ({ reachable: true, cores: 12, load1: 5.3, ramAvailGb: 9.8, diskFreeGb: 131, arkMapsRunning: 6, ...extra });
+const vps = (extra = {}) => ({ reachable: true, cores: 12, load1: 5.3, ramAvailGb: 9.8, diskFreeGb: 131, ...extra });
 const vpsNode = { id: "worker-west", label: "vps", online: true, hardware: { hostname: "vps" }, limits: { enabled: true, maxCores: 6, maxRamGb: 18 } };
 const colab = (sessions = []) => ({ available: true, sessions });
 
@@ -2114,7 +2114,7 @@ test("local PC sits behind VPS, Boat, fleet and Colab but ahead of GCP for CPU w
 
 // ---- 2026-12-09 burst: 22 jobs, KS-5 at load 64, prepaid Boat idle, paid GCP Spot VMs ----
 
-const ks5 = (extra = {}) => vps({ cores: 8, cpuPct: 10, psi: { cpu10: 0, mem10: 0, io10: 0 }, load1: 1, ramAvailGb: 40, arkMapsRunning: 6, asaServersRunning: 1, ...extra });
+const ks5 = (extra = {}) => vps({ cores: 8, cpuPct: 10, psi: { cpu10: 0, mem10: 0, io10: 0 }, load1: 1, ramAvailGb: 40, ...extra });
 const placesOf = (r) => r.candidates.map((c) => c.place);
 const burstNow = Date.parse("2026-12-09T03:53:00Z");
 /** The fields job.mjs sends the hub for each candidate. */

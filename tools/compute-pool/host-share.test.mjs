@@ -118,7 +118,7 @@ test("drop-ins: every login slice idle-weight by default, the game logins at nor
 
 const ks5 = (hostSplit) => ({ reachable: true, cores: 8, cpuPct: 85, load1: 15, ramAvailGb: 40, diskFreeGb: 500, psi: { cpu10: 60, mem10: 0, io10: 0 }, hostSplit });
 
-test("placement: a full game host share sends heavy work to Boat/Colab first with the reason, and a free share keeps it on the box at load 15", () => {
+test("placement: a full game host share sends heavy work to Boat/Colab first with the reason, and a free share a box with live games takes nothing above its core count", () => {
   const need = parseNeed("cpu");
   const fullSplit = hostSplitBetween(reading(100), reading(110), 8, { logins });
   const off = buildCandidates(need, { vps: ks5(fullSplit), colab: { available: true, sessions: [] }, leases: [] });
@@ -126,13 +126,14 @@ test("placement: a full game host share sends heavy work to Boat/Colab first wit
   assert.ok(off.notes.some((n) => /^vps: game host share full: non-game work 4\.3 \+ \d+ requested > 3\.1 cores left/.test(n)), off.notes.join("\n"));
   // On the box itself the vps stays the very last fallback, and the note still says why it was passed over.
   const onBox = buildCandidates(need, { onVps: true, vps: ks5(fullSplit), colab: { available: true, sessions: [] }, leases: [] });
-  assert.deepEqual(onBox.candidates.map((c) => c.place), ["colab:new", "vps"]);
+  assert.ok(!onBox.candidates.some((c) => c.place === "vps"));
   assert.ok(onBox.notes.some((n) => /^vps: game host share full/.test(n)));
-  // Load 15 and system.slice CPU pressure from idle-weight work no longer turn the box away when the share has room.
+  // A free share is not enough at load 15: more runnable work than cores reaches the players.
   const quiet = hostSplitBetween(reading(100, { mc: 0.5 }), reading(110, { mc: 0.5 }), 8, { logins });
   const kept = buildCandidates(need, { vps: ks5(quiet), leases: [] });
-  assert.equal(kept.candidates[0]?.place, "vps", kept.notes.join("\n"));
-  assert.match(kept.candidates[0].why, /cores left by games/);
+  assert.ok(!kept.candidates.some((c) => c.place === "vps"), kept.notes.join("\n"));
+  const calm = buildCandidates(need, { vps: { ...ks5(quiet), load1: 5 }, leases: [] });
+  assert.match(calm.candidates.at(-1).why, /cores left by games/);
 });
 
 test("the daemon's state file tells the shell hook to move heavy work only while fresh and full", () => {

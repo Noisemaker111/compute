@@ -27,6 +27,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   clearColabBackoff, clearColabBusy, colabEnv, colabSshArgs, ensurePoolKey, forgetColabWarm,
   isCapacityError, markColabBusy, POOL_KEY, reapIdleColabWarm, recordColabBackoff, startSession,
@@ -1093,6 +1094,8 @@ async function runJobLive(opts, snap, id, live) {
         return degraded(`warm Boat VM ${sbx.id} unreachable (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
       }
       if (chosen.kind === "door" && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
+        // The session died: start its replacement (colab-runner.mjs waits out a refusal by itself) and place this job elsewhere.
+        if (!isRealCloudBlocked()) spawn(process.execPath, [fileURLToPath(new URL("../compute.mjs", import.meta.url)), "colab-runner"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
         return degraded(`the Colab runner did not answer (ssh exit ${result.transportCode ?? result.code})`, chosen.place);
       }
       if (chosen.kind === "colab" && colabReused && !ac.signal.aborted && result.syncMs == null && result.runMs == null && result.code !== 0) {
