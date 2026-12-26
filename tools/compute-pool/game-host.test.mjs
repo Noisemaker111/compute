@@ -8,7 +8,15 @@ import path from "node:path";
 import test from "node:test";
 import { placementSnapshot } from "../compute.mjs";
 import { closedPlaceJobs, closedPlaces, closedVerdict, readClosedPlaces } from "./game-host.mjs";
+import { parseWord } from "./colab-runner.mjs";
 import { buildCandidates, cpuRoutingOrder, parseNeed } from "./place.mjs";
+
+test("a Colab runner's word is its load and the folders it holds", () => {
+  assert.deepEqual(parseWord("1.25 /srv/ark/server\n"), { load: 1.25, data: ["/srv/ark/server"] });
+  assert.deepEqual(parseWord("0.10"), { load: 0.1, data: [] });
+  assert.equal(parseWord("preparing"), null);
+  assert.equal(parseWord(""), null);
+});
 
 const gameHostRow = { alias: "vps", sshHost: "vps", status: "active", poolWork: false };
 const fleetGameRow = { alias: "game-box-b", sshHost: "game-box-b", status: "active", poolWork: false, fleetNodeId: "example-node-9" };
@@ -125,11 +133,17 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   assert.equal(places("cpu", 0, { ...own, vps: { ...own.vps, load1: 1 } })[0], "vps");
 });
 
-test("a job that needs a file from its host is never offered to a rented machine", () => {
-  const got = buildCandidates(parseNeed("os=linux,data=/srv/ark/server"), {
-    vps: { ...reachableVps, cores: 8, load1: 1, gameServersRunning: 7 }, vpsNode, fleetNodes: [linuxFriend], closedPlaces: {},
-    colabRunners: [{ name: "door-runner", host: "colab-door", ssh: [], load: 1, cores: 8 }], colab: { available: true, sessions: [] }, gcp: { available: false }, boat: { available: false }, pc: null,
+test("a job that needs a file from its host goes to a rented machine only when that one says it holds it", () => {
+  const ask = (load1, runner = {}) => buildCandidates(parseNeed("os=linux,data=/srv/ark/server"), {
+    vps: { ...reachableVps, cores: 8, load1, gameServersRunning: 7 }, vpsNode, fleetNodes: [linuxFriend], closedPlaces: {},
+    colabRunners: [{ name: "door-runner", host: "colab-door", ssh: [], load: 1, cores: 8, ...runner }], colab: { available: true, sessions: [] }, gcp: { available: false }, boat: { available: false }, pc: null,
   });
+  const got = ask(1);
   assert.deepEqual(got.candidates.map((c) => c.place), ["fleet:friend-1", "vps"]);
   assert.ok(got.notes.some((n) => n.startsWith("colab:door-runner: lacks data /srv/ark/server")), got.notes.join("\n"));
+  const holds = { data: ["/srv/ark/server"] };
+  assert.ok(ask(1, holds).candidates.some((c) => c.place === "colab:door-runner"));
+  // Busy places are waited for, but only those that could take the job.
+  assert.deepEqual(ask(9, { load: 9 }).waiting.map((w) => w.place), ["vps"]);
+  assert.deepEqual(ask(9, { load: 9, ...holds }).waiting.map((w) => w.place), ["colab:door-runner", "vps"]);
 });

@@ -424,11 +424,11 @@ export function buildCandidates(need, snap) {
   // A box serving live games is the last choice for any job, and no choice at all while it is overloaded.
   if (!need.local && hostsLiveGames(s.vps)) {
     const box = candidates.filter((c) => c.place === "vps");
-    if (overloaded && box.length) notes.push(`vps: ${overloaded}`);
-    candidates = [...candidates.filter((c) => c.place !== "vps"), ...(overloaded ? [] : box)];
+    candidates = [...candidates.filter((c) => c.place !== "vps"), ...box.map((c) => (overloaded ? { ...c, busy: c.busy ?? overloaded } : c))];
   }
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   const out = [];
+  const waiting = []; // the places that could take the job, were they not busy
   for (const c of [...candidates.filter((c) => !c.pressureFallback), ...candidates.filter((c) => c.pressureFallback)]) {
     const cls = c.place.split(":")[0];
     const closed = s.closedPlaces[routingKeyOf(c.place)];
@@ -440,8 +440,8 @@ export function buildCandidates(need, snap) {
       notes.push(`${c.place}: shared with other work (need quiet takes a machine to itself: a Boat VM, a Colab session or a GCP VM)`);
       continue;
     }
-    // A rented machine starts empty, so it never has a file the job needs from its host (data=/srv/...).
-    const hostFiles = c.kind === "door" || QUIET_KINDS.has(c.kind) ? (need.data ?? []).filter((p) => p.startsWith("/")) : [];
+    // A rented machine starts empty; only a runner that says it holds a folder (colab-runner.mjs) has a file the job needs there (data=/srv/...).
+    const hostFiles = c.kind === "door" || QUIET_KINDS.has(c.kind) ? (need.data ?? []).filter((p) => p.startsWith("/") && !c.data?.some((d) => p === d || p.startsWith(`${d}/`))) : [];
     if (hostFiles.length) {
       notes.push(`${c.place}: lacks data ${hostFiles.join(", ")} (a rented machine starts without the owner's files)`);
       continue;
@@ -490,6 +490,11 @@ export function buildCandidates(need, snap) {
       notes.push(`${c.place}: ${never}`);
       continue;
     }
+    if (c.busy) {
+      notes.push(`${c.label ?? c.place}: ${c.busy}`);
+      waiting.push({ place: c.place, why: c.busy });
+      continue;
+    }
     let predict = snap.hist ? predictSeconds(snap.hist, cls, snap.caps) : null;
     if (prov.totalSeconds > 0) {
       predict = predict
@@ -511,7 +516,7 @@ export function buildCandidates(need, snap) {
   // The FleetHub queue only reaches shared machines, so a quiet job never waits there.
   const queueNodes = need.quiet ? new Set() : new Set([...fleetMachines(s), s.vpsNode].filter(Boolean));
   const queueTargets = [...queueNodes].map((n) => queueNode(n, need, s)).filter(Boolean);
-  return { candidates: fitted.candidates, notes: [...pre, ...notes], queueTargets, fit: fitted.fit ?? [] };
+  return { candidates: fitted.candidates, waiting, notes: [...pre, ...notes], queueTargets, fit: fitted.fit ?? [] };
 }
 
 /** What fit.mjs keeps back on each machine before a pool job's weight is compared with its room. */
@@ -696,12 +701,10 @@ function buildRaw(need, snap) {
     // and passed over like one when over their own.
     const runnerSkip = capabilitySkip(need, crossCapable({}), "linux");
     for (const r of runnerSkip || need.quiet || need.ramGb > 40 ? [] : snap.colabRunners ?? []) {
-      if (r.load > r.cores) {
-        notes.push(`colab:${r.name}: busy (load ${r.load.toFixed(1)} > ${r.cores} cores)`);
-        continue;
-      }
       out.push({
         place: `colab:${r.name}`,
+        data: r.data ?? [],
+        ...(r.load > r.cores ? { busy: `busy (load ${r.load.toFixed(1)} > ${r.cores} cores)` } : {}),
         exclusive: false,
         ramGb: need.ramGb,
         capacityGb: 40,
@@ -753,7 +756,7 @@ function buildRaw(need, snap) {
       else if (limits.ramGb != null && poolUsedGb + need.ramGb > limits.ramGb) notes.push(`vps: ${poolUsedGb} GB pool RAM used + ${need.ramGb} GB needed > ${limits.ramGb} GB slider cap`);
       else if (need.diskGb > 0 && (vps.diskFreeGb ?? 0) < need.diskGb) notes.push(`vps: only ${vps.diskFreeGb ?? 0} GB disk free, need ${need.diskGb} GB`);
       else if (lowDisk && !pressureFallback) notes.push(`vps: ${lowDisk}`);
-      else if (pressure && !pressureFallback) notes.push(`vps: ${pressure}`);
+      else if (pressure && !pressureFallback) out.push({ place: "vps", kind: snap.onVps ? "local" : "ssh", busy: pressure });
       else {
         // On the box itself a full host is still the last fallback, but every other place is tried first and the note
         // says why (`compute status` lists jobs moved off by it).
@@ -798,11 +801,11 @@ function buildRaw(need, snap) {
       const nodeDials = dialsForHost(`fleet:${n.id}`, snap.guardPolicy ?? null);
       const nodeCpuPct = n.telemetry?.cpuPct;
       if (nodeCpuPct != null && nodeCpuPct >= HARD_CPU_PCT) {
-        notes.push(`fleet ${n.label}: busy (CPU ${nodeCpuPct}% >= ${HARD_CPU_PCT}% hard ceiling, spilling to next coolest node)`);
+        out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, label: `fleet ${n.label}`, busy: `busy (CPU ${nodeCpuPct}% >= ${HARD_CPU_PCT}% hard ceiling, spilling to next coolest node)` });
         continue;
       }
       if (nodeDials.spillCpuPct < 100 && nodeCpuPct != null && nodeCpuPct >= nodeDials.spillCpuPct) {
-        notes.push(`fleet ${n.label}: busy (CPU ${nodeCpuPct}% >= ${nodeDials.spillCpuPct}%, spilling to next coolest node)`);
+        out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, label: `fleet ${n.label}`, busy: `busy (CPU ${nodeCpuPct}% >= ${nodeDials.spillCpuPct}%, spilling to next coolest node)` });
         continue;
       }
       const nodeRamTotal = n.hardware?.ramTotalGb ?? n.telemetry?.ramTotalGb;
@@ -810,7 +813,7 @@ function buildRaw(need, snap) {
       if (nodeDials.spillRamPct < 100 && nodeRamTotal > 0 && nodeRamFree != null) {
         const nodeRamUsedPct = Math.round(((nodeRamTotal - nodeRamFree) / nodeRamTotal) * 100);
         if (nodeRamUsedPct >= nodeDials.spillRamPct) {
-          notes.push(`fleet ${n.label}: busy (RAM ${nodeRamUsedPct}% >= ${nodeDials.spillRamPct}%, spilling to next coolest node)`);
+          out.push({ place: `fleet:${n.id}`, kind: "fleet", nodeId: n.id, label: `fleet ${n.label}`, busy: `busy (RAM ${nodeRamUsedPct}% >= ${nodeDials.spillRamPct}%, spilling to next coolest node)` });
           continue;
         }
       }
@@ -878,7 +881,7 @@ function buildRaw(need, snap) {
       if (need.gpu && !tiers.length) notes.push(`colab: no GPU has ${need.vramGb} GB VRAM`);
       else {
         const full = RUNNERS.every((r) => (colab.sessions || []).some((s) => s.name === r.name));
-        const reqTiers = need.gpu ? tiers : full ? [] : ["CPU"];
+        const reqTiers = need.gpu ? tiers : full && !need.quiet ? [] : ["CPU"];
         const readyTiers = [];
         const cooled = [];
         for (const t of reqTiers) {

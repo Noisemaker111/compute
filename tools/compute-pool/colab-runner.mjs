@@ -7,17 +7,18 @@
 // Colab lets one `colab ssh` in at a time, so each session runs an sshd of its own and holds a reverse tunnel to every
 // server (the ssh runners in ~/.door/config.json). Colab empties ~/.ssh/authorized_keys after each of its own connections
 // and has its sshd on port 2222, so ours has another key file and port. The tunnel's key is made in the session, replaces
-// the one before it, and may only open its two ports on a server, and read the game mods Steam does not serve and the
-// pinned build inputs (contentScript). Colab's sign-in stays on the PC: an account on a server
+// the one before it, and may only open its two ports on a server. Colab's sign-in stays on the PC: an account on a server
 // gets only a way in to the session, with a key of its own.
 //
 // The state file is what `door` and placement read: { state: "starting" | "ready" | "down", ssh: [options], notBefore, why }.
 // "ready" means reachable; which repos door may check there is on the session (~/door/.passed/<repo>, written once that
 // repo's own trunk has passed there: `door setup-runner`). A job goes only to a session that says its load just then
 // (readColabRunners), which it does once it has its tools: on a server through the tunnel's second port, here from the
-// file its keeper writes every 3 s.
+// file its keeper writes every 3 s. With the load it names the folders it holds under /srv, which is how a job that reads
+// the game's files (data=/srv/ark/server) finds it. Those come from Steam (the repo's own `runnerSetup`), and the workshop
+// mods Steam does not serve from a pack this machine keeps, so no server is asked for them.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -59,32 +60,37 @@ function writeState(runner, next) {
   writeFileSync(file, `${JSON.stringify({ ...next, at: Date.now() }, null, 1)}\n`);
 }
 
-/** The session's 1-minute load, or null when it does not say. */
-export function readLoad(file, now = Date.now()) {
+/** What a session says of itself, "<1-minute load> <folder> <folder>": { load, data }, or null. */
+export function parseWord(said) {
+  const [load, ...data] = said.trim().split(/\s+/);
+  return /^[\d.]+$/.test(load) ? { load: Number.parseFloat(load), data } : null;
+}
+
+/** The session's word as its keeper here last wrote it, or null when that is old. */
+export function readWord(file, now = Date.now()) {
   try {
-    const load = Number.parseFloat(readFileSync(file, "utf8"));
-    return Number.isFinite(load) && now - statSync(file).mtimeMs < LOAD_FRESH_MS ? load : null;
+    return now - statSync(file).mtimeMs < LOAD_FRESH_MS ? parseWord(readFileSync(file, "utf8")) : null;
   } catch {
     return null;
   }
 }
 
-/** The session's load by its own word, through the tunnel; null when there is no tunnel here, or no tools there yet. */
-export function askLoad(port, timeoutMs = 1500) {
+/** The session's word through the tunnel; null when there is no tunnel here, or no tools there yet. */
+export function askWord(port, timeoutMs = 1500) {
   return new Promise((resolve) => {
     let said = "";
     const sock = net.connect({ host: "127.0.0.1", port, timeout: timeoutMs });
     sock.on("data", (d) => (said += d)).on("timeout", () => sock.destroy()).on("error", () => {});
-    sock.on("close", () => resolve(/^[\d.]+\s*$/.test(said) ? Number.parseFloat(said) : null));
+    sock.on("close", () => resolve(parseWord(said)));
   });
 }
 
-/** The runners a job can go to from here, idlest first: [{ name, host, ssh, load, cores }]. */
+/** The runners a job can go to from here, idlest first: [{ name, host, ssh, load, data, cores }]. */
 export async function readColabRunners() {
   const all = await Promise.all(RUNNERS.map(async (r) => {
     const { ssh } = readColabDoor(stateFile(r));
-    const load = !ssh || isRealCloudBlocked() ? null : findColabExe() ? readLoad(loadFile(r)) : await askLoad(r.port + 10);
-    return { name: r.name, host: r.host, cores: CORES, ssh, load };
+    const word = !ssh || isRealCloudBlocked() ? null : findColabExe() ? readWord(loadFile(r)) : await askWord(r.port + 10);
+    return { name: r.name, host: r.host, cores: CORES, ssh, load: null, ...word };
   }));
   return all.filter((r) => r.load != null).sort((a, b) => a.load - b.load);
 }
@@ -147,51 +153,25 @@ chmod 600 ~/.ssh/door_keys
 cat ~/.ssh/tunnel.pub ~/.ssh/door_host.pub
 `;
 
-/**
- * On a server: what the tunnel's key may do. Only files this account can read go, so the session sees what it sees.
- * Nothing is compressed: gzip at idle weight on a busy server was slower than the link (40 MB/s).
- */
-export const contentScript = `#!/usr/bin/env bash
-# What a Colab session may do here (compute tools/compute-pool/colab-runner.mjs). The rest of the game server is on Steam.
-set -- \${SSH_ORIGINAL_COMMAND:-}
-case "\${1:-}" in
-  mods)
-    cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
-    mods=()
-    for m in [0-9]*.mod; do n=\${m%.mod}; [ -r "$m" ] && [ -r "$n/mod.info" ] && mods+=("$m" "$n"); done
-    exec nice -n 19 tar -cf - --ignore-failed-read "\${mods[@]}"
-    ;;
-  input) # a pinned build input, by its SHA-256
-    [[ "\${2:-}" =~ ^[0-9a-f]{64}$ ]] && exec cat ~/.cache/compute-pool/inputs-v1/"$2"
-    ;;
-esac
-exit 1
-`;
-
 /** On a server: this session's key in place of the last one's, and the port freed of a tunnel whose session vanished. */
 export const authorizeScript = (runner, tunnelKey) => `set -e
-mkdir -p ~/.local/share/compute
-cat > ~/.local/share/compute/colab-content.sh.new <<'CONTENT'
-${contentScript}CONTENT
-chmod 755 ~/.local/share/compute/colab-content.sh.new
-mv -f ~/.local/share/compute/colab-content.sh.new ~/.local/share/compute/colab-content.sh
 f=~/.ssh/authorized_keys
 grep -v ' ${runner.host}$' "$f" > "$f.colab" || true
-echo 'restrict,port-forwarding,permitlisten="localhost:${runner.port}",permitlisten="localhost:${runner.port + 10}",permitopen="localhost:1",command="'"$HOME"'/.local/share/compute/colab-content.sh" ${tunnelKey}' >> "$f.colab"
+echo 'restrict,port-forwarding,permitlisten="localhost:${runner.port}",permitlisten="localhost:${runner.port + 10}",permitopen="localhost:1",command="false" ${tunnelKey}' >> "$f.colab"
 chmod 600 "$f.colab"; mv "$f.colab" "$f"
 old=$(ss -ltnpH "sport = :${runner.port}" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); [ -z "$old" ] || kill $old
 `;
 
-/** In the session, for its keeper: its load every 3 s, and only that it is preparing until its tools are in. */
-export const LOAD_LOOP = "while :; do if [ -e ~/.runner-tools ]; then cut -d' ' -f1 /proc/loadavg; else echo preparing; fi; sleep 3; done";
+/** In the session, for its keeper: its word every 3 s, and only that it is preparing until its tools are in. A folder still being filled ends in .part. */
+export const LOAD_LOOP = "while :; do if [ -e ~/.runner-tools ]; then echo $(cut -d' ' -f1 /proc/loadavg) $(ls -d /srv/*/* 2>/dev/null | grep -v '[.]part$'); else echo preparing; fi; sleep 3; done";
 
 /** In the session: answers each connection with its load, or closes it wordless until its tools are in. */
-const LOAD_SERVER = `import os, socket
+const LOAD_SERVER = `import glob, os, socket
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 2023)); s.listen(64)
 while True:
     c, _ = s.accept()
     try:
-        if os.path.exists("/root/.runner-tools"): c.sendall(open("/proc/loadavg").read().split()[0].encode() + b"\\n")
+        if os.path.exists("/root/.runner-tools"): c.sendall(" ".join([open("/proc/loadavg").read().split()[0]] + [p for p in glob.glob("/srv/*/*") if not p.endswith(".part")]).encode() + b"\\n")
         c.close()
     except OSError: pass
 `;
@@ -200,7 +180,6 @@ while True:
 export const tunnelScript = (runner, servers) => `set -e
 [ ! -f /run/door-sshd.pid ] || kill $(cat /run/door-sshd.pid) 2>/dev/null || true
 for f in /run/door-tunnel*.pid; do [ ! -f $f ] || kill -- -$(cat $f) 2>/dev/null || kill $(cat $f) 2>/dev/null || true; rm -f $f; done
-printf 'DOOR_HUB=%s\\nDOOR_HUB_PORT=%s\\n' '${servers[0].user}@${servers[0].host}' '${servers[0].port}' > ~/.ssh/door_hub
 /usr/sbin/sshd -f /dev/null -h ~/.ssh/door_host -E /tmp/door-sshd.log -p 2022 -o ListenAddress=127.0.0.1 -o AuthorizedKeysFile=/root/.ssh/door_keys -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o MaxSessions=100 -o MaxStartups=100 -o PidFile=/run/door-sshd.pid
 cat > ~/.ssh/load.py <<'LOAD'
 ${LOAD_SERVER}LOAD
@@ -218,6 +197,25 @@ echo $! > /run/door-tunnel${i}.pid`).join("\n")}
 sleep 3
 if grep -iE 'denied|failed|refused' /tmp/door-tunnel0.log; then exit 1; fi
 `;
+
+/** On a server: the workshop mods this account can read, packed. */
+const MODS_PACK = `cd /srv/ark/server/ShooterGame/Content/Mods || exit 1
+mods=(); for m in [0-9]*.mod; do n=\${m%.mod}; [ -r "$m" ] && [ -r "$n/mod.info" ] && mods+=("$m" "$n"); done
+[ \${#mods[@]} -gt 0 ] && exec nice -n 19 tar -czf - --ignore-failed-read "\${mods[@]}"`;
+
+/** Gives the session the mods pack (~/ark-mods.tar.gz there), made once from the last server and kept here. */
+async function sendMods(ssh, host) {
+  const pack = statePath("ark-mods.tar.gz");
+  const pipe = (args, stdio) => new Promise((resolve, reject) => {
+    const child = spawn("ssh", [...QUIET, ...args], { stdio: [...stdio, "ignore"], windowsHide: true });
+    child.on("error", reject).on("close", (code) => (code === 0 ? resolve() : reject(new Error(`the mods pack did not get across (ssh exit ${code})`))));
+  });
+  if (!existsSync(pack)) {
+    await pipe([serverAliases().at(-1), MODS_PACK], ["ignore", openSync(`${pack}.part`, "w")]);
+    renameSync(`${pack}.part`, pack);
+  }
+  await pipe([...ssh, host, "cat > ~/ark-mods.part && mv ~/ark-mods.part ~/ark-mods.tar.gz"], [openSync(pack, "r"), "ignore"]);
+}
 
 /** Runs `script` with bash over ssh with these arguments; resolves { code, out }. */
 function sshRun(args, script) {
@@ -292,6 +290,8 @@ function setUp(runner, ssh, io) {
   const { log, output, ended } = io;
   const door = path.join(os.homedir(), "Projects", "tokens-and-context", "tools", "door", "door.mjs");
   if (!existsSync(door)) throw new Error("no door checkout to set the runner up from");
+  // Beside the tools, which take longer; the repo's setup there waits for it.
+  sendMods(ssh, runner.host).catch((e) => log(`colab-runner: ${runner.name}: ${e.message}`));
   spawn(process.execPath, [door, "setup-runner", runner.spec], { stdio: ["ignore", output, output], windowsHide: true })
     .on("error", (e) => log(`colab-runner: ${runner.name} was not set up: ${e.message}`))
     .on("close", async (code) => {
@@ -342,8 +342,8 @@ function whileItLives(runner) {
     const args = ["-T", ...QUIET, "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", ...readColabDoor(stateFile(runner)).ssh, runner.host, LOAD_LOOP];
     const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
     child.stdout.on("data", (d) => {
-      const load = String(d).trim().split("\n").at(-1);
-      if (/^[\d.]+$/.test(load)) writeFileSync(file, load);
+      const said = String(d).trim().split("\n").at(-1);
+      if (parseWord(said)) writeFileSync(file, said);
     });
     child.on("error", resolve);
     child.on("close", resolve);
@@ -361,6 +361,8 @@ async function keep(runner, logFile) {
   const output = openSync(logFile, "a");
   const log = (t) => writeSync(output, `${new Date().toISOString()} ${t}\n`);
   const end = new AbortController();
+  // A job that needs a session to itself has this one's place for now (lendSecondRunner).
+  for (let lent; (lent = (readColabDoor(stateFile(runner)).lentUntil ?? 0) - Date.now()) > 0; ) await new Promise((ok) => setTimeout(ok, Math.min(lent, 15_000)));
   for (let tries = 0; !(await bringUp(runner, { log, output, ended: end.signal }, tries)); tries++) await new Promise((ok) => setTimeout(ok, retryMs(tries)));
   await whileItLives(runner);
   end.abort();
@@ -370,11 +372,27 @@ async function keep(runner, logFile) {
   return 0;
 }
 
+/**
+ * The account has two sessions at most, so a job that needs one of its own (a GPU, or a machine nothing else runs on) gets
+ * the second runner's place: that session ends, its jobs start again elsewhere, and its keeper waits until `giveBack`.
+ */
+export async function lendSecondRunner() {
+  const runner = RUNNERS[1];
+  if (!localSessions().some((s) => s.name === runner.name)) return false;
+  writeState(runner, { state: "down", why: "lent to a job that needs a session of its own", lentUntil: Date.now() + 2 * 3600_000 });
+  await stopSession(runner.name);
+  return true;
+}
+export function giveBack() {
+  writeState(RUNNERS[1], { state: "down" });
+  startKeepers();
+}
+
 /** The runners nobody keeps here: no fresh load, no start under way, no refusal being waited out. */
 export function unkept(now = Date.now()) {
   return RUNNERS.filter((r) => {
     const st = readColabDoor(stateFile(r));
-    return readLoad(loadFile(r), now) == null && !(st.state === "starting" && now - st.at < STARTING_MS) && !(st.notBefore > now);
+    return readWord(loadFile(r), now) == null && !(st.state === "starting" && now - st.at < STARTING_MS) && !((st.lentUntil ?? st.notBefore) > now);
   });
 }
 
@@ -408,8 +426,8 @@ export async function colabRunnerCommand(argv) {
   }
   for (const r of RUNNERS) {
     const st = readColabDoor(stateFile(r));
-    const load = readLoad(loadFile(r));
-    console.log(`${r.name}: ${load != null ? `takes jobs, load ${load} on ${CORES} cores` : `${st.state}${st.state === "ready" ? ", its tools are not in yet or nobody keeps it" : ""}${st.why ? ` (${st.why})` : ""}`}`);
+    const word = readWord(loadFile(r));
+    console.log(`${r.name}: ${word ? `takes jobs, load ${word.load} on ${CORES} cores${word.data.length ? `, holds ${word.data.join(" ")}` : ""}` : `${st.state}${st.state === "ready" ? ", its tools are not in yet or nobody keeps it" : ""}${st.why ? ` (${st.why})` : ""}`}`);
   }
   return 0;
 }
