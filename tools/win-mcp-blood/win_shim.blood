@@ -84,6 +84,28 @@ pub shareable extern service WinShim {
     ) -> i64 = "wm_fs_op";
 
     fn wm_http_get(url: std.ffi.CStr, mut out_buf: [u8]) -> i64 = "wm_http_get";
+
+    fn wm_next_mark() -> i32 = "wm_next_mark";
+    fn wm_caller(mark: i32, mut out_buf: [u8]) -> i64 = "wm_caller";
+    fn wm_process_alive(pid: u32, created: u64) -> i32 = "wm_process_alive";
+    fn wm_input_age_ms() -> u64 = "wm_input_age_ms";
+}
+
+pub fn os_process_alive(pid: u32, created: u64) -> bool needs { WinShim } { WinShim.wm_process_alive(pid, created) != 0i32 }
+pub fn os_input_age_ms() -> u64 needs { WinShim } { WinShim.wm_input_age_ms() }
+
+/// A mark for one connection, for `os_caller` to find it by.
+pub fn os_next_mark() -> i32 needs { WinShim } { WinShim.wm_next_mark() }
+
+/// Who is on the other end of the connection marked `mark`, as JSON.
+pub fn os_caller(mark: i32) -> Option<str> needs { WinShim } {
+    let cap: u64 = 4096u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buf.push(0u8) }
+    let n: i64 = WinShim.wm_caller(mark, mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { return .None }
+    let r: Result<str, std.Malformed> = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? }
+    r.ok()
 }
 
 pub fn os_is_windows() -> bool needs { WinShim } { WinShim.wm_is_windows() != 0i32 }

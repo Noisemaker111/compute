@@ -81,7 +81,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WinShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, WinShim } {
         let opts: CliOpts = match parse_cli_args(std.os.args()) {
             .Ok(o) => o,
             .Err(msg) => {
@@ -132,12 +132,13 @@ pub fn main() -> u8 {
             },
             stopped: std.sync.Shared.new_mutex<bool>(false),
             desktop: std.sync.Shared.new_mutex<DesktopState>(DesktopState.new(os_unix_ms())),
+            hold: std.sync.Shared.new_mutex<InputHold>(InputHold.free()),
         }
         defer ctx.release()
 
         std.sys.Stdio.eprintln("win-mcp listening on http://${ctx.cfg.host}:${actual_port}/mcp")
         os_trim_working_set()
-        serve_http(ctx, move listener, 6u64)
+        serve_http(ctx, move listener)
         ctx.request_stop()
         0u8
     }

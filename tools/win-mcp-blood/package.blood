@@ -21,6 +21,8 @@ Package {
                 "psapi",
                 "dwmapi",
                 "bcrypt",
+                "ws2_32",
+                "iphlpapi",
             ]
         }
     }
