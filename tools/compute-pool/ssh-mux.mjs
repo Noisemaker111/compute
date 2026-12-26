@@ -366,7 +366,10 @@ export function runRelay({ stdin = process.stdin, stdout = process.stdout, idleM
     pausedStreams.clear();
     // Exit only once every job's tree is gone: the relay must never look finished while its job is still dying.
     // (It used to send the kill and exit at once; under load a watcher then saw the job alive for a few ms.)
-    if (exitOnShutdown) Promise.all(kills).then(() => process.exit(exitCode));
+    // Not process.exit on Linux: Node 24 can deadlock there (main thread joining a V8 worker that waits on a GC), and two
+    // relays whose caller had gone sat in that state for 9 and 14 hours on 2026-12-26.
+    const leave = () => (process.platform === "linux" ? process.kill(process.pid, "SIGKILL") : process.exit(exitCode));
+    if (exitOnShutdown) Promise.all(kills).then(leave);
   };
 
   // The idle timer is for a relay nobody uses any more. It must never end a relay that still runs a job: a job that

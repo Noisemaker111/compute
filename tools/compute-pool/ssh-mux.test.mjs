@@ -154,6 +154,9 @@ test("extractPlainSshHost allows plain SSH hosts (t3) and rejects Colab, GCP, an
   assert.equal(extractPlainSshHost(["-F", "/tmp/ssh_config", "t3"]), null);
 });
 
+// How a relay ends itself: on Linux it kills itself, because process.exit could deadlock and leave it running.
+const LEFT = process.platform === "linux" ? "SIGKILL" : 0;
+
 // ---- 3. Real loopback daemon + local --relay: 5 concurrent jobs over ONE relay ----
 
 test("real loopback daemon + local relay: 5 concurrent jobs share ONE relay with binary stdin/stdout/stderr and exact exit codes", async () => {
@@ -412,10 +415,10 @@ test("relay exits cleanly on dead-caller idle timeout and daemon closes idle lin
     });
     relay.stdout.on("data", (c) => dec.push(c));
   });
-  const relayExited = new Promise((resolve) => relay.once("close", (code) => resolve(code)));
+  const relayExited = new Promise((resolve) => relay.once("close", (code, signal) => resolve(signal ?? code)));
   const hello = await gotHello;
   assert.equal(hello.kind, FRAME.HELLO);
-  assert.equal(await relayExited, 0, "relay should exit 0 after idle timeout");
+  assert.equal(await relayExited, LEFT, "relay should be gone after idle timeout");
 
   // Daemon closes idle link after linkIdleMs, then exits after daemonIdleMs with zero links and removes infoFile
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ssh-mux-idle-"));
@@ -723,7 +726,7 @@ test("a relay that still runs a job never idle-exits, however long its caller se
   assert.equal(exit.code, 0);
   assert.equal(out.trim().split("\n").length, 35, "the job ran to its end");
   // With no job left, the same idle timer ends the relay on its own.
-  assert.equal(await new Promise((resolve) => relay.once("close", resolve)), 0);
+  assert.equal(await new Promise((resolve) => relay.once("close", (code, signal) => resolve(signal ?? code))), LEFT);
 });
 
 test("the daemon pings on schedule while a job prints steadily, and a busy relay's output answers the ping", async () => {

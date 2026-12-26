@@ -17,6 +17,10 @@ Runs piggybacked on the existing 5-second Windows tick inside `win_tick_loop` (z
   - Emits `fork_bomb.kill` to local fleet telemetry.
   - Atomically updates the `"fork-bomb"` wake entry in `~/.cache/hq/inbox.json` (60 s cooldown per `kind:name`) directly without spawning `bun`, so alerts still land if `bun.exe` was the bomb.
 
+## Ghost sweep
+
+Every minute the Windows daemon's sampler runs `bun ~/Projects/compute/tools/compute-pool/ghosts.ts --kill` ([what it ends](../../docs/cli.md#what-agent-threads-leave-running)).
+
 ## Testing & cutover
 
 ```sh

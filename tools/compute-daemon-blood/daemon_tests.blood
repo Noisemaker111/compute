@@ -207,7 +207,7 @@ test "host-load builder and guard-policy parser match host-guard.mjs" {
         "test-pc",
         "win32",
         24u64,
-        .Some(75u64),
+        .Some(85u64),
         .Some(40u64),
         .Some(38.1),
         .Some(63.9),
@@ -217,7 +217,7 @@ test "host-load builder and guard-policy parser match host-guard.mjs" {
     )
     assert(hl.host_key == "pc")
     assert(hl.overloaded)
-    assert(hl.reason == .Some("host CPU 75% >= 70%"))
+    assert(hl.reason == .Some("host CPU 85% >= 80%"))
     assert(hl.enforced_cpu_cap_pct.is_none())
     assert(hl.enforced_ram_cap_mb == .Some(39267u64))
     let js: str = encode_host_load_json(hl)

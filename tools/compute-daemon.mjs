@@ -309,8 +309,8 @@ export function mainWin({ port = PC_DAEMON_PORT(), tickMs = timer("pc meter").ev
       postGuardMetrics(hubCfg, m, { signal: AbortSignal.timeout(5000) }).catch(() => {});
     } catch {}
   };
-  // Agent processes that outlive their thread are stopped at the source (the kill-on-close session job); the ghosts check
-  // (compute-pool/ghosts.mjs) runs in gates and Ops' sweep, never on a timer here.
+  // Agent processes that outlive their thread are ended by compute-pool/ghosts.ts, run by the Blood daemon; this Node
+  // fallback does not run it.
   let winTicks = 0;
   const pushEvery = Math.max(1, Math.round((timer("guard metrics push").everyS * 1000) / tickMs));
   setInterval(() => {
