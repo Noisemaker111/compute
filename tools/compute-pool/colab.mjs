@@ -20,9 +20,9 @@ export const COLAB_VENV = path.join(HOME, ".local", "share", "compute", "colab-v
 export const COLAB_SESSIONS_FILE = path.join(HOME, ".config", "colab-cli", "sessions.json");
 export const POOL_KEY = path.join(HOME, ".ssh", "compute_pool_ed25519");
 /**
- * Warm Colab CPU sessions kept between jobs (GPU runtimes always stop on exit). The account runs two sessions at once
- * and `door` has one (colab-runner.mjs), so the pool keeps one, high-RAM like every CPU session it starts: 8 cores and
- * 50 GB for 0.26 units an hour, where a standard one is 2 cores and 12 GB for 0.08. Sessions are scarce, units are not.
+ * Warm Colab CPU sessions kept between jobs (GPU runtimes always stop on exit), for an account without the two runners
+ * (colab-runner.mjs): those are both sessions an account may have. High-RAM like every CPU session: 8 cores and 50 GB for
+ * 0.26 units an hour, where a standard one is 2 cores and 12 GB for 0.08. Sessions are scarce, units are not.
  */
 export const COLAB_MAX_WARM = 1;
 export const COLAB_WARM_IDLE_S = 600;

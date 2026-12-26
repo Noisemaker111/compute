@@ -56,7 +56,7 @@ compute place --kind thread --json
 compute tail last -f
 ```
 
-Cloud jobs can consume prepaid Boat hours and Colab units. Google Cloud VMs are switched off in code. One Colab session runs landing checks for the repos that do not use pull request checks yet, and starts by itself when a landing finds it gone (`compute colab-runner`, `tools/compute-pool/colab-runner.mjs`). See [cloud costs and limits](docs/cloud.md).
+Cloud jobs can consume prepaid Boat hours and Colab units. Google Cloud VMs are switched off in code. Two Colab sessions take Linux builds and tests from the PC and the servers, one of them landing checks too, and are started again by themselves when Colab ends them (`compute colab-runner`, `tools/compute-pool/colab-runner.mjs`). See [cloud costs and limits](docs/cloud.md).
 
 ## See your PC on your own hub
 

@@ -917,6 +917,11 @@ function readDoorRunnerNodeIds() {
 }
 
 export async function placementSnapshot(need, opts = {}) {
+  const asked = need?.gpu || need?.local || opts?.here ? [] : import("./compute-pool/colab-runner.mjs").then((m) => m.readColabRunners());
+  return { ...(await machineSnapshot(need, opts)), colabRunners: await asked };
+}
+
+async function machineSnapshot(need, opts = {}) {
   const { here = false, cloud = false, tier, exclude, probes } = opts ?? {};
   const P = {
     vps: probes?.vps ?? probeVps,
