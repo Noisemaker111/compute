@@ -104,6 +104,9 @@ export function yieldReason(pc, maxTempC = PC_GPU_MAX_TEMP_C, { gpu = true, core
 const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
 /** Places that get the caller's tree as git HEAD plus changed files (a fleet machine gets every file instead). */
 // "door" is the Colab landing runner: plain ssh through its tunnel; compute never starts, warms or stops it.
+// The runner keeps its tools under its own home, and a plain ssh shell does not look there. A new session also
+// lacks the Blood packages a checkout names.
+const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"\n[ ! -f package.lock ] || blood pkg fetch >/dev/null\n';
 const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat", "door"]);
 export const timedGitSnapshot = (cwd, ts = performance.now()) => gitSnapshot(cwd).then((ws) => ({ ws, ms: performance.now() - ts }));
 const predictText = (c) => (c.predict ? ` (~${c.predict.s.toFixed(1)} s, ${c.predict.from})` : "");
@@ -992,7 +995,7 @@ async function runJobLive(opts, snap, id, live) {
         id,
         nonce,
         tarBytes: ws?.tgz.length ?? 0,
-        cmd: (opts.inputFile ? 'export COMPUTE_INPUTS="$HOME/.cache/compute-pool/inputs-v1"\n' : "") +
+        cmd: (chosen.kind === "door" ? DOOR_PATH : "") + (opts.inputFile ? 'export COMPUTE_INPUTS="$HOME/.cache/compute-pool/inputs-v1"\n' : "") +
           preflighted(recordCommand(remoteCmd), true, crossUsed ? linuxCmd : remoteCmd, `printf '%s\\n' ${shQuote(startMarker)} >&2`),
         builds: crossUsed?.builds ?? [],
         inputs,
