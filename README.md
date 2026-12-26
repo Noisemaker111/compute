@@ -6,6 +6,8 @@ Run builds, tests, and GPU jobs from your terminal. Compute can run them locally
 
 [Quickstart](docs/quickstart.md) · [Connect a machine](docs/machines.md) · [CLI reference](docs/cli.md) · [Security](docs/security.md)
 
+[t3os design and first-server runbook](docs/t3os.md) describes the proposed VM pilot and the tests required before moving workloads.
+
 ## Install the CLI
 
 The installers set up the Node CLI. [Native builds](docs/native-daemons.md) of the CLI and resident programs are opt-in.
