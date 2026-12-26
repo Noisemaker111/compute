@@ -1007,7 +1007,7 @@ async function runJobLive(opts, snap, id, live) {
         rel: ws?.rel ?? "",
         outs: remoteOuts,
         limits: chosen.limits ?? null,
-        git: ws?.head ? { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted } : null,
+        git: ws?.head ? { key: ws.key, head: ws.head, branch: ws.branch, origin: ws.origin, user: ws.user, deleted: ws.deleted, named: ws.name?.(remoteCmd) ?? [] } : null,
         stat: Boolean(events.stall || events.spin),
         ...(inlineBoxLease ? { boxLease: inlineBoxLease } : {}),
         // A holder's vps lease dies with this process (the mux cancels the holder); the job's supervisor takes it over.
