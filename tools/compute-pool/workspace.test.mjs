@@ -165,7 +165,7 @@ function tarList(tgz) {
 /** Every returned field but the functions and the gzip bytes, plus the tar's entries. */
 function view(ws) {
   if (!ws) return ws;
-  const { packFor, tgz, ...rest } = ws;
+  const { packFor, name, tgz, ...rest } = ws;
   return { ...rest, tar: tarList(tgz) };
 }
 
@@ -365,6 +365,13 @@ test("packFor sends the same objects as before for 0, 1 and many tips, diverged 
     if (name === "ancestor holds the blob") assert.ok(ids.includes(sharedBlob), "a blob only the tip's parent has still goes");
   }
   assert.equal(after.packFor([c3]).objects, 1, "a tip with HEAD's own tree leaves only the commit");
+
+  // The commits a command names go too; words that name none are left alone.
+  sh(dir, "update-ref", "refs/remotes/origin/side", side2);
+  const naming = await gitSnapshot(dir);
+  assert.deepEqual(naming.name(`score --against origin/side ${c2} dir/c.txt deadbeef origin/none`), [{ ref: "refs/remotes/origin/side", sha: side2 }, { ref: null, sha: c2 }]);
+  const sent = packIds(naming.packFor([c1]).pack, dir);
+  for (const id of [c3, side2, c2, sh(dir, "rev-parse", `${side2}:side2.txt`), blob]) assert.ok(sent.includes(id), `${id} is sent`);
 });
 
 // ---- the git process budget ----
