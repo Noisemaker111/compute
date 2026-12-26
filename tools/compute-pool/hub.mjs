@@ -88,7 +88,8 @@ export async function hubFetch(cfg, urlPath, init = {}, serviceTokenFile) {
   const text = await res.text();
   let json = null;
   try {
-    json = JSON.parse(text);
+    // A machine's owner link carries its control token; only the dashboard uses it, so no command ever holds or prints one.
+    json = JSON.parse(text, (k, v) => (k === "ownerUrl" ? undefined : v));
   } catch {}
   if (!res.ok) throw Object.assign(new Error(`hub ${urlPath}: HTTP ${res.status} ${json?.error || text.slice(0, 120)}`), { status: res.status });
   return json;
