@@ -26,7 +26,9 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <shellapi.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -1032,6 +1034,195 @@ void wm_key_ctrl(int32_t down) {
     send_vk(VK_CONTROL, down ? 1 : 0);
 }
 
+/* ---------- Who is calling, and whether a person is at the keyboard ---------- */
+
+/* Parent, start time, T3 chat id and folder of one 64-bit process, read from the process itself. */
+typedef struct {
+    DWORD parent;
+    uint64_t created;
+    char chat[512];
+    char folder[512];
+    int is_t3_server;
+} WmProc;
+
+static int wm_read_at(HANDLE p, uintptr_t at, void *to, size_t n) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(p, (LPCVOID)at, to, n, &got) && got == n;
+}
+
+/* A UNICODE_STRING at `at` in the other process, copied out (NUL-terminated, cut to `cap`). */
+static void wm_read_ustr(HANDLE p, uintptr_t at, wchar_t *out, size_t cap) {
+    struct { USHORT len; USHORT max; uintptr_t buf; } u;
+    out[0] = 0;
+    if (!wm_read_at(p, at, &u, sizeof(u)) || !u.buf) return;
+    size_t n = u.len / 2;
+    if (n >= cap) n = cap - 1;
+    if (!wm_read_at(p, u.buf, out, n * 2)) n = 0;
+    out[n] = 0;
+}
+
+static int wm_look(DWORD pid, WmProc *out) {
+    typedef LONG (WINAPI *fn_query)(HANDLE, int, void *, ULONG, ULONG *);
+    fn_query query = (fn_query)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    memset(out, 0, sizeof(*out));
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!p) return 0;
+    int ok = 0;
+    FILETIME created, exited, kernel, user;
+    uintptr_t info[6];
+    ULONG len = 0;
+    if (query && GetProcessTimes(p, &created, &exited, &kernel, &user) && query(p, 0, info, sizeof(info), &len) == 0) {
+        ok = 1;
+        out->created = ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
+        out->parent = (DWORD)info[5];
+        uintptr_t params = 0, env = 0, env_size = 0;
+        if (wm_read_at(p, info[1] + 0x20, &params, sizeof(params)) && params) {
+            wchar_t text[2048];
+            wm_read_ustr(p, params + 0x38, text, 160);
+            WideCharToMultiByte(CP_UTF8, 0, text, -1, out->folder, sizeof(out->folder) - 1, NULL, NULL);
+            wm_read_ustr(p, params + 0x70, text, 2048);
+            out->is_t3_server = wcsstr(text, L"apps\\server\\dist") != NULL || wcsstr(text, L"apps/server/dist") != NULL;
+            if (wm_read_at(p, params + 0x80, &env, sizeof(env)) && wm_read_at(p, params + 0x3F0, &env_size, sizeof(env_size)) && env) {
+                if (env_size > (1u << 20)) env_size = 1u << 20;
+                wchar_t *block = (wchar_t *)calloc(env_size / 2 + 2, 2);
+                if (block && wm_read_at(p, env, block, env_size & ~(uintptr_t)1)) {
+                    for (wchar_t *e = block; *e; e += wcslen(e) + 1) {
+                        if (_wcsnicmp(e, L"T3CODE_THREAD_ID=", 17) == 0) {
+                            WideCharToMultiByte(CP_UTF8, 0, e + 17, -1, out->chat, sizeof(out->chat) - 1, NULL, NULL);
+                            break;
+                        }
+                    }
+                }
+                free(block);
+            }
+        }
+    }
+    CloseHandle(p);
+    return ok;
+}
+
+/*
+ * Blood's standard library keeps the Winsock handle to itself, so the server marks a connection with a receive timeout
+ * no other socket has (ten minutes and up, so it never fires) and this finds the handle carrying it.
+ */
+static volatile LONG g_wm_mark = 0;
+
+int32_t wm_next_mark(void) {
+    return 600000 + (int32_t)(InterlockedIncrement(&g_wm_mark) % 1000000);
+}
+
+static SOCKET wm_marked_socket(int32_t mark) {
+    for (uintptr_t h = 4; h < 0x40000; h += 4) {
+        DWORD value = 0;
+        int len = sizeof(value);
+        if (GetFileType((HANDLE)h) != FILE_TYPE_PIPE) continue;
+        if (getsockopt((SOCKET)h, SOL_SOCKET, SO_RCVTIMEO, (char *)&value, &len) == 0 && value == (DWORD)mark) return (SOCKET)h;
+    }
+    return INVALID_SOCKET;
+}
+
+/* The process that owns the other end of a loopback connection, from the kernel's TCP table. */
+static DWORD wm_peer_process(SOCKET sock) {
+    struct sockaddr_in peer, mine;
+    int plen = sizeof(peer), mlen = sizeof(mine);
+    if (getpeername(sock, (struct sockaddr *)&peer, &plen) != 0) return 0;
+    if (getsockname(sock, (struct sockaddr *)&mine, &mlen) != 0) return 0;
+    DWORD size = 0, pid = 0;
+    GetExtendedTcpTable(NULL, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+    for (int tries = 0; tries < 4; tries++) {
+        size += 4096;
+        MIB_TCPTABLE_OWNER_PID *table = (MIB_TCPTABLE_OWNER_PID *)malloc(size);
+        if (!table) return 0;
+        DWORD rc = GetExtendedTcpTable(table, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        if (rc == NO_ERROR) {
+            for (DWORD i = 0; i < table->dwNumEntries; i++) {
+                MIB_TCPROW_OWNER_PID *r = &table->table[i];
+                if ((u_short)r->dwLocalPort == peer.sin_port && (u_short)r->dwRemotePort == mine.sin_port &&
+                    r->dwLocalAddr == peer.sin_addr.s_addr) { pid = r->dwOwningPid; break; }
+            }
+            free(table);
+            return pid;
+        }
+        free(table);
+        if (rc != ERROR_INSUFFICIENT_BUFFER) return 0;
+    }
+    return 0;
+}
+
+/*
+ * JSON naming whoever is on the other end of the connection marked `mark`: the T3 chat it works for, and that chat's process. T3 starts each chat's
+ * process with that chat's id in its environment, so the chat is the outermost id on the way up to T3's server: a child
+ * a chat starts with another id still resolves to the chat. Returns -1 when the process cannot be found.
+ */
+int64_t wm_caller(int32_t mark, uint8_t *out_buf, uint64_t out_cap) {
+    SOCKET sock = wm_marked_socket(mark);
+    DWORD pid = sock == INVALID_SOCKET ? 0 : wm_peer_process(sock);
+    if (!pid) return -1;
+    WmProc *here = (WmProc *)malloc(sizeof(WmProc));
+    WmProc *found = (WmProc *)calloc(1, sizeof(WmProc));
+    if (!here || !found) { free(here); free(found); return -1; }
+    uint64_t own_created = 0, child_created = UINT64_MAX;
+    DWORD chat_pid = 0;
+    DWORD at = pid;
+    for (int depth = 0; at > 4 && depth < 64; depth++) {
+        if (!wm_look(at, here)) break;
+        /* A parent that started after its child is a reused process number, not the parent. */
+        if (here->created > child_created || (depth > 0 && here->is_t3_server)) break;
+        if (depth == 0) own_created = here->created;
+        if (here->chat[0]) { *found = *here; chat_pid = at; }
+        child_created = here->created;
+        at = here->parent;
+    }
+    char exe[MAX_PATH] = "process";
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (p) {
+        char path[MAX_PATH];
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameA(p, 0, path, &n)) {
+            const char *slash = strrchr(path, '\\');
+            snprintf(exe, sizeof(exe), "%s", slash ? slash + 1 : path);
+        }
+        CloseHandle(p);
+    }
+    StrBuf sb;
+    sb_init(&sb, out_buf, out_cap);
+    char nums[96];
+    /* The process whose life is the caller's: the chat's own when there is one, else the one connected. */
+    snprintf(nums, sizeof(nums), "{\"pid\":%lu,\"created\":%llu,\"exe\":", (unsigned long)(chat_pid ? chat_pid : pid),
+             (unsigned long long)(chat_pid ? found->created : own_created));
+    sb_str(&sb, nums);
+    sb_json_str(&sb, exe);
+    sb_str(&sb, ",\"chat\":");
+    sb_json_str(&sb, found->chat);
+    sb_str(&sb, ",\"folder\":");
+    sb_json_str(&sb, found->folder);
+    sb_ch(&sb, '}');
+    free(here);
+    free(found);
+    return (int64_t)sb.pos;
+}
+
+/* 0 only when the process is known to be gone. */
+int32_t wm_process_alive(uint32_t pid, uint64_t created) {
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
+    FILETIME c, e, k, u;
+    DWORD code = 0;
+    int alive = GetExitCodeProcess(p, &code) && code == STILL_ACTIVE;
+    if (alive && created && GetProcessTimes(p, &c, &e, &k, &u))
+        alive = (((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime) == created;
+    CloseHandle(p);
+    return alive ? 1 : 0;
+}
+
+/* Milliseconds since the last mouse or keyboard input of this session, whoever made it. */
+uint64_t wm_input_age_ms(void) {
+    LASTINPUTINFO last;
+    last.cbSize = sizeof(last);
+    if (!GetLastInputInfo(&last)) return UINT64_MAX;
+    return (uint64_t)(DWORD)(GetTickCount() - last.dwTime);
+}
+
 /* ---------- Clipboard ---------- */
 
 static int open_clipboard_retry(void) {
@@ -2020,4 +2211,8 @@ int32_t wm_app_switch(const char *n) { (void)n; return 0; }
 int32_t wm_app_resize(const char *n, int32_t hl, int32_t x, int32_t y, int32_t hs, int32_t w, int32_t h) { (void)n;(void)hl;(void)x;(void)y;(void)hs;(void)w;(void)h; return 0; }
 int64_t wm_fs_op(const char *m, const char *p, const char *d, const char *pat, int32_t rec, int32_t ov, int32_t sh, uint8_t *b, uint64_t c) { (void)m;(void)p;(void)d;(void)pat;(void)rec;(void)ov;(void)sh; StrBuf sb; sb_init(&sb, b, c); sb_str(&sb, "Error: unsupported on POSIX."); return (int64_t)sb.pos; }
 int64_t wm_http_get(const char *u, uint8_t *b, uint64_t c) { (void)u;(void)b;(void)c; return -1; }
+int32_t wm_next_mark(void) { return 600000; }
+int64_t wm_caller(int32_t m, uint8_t *b, uint64_t c) { (void)m;(void)b;(void)c; return -1; }
+int32_t wm_process_alive(uint32_t pid, uint64_t created) { (void)pid;(void)created; return 1; }
+uint64_t wm_input_age_ms(void) { return UINT64_MAX; }
 #endif

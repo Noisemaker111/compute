@@ -8,14 +8,15 @@ pub struct ElementCoord {
 }
 
 pub struct DesktopState {
-    pub labels: Map<i64, ElementCoord>,
+    /// Snapshot labels per caller, so one chat's Snapshot never moves where another's `label` clicks.
+    pub labels: Map<str, Map<i64, ElementCoord>>,
     pub last_uia_ms: u64,
     pub started_ms: u64,
 }
 
 pub fn DesktopState.new(now_ms: u64) -> DesktopState {
     DesktopState {
-        labels: Map.new<i64, ElementCoord>(),
+        labels: Map.new<str, Map<i64, ElementCoord>>(),
         last_uia_ms: now_ms,
         started_ms: now_ms,
     }
@@ -418,6 +419,7 @@ priv fn handle_screenshot(args_json: str) -> ToolResult needs { std.sys.Fs, WinS
 priv fn handle_snapshot(
     state: std.sync.Shared<std.sync.Mutex<DesktopState>>,
     args_json: str,
+    owner: str,
 ) -> ToolResult needs { std.sys.Fs, WinShim } {
     let inv_json: str = os_display_inventory()
     let displays: Vec<DisplayRect> = parse_displays(inv_json)
@@ -493,7 +495,7 @@ priv fn handle_snapshot(
     }
 
     std.sync.Shared.with_mutex<DesktopState, ()>(state, { mut st =>
-        st.labels = new_labels
+        let _ = st.labels.insert(owner.clone(), new_labels)
         st.last_uia_ms = now_ms
     })
 
@@ -535,17 +537,25 @@ priv fn handle_snapshot(
 
 // ---------- Label / Coordinate Resolution ----------
 
+priv fn find_label(state: std.sync.Shared<std.sync.Mutex<DesktopState>>, owner: str, lbl: i64) -> Option<ElementCoord> {
+    std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
+        match st.labels.lookup(owner) {
+            .Some(mine) => match mine.lookup(lbl) {
+                .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    })
+}
+
 priv fn resolve_point(
     state: std.sync.Shared<std.sync.Mutex<DesktopState>>,
     args_json: str,
+    owner: str,
 ) -> Result<(i32, i32), str> {
     if json_arg_i64(args_json, "label") is .Some(lbl) {
-        let found: Option<ElementCoord> = std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
-            match st.labels.lookup(lbl) {
-                .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
-                .None => .None,
-            }
-        })
+        let found: Option<ElementCoord> = find_label(state, owner, lbl)
         let .Some(c) = found else {
             return .Err("Failed to find element with label ${lbl}. Call Snapshot first.")
         }
@@ -604,6 +614,7 @@ pub fn dispatch_tool_call(
     home_dir: str,
     tool_name: str,
     args_json: str,
+    owner: str,
 ) -> ToolResult needs { std.sys.Fs, std.sys.Clock, WinShim } {
     if tool_name == "ControlStatus" {
         let now_ms: u64 = os_unix_ms()
@@ -633,7 +644,7 @@ pub fn dispatch_tool_call(
     }
 
     if tool_name == "Snapshot" {
-        return handle_snapshot(state, args_json)
+        return handle_snapshot(state, args_json, owner)
     }
 
     if tool_name == "FileSystem" {
@@ -711,7 +722,7 @@ pub fn dispatch_tool_call(
     }
 
     if tool_name == "Click" {
-        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json)
+        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json, owner)
         let .Ok((x, y)) = pt_res else {
             let msg: str = match pt_res { .Err(e) => e, .Ok(_) => "invalid loc" }
             return err_text(msg)
@@ -726,7 +737,7 @@ pub fn dispatch_tool_call(
     }
 
     if tool_name == "Move" {
-        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json)
+        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json, owner)
         let .Ok((x, y)) = pt_res else {
             let msg: str = match pt_res { .Err(e) => e, .Ok(_) => "invalid loc" }
             return err_text(msg)
@@ -750,7 +761,7 @@ pub fn dispatch_tool_call(
         let .Some(text) = json_arg_str(args_json, "text") else {
             return err_text("text parameter is required")
         }
-        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json)
+        let pt_res: Result<(i32, i32), str> = resolve_point(state, args_json, owner)
         let .Ok((x, y)) = pt_res else {
             let msg: str = match pt_res { .Err(e) => e, .Ok(_) => "invalid loc" }
             return err_text(msg)
@@ -770,7 +781,7 @@ pub fn dispatch_tool_call(
         let lx: i32 = 0i32
         let ly: i32 = 0i32
         if json_obj_raw_field(args_json, "loc").is_some() || json_obj_raw_field(args_json, "label").is_some() {
-            match resolve_point(state, args_json) {
+            match resolve_point(state, args_json, owner) {
                 .Ok((px, py)) => { has_loc = true; lx = px; ly = py },
                 .Err(e) => return err_text(e),
             }
@@ -918,12 +929,7 @@ pub fn dispatch_tool_call(
         }
         if json_arg_int_list(args_json, "labels") is .Some(lbls) {
             for lbl in lbls {
-                let found: Option<ElementCoord> = std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
-                    match st.labels.lookup(lbl) {
-                        .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
-                        .None => .None,
-                    }
-                })
+                let found: Option<ElementCoord> = find_label(state, owner, lbl)
                 if found is .Some(c) { pts.push((c.x, c.y)) }
             }
         }
@@ -970,12 +976,7 @@ pub fn dispatch_tool_call(
                             let lo: Option<i64> = try { .Some(std.num.parse_i64(pair[0u64].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                             let .Some(lbl) = lo else { continue }
                             let txt: str = decode_json_str(pair[1u64]) ?? pair[1u64].clone()
-                            let found: Option<ElementCoord> = std.sync.Shared.with_mutex<DesktopState, Option<ElementCoord>>(state, { st =>
-                                match st.labels.lookup(lbl) {
-                                    .Some(c) => .Some(ElementCoord { x: c.x, y: c.y }),
-                                    .None => .None,
-                                }
-                            })
+                            let found: Option<ElementCoord> = find_label(state, owner, lbl)
                             if found is .Some(c) {
                                 let _ = WinShim.wm_mouse_click(c.x, c.y, 0i32, 1i32)
                                 std.sys.Clock.sleep(std.time.millis(25i64))

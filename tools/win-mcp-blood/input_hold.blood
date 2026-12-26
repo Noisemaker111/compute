@@ -1,0 +1,150 @@
+/// One chat at a time holds the mouse, keyboard and window focus. The holder is whoever is on the other end of the
+/// connection (never a name in the request), and the hold ends by itself: when that chat stops sending input, or its
+/// process is gone. Reading the screen needs no hold.
+namespace win_mcp
+
+/// A hold ends this long after the holder's last input.
+pub const HOLD_IDLE_MS: u64 = 45_000u64
+/// How long a second chat waits before it is told who holds the desktop.
+pub const HOLD_WAIT_MS: u64 = 10_000u64
+/// Agents stay off the mouse and keyboard until the person at the PC has been quiet this long.
+pub const PERSON_QUIET_MS: u64 = 5_000u64
+/// Input this soon after our own last action is our own.
+pub const OWN_INPUT_GRACE_MS: u64 = 150u64
+
+pub struct Caller {
+    pub key: str,
+    pub name: str,
+    pub pid: u32,
+    pub created: u64,
+}
+
+pub struct InputHold {
+    /// Empty when nobody holds the desktop.
+    pub key: str,
+    pub name: str,
+    pub pid: u32,
+    pub created: u64,
+    pub since_ms: u64,
+    pub last_ms: u64,
+    pub in_flight: u64,
+    /// When this server last finished sending input: anything newer is someone else's.
+    pub own_end_ms: u64,
+}
+
+pub fn InputHold.free() -> InputHold {
+    InputHold { key: "", name: "", pid: 0u32, created: 0u64, since_ms: 0u64, last_ms: 0u64, in_flight: 0u64, own_end_ms: 0u64 }
+}
+
+pub enum Turn {
+    Taken,
+    Held { by: str, held_ms: u64, quiet_ms: u64 },
+    Person { ago_ms: u64 },
+}
+
+/// Gives `caller` the desktop for one action if it may have it now.
+pub fn take_turn(mut h: InputHold, caller: Caller, now_ms: u64, holder_alive: bool, input_age_ms: u64) -> Turn {
+    let mine: bool = h.key == caller.key
+    if !mine && !h.key.is_empty() && holder_alive && (h.in_flight > 0u64 || now_ms < h.last_ms + HOLD_IDLE_MS) {
+        let quiet_ms: u64 = if h.in_flight > 0u64 || now_ms < h.last_ms { 0u64 } else { now_ms - h.last_ms }
+        return Turn.Held { by: h.name.clone(), held_ms: now_ms - h.since_ms, quiet_ms }
+    }
+    // While an action of ours runs, the newest input is ours.
+    if h.in_flight == 0u64 && input_age_ms < PERSON_QUIET_MS && now_ms - input_age_ms > h.own_end_ms + OWN_INPUT_GRACE_MS {
+        return Turn.Person { ago_ms: input_age_ms }
+    }
+    if !mine {
+        h.key = caller.key.clone()
+        h.name = caller.name.clone()
+        h.since_ms = now_ms
+        h.in_flight = 0u64
+    }
+    // A restarted chat is a new process under the same id.
+    h.pid = caller.pid
+    h.created = caller.created
+    h.last_ms = now_ms
+    h.in_flight += 1u64
+    Turn.Taken
+}
+
+pub fn end_turn(mut h: InputHold, now_ms: u64) {
+    if h.in_flight > 0u64 { h.in_flight -= 1u64 }
+    h.last_ms = now_ms
+    h.own_end_ms = now_ms
+}
+
+pub fn needs_input_turn(tool_name: str, args_json: str) -> bool {
+    for name in ["Click", "Move", "Type", "Scroll", "Shortcut", "MultiSelect", "MultiEdit", "App"] {
+        if tool_name == name { return true }
+    }
+    tool_name == "Clipboard" && to_lower_ascii(json_arg_str(args_json, "mode") ?? "") == "set"
+}
+
+/// The caller, from the JSON `os_caller` returns: its chat when T3 started it, else the process itself.
+pub fn caller_from_json(who: str) -> Caller {
+    let pid: u32 = (json_arg_i64(who, "pid") ?? 0i64).to_u32()
+    let created: u64 = (json_arg_i64(who, "created") ?? 0i64).to_u64()
+    let chat: str = json_arg_str(who, "chat") ?? ""
+    if chat.is_empty() {
+        let exe: str = json_arg_str(who, "exe") ?? "process"
+        return Caller { key: "process:${pid}:${created}", name: "${exe} (process ${pid}, not a T3 chat)", pid, created }
+    }
+    let folder: str = json_arg_str(who, "folder") ?? ""
+    Caller { key: "chat:${chat}", name: "chat ${chat} (working in ${folder})", pid, created }
+}
+
+/// The same caller, told apart from the others sharing its process.
+pub fn Caller.in_thread(move c: Caller, thread: str) -> Caller {
+    if thread.is_empty() { return c }
+    Caller { key: "${c.key}/${thread}", name: "${c.name}, Codex thread ${thread}", pid: c.pid, created: c.created }
+}
+
+priv fn wait_for_turn(ctx: ServerContext, caller: Caller) -> Result<(), str> needs { std.sys.Clock, WinShim } {
+    let start_ms: u64 = os_unix_ms()
+    loop {
+        let (pid, created) = std.sync.Shared.with_mutex<InputHold, (u32, u64)>(ctx.hold, { h => (h.pid, h.created) })
+        let alive: bool = pid == 0u32 || os_process_alive(pid, created)
+        let age_ms: u64 = os_input_age_ms()
+        let now_ms: u64 = os_unix_ms()
+        let turn: Turn = std.sync.Shared.with_mutex<InputHold, Turn>(ctx.hold, { mut h => take_turn(mut h, caller, now_ms, alive, age_ms) })
+        let refusal: str = match turn {
+            .Taken => return .Ok(()),
+            .Held { by, held_ms, quiet_ms } => "Nothing was done: desktop input is held by ${by}, for ${held_ms / 1000u64} s so far, last used ${quiet_ms / 1000u64} s ago. It is released ${HOLD_IDLE_MS / 1000u64} s after that chat's last input, or when its process ends. Screenshots and reading windows still work; do something else and try again.",
+            .Person { ago_ms } => "Nothing was done: a person is using this PC's mouse or keyboard (last input ${ago_ms / 1000u64} s ago). Do something else and try again.",
+        }
+        if now_ms >= start_ms + HOLD_WAIT_MS || ctx.is_stopped() { return .Err(refusal) }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+}
+
+/// Runs one tool call, taking the desktop first when it sends input.
+pub fn call_tool_in_turn(ctx: ServerContext, mark: i32, thread: str, tool_name: str, args_json: str) -> ToolResult needs { std.sys.Fs, std.sys.Clock, WinShim } {
+    let takes: bool = os_is_windows() && needs_input_turn(tool_name, args_json)
+    // Snapshot labels are kept per caller, so these need to know who is asking too.
+    let labelled: bool = tool_name == "Snapshot" || json_obj_raw_field(args_json, "label").is_some() || json_obj_raw_field(args_json, "labels").is_some()
+    if !takes && !labelled {
+        return dispatch_tool_call(ctx.desktop, ctx.cfg.home_dir, tool_name, args_json, "")
+    }
+    let who: Option<Caller> = match os_caller(mark) {
+        .Some(json) => .Some(caller_from_json(json).in_thread(thread)),
+        .None => .None,
+    }
+    let owner: str = match who {
+        .Some(c) => c.key.clone(),
+        .None => "",
+    }
+    if !takes { return dispatch_tool_call(ctx.desktop, ctx.cfg.home_dir, tool_name, args_json, owner) }
+    let .Some(caller) = who else {
+        return input_refused("Nothing was done: the desktop server could not tell which process is asking, so it cannot keep two chats apart.")
+    }
+    if wait_for_turn(ctx, caller) is .Err(why) { return input_refused(why) }
+    let res: ToolResult = dispatch_tool_call(ctx.desktop, ctx.cfg.home_dir, tool_name, args_json, owner)
+    let done_ms: u64 = os_unix_ms()
+    std.sync.Shared.with_mutex<InputHold, ()>(ctx.hold, { mut h => end_turn(mut h, done_ms) })
+    res
+}
+
+priv fn input_refused(why: str) -> ToolResult {
+    let q: str = json_quote(why)
+    ToolResult { content_json: "[{\"type\":\"text\",\"text\":${q}}]", structured_json: .None, is_error: true }
+}

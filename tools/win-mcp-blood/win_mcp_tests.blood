@@ -51,7 +51,7 @@ priv fn raw_http_post_as(port: u16, path: str, body: str, accept: str, who: str)
 }
 
 test "loopback mcp initialize tools list and core tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WinShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, WinShim } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("win-mcp-test-")?
         defer { let _c: Result<(), std.sys.IoError> = try { td.close()? } }
 
@@ -68,6 +68,7 @@ test "loopback mcp initialize tools list and core tools" {
             },
             stopped: std.sync.Shared.new_mutex<bool>(false),
             desktop: std.sync.Shared.new_mutex<DesktopState>(DesktopState.new(os_unix_ms())),
+            hold: std.sync.Shared.new_mutex<InputHold>(InputHold.free()),
         }
         defer ctx.release()
 
@@ -156,4 +157,27 @@ test "loopback mcp initialize tools list and core tools" {
             }
         }
     }
+}
+
+test "one chat holds input until it goes quiet, ends, or a person is at the PC" {
+    let a: Caller = caller_from_json("{\"pid\":10,\"created\":1,\"chat\":\"a\"}")
+    let b: Caller = caller_from_json("{\"pid\":20,\"created\":2,\"chat\":\"b\"}")
+    let h: InputHold = InputHold.free()
+    let t0: u64 = 1_000_000u64
+    let idle: u64 = 3_600_000u64
+    assert(take_turn(mut h, a, t0, true, idle) is .Taken)
+    assert(take_turn(mut h, b, t0 + HOLD_IDLE_MS * 2u64, true, idle) is .Held { .. }) // a's action is still running
+    end_turn(mut h, t0 + 100u64)
+    assert(take_turn(mut h, b, t0 + 200u64, true, idle) is .Held { .. })
+    assert(take_turn(mut h, b, t0 + 200u64, false, idle) is .Taken) // a's process is gone
+    end_turn(mut h, t0 + 300u64)
+    assert(take_turn(mut h, a, t0 + 300u64 + HOLD_IDLE_MS, true, idle) is .Taken) // b went quiet
+    end_turn(mut h, t0 + 60_000u64)
+    assert(take_turn(mut h, a, t0 + 62_000u64, true, 2_000u64) is .Taken) // that input was our own
+    end_turn(mut h, t0 + 62_100u64)
+    assert(take_turn(mut h, a, t0 + 70_000u64, true, 1_000u64) is .Person { .. })
+    let other: Caller = caller_from_json("{\"pid\":10,\"created\":1,\"chat\":\"a\"}").in_thread("t2")
+    assert(other.key != a.key)
+    assert(needs_input_turn("Clipboard", "{\"mode\":\"set\"}"))
+    assert(!needs_input_turn("Screenshot", "{}"))
 }

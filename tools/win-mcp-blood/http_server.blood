@@ -16,6 +16,7 @@ pub struct ServerContext {
     pub cfg: ServerConfig,
     pub stopped: std.sync.Shared<std.sync.Mutex<bool>>,
     pub desktop: std.sync.Shared<std.sync.Mutex<DesktopState>>,
+    pub hold: std.sync.Shared<std.sync.Mutex<InputHold>>,
 }
 
 pub fn ServerConfig.clone_cfg(c: ServerConfig) -> ServerConfig {
@@ -36,13 +37,15 @@ pub fn ServerContext.share(ctx: ServerContext) -> ServerContext {
         cfg: ctx.cfg.clone_cfg(),
         stopped: std.sync.Shared.share<std.sync.Mutex<bool>>(ctx.stopped),
         desktop: std.sync.Shared.share<std.sync.Mutex<DesktopState>>(ctx.desktop),
+        hold: std.sync.Shared.share<std.sync.Mutex<InputHold>>(ctx.hold),
     }
 }
 
 pub fn ServerContext.release(move ctx: ServerContext) {
-    let ServerContext { stopped, desktop, .. } = move ctx
+    let ServerContext { stopped, desktop, hold, .. } = move ctx
     std.sync.Shared.release_mutex<bool>(move stopped)
     std.sync.Shared.release_mutex<DesktopState>(move desktop)
+    std.sync.Shared.release_mutex<InputHold>(move hold)
 }
 
 pub fn ServerContext.is_stopped(ctx: ServerContext) -> bool needs { WinShim } {
@@ -292,6 +295,7 @@ priv fn send_sse_single(fd: std.os.Fd, json_payload: str) -> bool needs { std.sy
 priv fn handle_single_rpc(
     ctx: ServerContext,
     msg_json: str,
+    mark: i32,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, WinShim } {
     let method_opt: Option<str> = json_arg_str(msg_json, "method")
     let id_opt: Option<str> = json_obj_raw_field(msg_json, "id")
@@ -324,7 +328,9 @@ priv fn handle_single_rpc(
             return .Some(json_rpc_error_body(id_raw, -32602i64, "Missing params.name"))
         }
         let targs: str = json_obj_raw_field(params, "arguments") ?? "{}"
-        let res: ToolResult = dispatch_tool_call(ctx.desktop, ctx.cfg.home_dir, tname, targs)
+        // Codex runs several chats in one process and stamps each call with its thread; the model cannot set it.
+        let thread: str = json_arg_str(json_obj_raw_field(params, "_meta") ?? "{}", "threadId") ?? ""
+        let res: ToolResult = call_tool_in_turn(ctx, mark, thread, tname, targs)
         return .Some(json_rpc_result_body(id_raw, format_tool_call_result(res)))
     }
 
@@ -342,7 +348,7 @@ priv fn is_authorized(auth_hdr: Option<str>, key_opt: Option<str>) -> bool needs
 priv fn handle_connection(
     ctx: ServerContext,
     move fd: std.os.Fd,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, WinShim } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, WinShim } {
     defer std.sys.Net.close_quiet(move fd)
     let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, false)? }
 
@@ -434,6 +440,12 @@ priv fn handle_connection(
         for i in head.body_start..end { body_bytes.push(v[i]) }
     }
 
+    // Marks this connection so the calling process can be found (SOL_SOCKET, SO_RCVTIMEO).
+    let mark: i32 = if os_is_windows() { os_next_mark() } else { 0i32 }
+    if mark != 0i32 {
+        let _set: Result<(), std.os.Errno> = try { std.os.set_option(fd, 0xffffi32, 0x1006i32, mark)? }
+    }
+
     let body_str: str = try {
         std.text.from_utf8(body_bytes)?
     } catch {
@@ -455,7 +467,7 @@ priv fn handle_connection(
         }
         let resps: Vec<str> = []
         for el in elems {
-            if handle_single_rpc(ctx, el) is .Some(r) { resps.push(r) }
+            if handle_single_rpc(ctx, el, mark) is .Some(r) { resps.push(r) }
         }
         if resps.is_empty() {
             let _ = send_response(fd, 202u16, "", "", "")
@@ -477,7 +489,7 @@ priv fn handle_connection(
         return
     }
 
-    match handle_single_rpc(ctx, trimmed) {
+    match handle_single_rpc(ctx, trimmed, mark) {
         .None => { let _ = send_response(fd, 202u16, "", "", "") },
         .Some(resp_json) => {
             if wants_sse {
@@ -523,7 +535,7 @@ pub fn bind_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.N
 priv fn worker_loop(
     ctx: ServerContext,
     conn_ch: std.sync.Channel<std.os.Fd>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, WinShim } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, WinShim } {
     loop {
         let fd_opt: Option<std.os.Fd> = try { .Some(conn_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
         let .Some(fd) = move fd_opt else { break }
@@ -547,8 +559,8 @@ priv fn idle_trimmer_loop(ctx: ServerContext) needs { std.sys.Clock, WinShim } {
 pub fn serve_http(
     ctx: ServerContext,
     move listener: std.os.Fd,
-    workers: u64 = 6u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, WinShim } {
+    workers: u64 = 32u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, WinShim } {
     defer std.sys.Net.close_quiet(move listener)
     let _nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(listener, true)? }
     let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(32u64)
