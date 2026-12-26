@@ -284,8 +284,12 @@ async function answers(runner, ssh) {
   return r.code === 0 ? r.out.trim().split("\n").at(-1) : null;
 }
 
-/** door's own setup of the session: its tools, then each busy repo's content, clone and build, which go on there by themselves. */
-function setUp(runner, ssh, { log, output }) {
+/**
+ * door's own setup of the session: its tools, then each busy repo's content, clone and build, which go on there by
+ * themselves. Tried again each minute until it works or `ended` says the session is no more.
+ */
+function setUp(runner, ssh, io) {
+  const { log, output, ended } = io;
   const door = path.join(os.homedir(), "Projects", "tokens-and-context", "tools", "door", "door.mjs");
   if (!existsSync(door)) throw new Error("no door checkout to set the runner up from");
   spawn(process.execPath, [door, "setup-runner", runner.spec], { stdio: ["ignore", output, output], windowsHide: true })
@@ -293,6 +297,7 @@ function setUp(runner, ssh, { log, output }) {
     .on("close", async (code) => {
       if (code === 0) await sshRun([...QUIET, ...ssh, runner.host], "touch ~/.runner-tools\n");
       log(`colab-runner: ${runner.name} ${code === 0 ? "takes jobs" : `was not set up (exit ${code})`}`);
+      if (code !== 0) setTimeout(() => ended.aborted || setUp(runner, ssh, io), 60_000).unref();
     });
 }
 
@@ -355,8 +360,10 @@ async function keep(runner, logFile) {
   if (!lock) return 0;
   const output = openSync(logFile, "a");
   const log = (t) => writeSync(output, `${new Date().toISOString()} ${t}\n`);
-  for (let tries = 0; !(await bringUp(runner, { log, output }, tries)); tries++) await new Promise((ok) => setTimeout(ok, retryMs(tries)));
+  const end = new AbortController();
+  for (let tries = 0; !(await bringUp(runner, { log, output, ended: end.signal }, tries)); tries++) await new Promise((ok) => setTimeout(ok, retryMs(tries)));
   await whileItLives(runner);
+  end.abort();
   log(`colab-runner: ${runner.name} went away; starting it again`);
   lock.release();
   spawn(process.execPath, keeperArgs(runner, logFile), { detached: true, stdio: "ignore", windowsHide: true }).unref();
