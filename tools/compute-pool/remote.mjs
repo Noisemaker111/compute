@@ -380,7 +380,8 @@ function gitConfigValue(v) {
 // commit with one `git reset --hard` (writes only what differs from H0), and git's index already holds every file's
 // stat, so listing what the command changed walks the tree without reading it. After the job, the watcher (its own
 // process group, so the ssh-mux's SIGKILL of the session can't skip it) puts the slot back to clean at H: the job's
-// refs, objects, config and every untracked or ignored file go. Its state file says "clean <head>" only once that is
+// refs, objects, config and every untracked or ignored file go, all but Blood's store (`.blood`, a compiler cache like
+// the shared cargo target dir: without it every Blood job built from nothing). Its state file says "clean <head>" only once that is
 // done; any other state (a job killed before its watcher started) is cleaned by the next job to lease it.
 // Without flock (Git Bash in tests) or without git, a job gets a fresh dir under `base`, removed when it ends.
 // 2026-12-12: per job the old fresh checkout + two full-tree `git add -A` + rm -rf cost 160 ms on a 230-file repo and
@@ -514,11 +515,11 @@ prune() {
   while IFS= read -r -d "" d; do
     (exec 7>>"$d/run.lock"; flock -n 7 && wipe "$d")
   done < <(find "$C/runs" "$C/kept" -mindepth 1 -maxdepth 1 -type d -mtime +14 -print0 2>/dev/null)
-  # Package installs kept before pack stopped keeping them: a lockfile makes each again, so none waits out its 14 days.
+  # Package installs and Blood stores kept before pack stopped keeping them: each is made again, so none waits out its 14 days.
   while IFS= read -r -d "" d; do
     k=\${d#"$C/kept/"}; k="$C/kept/\${k%%/*}"
     (exec 7>>"$k/run.lock"; flock -n 7 && wipe "$d")
-  done < <(find "$C/kept" -mindepth 2 -maxdepth 6 -type d -name node_modules -prune -print0 2>/dev/null)
+  done < <(find "$C/kept" -mindepth 2 -maxdepth 6 -type d \\( -name node_modules -o -name .blood \\) -prune -print0 2>/dev/null)
   cargo_prune
 }
 # Shared cargo target dirs (cargo_target) are a cache: a dir unused for ${CARGO_TARGET_IDLE_DAYS} days goes, and while the disk
@@ -552,7 +553,7 @@ clean_slot() {
   [ \${#del[@]} = 0 ] || rm -rf -- "\${del[@]}" || return 1
   mkdir -p .git/refs/heads .git/refs/tags && cp "$D.gitconfig" .git/config || return 1
   printf '%s\\n' "$1" > .git/HEAD && printf '%s\\n' "$1" > .git/shallow || return 1
-  git reset -q --hard 2>/dev/null && git clean -ffdxq 2>/dev/null
+  git reset -q --hard 2>/dev/null && git clean -ffdxq -e .blood 2>/dev/null
 }
 # A slot nobody holds: dirty ones are cleaned (or remade) first. Sets D and H0 (the commit a clean slot is at).
 lease() {
@@ -875,6 +876,7 @@ if [ -n "$T0" ]; then
         case "/$f/" in */.runs/*|*/.scratch/*|*/.tla/*) continue;; esac
         [ "$D/$f" = "$NM" ] && continue
         if [ "$PNPM_DEPS" = 1 ]; then case /$f/ in */node_modules/*) continue;; esac; fi
+        case "/$f/" in */.blood/*) continue;; esac
         case "/$f/" in */node_modules/*) pkg=$((pkg + 1)); continue;; esac
         { [ -n "$k" ] && [ -n "\${seen[$k]+x}" ]; } || ign+=("$f");;
       esac
