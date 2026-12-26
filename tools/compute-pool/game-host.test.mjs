@@ -9,7 +9,7 @@ import test from "node:test";
 import { placementSnapshot } from "../compute.mjs";
 import { closedPlaceJobs, closedPlaces, closedVerdict, readClosedPlaces } from "./game-host.mjs";
 import { parseWord } from "./colab-runner.mjs";
-import { buildCandidates, cpuRoutingOrder, parseNeed } from "./place.mjs";
+import { buildCandidates, cpuRoutingOrder, parseNeed, runnersFor } from "./place.mjs";
 
 test("a Colab runner's word is its load and the folders it holds", () => {
   assert.deepEqual(parseWord("1.25 /srv/ark/server\n"), { load: 1.25, data: ["/srv/ark/server"] });
@@ -117,6 +117,8 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   }).candidates.map((c) => c.place);
   assert.deepEqual(places("cpu", 1), ["fleet:friend-1", "colab:door-runner", "vps"]);
   assert.deepEqual(places("cpu", 9), ["fleet:friend-1", "colab:door-runner"]);
+  const hot = { ...linuxFriend, telemetry: { ...linuxFriend.telemetry, cpuPct: 70 } };
+  assert.deepEqual(places("cpu", 9, { fleetNodes: [hot] }), ["colab:door-runner", "fleet:friend-1"]);
   const cross = "cross=x86_64-pc-windows-msvc";
   assert.deepEqual(places(cross, 1), ["colab:door-runner", "vps"]);
   const boxFriend = { ...linuxFriend, capabilities: { crossTargets: ["x86_64-pc-windows-msvc"] } };
@@ -131,6 +133,21 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   assert.deepEqual(places("cpu", 0, own), ["colab:door-runner", "vps"]);
   assert.deepEqual(places("cpu", 0, { ...own, vps: { ...own.vps, load1: 1, diskFreeGb: 16 } }), ["colab:door-runner", "vps"]);
   assert.equal(places("cpu", 0, { ...own, vps: { ...own.vps, load1: 1 } })[0], "vps");
+});
+
+test("a checkout keeps to one Colab runner until that one is clearly busier", () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "sticky-"));
+  const first = (a, b) => runnersFor([{ name: "a", load: a }, { name: "b", load: b }], cwd)[0].name;
+  const own = first(1, 1);
+  const other = own === "a" ? "b" : "a";
+  const at = (mine, theirs) => (own === "a" ? first(mine, theirs) : first(theirs, mine));
+  assert.equal(at(4, 1), own);
+  assert.equal(at(7, 1), other);
+});
+
+test("a pin on a box whose live games already fill it waits", () => {
+  const r = buildCandidates(parseNeed("cpu"), { here: true, onVps: true, vps: { ...reachableVps, cores: 8, load1: 9, gameServersRunning: 7 }, closedPlaces: {} });
+  assert.deepEqual([r.candidates.length, r.waiting[0].place], [0, "vps"]);
 });
 
 test("a job that needs a file from its host goes to a rented machine only when that one says it holds it", () => {

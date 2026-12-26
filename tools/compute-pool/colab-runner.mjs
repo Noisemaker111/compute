@@ -424,9 +424,10 @@ export async function colabRunnerCommand(argv) {
     console.log(missing.length ? `colab-runner: starting ${missing.map((r) => r.name).join(" and ")} (${logFile})` : "colab-runner: nothing to start");
     return 0;
   }
+  const running = await readColabRunners();
   for (const r of RUNNERS) {
     const st = readColabDoor(stateFile(r));
-    const word = readWord(loadFile(r));
+    const word = running.find((x) => x.name === r.name);
     console.log(`${r.name}: ${word ? `takes jobs, load ${word.load} on ${CORES} cores${word.data.length ? `, holds ${word.data.join(" ")}` : ""}` : `${st.state}${st.state === "ready" ? ", its tools are not in yet or nobody keeps it" : ""}${st.why ? ` (${st.why})` : ""}`}`);
   }
   return 0;

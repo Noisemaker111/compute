@@ -39,6 +39,9 @@ import { hostShareVerdict } from "./host-share.mjs";
 import { pcOverTarget } from "./pc-budget.mjs";
 import { dialsForHost, HARD_CPU_PCT, LINUX_CPU_CAP_PCT, LINUX_MEM_HIGH_PCT, SPILL_CPU_PCT, SPILL_RAM_PCT } from "./host-guard.mjs";
 import { classifyOsCapability } from "./os-abstraction.mjs";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { hostsLiveGames, liveHostOverloaded, readClosedPlaces } from "./game-host.mjs";
 import { readColabDoor, RUNNERS, stateFile } from "./colab-runner.mjs";
 import { POOL_IO_WEIGHT, POOL_SLICE } from "./vps-guard.mjs";
@@ -402,7 +405,11 @@ function queueNode(n, need, snap) {
  */
 export function buildCandidates(need, snap) {
   // --here is the user's own pin: it runs where it is asked, closed host or not.
-  if (snap.here) return hereCandidate(need, snap);
+  if (snap.here) {
+    // But not beside live games that already fill the box: then it waits.
+    const why = liveHostOverloaded(snap.vps);
+    return why ? { candidates: [], waiting: [{ place: "vps", why }], notes: [`vps: ${why}`], queueTargets: [], fit: [] } : hereCandidate(need, snap);
+  }
   // Hosts closed to pool work (game-host.mjs: hosts.json poolWork: false, e.g. the box running live game servers) are no
   // place for any routed job, `--need os=linux` included. `--node` passes closedPlaces: {} (its pin is explicit).
   let s = { ...snap, closedPlaces: snap.closedPlaces ?? readClosedPlaces() };
@@ -421,10 +428,15 @@ export function buildCandidates(need, snap) {
   let candidates = need.local ? raw.candidates : applyRouting(need, s, raw.candidates, notes);
   // A cross build goes to the prepaid Colab runner first.
   if (need.crossTarget) candidates = [...candidates.filter((c) => c.kind === "door"), ...candidates.filter((c) => c.kind !== "door")];
+  // A machine already mostly busy comes after a Colab runner with room.
+  if (candidates.some((c) => c.kind === "door" && !c.busy)) {
+    const hot = (c) => c.kind === "fleet" && (s.fleetNodes ?? []).find((n) => n.id === c.nodeId)?.telemetry?.cpuPct > HOT_CPU_PCT;
+    candidates = [...candidates.filter((c) => !hot(c)), ...candidates.filter(hot)];
+  }
   // A box serving live games is the last choice for any job, and no choice at all while it is overloaded.
   if (!need.local && hostsLiveGames(s.vps)) {
     const box = candidates.filter((c) => c.place === "vps");
-    candidates = [...candidates.filter((c) => c.place !== "vps"), ...box.map((c) => (overloaded ? { ...c, busy: c.busy ?? overloaded } : c))];
+    candidates = [...candidates.filter((c) => c.place !== "vps"), ...box.map((c) => (overloaded || c.pressureFallback ? { ...c, busy: c.busy ?? overloaded ?? c.pressureFallback } : c))];
   }
   const commands = snap.routingCommands ?? (snap.cmd ? [snap.cmd] : []);
   const out = [];
@@ -521,6 +533,24 @@ export function buildCandidates(need, snap) {
 
 /** What fit.mjs keeps back on each machine before a pool job's weight is compared with its room. */
 export const FIT_RESERVE = { vpsHeadroomGb: VPS_HEADROOM_GB, vpsKeptCores: 1, pcHeadroomGb: PC_HEADROOM_GB, pcKeptCores: PC_CORES_KEPT };
+
+/** A shared machine above this has no core free for long. */
+const HOT_CPU_PCT = 60;
+/** How much busier its own runner may be before a checkout goes to another. */
+const RUNNER_STAY_LOAD = 4;
+/**
+ * The Colab runners in the order a checkout should try them. Each checkout keeps to one, where its builds and whatever its
+ * tests keep between runs are warm, until that one is clearly the busier: idlest-first sent every other run to a cold one.
+ */
+export function runnersFor(runners, cwd) {
+  if (!cwd || runners.length < 2) return runners;
+  let root = path.resolve(cwd);
+  while (!existsSync(path.join(root, ".git")) && path.dirname(root) !== root) root = path.dirname(root);
+  const names = runners.map((r) => r.name).sort();
+  const own = names[createHash("sha256").update(root).digest().readUInt32BE(0) % names.length];
+  const cost = (r) => r.load + (r.name === own ? 0 : RUNNER_STAY_LOAD);
+  return [...runners].sort((a, b) => cost(a) - cost(b));
+}
 
 /**
  * Places where a job runs alone (`--need quiet`: a timed benchmark): a Boat VM, a Colab session or a GCP VM, each
@@ -697,10 +727,10 @@ function buildRaw(need, snap) {
 
     const vps = snap.vps;
     const reqCores = jobCores(need);
-    // The Colab runners (colab-runner.mjs), already paid for, idlest first: ahead of any box that is over its core count,
+    // The Colab runners (colab-runner.mjs), already paid for, the one this checkout keeps to first (runnersFor): ahead of any box that is over its core count,
     // and passed over like one when over their own.
     const runnerSkip = capabilitySkip(need, crossCapable({}), "linux");
-    for (const r of runnerSkip || need.quiet || need.ramGb > 40 ? [] : snap.colabRunners ?? []) {
+    for (const r of runnerSkip || need.quiet || need.ramGb > 40 ? [] : runnersFor(snap.colabRunners ?? [], snap.cwd)) {
       out.push({
         place: `colab:${r.name}`,
         data: r.data ?? [],
@@ -767,7 +797,7 @@ function buildRaw(need, snap) {
           ramGb: need.ramGb,
           capacityGb,
           cores: reqCores,
-          ...(pressureFallback ? { pressureFallback } : { capacityCores }),
+          ...(pressureFallback ? { pressureFallback: pressure ?? lowDisk } : { capacityCores }),
           kind: snap.onVps ? "local" : "ssh",
           ssh: VPS_SSH,
           limits,

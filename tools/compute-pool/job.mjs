@@ -321,6 +321,11 @@ async function runJobLive(opts, snap, id, live) {
   });
   let queueTargets = [];
   let waiting = [];
+  /** Room is all that is missing: the CLI asks again until there is some. */
+  const taken = (why) => {
+    waiting = [{ place: "every place that can take it", why: `is taken: ${why}` }];
+    return degraded(`every place is taken: ${why}`, null, true, { record: Boolean(opts.noWait) });
+  };
   const degraded = (why, failedPlace = null, waitable = true, { record = true } = {}) => {
     hop?.drop();
     p.info(`degraded: ${why}`);
@@ -337,7 +342,7 @@ async function runJobLive(opts, snap, id, live) {
     leases = await listLeases(opts.hubCfg).catch(() => []);
   const placement = buildCandidates(need, {
     ...snap, sync: opts.sync, noPaid: opts.noPaid, cloud: opts.cloud, here: opts.here, exclude: opts.exclude, queueExclude: opts.queueExclude,
-    cmd, routingCommands: opts.task?.commands, hist, caps, leases, facts: snap.facts ?? (opts.history === false ? null : placeFactsNow()), thisHost: os.hostname(), cross: cross?.needs,
+    cmd, cwd: opts.cwd, routingCommands: opts.task?.commands, hist, caps, leases, facts: snap.facts ?? (opts.history === false ? null : placeFactsNow()), thisHost: os.hostname(), cross: cross?.needs,
   });
   const { notes } = placement;
   const candidates = placement.candidates.filter((c) => {
@@ -454,7 +459,7 @@ async function runJobLive(opts, snap, id, live) {
       hubCandidates = candidates.filter((c) => c.place !== "vps");
       // Nothing but vps, or only vps was looked at: waitable, with no place tried, so the CLI re-probes the other places
       // in order or waits for room.
-      if (!hubCandidates.length || snap.deferredPlaces?.length) return degraded(`every place is taken: ${why}`);
+      if (!hubCandidates.length || snap.deferredPlaces?.length) return taken(why);
       chosen = hubCandidates[0];
     }
   }
@@ -474,7 +479,7 @@ async function runJobLive(opts, snap, id, live) {
       hubCandidates = hubCandidates.filter((c) => c !== pcCand);
       if (!hubCandidates.length) {
         box?.release();
-        return degraded(`every place is taken: ${decision.overflow.join("; ")}`);
+        return taken(decision.overflow.join("; "));
       }
       if (chosen === pcCand) chosen = hubCandidates[0];
     }
@@ -530,7 +535,7 @@ async function runJobLive(opts, snap, id, live) {
         lease.close();
         pcSlot?.release();
         const held = [...decision.overflow, ...(res.skipped || []).map((s) => `${s.place} ${s.reason}${s.holder ? ` by ${s.holder.id} (${s.holder.cmd.slice(0, 60)}, since ${s.holder.startedAt})` : ""}`)];
-        return degraded(`every place is taken: ${held.join("; ") || res.error || "no answer"}`);
+        return held.length ? taken(held.join("; ")) : degraded(`every place is taken: ${res.error || "no answer"}`);
       }
       chosen = hubCandidates.find((c) => c.place === res.chosen.place) ?? chosen;
       for (const s of res.skipped || []) p.info(`overflow: ${s.place} ${s.reason}${s.holder ? ` by ${s.holder.id} (${s.holder.cmd.slice(0, 60)})` : ""}`);
