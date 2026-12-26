@@ -300,7 +300,7 @@ export const OPS = [
 
   op({
     name: "status", path: ["status"], group: "inspect", runsOn: "here",
-    summary: "Every place, its live load, prices and 24 h / 30 d usage",
+    summary: "Every place, its live load, prices, 24 h / 30 d usage, and agent processes nothing owns per machine",
     input: t.object({ fast: t.optional(t.boolean({ description: "Cached answers where a live read is slow" })), local: t.optional(t.boolean({ description: "This machine only" })), json }),
     output: t.record(t.unknown(), { description: "The pool snapshot: pc, vps, fleetNodes, boat, colab, gcp, leases, elapsedMs" }),
   }),
