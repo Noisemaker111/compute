@@ -119,6 +119,9 @@ test("a box serving live games is last, gets nothing while overloaded, and cross
   assert.deepEqual(places("cpu", 9), ["fleet:friend-1", "colab:door-runner"]);
   const hot = { ...linuxFriend, telemetry: { ...linuxFriend.telemetry, cpuPct: 70 } };
   assert.deepEqual(places("cpu", 9, { fleetNodes: [hot] }), ["colab:door-runner", "fleet:friend-1"]);
+  // A machine the job does not fit on still comes before the live box.
+  const full = { ...linuxFriend, telemetry: { ...linuxFriend.telemetry, cpuPct: 78 } };
+  assert.deepEqual(places("cpu", 1, { fleetNodes: [full], colabRunners: [] }), ["fleet:friend-1", "vps"]);
   const cross = "cross=x86_64-pc-windows-msvc";
   assert.deepEqual(places(cross, 1), ["colab:door-runner", "vps"]);
   const boxFriend = { ...linuxFriend, capabilities: { crossTargets: ["x86_64-pc-windows-msvc"] } };

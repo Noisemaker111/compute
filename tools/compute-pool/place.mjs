@@ -525,6 +525,8 @@ export function buildCandidates(need, snap) {
   const fitted = need.local ? { candidates: out, notes: [] }
     : orderByFit(out, need, { ...s, hist: snap.hist, cmd: commands.join("\n"), leases: snap.leases }, FIT_RESERVE);
   notes.push(...fitted.notes);
+  // Room on a box with live games never puts it ahead of a fuller machine.
+  if (!need.local && hostsLiveGames(s.vps)) fitted.candidates = [...fitted.candidates.filter((c) => c.place !== "vps"), ...fitted.candidates.filter((c) => c.place === "vps")];
   // The FleetHub queue only reaches shared machines, so a quiet job never waits there.
   const queueNodes = need.quiet ? new Set() : new Set([...fleetMachines(s), s.vpsNode].filter(Boolean));
   const queueTargets = [...queueNodes].map((n) => queueNode(n, need, s)).filter(Boolean);
