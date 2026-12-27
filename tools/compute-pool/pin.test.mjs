@@ -42,12 +42,12 @@ test("a Windows-only test, even behind `timeout 590`, stays on the Windows PC; f
     const onLinux = await withPin(run(["--", ...cmd], w), { platform: "linux" });
     assert.equal(onLinux.here, false);
     assert.equal(onLinux.need.os, "windows");
-    // Not marked: placed as before.
+    // Not marked: it stays too, with no pin to explain.
     const plain = await withPin(run(["--", "timeout 590 cargo test -p plain"], w), { platform: "win32", triple: WIN_TRIPLE });
-    assert.equal(plain.here, false);
+    assert.equal(plain.here, true);
     assert.equal(plain.pinned, undefined);
     // A need the caller typed wins.
-    const typed = await withPin(run(["--need", "os=linux", "--", ...cmd], w), { platform: "win32", triple: WIN_TRIPLE });
+    const typed = await withPin(run(["--need", "os=darwin", "--", ...cmd], w), { platform: "win32", triple: WIN_TRIPLE });
     assert.equal(typed.here, false);
     // A cloud-only run (released off a busy PC, --inputs) has no Windows place: refused up front, with the reason.
     await assert.rejects(withPin({ ...run(["--", ...cmd], w), cloud: true }, { platform: "win32", triple: WIN_TRIPLE }), /needs Windows \(crate payload has test-os/);
@@ -56,13 +56,13 @@ test("a Windows-only test, even behind `timeout 590`, stays on the Windows PC; f
   }
 });
 
-test("a compile-only cargo build the cross toolchain builds whole may still leave the PC", async () => {
+test("a compile-only cargo build the cross toolchain builds whole has no Windows pin; a check has", async () => {
   const w = repo();
   try {
     const built = await withPin(run(["--", "cargo build -p payload --release"], w), { platform: "win32", triple: WIN_TRIPLE });
-    assert.equal(built.here, false, "cargo xwin builds the Windows DLL on Linux and brings it back");
+    assert.equal(built.pinned, undefined, "cargo xwin builds the Windows DLL on Linux and brings it back");
     const checked = await withPin(run(["--", "cargo check -p payload"], w), { platform: "win32", triple: WIN_TRIPLE });
-    assert.equal(checked.here, true, "a native Linux check of a Windows crate checks the wrong OS");
+    assert.match(checked.pinned, /payload/, "a native Linux check of a Windows crate checks the wrong OS");
   } finally {
     rmSync(w, { recursive: true, force: true });
   }
@@ -101,7 +101,8 @@ test("heavy work that must run on the PC is admitted through a PC slot; servers,
     assert.equal((await at(["--here", "--", "echo hi"])).pcAdmit, undefined);
     assert.equal((await at(["--here", "--", "cargo test"], { COMPUTE_JOB_ID: "cj-parent" })).pcAdmit, undefined, "its parent holds the slot");
     assert.equal((await at(["--here", "--until-port", "5173", "--", "bun test --watch"])).pcAdmit, undefined);
-    assert.equal((await at(["--", "cargo test"])).pcAdmit, undefined, "not --here: placement decides");
+    assert.equal((await at(["--", "cargo test"])).pcAdmit, true, "no flag needed: it runs here");
+    assert.equal((await at(["--cloud", "--", "cargo test"])).pcAdmit, undefined);
     assert.equal((await withPcAdmission(run(["--here", "--", "cargo test"], w), { platform: "linux", env: {} })).pcAdmit, undefined);
   } finally {
     rmSync(w, { recursive: true, force: true });

@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "./compute-pool/fixtures/part-test.mjs"; // split: each compute-*of3.test.mjs stub runs its share of the tests
 import { gunzipSync } from "node:zlib";
 import { choosePlace } from "../compute-fleet/shared/lease.ts";
-import { findVpsNode, localEntry, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, printStatus, releaseHereUnderLoad, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";
+import { findVpsNode, localEntry, staysHere, missingWorkspaceFile, parseColabSessionsFile, parseColabUsage, parseGpuApps, parseRunArgs, parseVpsProbe, pickEnv, pickThread, printStatus, REMOVED_RUN_FLAGS, retryPlan, routeArgs, runWithRetry, withHook, withRepoProfile } from "./compute.mjs";
 import { expandEach, substitute, waitSshReady } from "./compute-pool/job.mjs";
 import { buildCandidates, gpuCascade, leasedPcCores, leasedVpsCores, mergeRoutingOrder, parseNeed, pcPressure, routingKeyOf, vpsCapacityCores } from "./compute-pool/place.mjs";
 import { findDecision, formatWhy, logDecision } from "./compute-pool/decisions.mjs";
@@ -179,12 +179,15 @@ test("the 3070 answers at once when busy or while the owner plays, naming what h
 
 // ---- CLI flags ----
 
+/** A job already sent off this machine, for the tests of what happens there. */
+const away = (argv) => ({ ...parseRunArgs(argv), here: false });
+
 test("event flags: --until-*/--fail-on/--stall/--detach parse, validate, and port/http waits run --here", () => {
   const o = parseRunArgs(["--until-log", "Listening on \\d+", "--fail-on", "FATAL|panicked", "--stall", "45", "--", "bun", "run", "dev"]);
   assert.ok(o.untilLog.test("Listening on 5173"));
   assert.ok(o.failOn.test("thread panicked"));
   assert.equal(o.stall, 45);
-  assert.equal(o.here, false, "a log wait can run anywhere: the lines stream back");
+  assert.equal(o.here, true);
   assert.deepEqual(o.flags, ["--until-log", "--fail-on", "--stall"]);
   const p = parseRunArgs(["--until-port", "5173", "--detach", "dev.log", "--", "vite"]);
   assert.equal(p.untilPort, 5173);
@@ -196,7 +199,7 @@ test("event flags: --until-*/--fail-on/--stall/--detach parse, validate, and por
   assert.throws(() => parseRunArgs(["--until-http", "localhost:1", "--", "x"]), /http:\/\//);
   assert.throws(() => parseRunArgs(["--stall", "0", "--", "x"]), /--stall/);
   assert.throws(() => parseRunArgs(["--detach", "x.log", "--", "x"]), /--detach leaves a job running once/);
-  assert.equal(parseRunArgs(["--cloud", "--until-port", "80", "--", "x"]).here, true, "--cloud is a no-op, so the port wait still runs here");
+  assert.equal(parseRunArgs(["--cloud", "--until-port", "80", "--", "x"]).here, true, "a port wait is on this machine's network, whatever else is asked");
 });
 
 test("run flags: need, outs, sync; removed flags exit with one line naming what to do instead", () => {
@@ -225,17 +228,17 @@ test("run flags: need, outs, sync; removed flags exit with one line naming what 
   assert.equal(substitute("out-{}.txt", "b"), "out-b.txt");
 });
 
-test("zero-flag CLI: the first non-flag word starts the command; --cloud parses and does nothing; subcommands win", () => {
+test("zero-flag CLI: the first non-flag word starts the command; --cloud leaves this machine; subcommands win", () => {
   const o = parseRunArgs(["--cloud", "--gpu=24", "cargo", "test", "--", "--nocapture"]);
   assert.deepEqual(o.cmdParts, ["cargo", "test", "--", "--nocapture"]);
-  assert.equal(o.cloud, false);
-  assert.deepEqual(o.flags, ["--gpu"], "--cloud is not recorded: it changed nothing");
+  assert.equal(o.cloud, true);
+  assert.deepEqual(o.flags, ["--gpu"]);
   assert.equal(o.need.vramGb, 24);
   assert.equal(parseRunArgs(["--gpu=3070!", "x"]).need.card, "RTX 3070");
   assert.equal(parseRunArgs(["--gpu=h100", "x"]).need.card, "H100");
   assert.throws(() => parseRunArgs(["--gpu=3070", "x"]), /3070!/);
   const noop = (args) => { const { cwd, ...rest } = parseRunArgs(args); return { ...rest, need: rest.need.text }; };
-  for (const args of [["--gpu=3070!", "x"], ["--here", "x"], ["--no-paid", "--out", "a", "cargo", "build"], ["x"]]) {
+  for (const args of [["--here", "x"], ["--until-port", "80", "x"]]) {
     assert.deepEqual(noop(["--cloud", ...args]), noop(args), `--cloud ${args.join(" ")}`);
   }
   assert.equal(parseRunArgs(["--need", "cpu:16g", "x"]).ramGiven, true);
@@ -291,7 +294,7 @@ test("compute migrate: listed in help, --help prints its flags, bad flags exit 2
 });
 
 test("retry: 69/75/127 exclude the failed place and exit 1 never retries", () => {
-  const o = parseRunArgs(["x"]);
+  const o = away(["x"]);
   assert.deepEqual(retryPlan({ code: 69, tried: "boat", poolFailure: true }, o).exclude, ["boat"]);
   assert.deepEqual(retryPlan({ code: 127, tried: "vps" }, o).exclude, ["vps"]);
   assert.deepEqual(retryPlan({ code: 75, tried: "pc", yielded: true }, o).exclude, ["pc"]);
@@ -303,7 +306,7 @@ test("retry: 69/75/127 exclude the failed place and exit 1 never retries", () =>
 });
 
 test("retry: a 127 for a file missing from the workspace is not a missing tool", () => {
-  const o = parseRunArgs(["x"]);
+  const o = away(["x"]);
   const file = {
     "bash: .runs/probe-debug.sh: No such file or directory": ".runs/probe-debug.sh", // iss-f88ff796, word for word
     "bash: line 1: ./build.sh: No such file or directory": "./build.sh",
@@ -348,7 +351,7 @@ test("a script missing from the workspace exits 127 at the first place: no secon
     id: `fabric-${i}`,
     candidates: () => ({ candidates: [{ place: `fabric-${i}`, kind: "local", why: "local fixture" }], notes: [] }),
   }));
-  const result = await runWithRetry(parseRunArgs(["--no-wait", "--cwd", dir, "--", 'printf "%s\\n" "$COMPUTE_PLACE"; bash .runs/nope.sh']), {
+  const result = await runWithRetry(away(["--no-wait", "--cwd", dir, "--", 'printf "%s\\n" "$COMPUTE_PLACE"; bash .runs/nope.sh']), {
     history: false, supervise: false,
     sink: { out: (line) => ran.push(line.replace(/^\[[^\]]+\] /, "").trimEnd()), err: (line) => err.push(line) },
   }, () => ({ extraProviders: providers }));
@@ -907,27 +910,22 @@ test("workspace package shims can run remotely and pnpm store paths stay local",
   const resolve = (...args) => localEntry(parseRunArgs(["--cwd", cwd, "--", ...args]));
   assert.match(resolve("vp test run x").localCmdParts[0], /node_modules\/\.bin\/vp' test run x$/);
   assert.deepEqual(resolve("vp test run x").cmdParts, ["vp test run x"]);
-  assert.equal(resolve("vitest", "run").here, false);
+  assert.equal(resolve("vitest", "run").here, true);
   assert.equal(resolve("node", "C:\\work\\node_modules\\.pnpm\\vitest@5_hash\\vitest.mjs").here, true);
-  assert.equal(resolve("node ./node_modules/vitest/vitest.mjs run").here, false);
-  assert.equal(resolve("pnpm test").here, false);
-  assert.equal(localEntry({ ...resolve("vitest run"), cloud: true }).here, false);
+  assert.equal(resolve("node ./node_modules/vitest/vitest.mjs run").here, true);
+  assert.equal(resolve("pnpm test").here, true);
+  assert.equal(localEntry(parseRunArgs(["--cloud", "--cwd", cwd, "--", "vitest run"])).here, false);
 });
 
-test("an overloaded host releases portable --here jobs and keeps machine-bound jobs", async (t) => {
-  const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-spill-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  mkdirSync(path.join(cwd, ".git"));
-  writeFileSync(path.join(cwd, "platform.test.ts"), "// windows-only\n");
-  const args = (...rest) => parseRunArgs(["--cwd", cwd, "--here", ...rest]);
-  const load = { cpuPct: 99 };
-  assert.equal((await releaseHereUnderLoad(args("--", "cargo build"), load, "win32")).cloud, true);
-  assert.equal((await releaseHereUnderLoad(args("--", "vp test"), load, "win32")).here, false);
-  for (const o of [
-    args("--", "bun test platform.test.ts"), args("--", "npm run dev"), args("--", "cargo test -- --help --serve"),
-    args("--until-port", "3000", "--", "cargo test"), args("--", "server.exe"),
-  ]) assert.equal((await releaseHereUnderLoad(o, load, "win32")).here, true);
-  assert.equal((await releaseHereUnderLoad(args("--", "bun test"), { cpuPct: 4 }, "win32")).here, true);
+test("a job runs where it was asked for; only an explicit flag or a need this machine lacks sends it away", () => {
+  const here = (...a) => parseRunArgs(a).here;
+  for (const a of [["bun test"], ["--", "cargo", "build"], ["--out", "x", "--", "vp test"], ["--need", "cpu:8", "blood test"]]) assert.equal(here(...a), true, a.join(" "));
+  for (const a of [["--gpu", "x"], ["--cloud", "x"], ["--node", "boat", "x"], ["--need", "quiet", "x"], ["--each", "a,b", "x"]]) assert.equal(here(...a), false, a.join(" "));
+  const os = (name) => ({ need: { os: name } });
+  assert.equal(staysHere(os("linux"), "linux"), true);
+  assert.equal(staysHere(os("linux"), "win32"), false);
+  assert.equal(staysHere(os("windows"), "win32"), true);
+  assert.equal(here("--here", "--cloud", "x"), true);
 });
 
 on_bash.gate(test)("a PC the owner disabled is never chosen, not even once every remote place ran out or on the last try", async () => {
@@ -937,7 +935,7 @@ on_bash.gate(test)("a PC the owner disabled is never chosen, not even once every
   const out = [], err = [];
   const snap = { pc: pc(), routing: { disabled: ["pc"] }, vps: vps() };
   const rows = [1, 2].map(() => makeRow({ place: "vps", cmd, exit: 127, wallMs: 100 }));
-  const result = await runWithRetry(parseRunArgs(["--no-wait", "--no-sync", "--", cmd]), {
+  const result = await runWithRetry(away(["--no-wait", "--no-sync", "--", cmd]), {
     history: { rows }, supervise: false, sink: { out: (s) => out.push(s.replace(/^\[[^\]]+\] /, "").trim()), err: (s) => err.push(s) },
   }, (_, probe) => {
     assert.equal(probe.hop, false);
@@ -2226,7 +2224,7 @@ test("busy on-VPS routing spills over first and runs locally in the pool slice (
   assert.deepEqual(placesOf(buildCandidates(need, { ...snap, colab: colab() })), ["colab:new", "vps"]);
   assert.deepEqual(placesOf(buildCandidates(need, { ...snap, cloud: true })), []);
   const out = [];
-  const result = await runWithRetry(parseRunArgs(["--no-sync", "--", "printf 'busy VPS payload\\n'"]), {
+  const result = await runWithRetry(away(["--no-sync", "--", "printf 'busy VPS payload\\n'"]), {
     history: false, supervise: false, sink: { out: (line) => out.push(line.replace(/^\[[^\]]+\] /, "").trimEnd()), err: () => {} },
   }, () => snap);
   assert.equal(result.code, 0);
@@ -2425,7 +2423,7 @@ on_bash.gate(test)("a remote exit 127 learns the missing executable before retry
     boat: { available: true, billing: boatBilling() }, colab: { available: true, sessions: [] },
     gcp: { available: true }, pc: pc({ cores: 16, cpuPct: 5 }),
   };
-  const o = parseRunArgs(["--no-sync", "--cwd", home, "--", "bun --version"]);
+  const o = away(["--no-sync", "--cwd", home, "--", "bun --version"]);
   let snapshots = 0;
   const result = await runWithRetry(o, {
     boat: { run: b.run, transport },
@@ -2452,7 +2450,7 @@ premise("bash", import.meta.url).gate(test)("an already executed command returni
       id: `fabric-${i}:${code}`,
       candidates: () => ({ candidates: [{ place: `fabric-${i}:${code}`, kind: "local", why: "local fixture" }], notes: [] }),
     }));
-    const result = await runWithRetry(parseRunArgs(["--no-wait", "--", cmd]), {
+    const result = await runWithRetry(away(["--no-wait", "--", cmd]), {
       history: false, supervise: false, sink: { out: (line) => out.push(line.replace(/^\[[^\]]+\] /, "").trimEnd()), err: () => {} },
     }, () => ({ extraProviders: providers }));
     const attempted = providers.slice(0, 1).map((p) => p.id);
@@ -2485,7 +2483,7 @@ on_bash.gate(test)("a missing ignored input reruns only the entrypoint that decl
     let snapshots = 0;
     const out = [];
     const err = [];
-    const r = await runWithRetry(parseRunArgs(["--cwd", cwd, "--no-wait", "--", "node", script]), {
+    const r = await runWithRetry(away(["--cwd", cwd, "--no-wait", "--", "node", script]), {
       history: false, boat: { run: fakeBoat().run, transport: fakeSsh(home) },
       sink: { out: (line) => out.push(line), err: (line) => err.push(line) },
     }, () => {
@@ -2502,7 +2500,7 @@ on_bash.gate(test)("profile and CLI artifact globs return files through the remo
   const cwd = mkdtempSync(path.join(os.tmpdir(), "compute-profile-artifacts-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   writeFileSync(path.join(cwd, "compute.json"), JSON.stringify({ os: "linux", artifacts: ["profile.txt"] }));
-  const opts = withRepoProfile(parseRunArgs(["--cwd", cwd, "--out", "cli.txt", "--no-sync", "--", "echo profile > profile.txt; echo cli > cli.txt; echo extra > extra.txt"]));
+  const opts = withRepoProfile(away(["--cwd", cwd, "--out", "cli.txt", "--no-sync", "--", "echo profile > profile.txt; echo cli > cli.txt; echo extra > extra.txt"]));
   const result = await runWithRetry(opts, {
     history: false, boat: { run: fakeBoat().run, transport: fakeSsh(cwd) }, sink: { out: () => {}, err: () => {} },
   }, () => ({ boat: { available: true, billing: boatBilling() } }));
@@ -2869,7 +2867,7 @@ on_bash.gate(test)("dead warm Boat VM returns exit 69 (degraded) and runWithRetr
   b.sandboxes.push({ id: "bx_dead", name: "pool-warm-large-dead00", state: "ready", type: "large" });
   const [shExe, shFlag, shBody, shArg0] = fakeSsh(home);
   const routedTransport = [shExe, shFlag, `if [ "$1" = "bx_dead" ]; then echo "sandbox not found" >&2; exit 1; fi; ${shBody}`, shArg0];
-  const o = parseRunArgs(["--no-sync", "--cwd", home, "--", "echo recovered"]);
+  const o = away(["--no-sync", "--cwd", home, "--", "echo recovered"]);
   const out = [];
   const err = [];
   let attempts = 0;
