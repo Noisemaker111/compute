@@ -1,5 +1,5 @@
 name: checks
-# Every branch's own tests, on each push, in one short job: a pull request shows them.
+# Every branch's own tests, on each push: a pull request shows them.
 # Nobody outside can push a branch here, so no stranger's code reaches our own server; GitHub blocks pull_request_target in public repos.
 on:
   push:
@@ -14,9 +14,9 @@ env:
   COMPUTE_STATE_DIR: /tmp/compute-state
   COMPUTE_ALLOW_REAL_CLOUD: "0"
 jobs:
-  checks:
+  node:
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,20 +31,87 @@ jobs:
         run: |
           bun install --frozen-lockfile
           cd compute-fleet && bun install --frozen-lockfile
-          sudo rm -rf /usr/lib/jvm # the tests set up a machine without Java
-      - name: Tests, types and audit
+      - name: Take Java away, as the tests set up a machine without it
         run: |
-          fail=0
-          run() {
-            local s=$SECONDS e=0 log="$RUNNER_TEMP/$1.log"; bash -c "$2" > "$log" 2>&1 || e=$?
-            echo "$1: exit $e, $((SECONDS-s)) s"
-            [ $e = 0 ] || { grep -nE '^\(fail\)|✖|^not ok|rror' -A12 "$log" | tail -120; return 1; }
-          }
-          run audit 'node compute-fleet/node_modules/typescript/bin/tsc -p tools/compute-api && node tools/compute-api/docs.ts --check && node scripts/public-audit.mjs' & a=$!
-          run fleet 'cd compute-fleet && node scripts/bundle-agent.mjs && node_modules/.bin/tsc --noEmit && bun test shared src worker worker-agent && node_modules/.bin/vite build --logLevel error' & b=$!
-          run bun "bun test --timeout 60000 $(git ls-files 'tools/*.test.ts' | tr '\n' ' ')" & c=$!
-          for p in $a $b $c; do wait $p || fail=1; done
-          # Timing-sensitive, so it has the machine to itself.
-          run node "timeout -s INT 100 node --test --test-concurrency=4 --test-timeout=60000 $(git ls-files '*.test.mjs' | tr '\n' ' ')" || fail=1
-          run races 'node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/pc-sandbox/fluid.tear.ts tools/compute-pool/pool-state.tear.ts --runs 50 && cd compute-fleet && bun run test:tear' || fail=1
-          exit $fail
+          sudo rm -rf /usr/lib/jvm
+      - run: |
+          timeout -s INT 240 node --test --test-concurrency=4 --test-timeout=60000 $(git ls-files '*.test.mjs')
+  bun:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          bun test --timeout 60000 $(git ls-files 'tools/*.test.ts')
+  fleet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          cd compute-fleet
+          node scripts/bundle-agent.mjs
+          node_modules/.bin/tsc --noEmit & types=$!
+          bun test shared src worker worker-agent & tests=$!
+          node_modules/.bin/vite build --logLevel error & build=$!
+          wait $types; wait $tests; wait $build
+  races:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/pc-sandbox/fluid.tear.ts tools/compute-pool/pool-state.tear.ts --runs 200 & root=$!
+          (cd compute-fleet && bun run test:tear) & fleet=$!
+          wait $root; wait $fleet
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        run: |
+          bun install --frozen-lockfile
+          cd compute-fleet && bun install --frozen-lockfile
+      - run: |
+          node compute-fleet/node_modules/typescript/bin/tsc -p tools/compute-api
+          node tools/compute-api/docs.ts --check
+          node scripts/public-audit.mjs
