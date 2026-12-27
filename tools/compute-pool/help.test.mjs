@@ -17,12 +17,12 @@ const cli = (...args) => {
 const NOT_TAUGHT = ["--cloud", "--node", "--no-paid", "--need", "--queue", "--priority", "--gcp-hours", "--keep", "--no-warm", "--no-sync", "--no-wait", "--cwd", "--local-gpu", "--cpu"];
 
 test("short help snapshot: one screen, every line fits, no flag that picks a machine", () => {
-  assert.equal(SHORT_HELP, `compute: runs a command on the best machine; output streams, changed files come back. You never pick one.
+  assert.equal(SHORT_HELP, `compute: runs a command right here, on the machine this thread is on. It goes elsewhere only if you ask.
 
 Everyday:
   compute 'bun test src/db.test.ts'      # one Bash line; pipes work: compute 'make 2>&1 | tail -20' (pipefail)
   compute check | test | build           # this repo's own check, test or build
-  compute --here bun run dev             # stays on this machine (dev server, local port, Windows-only test)
+  compute --until-port 5173 bun run dev  # a dev server: returns once the port answers
   compute status                         # machines and their load
   compute why last                       # where the last job went and why; also: ps | stop <id> | cost
 

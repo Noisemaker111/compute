@@ -12,7 +12,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 
 | Command | Description |
 |---|---|
-| `compute <cmd...>` | Run it wherever is best now (history, hardware, local PC smoothness); output streams, changed files come back |
+| `compute <cmd...>` | Run it on the machine this is typed on (a thread's own box), logged and timed |
 | `compute --here <cmd...>` | Run it on this machine, still logged and timed; on the Windows PC a heavy build or test queues for a PC slot and runs under the Job Object ceiling |
 | `compute --gpu[=<GB>\|=<tier>\|=3070!] <cmd...>` | A GPU (any, with GB of VRAM, a Colab tier like h100); 3070! pins the local GPU |
 | `compute --out <glob> <cmd...>` | Also bring back files git ignores (build output), from inside the job's folder only; repeatable; compute.json `artifacts` saves typing it |
@@ -107,7 +107,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 
 <!-- /generated:commands -->
 
-For normal placement, leave out the legacy `--cloud` flag. `--no-paid` is also legacy: the only place it skips is GCP, which is already [switched off](cloud.md#google-cloud-platform-switched-off). `compute priority` works as an alias of `compute routing`. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
+A job runs on the machine that asked for it. To have a thread's work done elsewhere, put the thread there. Only `--gpu`, `--need quiet`, `--need os=<other>`, `--inputs`, `--each`, `--cloud` or `--node` sends one job to another machine, in `compute routing` order. `--no-paid` is also legacy: the only place it skips is GCP, which is already [switched off](cloud.md#google-cloud-platform-switched-off). `compute priority` works as an alias of `compute routing`. `--node <machine>` is a debug override that pins one place and switches off the retry and the queue; it is not in help.
 
 Removed from `compute run` (each exits 2 with one line saying what to do instead): `--queue` and `--priority` (use `compute queue add`), `--gcp-hours` (pool VMs delete themselves after 2 h), `--keep-warm`, `--cpu`, `--local-gpu` (use `--gpu=3070!`), `--sync`, `--gpu-type` (use `--gpu=<tier>`), `--project`, `--name`, `--script`.
 

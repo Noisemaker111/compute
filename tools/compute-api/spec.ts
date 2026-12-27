@@ -447,7 +447,7 @@ for (const v of ["stop", "status", "install", "uninstall"]) LEGACY.push({ ...LEG
 
 /** The run verbs (compute.mjs runCommand): compute <cmd...>, its flags, map/each and the repo tasks. Help text only; parseRunArgs owns the flags. */
 export const RUN_USAGE = [
-  "compute <cmd...>                   Run it wherever is best now (history, hardware, local PC smoothness); output streams, changed files come back",
+  "compute <cmd...>                   Run it on the machine this is typed on (a thread's own box), logged and timed",
   "compute --here <cmd...>            Run it on this machine, still logged and timed; on the Windows PC a heavy build or test queues for a PC slot and runs under the Job Object ceiling",
   "compute --gpu[=<GB>|=<tier>|=3070!] <cmd...>   A GPU (any, with GB of VRAM, a Colab tier like h100); 3070! pins the local GPU",
   "compute --out <glob> <cmd...>      Also bring back files git ignores (build output), from inside the job's folder only; repeatable; compute.json `artifacts` saves typing it",

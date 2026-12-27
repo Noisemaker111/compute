@@ -1,6 +1,6 @@
 # Compute
 
-Run builds, tests, and GPU jobs from your terminal. Compute can run them locally or send them to a trusted machine, stream the output, and bring back changed files. Start with one computer. The Fleet Hub and cloud providers are optional.
+Run builds, tests, and GPU jobs from your terminal. A command runs on the machine it is typed on; ask for a GPU or another machine and Compute sends it to one you trust, streams the output, and brings back changed files. Start with one computer. The Fleet Hub and cloud providers are optional.
 
 **Early release.** Development happens in [this public repository](https://github.com/Noisemaker111/compute) on `main`. Keep machine settings, billing records, tokens, and personal notes outside Git. See [Contributing](CONTRIBUTING.md) for the privacy checks.
 
@@ -42,11 +42,11 @@ npm link   # or: bun link
 ```bash
 compute init
 compute doctor
-compute --here -- echo "hello from compute"
+compute -- echo "hello from compute"
 compute why last
 ```
 
-In a project directory, preview the detected tests with `compute test --dry-run`. Run `compute test --here` to keep them local.
+In a project directory, preview the detected tests with `compute test --dry-run`. They run on this machine.
 
 **Before using a remote**, [check what gets synced](docs/security.md#what-gets-synced). The destination can receive Git history, uncommitted edits and untracked files. Connect only [machines you trust](docs/machines.md).
 

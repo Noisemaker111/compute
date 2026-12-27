@@ -30,7 +30,7 @@ import { parseArgs } from "node:util";
 import nodeModule from "node:module";
 import { mark, traceLine } from "./compute-pool/trace.mjs";
 import { nativeExe } from "./native.mjs";
-import { hostOverloaded, isPinnedLocal, readHostLoad } from "./compute-pool/host-guard.mjs";
+import { hostOverloaded, readHostLoad } from "./compute-pool/host-guard.mjs";
 import { canRepairCommand, recoverableInputs } from "./compute-pool/workspace-inputs.mjs";
 import { isAllowedTool } from "./compute-pool/provision.mjs";
 import { GAME_HOST, machineName } from "./compute-pool/machines.mjs";
@@ -1133,8 +1133,8 @@ export const REMOVED_RUN_FLAGS = {
  * everything after `--`) is the command.
  * Not in help, kept as debug overrides: --node <machine|boat|gcp> (pins one place, which switches off the retry and the
  * FleetHub queue), --cwd, --no-sync, --keep, --no-warm, --no-wait (return 69 instead of waiting on the FleetHub queue).
- * --cloud parses and does nothing: compute never puts a job on the PC while a vps, Boat, fleet or Colab place has room,
- * nor while a game runs (cloud-replay.test.mjs replays every recorded --cloud decision to prove it).
+ * A job runs on the machine that asked (staysHere). Only --gpu, --node, --cloud, --each, --inputs or a need this machine
+ * cannot meet sends it anywhere else.
  */
 export function parseRunArgs(argv) {
   const o = { need: null, outs: [], sync: true, cwd: process.cwd(), keep: false, noWarm: false, dryRun: false, node: null, each: null, noPaid: false, cmdParts: [], scriptFile: null, here: false, cloud: false, noWait: false, flags: [], ramGiven: false, untilLog: null, untilPort: null, untilHttp: null, failOn: null, stall: null, spin: null, sift: process.env.COMPUTE_SIFT === "1", directExec: process.env.COMPUTE_DIRECT_EXEC !== "0", detach: null };
@@ -1173,7 +1173,7 @@ export function parseRunArgs(argv) {
     else if (f === "--dry-run") o.dryRun = true;
     else if (f === "--no-paid") o.noPaid = true;
     else if (f === "--here") o.here = true;
-    else if (f === "--cloud") continue;
+    else if (f === "--cloud") o.cloud = true;
     else if (f === "--no-wait") o.noWait = true;
     else if (f === "--until-log") o.untilLog = toRegex("--until-log", val());
     else if (f === "--fail-on") o.failOn = toRegex("--fail-on", val());
@@ -1218,12 +1218,20 @@ export function parseRunArgs(argv) {
     o.need = parseNeed(parts.concat("os=linux").join(","));
     o.flags.push("--inputs");
   }
+  if (o.here) o.cloud = false;
+  o.here ||= staysHere(o);
   if (o.detach && !(o.untilLog || o.untilPort || o.untilHttp)) throw new Error("--detach leaves a job running once its --until-log/--until-port/--until-http event fires; give one");
   if (!o.scriptFile && o.cmdParts.length === 1) {
     const encoded = /^@compute-shell:([A-Za-z0-9_-]+)$/.exec(o.cmdParts[0]);
     if (encoded) o.cmdParts = [Buffer.from(encoded[1], "base64url").toString("utf8")];
   }
   return o;
+}
+
+/** Whether a job stays on the machine that asked for it: always, unless the caller or its need names another. */
+export function staysHere({ cloud, node, each, inputFile, need }, platform = process.platform) {
+  if (cloud || node || each || inputFile || need.gpu || need.quiet || need.local) return false;
+  return !need.os || need.os === "any" || need.os === ({ win32: "windows", darwin: "darwin" }[platform] ?? "linux");
 }
 
 // Hooks pass a single shell line, while direct CLI callers usually pass argv.
@@ -1247,16 +1255,6 @@ export function localEntry(opts) {
   return { ...opts, here: true };
 }
 
-export async function releaseHereUnderLoad(o, load = o.here ? readHostLoad() : null, platform = process.platform) {
-  if (!o.here || o.node || o.scriptFile || o.need.local || o.need.gpu || o.untilPort || o.untilHttp || o.detach) return o;
-  const pressure = hostOverloaded(load);
-  if (!pressure) return o;
-  const { portableHeavy } = await import("./compute-pool/hook.ts");
-  const cmd = commandLine(o.cmdParts);
-  if (isPinnedLocal(cmd) || !portableHeavy(cmd, o.cwd, platform)) return o;
-  return { ...o, here: false, cloud: true, releasedHere: pressure };
-}
-
 /**
  * Where a job has to run, read from its repo's own marks (windows-only.ts), for every caller: the hook asked this
  * before, and an agent's own `compute -- ...` or a harness router did not. Twice on 2026-12-21 `timeout 590 cargo test
@@ -1278,7 +1276,7 @@ export async function withPin(o, { platform = process.platform, triple } = {}) {
   }
   const win = windowsOnlyWhy(cmd, o.cwd);
   if (!win) return o;
-  if (platform !== "win32") return { ...o, need: parseNeed(`${o.need.text},os=windows`), pinned: win };
+  if (platform !== "win32") return { ...o, here: false, need: parseNeed(`${o.need.text},os=windows`), pinned: win };
   const { cargoForPlace, hostTriple } = await import("./compute-pool/cargo-target.mjs");
   if (cargoForPlace(cmd, { hostTriple: triple ?? hostTriple(), placeOs: "linux", cwd: o.cwd, artifactsOnly: true })?.whole) return o;
   if (o.cloud) throw new Error(`needs Windows (${win}), and --cloud never uses this PC, the only Windows place`);
@@ -1563,7 +1561,7 @@ async function runCommand(argv, task) {
   try {
     const parsed = parseRunArgs(argv);
     if (parsed.help) return printHelp();
-    const portable = await releaseHereUnderLoad(withRepoProfile(parsed));
+    const portable = withRepoProfile(parsed);
     o = await withPin(localEntry(portable));
   } catch (e) {
     console.error(`compute run: ${e.message}`);
@@ -1573,7 +1571,6 @@ async function runCommand(argv, task) {
     console.error("Usage: compute [--here] [--gpu[=<GB>|=<tier>|=3070!]] [--out <glob>]... <cmd...>   (compute help for more)");
     return 2;
   }
-  if (o.releasedHere) process.stderr.write(`compute: host overloaded (${o.releasedHere}); routing this portable build/test off the PC despite --here\n`);
   if (o.pinned) process.stderr.write(`compute: ${o.here ? "runs on this machine" : "needs a Windows machine"}: ${o.pinned}\n`);
   o = await withPcAdmission(o);
   if (o.each) return runEach(o);
@@ -2315,14 +2312,14 @@ const STATUS_ONLY = new Set(["--fast", "--local", "--json"]);
 
 /**
  * What `compute help`, `compute --help` and `compute run --help` print: one screen, the forms that cover everyday use.
- * No flag in it is required, and none picks a machine: compute decides that (help.test.mjs snapshots this text).
+ * No flag in it is required: a job runs where it was typed (help.test.mjs snapshots this text).
  */
-export const SHORT_HELP = `compute: runs a command on the best machine; output streams, changed files come back. You never pick one.
+export const SHORT_HELP = `compute: runs a command right here, on the machine this thread is on. It goes elsewhere only if you ask.
 
 Everyday:
   compute 'bun test src/db.test.ts'      # one Bash line; pipes work: compute 'make 2>&1 | tail -20' (pipefail)
   compute check | test | build           # this repo's own check, test or build
-  compute --here bun run dev             # stays on this machine (dev server, local port, Windows-only test)
+  compute --until-port 5173 bun run dev  # a dev server: returns once the port answers
   compute status                         # machines and their load
   compute why last                       # where the last job went and why; also: ps | stop <id> | cost
 
