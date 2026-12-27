@@ -8,7 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyReleasePrune, applyUnpackedFrames, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planReleasePrune, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
+import { agentStorageReport, applyCandidates, applyMbxPrune, applyOpenArkAcceptPrune, applyRawCaptures, applyUnpackedFrames, buildReport, CAPTURE_ACTIVE_GUARD_HOURS, formatReport, inUse, isInside, isPackageStore, type Item, parseArgs, planMbxPrune, planOpenArkAcceptPrune, planRawCaptures, planUnpackedFrames, poolCacheReport, protectedWhy, scan, snapshotProcs } from "./disk-hygiene.ts";
 import { premise } from "../premise.mjs";
 // @ts-ignore plain .mjs module
 import { spareBuilds } from "./clean-server.mjs";
@@ -29,7 +29,6 @@ describe("parseArgs", () => {
   test("refuses ages under a day, keep under 2, capture/accept age under 6h, unknown flags and --apply with --dry-run", () => {
     expect(() => parseArgs(["--min-age-days", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--min-age-days", "abc"])).toThrow();
-    expect(() => parseArgs(["--keep", "1"])).toThrow(/>= 2/);
     expect(() => parseArgs(["--keep-captures", "0"])).toThrow(/>= 1/);
     expect(() => parseArgs(["--unpack-age-hours", "0.1"])).toThrow(/>= 0.25/);
     expect(() => parseArgs(["--capture-age-hours", "5.9"])).toThrow(/>= 6/);
@@ -362,56 +361,7 @@ describe("scan + apply on real fixtures", () => {
   });
 });
 
-describe("release retention and unpacked perf-loop frames", () => {
-  test("keeps newest 2, live launcher, running process, and transitive runtime.txt targets; unlinks junctions without touching target", () => {
-    const base = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-rel-"));
-    try {
-      const ct3 = path.join(base, "CustomT3", "releases");
-      const sharedNm = path.join(base, "t3code-nm");
-      file(path.join(sharedNm, "pkg.txt"), "keep-me-forever");
-      const mkCt3 = (name: string, opts: { rt?: string; exe?: string; linkNm?: boolean } = {}) => {
-        const d = path.join(ct3, name);
-        file(path.join(d, "app.js"), "x".repeat(1024));
-        if (opts.exe) file(path.join(d, "Custom T3.exe"), opts.exe);
-        if (opts.rt) file(path.join(d, "runtime.txt"), path.join(ct3, opts.rt, "runtime"));
-        if (opts.linkNm) symlinkSync(sharedNm, path.join(d, "node_modules"), IS_WIN ? "junction" : "dir");
-        return d;
-      };
-      mkCt3("20261222-030000", { rt: "20261218-150000", exe: "live-bytes", linkNm: true }); // newest 1 + live
-      mkCt3("20261222-020000", { rt: "20261218-150000", linkNm: true }); // newest 2 (rollback)
-      const oldProc = mkCt3("20261220-010000", { linkNm: true }); // running proc keeps it
-      const oldDead = mkCt3("20261219-010000", { linkNm: true }); // must remove, junction target must survive
-      mkCt3("20261218-150000", { linkNm: true }); // shared runtime target of newest 1+2
-      file(path.join(ct3, "20261218-150000", "runtime", "electron.exe"), "bin");
-      const desktopExe = path.join(base, "T3 Code.exe");
-      file(desktopExe, "live-bytes");
-
-      const plan = planReleasePrune({
-        ct3Root: ct3,
-        keep: 2,
-        desktopExe,
-        procText: oldProc.toLowerCase(),
-      });
-      const keptNames = plan.keep.map((k) => path.basename(k.path)).sort();
-      const remNames = plan.remove.map((r) => path.basename(r.path)).sort();
-      expect(keptNames).toEqual([
-        "20261218-150000",
-        "20261220-010000",
-        "20261222-020000",
-        "20261222-030000",
-      ]);
-      expect(remNames).toEqual(["20261219-010000"]);
-
-      const res = applyReleasePrune(plan, { apply: true });
-      expect(res.removed.length).toBe(1);
-      expect(res.failed).toEqual([]);
-      expect(existsSync(oldDead)).toBe(false);
-      expect(existsSync(path.join(sharedNm, "pkg.txt"))).toBe(true);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
-
+describe("unpacked perf-loop frames", () => {
   test("unpacked perf-loop frames: selects only stale .zip/.zip.xml with sibling .rdc; never touches .rdc, fresh files, or orphans", () => {
     const sess = mkdtempSync(path.join(os.tmpdir(), "disk-hygiene-rdc-"));
     try {

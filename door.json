@@ -64,8 +64,8 @@
   "tests": [
     {
       "name": "tear models (broker, sandbox, pool state)",
-      "when": ["tools/gpu-broker/{gpu-broker,games}*.ts", "tools/pc-sandbox/{fluid,pc-sandbox}*.ts", "tools/compute-pool/{pool-state,boat,place,remote}*.{ts,mjs}", "bun.lock"],
-      "run": "node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/pc-sandbox/fluid.tear.ts tools/compute-pool/pool-state.tear.ts --runs 200"
+      "when": ["tools/gpu-broker/{gpu-broker,games}*.ts", "tools/compute-pool/{pool-state,boat,place,remote}*.{ts,mjs}", "bun.lock"],
+      "run": "node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/compute-pool/pool-state.tear.ts --runs 200"
     },
     {
       "name": "tear models (fleet leases, durable queue)",

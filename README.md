@@ -115,7 +115,7 @@ For hosting on Cloudflare, follow [the deployment guide](docs/quickstart.md#6-se
 ## Documentation
 
 - [Quickstart Guide](docs/quickstart.md) — Install, `compute init`, `compute doctor`, first jobs, local hub preview, and Cloudflare deploy.
-- [Connecting Machines](docs/machines.md) — Remote Linux servers (`vps-guard`), Windows local sandbox (`pc-sandbox`), NVIDIA GPU broker (`compute gpu`), and friend sharing (`compute-give.exe`).
+- [Connecting Machines](docs/machines.md) — Remote Linux servers (`vps-guard`), NVIDIA GPU broker (`compute gpu`), and friend sharing (`compute-give.exe`).
 - [Cloud Burst & Migration](docs/cloud.md) — Optional cloud adapters (Boat.dev warm reuse, Google Colab, what is left of GCP), routing priority, server catalog, and `compute migrate`.
 - [Security Model](docs/security.md) — Windows AppContainer `--wall`, Job Objects, Linux cgroups, 6-digit pairing codes, DPAPI device tokens, timed host access, and test isolation.
 - [CLI & Configuration Reference](docs/cli.md) — Command tables, `compute.json` task schema, config files, and environment variables.

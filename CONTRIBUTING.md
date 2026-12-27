@@ -34,10 +34,10 @@ node scripts/check.mjs
 
 What `node scripts/check.mjs` runs:
 
-1. **Windows native helpers** (on Windows): builds `pc-probe.exe`, `pc-sandbox-supervisor.exe`, and `win-supervise.exe` (`trash-reaper.exe` is built on first use).
+1. **Windows native helpers** (on Windows): builds `pc-probe.exe` and `win-supervise.exe` (`trash-reaper.exe` is built on first use).
 2. **Node test suite** (`node --test`): `state-dir`, `env-gate`, `compute` CLI, router, pool, `vps-guard`, repo `tasks`, and `ssh-mux`.
-3. **Bun test suite** (`bun test`): smoothness/sandbox benches, command hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, GPU broker, and `pc-sandbox`.
-4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pc-sandbox` fluid limits, `pool-state`, and `compute-fleet` leases.
+3. **Bun test suite** (`bun test`): smoothness/sandbox benches, command hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, and GPU broker.
+4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pool-state`, and `compute-fleet` leases.
 5. **Fleet Hub (`compute-fleet/`)**: worker agent bundling, TypeScript typecheck, Vitest suite, and Vite production build.
 
 The full check needs Windows and Linux. Run `node scripts/check.mjs --here-only` to avoid sending tests to another host. Exit 3 lists missing platform checks. Use Node 24 and Bun for local development. The CLI and hub build from this checkout. Some Windows integration tests also require a desktop and a local T3 installation. Tests that need Windows run only this way.
@@ -70,10 +70,9 @@ Every test you add must be **hermetic and offline-safe**:
 Compute uses `@anomaly/tear` to catch async races in stateful coordinators. When modifying lease arbitration, GPU brokerage, sandbox state transitions, or pool state, run the Tear models directly:
 
 ```bash
-# Pool, GPU broker, and pc-sandbox models (200 interleavings each)
+# Pool and GPU broker models (200 interleavings each)
 bun run tear test \
   tools/gpu-broker/gpu-broker.tear.ts \
-  tools/pc-sandbox/fluid.tear.ts \
   tools/compute-pool/pool-state.tear.ts \
   --runs 200
 
@@ -89,7 +88,6 @@ If a Tear run finds a failure, it prints a deterministic `tpbt1_...` replay toke
 - `tools/compute-pool/` — Placement, workspace sync, `ssh-mux`, supervisor, tasks, cloud adapters, `vps-guard`, `disk-hygiene`, `migrate`, `hosts`, `toolchains`
 - `tools/gpu-broker/` — Local NVIDIA GPU tenant broker CLI (`compute gpu`), Bun runtime implementation, and Tear model
 - `tools/*-blood/` — [Native programs](docs/native-daemons.md): CLI, daemon, worker, door, GPU broker, MCP servers and routers
-- `tools/pc-sandbox/` — Windows Job Object T3 sandbox daemon
 - `compute-fleet/` — Self-hosted Cloudflare Worker, `FleetHub` Durable Object, React dashboard, and worker agent (`worker-agent/`)
 - `apps/compute-give-blood/` — Standalone Blood desktop tray app for friend sharing on Windows
 - `docs/` — Public user and architecture documentation

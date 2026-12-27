@@ -32,7 +32,7 @@ export const PORTABLE_EXE_BASES = new Set([
 export const WINDOWS_ONLY_TOOLS = new Set([
   "shootergame", "shootergameserver",
   "msbuild", "csc", "devenv", "cl", "link", "dumpbin", "nmake",
-  "window-guard", "pc-probe", "pc-sandbox-supervisor", "win-supervise",
+  "window-guard", "pc-probe", "win-supervise",
   "taskkill", "tasklist", "reg", "sc", "schtasks", "winget", "explorer", "robocopy",
   "nvidia-smi", "browse", "windows-mcp",
   "cmd", "powershell", "pwsh",

@@ -1,7 +1,7 @@
 // disk-hygiene — finds regenerable build output, settled git worktrees and stale pool job dirs that are safe to reap, dry run by default; --apply deletes only those.
 //
 //   bun tools/compute-pool/disk-hygiene.ts [--dry-run | --apply] [--min-age-days 3] [--json] [--sizes] [path ...]
-//   bun tools/compute-pool/disk-hygiene.ts [--prune-releases] [--prune-unpacked] [--prune-captures] [--prune-mbx] [--prune-openark-accept] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--dry-run | --apply] [--json]
+//   bun tools/compute-pool/disk-hygiene.ts [--prune-unpacked] [--prune-captures] [--prune-mbx] [--prune-openark-accept] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--dry-run | --apply] [--json]
 //   (--sizes also walks every skipped and protected path in full for its size; without it a blocked path stops at the first blocker)
 //   compute disk [same flags]
 //
@@ -26,7 +26,6 @@
 // --apply re-checks every rule per path just before deleting it, measures the free space before and after, and proves
 // every reaped path is gone. Symlinks and junctions are never followed. Exit 0 dry run; --apply exits 3 if a path survived.
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,15 +90,12 @@ export type CacheInfo = { name: string; path: string; bytes: number; limitBytes?
 export type ProcSnap = { cwds: string[]; held: { pid: number; path: string; how: string }[]; cmdlines: { pid: number; cmd: string }[]; units: string[]; checked: number; unreadable: number; method: string };
 export type Opts = {
   apply: boolean; json: boolean; minAgeDays: number; roots: string[]; now?: number; noCaches?: boolean; sizes?: boolean;
-  pruneReleases?: boolean; pruneUnpacked?: boolean; pruneCaptures?: boolean;
+  pruneUnpacked?: boolean; pruneCaptures?: boolean;
   pruneMbx?: boolean; pruneAccept?: boolean;
-  keepReleases: number; keepCaptures: number; unpackAgeHours: number; captureAgeHours: number;
+  keepCaptures: number; unpackAgeHours: number; captureAgeHours: number;
   mbxAgeHours: number; mbxBudgetGb: number; acceptAgeHours: number;
   explicitRoots: boolean;
 };
-export type ReleaseEntry = { app: "CustomT3"; path: string; bytes: number; reasons?: string[] };
-export type ReleasePlan = { keep: ReleaseEntry[]; remove: ReleaseEntry[] };
-export type ReleaseResult = { kept: ReleaseEntry[]; removed: ReleaseEntry[]; failed: ReleaseEntry[]; freedBytes: number };
 export type UnpackedResult = { removed: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
 export type Applied = { deleted: Item[]; failed: Item[]; expectedBytes: number; freedBytes: number };
 export type Report = {
@@ -107,7 +103,6 @@ export type Report = {
   candidates: Item[]; skipped: Item[]; protected: Protected[]; caches: CacheInfo[];
   procs: { checked: number; unreadable: number; method: string; units: number };
   reclaimableBytes: number; skippedBytes: number; applied?: Applied;
-  releases?: { keep: ReleaseEntry[]; remove: ReleaseEntry[]; result?: ReleaseResult };
   unpacked?: { candidates: Item[]; result?: UnpackedResult };
   captures?: CapturePlan & { result?: CaptureResult };
   mbx?: MbxPlan & { result?: MbxResult };
@@ -122,7 +117,6 @@ export function parseArgs(argv: string[]): Opts {
     json: false,
     minAgeDays: 3,
     roots: [],
-    keepReleases: 2,
     keepCaptures: DEFAULT_KEEP_CAPTURES,
     unpackAgeHours: 2,
     captureAgeHours: DEFAULT_CAPTURE_AGE_HOURS,
@@ -139,17 +133,11 @@ export function parseArgs(argv: string[]): Opts {
     else if (a === "--json") o.json = true;
     else if (a === "--no-caches") o.noCaches = true;
     else if (a === "--sizes") o.sizes = true;
-    else if (a === "--prune-releases") o.pruneReleases = true;
     else if (a === "--prune-unpacked") o.pruneUnpacked = true;
     else if (a === "--prune-captures") o.pruneCaptures = true;
     else if (a === "--prune-mbx") o.pruneMbx = true;
     else if (a === "--prune-openark-accept") o.pruneAccept = true;
-    else if (a === "--keep" || a.startsWith("--keep=")) {
-      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
-      const n = Number(v);
-      if (!Number.isInteger(n) || n < 2) throw new Error(`--keep needs an integer >= 2 so live + rollback survive (got ${v})`);
-      o.keepReleases = n;
-    } else if (a === "--keep-captures" || a.startsWith("--keep-captures=")) {
+    else if (a === "--keep-captures" || a.startsWith("--keep-captures=")) {
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i];
       const n = Number(v);
       if (!Number.isInteger(n) || n < 1) throw new Error(`--keep-captures needs an integer >= 1 (got ${v})`);
@@ -189,13 +177,13 @@ export function parseArgs(argv: string[]): Opts {
       if (!Number.isFinite(n) || n < 1) throw new Error(`--min-age-days needs a number of days >= 1 (got ${v})`);
       o.minAgeDays = n;
     } else if (a.startsWith("--")) {
-      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-releases, --prune-unpacked, --prune-captures, --prune-mbx, --prune-openark-accept, --keep N, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --mbx-age-hours H, --mbx-budget-gb G, --accept-age-hours H, --json, --sizes)`);
+      throw new Error(`unknown flag ${a} (use --dry-run, --apply, --min-age-days N, --prune-unpacked, --prune-captures, --prune-mbx, --prune-openark-accept, --keep-captures N, --unpack-age-hours H, --capture-age-hours H, --mbx-age-hours H, --mbx-budget-gb G, --accept-age-hours H, --json, --sizes)`);
     } else o.roots.push(path.resolve(a));
   }
   if (o.apply && dry) throw new Error("--apply and --dry-run together; pick one");
   o.explicitRoots = o.roots.length > 0;
   // When only targeted retention flags are passed (no explicit paths), skip the broad project/worktree walk so lifecycle calls finish fast.
-  if (!o.roots.length && !o.pruneReleases && !o.pruneUnpacked && !o.pruneCaptures && !o.pruneMbx && !o.pruneAccept) {
+  if (!o.roots.length && !o.pruneUnpacked && !o.pruneCaptures && !o.pruneMbx && !o.pruneAccept) {
     const h = os.homedir();
     o.roots = [path.join(h, "Projects"), path.join(h, ".t3", "worktrees"), path.join(h, ".compute-worker", "work")].filter((p) => existsSync(p));
   }
@@ -874,89 +862,6 @@ export function cacheReport(poolDir?: string, sizes = false): CacheInfo[] {
   return out;
 }
 
-// ---------- release retention (CustomT3) ----------
-
-function sha256File(p: string): string {
-  try {
-    return createHash("sha256").update(readFileSync(p)).digest("hex");
-  } catch {
-    return "";
-  }
-}
-
-function procCommandBlob(snap: ProcSnap): string {
-  return [...snap.held.map((h) => h.path), ...snap.cmdlines.map((c) => c.cmd)].join("\n").toLowerCase();
-}
-
-/**
- * Decides which versioned releases under CustomT3/releases to keep vs remove.
- * Always keeps: newest `keep` (>= 2: live + previous rollback), any release matching the Desktop live launcher hash,
- * any release referenced by a running process, and (transitively) every CustomT3 release whose
- * `runtime/` is referenced by a kept release's `runtime.txt`.
- */
-export function planReleasePrune(cfg: {
-  ct3Root?: string;
-  keep?: number;
-  desktopExe?: string;
-  procText?: string;
-  snap?: ProcSnap;
-} = {}): ReleasePlan {
-  const keepN = Math.max(2, cfg.keep ?? 2);
-  const localAppData = process.env.LOCALAPPDATA ?? "";
-  const ct3Root = cfg.ct3Root ?? (localAppData ? path.join(localAppData, "CustomT3", "releases") : "");
-  const procText = (cfg.procText ?? (cfg.snap ? procCommandBlob(cfg.snap) : "")).toLowerCase();
-  const keep: ReleaseEntry[] = [];
-  const remove: ReleaseEntry[] = [];
-
-  if (ct3Root && existsSync(ct3Root)) {
-    const dirs = readdirSync(ct3Root, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && !e.isSymbolicLink() && /^\d{8}-\d{6}$/.test(e.name))
-      .map((e) => path.join(ct3Root, e.name))
-      .sort((a, b) => path.basename(b).localeCompare(path.basename(a)));
-    const desktopExe = cfg.desktopExe ?? (IS_WIN ? path.join(os.homedir(), "Desktop", "T3 Code.exe") : "");
-    const liveHash = desktopExe && existsSync(desktopExe) ? sha256File(desktopExe) : "";
-    const kept = new Map<string, Set<string>>();
-    const markKeep = (dir: string, why: string) => {
-      const k = norm(dir);
-      if (!kept.has(k)) kept.set(k, new Set());
-      kept.get(k)!.add(why);
-    };
-    for (const d of dirs.slice(0, keepN)) markKeep(d, `newest ${keepN}`);
-    for (const d of dirs) {
-      const name = path.basename(d).toLowerCase();
-      if (liveHash && sha256File(path.join(d, "Custom T3.exe")) === liveHash) markKeep(d, "live desktop launcher");
-      if (procText && procText.includes(name)) markKeep(d, "running process");
-    }
-    const queue = dirs.filter((d) => kept.has(norm(d)));
-    while (queue.length) {
-      const cur = queue.shift()!;
-      const rtf = path.join(cur, "runtime.txt");
-      if (!existsSync(rtf)) continue;
-      let rt = "";
-      try {
-        rt = readFileSync(rtf, "utf8").trim();
-      } catch {
-        continue;
-      }
-      if (!rt) continue;
-      const parent = path.dirname(rt);
-      if (isInside(parent, ct3Root) && norm(parent) !== norm(ct3Root) && existsSync(parent)) {
-        const had = kept.has(norm(parent));
-        markKeep(parent, `runtime.txt of ${path.basename(cur)}`);
-        if (!had) queue.push(parent);
-      }
-    }
-    for (const d of dirs) {
-      const reasons = kept.get(norm(d));
-      const bytes = measureNoJunctions(d);
-      if (reasons) keep.push({ app: "CustomT3", path: d, bytes, reasons: [...reasons] });
-      else remove.push({ app: "CustomT3", path: d, bytes });
-    }
-  }
-
-  return { keep, remove };
-}
-
 /** Measures real bytes inside `root` without following symlinks or Windows junctions. */
 function measureNoJunctions(root: string): number {
   let bytes = 0;
@@ -983,79 +888,6 @@ function measureNoJunctions(root: string): number {
     }
   }
   return bytes;
-}
-
-function unlinkNodeModulesJunctions(dir: string): string | null {
-  for (const sub of [".", path.join("apps", "desktop"), path.join("apps", "server")]) {
-    const nm = path.join(dir, sub, "node_modules");
-    let st;
-    try {
-      st = lstatSync(nm);
-    } catch {
-      continue;
-    }
-    if (st.isSymbolicLink()) {
-      try {
-        if (IS_WIN) rmdirSync(nm);
-        else rmSync(nm, { force: true });
-      } catch (e) {
-        return `could not unlink junction ${nm}: ${(e as Error).message}`;
-      }
-    }
-  }
-  // Refuse recursive deletion if any nested reparse point remains (never risk deleting into node_modules/main checkout).
-  const check = (cur: string, depth: number): string | null => {
-    let ents: Dirent[];
-    try {
-      ents = readdirSync(cur, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-    for (const e of ents) {
-      const p = path.join(cur, e.name);
-      let st;
-      try {
-        st = lstatSync(p);
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink()) return `reparse point remains: ${p}`;
-      if (st.isDirectory() && depth < 3) {
-        const hit = check(p, depth + 1);
-        if (hit) return hit;
-      }
-    }
-    return null;
-  };
-  return check(dir, 0);
-}
-
-export function applyReleasePrune(plan: ReleasePlan, { apply = false } = {}): ReleaseResult {
-  const res: ReleaseResult = { kept: plan.keep, removed: [], failed: [], freedBytes: 0 };
-  if (!apply) return res;
-  for (const entry of plan.remove) {
-    const before = freeBytes(path.dirname(entry.path));
-    if (entry.app === "CustomT3") {
-      const blocked = unlinkNodeModulesJunctions(entry.path);
-      if (blocked) {
-        res.failed.push({ ...entry, reasons: [blocked] });
-        continue;
-      }
-    }
-    try {
-      removeTree(entry.path);
-    } catch (e) {
-      res.failed.push({ ...entry, reasons: [(e as Error).message] });
-      continue;
-    }
-    if (existsSync(entry.path)) {
-      res.failed.push({ ...entry, reasons: ["still on disk after delete"] });
-      continue;
-    }
-    res.removed.push(entry);
-    res.freedBytes += Math.max(0, freeBytes(path.dirname(entry.path)) - before);
-  }
-  return res;
 }
 
 // ---------- regenerable unpacked RenderDoc frames (perf-loop) ----------
@@ -1864,17 +1696,6 @@ export function formatReport(r: Report): string {
   }
   for (const c of r.caches) L.push(`Cache (never deleted): ${c.name} ${gb(c.bytes)}${c.limitBytes ? ` of ${gb(c.limitBytes)} cap` : ""} at ${c.path}; ${c.gc ?? ""}`);
   L.push(`Processes checked: ${r.procs.checked} (${r.procs.unreadable} only by command line), systemd paths: ${r.procs.units}; ${r.procs.method}`);
-  if (r.releases) {
-    const rel = r.releases;
-    const remBytes = rel.remove.reduce((s, e) => s + e.bytes, 0);
-    L.push(`Releases: keeping ${rel.keep.length} (live/rollback/runtime-linked), removable ${rel.remove.length} (${gb(remBytes)})`);
-    for (const k of rel.keep) L.push(row(k.bytes, `keep:${k.app}`, k.path, k.reasons?.join(", ")));
-    for (const e of rel.remove) L.push(row(e.bytes, `old:${e.app}`, e.path));
-    if (rel.result) {
-      L.push(`Releases applied: removed ${rel.result.removed.length}, free space grew ${gb(rel.result.freedBytes)}; ${rel.result.failed.length} left alone`);
-      for (const f of rel.result.failed) L.push(row(f.bytes, `fail:${f.app}`, f.path, f.reasons?.join(", ")));
-    }
-  }
   if (r.unpacked) {
     const u = r.unpacked;
     const bytes = u.candidates.reduce((s, c) => s + c.bytes, 0);
@@ -1921,7 +1742,7 @@ export function formatReport(r: Report): string {
     const a = r.applied;
     L.push(`Applied: deleted ${a.deleted.length} path(s), ${gb(a.expectedBytes)} measured before delete, free space grew ${gb(a.freedBytes)}; ${a.failed.length} left alone`);
     for (const f of a.failed) L.push(row(f.bytes, f.kind, f.path, f.reason));
-  } else if (r.candidates.length || r.releases?.remove.length || r.unpacked?.candidates.length || r.captures?.remove.length || r.mbx?.remove.length || r.openarkAccept?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
+  } else if (r.candidates.length || r.unpacked?.candidates.length || r.captures?.remove.length || r.mbx?.remove.length || r.openarkAccept?.remove.length) L.push("Dry run: nothing was deleted. Re-run with --apply to reap the reclaimable paths (each is re-checked first).");
   return L.join("\n");
 }
 
@@ -1948,7 +1769,7 @@ if (import.meta.main) {
       const ctx = o.roots.length
         ? await step(`scan ${o.roots.length} root(s)`, () => scan(o, snap))
         : { cutoffMs: (o.now ?? Date.now()) - o.minAgeDays * DAY, now: o.now ?? Date.now(), sizes: !!o.sizes, snap, candidates: [], skipped: [], protected: [], roots: [] };
-      const targeted = !!(o.pruneReleases || o.pruneUnpacked || o.pruneCaptures || o.pruneMbx || o.pruneAccept);
+      const targeted = !!(o.pruneUnpacked || o.pruneCaptures || o.pruneMbx || o.pruneAccept);
       const caches = o.noCaches || (!o.roots.length && targeted) ? [] : await step("read kache/sccache/pool/agent storage state", () => cacheReport(undefined, !!o.sizes));
       let applied: Applied | undefined;
       if (o.apply && ctx.candidates.length) {
@@ -1988,15 +1809,6 @@ if (import.meta.main) {
           }
         }
       }
-      let releases: Report["releases"];
-      if (o.pruneReleases || (!o.explicitRoots && !targeted && IS_WIN)) {
-        const plan = await step("plan release retention (CustomT3)", () => planReleasePrune({ keep: o.keepReleases, snap }));
-        releases = { keep: plan.keep, remove: plan.remove };
-        if (o.apply && o.pruneReleases && plan.remove.length) {
-          releases.result = await step(`remove ${plan.remove.length} old release(s)`, () => applyReleasePrune(plan, { apply: true }));
-          await verify("every removed release is gone", () => releases!.result!.removed.every((d) => !existsSync(d.path)) || "a removed release is still on disk");
-        }
-      }
       let unpacked: Report["unpacked"];
       if (o.pruneUnpacked || (!o.explicitRoots && !targeted && IS_WIN)) {
         const now = o.now ?? Date.now();
@@ -2024,7 +1836,6 @@ if (import.meta.main) {
       const r = buildReport(o, ctx, caches, applied);
       if (mbx) r.mbx = mbx;
       if (openarkAccept) r.openarkAccept = openarkAccept;
-      if (releases) r.releases = releases;
       if (unpacked) r.unpacked = unpacked;
       if (captures) r.captures = captures;
       process.stdout.write(`${o.json ? JSON.stringify(r, null, 2) : formatReport(r)}\n`);

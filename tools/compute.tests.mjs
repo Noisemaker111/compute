@@ -3692,7 +3692,7 @@ test("pcDiskWarning stays quiet when healthy, warns below 200 GB, and flags crit
   const low = pcDiskWarning(PC_DISK_WARN_GB - 0.1);
   assert.equal(low.level, "LOW");
   assert.match(low.tag, /LOW/);
-  assert.match(low.line, /compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply/);
+  assert.match(low.line, /compute disk --prune-unpacked --prune-captures --capture-age-hours 24 --apply/);
   const crit = pcDiskWarning(PC_DISK_CRIT_GB - 0.1);
   assert.equal(crit.level, "CRITICAL");
   assert.match(crit.tag, /CRITICAL/);

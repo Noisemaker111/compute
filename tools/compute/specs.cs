@@ -1,6 +1,6 @@
 // specs: the PC's static hardware names from native calls, in about a millisecond: `pc-probe specs [--drive C]` prints
 //   {"physicalCores":12,"memType":26,"memSpeed":3200,"memEcc":false,"diskModel":"WD Green SN350 2TB"}
-// (null for any field the machine does not report). pc-sandbox's detectHostSpecs reads it.
+// (null for any field the machine does not report).
 //
 // Why native: the PowerShell + CIM query this replaced took 3.2-3.5 s on an idle PC (2026-12-14) against a 4.5 s kill, so
 // under load it was killed and physicalCores came back null. The facts are one API call each:

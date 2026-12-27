@@ -1,6 +1,6 @@
 # Architecture
 
-Compute is split into four cooperating layers: the local capability router (`tools/`), the self-hosted Fleet Hub (`compute-fleet/`), OS-native process sandboxes (`tools/compute-supervise-blood/`, `worker-exec.cs`, `pc-sandbox`, `vps-guard.mjs`), and the standalone friend-sharing app (`apps/compute-give-blood/`).
+Compute is split into four cooperating layers: the local capability router (`tools/`), the self-hosted Fleet Hub (`compute-fleet/`), OS-native process sandboxes (`tools/compute-supervise-blood/`, `worker-exec.cs`, `vps-guard.mjs`), and the standalone friend-sharing app (`apps/compute-give-blood/`).
 
 ## System Overview
 
@@ -65,7 +65,6 @@ For workloads that request `env-verified`, `tools/compute-pool/env-gate.mjs` che
 Compute's stateful concurrency primitives are verified under adversarial interleavings using `@anomaly/tear` model-checking tests (200 randomized runs per model in `node scripts/check.mjs`):
 
 - `tools/gpu-broker/gpu-broker.tear.ts` — concurrent Tier 0 game launches, Tier 1 acquire/release/crash races, and Tier 2 tenant yield/resume ordering. The native single-binary Blood (`v0.0.19`) broker replacement in `tools/gpu-broker-blood/` (~7.5 MB RAM vs ~130 MB under Bun) carries its own deterministic model-checking and broker tests (`arbiter_verify_tests.blood`, `broker_tests.blood`, `games_tests.blood`).
-- `tools/pc-sandbox/fluid.tear.ts` — concurrent slider limit updates, pause/resume transitions, and teardown races in `pc-sandbox`.
 - `tools/compute-pool/pool-state.tear.ts` — concurrent warm-VM state, orphan sweep, and lease interactions.
 - `compute-fleet/shared/lease.tear.ts` — concurrent `choosePlace` lease grants, releases, and capacity accounting invariants (alongside property-based tests in `shared/lease.pbt.test.ts`).
 

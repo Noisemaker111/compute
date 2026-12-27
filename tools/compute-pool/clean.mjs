@@ -353,7 +353,7 @@ export function coldTargets(targets, held, now = Date.now(), deadline = NEVER, h
 }
 
 /** What only Jon's PC piles up; each has its own keep rules in disk-hygiene.ts. */
-const PC_RETENTION = ["--prune-releases", "--prune-unpacked", "--prune-captures", "--capture-age-hours", "24", "--prune-mbx", "--prune-openark-accept", "--accept-age-hours", "24"];
+const PC_RETENTION = ["--prune-unpacked", "--prune-captures", "--capture-age-hours", "24", "--prune-mbx", "--prune-openark-accept", "--accept-age-hours", "24"];
 
 /**
  * Trims each project's Blood store to its cap, oldest use first, active worktrees too: Blood never deletes an object it
