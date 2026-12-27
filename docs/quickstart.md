@@ -19,14 +19,14 @@ The installers write to your user account. After installation, open a new termin
 curl -fsSL https://raw.githubusercontent.com/Noisemaker111/compute/main/install.sh | bash
 ```
 
-Installs into `~/.local/share/compute` and places the `compute` launcher at `~/.local/bin/compute`.
+Installs into `~/.local/bin/compute-pool` and links `~/.local/bin/compute` to it. The install is a copy that needs no checkout; run the installer again to update it.
 
 Offline / local checkout install:
 
 ```bash
 ./install.sh --from .
 # Optional custom paths:
-./install.sh --from . --dir ~/.local/share/compute --bin-dir ~/.local/bin
+./install.sh --from . --dir ~/.local/bin/compute-pool --bin-dir ~/.local/bin
 ```
 
 ### Windows (PowerShell)
