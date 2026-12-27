@@ -47,7 +47,7 @@ test("a Windows-only test, even behind `timeout 590`, stays on the Windows PC; f
     assert.equal(plain.here, true);
     assert.equal(plain.pinned, undefined);
     // A need the caller typed wins.
-    const typed = await withPin(run(["--need", "os=linux", "--", ...cmd], w), { platform: "win32", triple: WIN_TRIPLE });
+    const typed = await withPin(run(["--need", "os=darwin", "--", ...cmd], w), { platform: "win32", triple: WIN_TRIPLE });
     assert.equal(typed.here, false);
     // A cloud-only run (released off a busy PC, --inputs) has no Windows place: refused up front, with the reason.
     await assert.rejects(withPin({ ...run(["--", ...cmd], w), cloud: true }, { platform: "win32", triple: WIN_TRIPLE }), /needs Windows \(crate payload has test-os/);

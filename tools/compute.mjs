@@ -1218,6 +1218,7 @@ export function parseRunArgs(argv) {
     o.need = parseNeed(parts.concat("os=linux").join(","));
     o.flags.push("--inputs");
   }
+  o.askedHere = o.here;
   if (o.here) o.cloud = false;
   o.here ||= staysHere(o);
   if (o.detach && !(o.untilLog || o.untilPort || o.untilHttp)) throw new Error("--detach leaves a job running once its --until-log/--until-port/--until-http event fires; give one");
@@ -1230,7 +1231,7 @@ export function parseRunArgs(argv) {
 
 /** Whether a job stays on the machine that asked for it: always, unless the caller or its need names another. */
 export function staysHere({ cloud, node, each, inputFile, need }, platform = process.platform) {
-  if (cloud || node || each || inputFile || need.gpu || need.quiet || need.local) return false;
+  if (cloud || node || each || inputFile || need.gpu || need.crossTarget || need.quiet || need.local) return false;
   return !need.os || need.os === "any" || need.os === ({ win32: "windows", darwin: "darwin" }[platform] ?? "linux");
 }
 
@@ -1303,7 +1304,8 @@ export function withRepoProfile(opts) {
   const need = tokens.length ? parseNeed([...tokens, opts.need.text].join(",")) : opts.need;
   const vramGb = Math.max(need.vramGb, profile.gpu?.vramGb ?? 0);
   const merged = vramGb > need.vramGb ? parseNeed(`${need.text},vram=${vramGb}`) : need;
-  return { ...opts, need: merged, outs: [...new Set([...opts.outs, ...profile.artifacts])] };
+  const here = opts.askedHere || (opts.here && staysHere({ ...opts, need: merged }));
+  return { ...opts, here, need: merged, outs: [...new Set([...opts.outs, ...profile.artifacts])] };
 }
 
 /**

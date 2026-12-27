@@ -151,7 +151,7 @@ test("(f) runWithRetry: first-tier exit 69 with tried null triggers exactly one 
   let result;
   try {
     result = await runWithRetry(
-      parseRunArgs(["--no-wait", "--cwd", dir, "--", "true"]),
+      { ...parseRunArgs(["--no-wait", "--cwd", dir, "--", "true"]), here: false },
       {
         history: false, supervise: false,
         decisionsFile: path.join(dir, "decisions.jsonl"), ledgerFile: path.join(dir, "ledger.jsonl"),
