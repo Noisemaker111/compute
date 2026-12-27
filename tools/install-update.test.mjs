@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +50,28 @@ onUnix.gate(test)("an install cloned before a history rewrite follows the rewrit
     writeFileSync(path.join(dir, "tools", "compute.mjs"), "// edited by hand\n");
     assert.notEqual(install().status, 0);
     assert.equal(git(dir, "rev-parse", "HEAD"), nu);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A T3 box gets only ~/.local from its server, never the checkout compute was installed from.
+onUnix.gate(test)("the installed compute runs from a home that holds nothing but .local", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "install-selfcontained-"));
+  try {
+    const host = path.join(root, "host"), box = path.join(root, "box"), bin = path.join(host, ".local", "bin");
+    mkdirSync(bin, { recursive: true });
+    // an older launcher that links elsewhere is replaced, not written through
+    writeFileSync(path.join(bin, "compute-cli"), "old\n");
+    symlinkSync("compute-cli", path.join(bin, "compute"));
+    const r = spawnSync("bash", [path.join(repoRoot, "install.sh"), "--from", repoRoot, "--no-path"], { env: { ...env, HOME: host }, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(path.join(bin, "compute-cli"), "utf8"), "old\n");
+    cpSync(path.join(host, ".local"), path.join(box, ".local"), { recursive: true, verbatimSymlinks: true });
+    rmSync(host, { recursive: true, force: true });
+    const run = spawnSync(path.join(box, ".local", "bin", "compute"), ["--here", "--", "echo", "ran"], { cwd: box, env: { PATH: process.env.PATH, HOME: box }, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /ran/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

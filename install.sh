@@ -5,7 +5,8 @@
 set -euo pipefail
 
 DEFAULT_REPO="${COMPUTE_REPO_URL:-https://github.com/Noisemaker111/compute.git}"
-DEFAULT_DIR="${HOME}/.local/share/compute"
+# Inside ~/.local/bin because a T3 box gets that folder from its server. Not node_modules: Node will not load .ts files there.
+DEFAULT_DIR="${HOME}/.local/bin/compute-pool"
 DEFAULT_BIN_DIR="${HOME}/.local/bin"
 
 FROM_PATH=""
@@ -22,7 +23,7 @@ Install Compute in user space (no sudo required).
 Options:
   --from <path>       Install from a local checkout directory or .tar.gz/.tgz archive (offline)
   --repo <git-url>    Git repository URL to clone (default: $COMPUTE_REPO_URL)
-  --dir <path>        Installation directory (default: ~/.local/share/compute)
+  --dir <path>        Installation directory (default: ~/.local/bin/compute-pool)
   --bin-dir <path>    Launcher directory (default: ~/.local/bin)
   --no-path           Do not print PATH hints or suggest shell profile updates
   -h, --help          Show this help text
@@ -187,36 +188,21 @@ fi
 ENTRY="${INSTALL_DIR}/tools/compute.mjs"
 [ -f "${ENTRY}" ] || die "Installation incomplete: ${ENTRY} not found"
 
-# 4. Write launcher shim
-SHIM="${BIN_DIR}/compute"
+# 4. Link the launcher. The path is relative, so ~/.local still works when it is copied or mounted somewhere else.
+# A clone already has the mode git records; changing it there would read as a local edit.
+[ -d "${INSTALL_DIR}/.git" ] || chmod +x "${ENTRY}"
+LAUNCHER="${BIN_DIR}/compute"
+TARGET="$(node -p 'require("node:path").relative(process.argv[1], process.argv[2])' "${BIN_DIR}" "${ENTRY}")"
+# An older launcher may be a link to another file: replace the link, never write through it.
+rm -f "${LAUNCHER}"
 if [ -n "${NODE_EXTRA_FLAGS}" ]; then
-  cat > "${SHIM}" <<EOF
-#!/usr/bin/env bash
-# Git Bash on Windows: the Windows ids of this shell's MSYS ancestors, which Git Bash's fork leaves unlinked on the
-# Windows side, so compute stops when the shell that ran it is killed (tools/compute-pool/caller.mjs).
-if [ -r /proc/\$\$/winpid ]; then
-  w= p=\$PPID
-  while [ "\${p:-1}" -gt 1 ] && read -r x 2>/dev/null < "/proc/\$p/winpid"; do w="\$w \$x"; read -r p 2>/dev/null < "/proc/\$p/ppid" || break; done
-  export COMPUTE_CALLER_WINPIDS="\$w"
-fi
-exec node ${NODE_EXTRA_FLAGS} "${ENTRY}" "\$@"
-EOF
+  printf '#!/usr/bin/env bash\nexec node %s "$(dirname "$0")/%s" "$@"\n' "${NODE_EXTRA_FLAGS}" "${TARGET}" > "${LAUNCHER}"
+  chmod +x "${LAUNCHER}"
 else
-  cat > "${SHIM}" <<EOF
-#!/usr/bin/env bash
-# Git Bash on Windows: the Windows ids of this shell's MSYS ancestors, which Git Bash's fork leaves unlinked on the
-# Windows side, so compute stops when the shell that ran it is killed (tools/compute-pool/caller.mjs).
-if [ -r /proc/\$\$/winpid ]; then
-  w= p=\$PPID
-  while [ "\${p:-1}" -gt 1 ] && read -r x 2>/dev/null < "/proc/\$p/winpid"; do w="\$w \$x"; read -r p 2>/dev/null < "/proc/\$p/ppid" || break; done
-  export COMPUTE_CALLER_WINPIDS="\$w"
+  ln -s "${TARGET}" "${LAUNCHER}"
 fi
-exec node "${ENTRY}" "\$@"
-EOF
-fi
-chmod +x "${SHIM}"
 
-printf 'Installed compute launcher: %s (Node %s)\n' "${SHIM}" "${NODE_VER_RAW}"
+printf 'Installed compute launcher: %s (Node %s)\n' "${LAUNCHER}" "${NODE_VER_RAW}"
 
 if [ "${NO_PATH}" -eq 0 ]; then
   case ":${PATH}:" in
