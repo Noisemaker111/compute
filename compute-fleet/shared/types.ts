@@ -929,7 +929,7 @@ export function defaultRoutingPolicy(): RoutingPolicy {
  * Owner's PC when idle, GCP; GPU = Colab, fleet, GCP, Owner's PC (only when asked).
  */
 export function defaultRoutingKeys(kind: "cpu" | "gpu", fleetKeys: string[]): string[] {
-  return kind === "cpu" ? ["vps", "boat", ...fleetKeys, "colab", "pc", "gcp"] : ["colab", ...fleetKeys, "gcp", "pc"];
+  return kind === "cpu" ? ["vps", "boat", "instabox", ...fleetKeys, "colab", "pc", "gcp"] : ["colab", ...fleetKeys, "gcp", "pc"];
 }
 
 /**

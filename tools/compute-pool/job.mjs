@@ -37,6 +37,14 @@ import {
   deleteSandbox, findBoat, forgetWarmSandbox, isSandboxDead, isWarmPoolSandbox,
   listSandboxes, markWarmJobBusy, openBoat, releaseWarmJob,
 } from "./boat.mjs";
+import {
+  deleteSandbox as deleteInstaboxSandbox,
+  findInstabox,
+  instaboxRun,
+  openInstabox,
+  resolveInstaboxApiKey,
+  suspendSandbox as suspendInstaboxSandbox,
+} from "./instabox.mjs";
 import { debitCapacity } from "./capacity.mjs";
 import { appendUsage, receipt } from "./cost.mjs";
 import { mark } from "./trace.mjs";
@@ -77,6 +85,7 @@ export const EXIT_POOL = 69;
 export const openVms = new Set();
 /** Boat sandbox ids this process has open; compute.mjs deletes them detached on a hard exit. */
 export const openBoats = new Set();
+export const openInstaboxes = new Set();
 /** Largest workspace sent to a fleet machine through the hub (Workers take request bodies up to 100 MB; base64 adds a third). */
 export const FLEET_MAX_WORKSPACE = 64e6;
 /** A job on the local GPU stopped mid-run because a game started or the card ran hot (EX_TEMPFAIL: rerun later). */
@@ -106,7 +115,7 @@ const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
 // "door" is a Colab runner (colab-runner.mjs): plain ssh through its tunnel; its keeper starts it, no job does.
 // The runner keeps its tools under its own home, and a plain ssh shell does not look there.
 const DOOR_PATH = 'export PATH="$HOME/.blood/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/door/.bin:$HOME/.local/bin:$PATH"\n';
-const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat", "door"]);
+const SNAPSHOT_KINDS = new Set(["ssh", "colab", "gcp", "boat", "instabox", "door"]);
 export const timedGitSnapshot = (cwd, ts = performance.now()) => gitSnapshot(cwd).then((ws) => ({ ws, ms: performance.now() - ts }));
 const predictText = (c) => (c.predict ? ` (~${c.predict.s.toFixed(1)} s, ${c.predict.from})` : "");
 
@@ -619,12 +628,14 @@ async function runJobLive(opts, snap, id, live) {
   let heldFrom = null; // when the elastic place we opened started billing
   let heldMs = null;
   let sbx = null; // the Boat sandbox in use (new or reused)
+  let ibSbx = null; // the InstaBox sandbox in use
   let boatRate = null;
   let boatWarm = false; // keep warm on clean exit when warm mode is on
   let boatReused = false; // reused an existing warm Boat VM (0 starts)
   let boatDead = false; // warm VM failed to answer ssh before syncing
   let cleanExit = false;
   const boatRunFn = opts.boat?.run ?? boatRun;
+  const instaboxRunFn = opts.instabox?.run ?? instaboxRun;
   const warmStateFile = opts.boat?.warmStateFile ?? boatWarmStateFile();
   const warmEnabled = process.env.BOAT_WARM !== "0" && !opts.noWarm;
   let result = { code: 1, syncMs: null, runMs: null, outTgz: null };
@@ -694,7 +705,7 @@ async function runJobLive(opts, snap, id, live) {
           live?.setPlace(`boat:${sbx.id}`);
           await lease?.update({ place: `boat:${sbx.id}`, detail: `${o.spec.type} ${o.spec.vcpu} vCPU/${o.spec.ramGb} GB` });
         } else {
-          const next = opts.absorb || ac.signal.aborted ? null : candidates.slice(candidates.indexOf(chosen) + 1).find((c) => c.kind === "colab" || c.kind === "gcp");
+          const next = opts.absorb || ac.signal.aborted ? null : candidates.slice(candidates.indexOf(chosen) + 1).find((c) => c.kind === "instabox" || c.kind === "colab" || c.kind === "gcp");
           if (!next) return degraded(`Boat: ${o.reason}`, chosen.place);
           p.info(`overflow: Boat ${o.reason}; trying ${next.place}: ${next.why}`);
           decision.overflow.push(`Boat ${o.reason}`);
@@ -702,6 +713,36 @@ async function runJobLive(opts, snap, id, live) {
           live?.setPlace(chosen.place);
           await lease?.update({ place: chosen.place, detail: "overflow from Boat" });
         }
+      }
+    }
+    if (chosen.kind === "instabox") {
+      const ts = Date.now();
+      const instaboxSnapshot = snap.instabox?.usage
+        ? { usage: snap.instabox.usage, readAtMs: snap.instabox.readAtMs ?? snap.now }
+        : undefined;
+      const o = await (opts.instabox?.open ?? openInstabox)({
+        need: opts.need,
+        id,
+        run: instaboxRunFn,
+        signal: ac.signal,
+        log: p.info,
+        instaboxSnapshot,
+      });
+      if (o.ok) {
+        ibSbx = o.sandbox;
+        openInstaboxes.add(ibSbx.id);
+        heldFrom = ts;
+        tier = o.spec ? `${o.spec.vcpus}c/${o.spec.ramGb}G` : "4c/8G";
+        live?.setPlace(`instabox:${ibSbx.id}`);
+        await lease?.update({ place: `instabox:${ibSbx.id}`, detail: `${tier} (${o.from ? `snapshot:${o.from}` : "universal"})` });
+      } else {
+        const next = opts.absorb || ac.signal.aborted ? null : candidates.slice(candidates.indexOf(chosen) + 1).find((c) => c.kind === "colab" || c.kind === "gcp");
+        if (!next) return degraded(`InstaBox: ${o.reason}`, chosen.place);
+        p.info(`overflow: InstaBox ${o.reason}; trying ${next.place}: ${next.why}`);
+        decision.overflow.push(`InstaBox ${o.reason}`);
+        chosen = next;
+        live?.setPlace(chosen.place);
+        await lease?.update({ place: chosen.place, detail: "overflow from InstaBox" });
       }
     }
     if (chosen.kind === "colab") {
@@ -947,6 +988,17 @@ async function runJobLive(opts, snap, id, live) {
         env = { ...process.env, BOAT_NO_UPDATE: "1" };
         transport = { transport: opts.boat?.transport ?? [findBoat() ?? "boat", "ssh"] };
         errLine = (l) => (/^\{"error":"ssh command exited with status/.test(l) ? null : p.err(l));
+      } else if (chosen.kind === "instabox") {
+        sshArgs = [ibSbx.id, "--no-paste", "--"];
+        const apiKey = resolveInstaboxApiKey();
+        env = {
+          ...process.env,
+          ...(apiKey ? { INSTABOX_API_KEY: apiKey } : {}),
+          INSTABOX_NO_UPDATE_CHECK: "1",
+          INSTABOX_NO_TELEMETRY: "1",
+          INSTABOX_QUIET: "1",
+        };
+        transport = { transport: opts.instabox?.transport ?? [findInstabox() ?? "instabox", "ssh"] };
       } else if (chosen.kind === "colab") {
         knownHostsDir = mkdtempSync(path.join(os.tmpdir(), "compute-kh-"));
         const kh = path.join(knownHostsDir, "known_hosts").replace(/\\/g, "/");
@@ -997,7 +1049,7 @@ async function runJobLive(opts, snap, id, live) {
       // A place that goes with its job sends a run dir nobody collected to the Fleet Hub before it goes, with a token
       // that can write only this job's copy (runs.mjs; `compute collect <id>` reads it from anywhere).
       let upload = opts.upload ?? null;
-      if (!upload && opts.hubCfg && ["gcp", "boat", "colab"].includes(chosen.kind)) {
+      if (!upload && opts.hubCfg && ["gcp", "boat", "instabox", "colab"].includes(chosen.kind)) {
         upload = await runUploadToken(opts.hubCfg, id).catch((e) => {
           p.info(`hub: no upload token for ${id} (${e.message}); if nobody collects this job, its output goes with ${chosen.place}`, true);
           return null;
@@ -1078,7 +1130,7 @@ async function runJobLive(opts, snap, id, live) {
       // The job lives exactly as long as this compute: this machine's compute-daemon holds it, and if this process
       // dies before release (SIGKILL included) the daemon stops the job and collects its output (owner-watch.mjs).
       // A test transport is a place the daemon cannot reach, so it is held only through the opts.owner seam.
-      const faked = Boolean(opts.gcp?.transport || opts.boat?.transport || opts.colab?.transport);
+      const faked = Boolean(opts.gcp?.transport || opts.boat?.transport || opts.instabox?.transport || opts.colab?.transport);
       let hold = null;
       if (chosen.kind !== "door" && (opts.owner || (!faked && !isRealCloudBlocked()))) {
         const ownerPlace = chosen.kind === "gcp" ? { kind: "gcp", ip: vm.ip } : chosen.kind === "boat" ? { kind: "boat", sbx: sbx.id, del: !boatWarm } : chosen.kind === "colab" ? { kind: "colab", session } : { kind: "vps", host: chosen.ssh };
@@ -1283,6 +1335,18 @@ async function runJobLive(opts, snap, id, live) {
         }
       }
     }
+    if (ibSbx) {
+      const ts = performance.now();
+      if (opts.keep && cleanExit && !ac.signal.aborted) {
+        const r = await suspendInstaboxSandbox({ id: ibSbx.id, run: instaboxRunFn });
+        openInstaboxes.delete(ibSbx.id);
+        p.info(r.ok ? `paused InstaBox VM ${ibSbx.id} to $0/h idle (--keep, ${secs(performance.now() - ts)})` : `could NOT pause InstaBox VM ${ibSbx.id} (${r.out}); auto-suspend will pause it when idle`);
+      } else {
+        const r = await deleteInstaboxSandbox({ id: ibSbx.id, run: instaboxRunFn });
+        openInstaboxes.delete(ibSbx.id);
+        p.info(r.gone ? `deleted InstaBox VM ${ibSbx.id} (${secs(performance.now() - ts)}); 0 left from this job` : `could NOT confirm InstaBox VM ${ibSbx.id} is gone (${r.out}); auto-suspend pauses it at $0/h`);
+      }
+    }
     if (heldFrom) heldMs = Date.now() - heldFrom;
     await colabExtras;
     if (knownHostsDir) rmSync(knownHostsDir, { recursive: true, force: true });
@@ -1295,7 +1359,7 @@ async function runJobLive(opts, snap, id, live) {
   const code = yielded ? EXIT_YIELD : preempted ? EXIT_POOL : fired ? fired.code : ac.signal.aborted ? 130 : result.code;
   if (preempted) p.info(`degraded: GCP Spot VM ${preempted.place.slice(4)} was reclaimed by Google ${preempted.how} (not the command's failure)`);
   const sup = result.sup ?? (fired ? { reason: fired.reason, detail: fired.detail } : null);
-  const where = session ? `colab:${session}${tier ? ` (${tier})` : ""}` : vm ? `gcp:${vm.name} (${tier})` : sbx ? `boat:${sbx.id} (${tier})` : chosen.place;
+  const where = session ? `colab:${session}${tier ? ` (${tier})` : ""}` : vm ? `gcp:${vm.name} (${tier})` : sbx ? `boat:${sbx.id} (${tier})` : ibSbx ? `instabox:${ibSbx.id} (${tier})` : chosen.place;
   const ms = performance.now() - t0;
   const billedMs = heldMs ?? (session ? (result.runMs ?? 0) : ms);
   const rc = receipt({ place: where, tier, billedMs, usdH, rate: boatRate });

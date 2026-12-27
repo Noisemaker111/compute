@@ -243,7 +243,7 @@ test("(h) cpuRoutingOrder is the single order applyRouting applies, for several 
   // Built-in order, exactly (GCP permanently removed).
   assert.deepEqual(
     cpuRoutingOrder({ routing: null, fleetNodes: [vpsNode, friendNode], vpsNode }),
-    ["vps", "boat", "fleet:friend-1", "colab", "pc"],
+    ["vps", "boat", "instabox", "fleet:friend-1", "colab", "pc"],
   );
 });
 

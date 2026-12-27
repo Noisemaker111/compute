@@ -143,6 +143,9 @@ test("tunnels bind loopback-only (zero public ports), avoid gpu-broker port 3778
   const boatT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "boat", localPort: 13773, remotePort: 3773, boat: { name: "t3-worker-1" } }, { boatId: "bx_1" });
   assert.deepEqual(boatT, { bin: "boat", args: ["forward", "bx_1", "13773:3773"] });
 
+  const ibT = tunnelCommand({ ...WORKER_HOST_DEFAULTS, driver: "instabox", localPort: 13773, remotePort: 3773, instabox: { name: "t3-worker-1" } }, { instaboxId: "m_1" });
+  assert.deepEqual(ibT, { bin: "instabox", args: ["port-forward", "m_1", "13773:3773"] });
+
   let seenArgv = null;
   let seenInput = null;
   const linked = linkViaStdin({
@@ -167,5 +170,86 @@ test("tunnels bind loopback-only (zero public ports), avoid gpu-broker port 3778
   assert.equal(workerHeadroom({ vcpu: 4, ramGb: 16 }), 2);
   assert.equal(workerHeadroom({ vcpu: 8, ramGb: 32 }), 5);
   assert.equal(workerHeadroom({ vcpu: 12, ramGb: 64 }), 7);
+});
+
+test("InstaBox worker driver enforces spend guard, creates from t3os-base with auto-suspend, resumes paused VMs, and pauses to $0 on idle stop", async () => {
+  const host = {
+    ...WORKER_HOST_DEFAULTS,
+    id: "instabox-w1",
+    driver: "instabox",
+    instabox: { name: "t3-worker-ib1", snapshot: "t3os-base", vcpus: 4, memMiB: 8192, autoSuspend: "10m" },
+  };
+  const goodUsage = {
+    tier: "pro",
+    machines: 1,
+    maxMachines: 500,
+    machineSpecs: [{ vcpus: 4, memMiB: 8192, ramGb: 8, type: "default" }],
+    allowanceUsd: 5,
+    creditRemainingUsd: 4.5,
+    creditsUsd: 0,
+    overageUsd: 0,
+    nextStartUsd: 0,
+  };
+  const lowUsage = { ...goodUsage, creditRemainingUsd: 0.1 };
+
+  // Low credit -> refused by spend guard
+  const refused = await workerHostUp(host, {
+    runInstabox: async (args) => (args[0] === "ls" ? { ok: true, out: "[]", err: "" } : { ok: true, out: "{}", err: "" }),
+    instaboxUsageReader: async () => ({ ok: true, usage: lowUsage }),
+    log: () => {},
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.blockedBy, "instabox-guard");
+
+  // Missing sandbox -> creates from snapshot t3os-base with --auto-suspend 10m
+  const createCalls = [];
+  const created = await workerHostUp(host, {
+    runInstabox: async (args) => {
+      createCalls.push(args);
+      if (args[0] === "ls") return { ok: true, out: "[]", err: "" };
+      if (args[0] === "create") return { ok: true, out: JSON.stringify({ id: "m_ib1", name: "t3-worker-ib1", state: "running" }), err: "" };
+      return { ok: true, out: "", err: "" };
+    },
+    instaboxUsageReader: async () => ({ ok: true, usage: goodUsage }),
+    log: () => {},
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.instaboxId, "m_ib1");
+  const cArgs = createCalls.find((c) => c[0] === "create");
+  assert.ok(cArgs.includes("--snapshot") && cArgs.includes("t3os-base"));
+  assert.ok(cArgs.includes("--auto-suspend") && cArgs.includes("10m"));
+
+  // Suspended sandbox -> resumes instead of creating
+  const resumeCalls = [];
+  const resumed = await workerHostUp(host, {
+    runInstabox: async (args) => {
+      resumeCalls.push(args);
+      if (args[0] === "ls") return { ok: true, out: JSON.stringify([{ id: "m_ib1", name: "t3-worker-ib1", state: "suspended" }]), err: "" };
+      return { ok: true, out: "", err: "" };
+    },
+    instaboxUsageReader: async () => ({ ok: true, usage: goodUsage }),
+    log: () => {},
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.resumed, true);
+  assert.ok(resumeCalls.some((c) => c[0] === "resume" && c[1] === "m_ib1"));
+
+  // Idle stop pauses via `instabox suspend` after checkpoint
+  assert.equal(evaluateIdleStop({ activeCount: 0, lastActiveAt: new Date(NOW - 25 * 60_000).toISOString(), idleStopMin: 20, now: NOW, driver: "instabox" }).shouldStop, true);
+  const stopOrder = [];
+  const stopped = await workerHostStop(host, {
+    runCheckpoint: async () => {
+      stopOrder.push("checkpoint");
+      return { ran: true, ok: true };
+    },
+    runInstabox: async (args) => {
+      stopOrder.push(`instabox:${args[0]}:${args[1]}`);
+      return { ok: true, out: "", err: "" };
+    },
+    log: () => {},
+  });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.paused, true);
+  assert.deepEqual(stopOrder, ["checkpoint", "instabox:suspend:t3-worker-ib1"]);
 });
 

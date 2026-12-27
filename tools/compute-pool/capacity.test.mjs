@@ -214,7 +214,7 @@ test("placement: with the ledger Boat comes first and says why; the owner's rout
   const plain = buildCandidates(parseNeed("cpu"), { ...snap, costOrder: null });
   assert.equal(plain.candidates[0].place, "vps");
   assert.doesNotMatch(plain.candidates[0].why, /cost order/);
-  assert.deepEqual(orderedPlaceKeys(parseNeed("cpu"), {}), ["vps", "boat", "colab", "pc"]);
+  assert.deepEqual(orderedPlaceKeys(parseNeed("cpu"), {}), ["vps", "boat", "instabox", "colab", "pc"]);
 });
 
 test("vpsFirstIn follows the cost order when the owner ranked nothing", () => {

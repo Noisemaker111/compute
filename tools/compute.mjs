@@ -47,12 +47,19 @@ const [
   { doctorCommand, initCommand },
   { assertCloudAllowed, isRealCloudBlocked },
   { deleteSandboxDetached, findBoat, listSandboxes, probeBoat, readBilling },
+  {
+    deleteSandboxDetached: deleteInstaboxDetached,
+    findInstabox,
+    listSandboxes: listInstaboxSandboxes,
+    probeInstabox,
+    readUsage: readInstaboxUsage,
+  },
   { costLines, priceList, probeCloudflare, readUsage, summarizeUsage, withBills },
   {
     applyGcpEvent, cachedGcpStatus, checkGcpStartGuards, deleteVmDetached, findGcloud, gcpDownRow, gcpHubPayload, gcpInventoryLines, gcpUpRow, listVms, liveWarmGcpVms, loadGcpConfig, loadPrices,
     probeGcpLive, readGcpStatus, refreshPrices, saveGcpConfig, sweepOrphans, writeGcpStatus,
   },
-  { EXIT_POOL, EXIT_YIELD, expandEach, openBoats, openVms, runJob, runMap, timedGitSnapshot },
+  { EXIT_POOL, EXIT_YIELD, expandEach, openBoats, openInstaboxes, openVms, runJob, runMap, timedGitSnapshot },
   { buildCandidates, capabilitySkip, cpuRoutingOrder, mergeRoutingOrder, nodeOs, parseNeed, routingKeyOf, VPS_SSH, vpsLimits },
   { loadRepoProfile, profileNeedTokens },
   {
@@ -91,6 +98,7 @@ const [
   import("./compute-pool/init.mjs"),
   import("./compute-pool/state-dir.mjs"),
   import("./compute-pool/boat.mjs"),
+  import("./compute-pool/instabox.mjs"),
   import("./compute-pool/cost.mjs"),
   import("./compute-pool/gcp.mjs"),
   import("./compute-pool/job.mjs"),
@@ -763,7 +771,7 @@ export async function statusGcp(fast) {
 }
 
 function printPrices(snap) {
-  const lines = costLines({ vps: snap.vps, colab: snap.colab, gcp: snap.gcp, boat: snap.boat, cloudflare: snap.cloudflare, pc: snap.pc, gcpPrices: loadPrices(), rows: snap.usageRows ?? readUsage(), capacity: snap.capacity });
+  const lines = costLines({ vps: snap.vps, colab: snap.colab, gcp: snap.gcp, boat: snap.boat, instabox: snap.instabox, cloudflare: snap.cloudflare, pc: snap.pc, gcpPrices: loadPrices(), rows: snap.usageRows ?? readUsage(), capacity: snap.capacity });
   console.log("Prices and usage:");
   for (const l of lines) console.log(`  ${l}`);
   if (snap.capacity) console.log(capacityStatusLine(snap.capacity));
@@ -839,6 +847,11 @@ export async function gatherSnapshot({ fast = false, localOnly = false } = {}) {
     if (fast) return Promise.resolve(cachedBoatStatus());
     return probeBoat().then((boat) => { writeBoatStatusCache(boat); return boat; });
   };
+  const safeProbeInstabox = () => {
+    if (isRealCloudBlocked()) return Promise.resolve(undefined);
+    if (fast || !findInstabox()) return Promise.resolve(undefined);
+    return probeInstabox();
+  };
   const safeStatusGcp = () => (!fast && isRealCloudBlocked() ? Promise.resolve({ available: false, error: "disabled (COMPUTE_ALLOW_REAL_CLOUD=0)" }) : statusGcp(fast));
   // The two network reads go out first: everything after them (the PC's process starts, file reads) runs while they
   // are in flight instead of before they leave (about 50 ms of a --fast read). The tunnel check needs the VPS probe
@@ -846,7 +859,7 @@ export async function gatherSnapshot({ fast = false, localOnly = false } = {}) {
   const vpsP = probeVps();
   const fleetP = probeFleetHub();
   const t3P = IS_VPS ? null : probeT3Link(null);
-  const [pc, vps, colab, fleet, gcp, boat, cloudflare] = await Promise.all([probePc({ fast }), vpsP, probeColab({ fast }), fleetP, safeStatusGcp(), safeProbeBoat(), probeCloudflare({ fast: true, cachedOnly: fast })]);
+  const [pc, vps, colab, fleet, gcp, boat, instabox, cloudflare] = await Promise.all([probePc({ fast }), vpsP, probeColab({ fast }), fleetP, safeStatusGcp(), safeProbeBoat(), safeProbeInstabox(), probeCloudflare({ fast: true, cachedOnly: fast })]);
   const t3 = t3P ? await t3P : await probeT3Link(vps);
   const rows = readUsage();
   const capacity = refreshCapacity({ boat, colab, gcp, cloudflare, usageRows: rows });
@@ -857,6 +870,7 @@ export async function gatherSnapshot({ fast = false, localOnly = false } = {}) {
     colab,
     gcp,
     boat,
+    instabox,
     cloudflare,
     fleet,
     vpsNode: findVpsNode(fleet.nodes),
@@ -1059,11 +1073,21 @@ async function machineSnapshot(need, opts = {}) {
       deferredPlaces: ["boat", "pc"],
     };
   }
-  const [boat, pc] = await Promise.all([
+  const [boat, instabox, pc] = await Promise.all([
     blocked && !probes?.boat ? disabled : P.boat(),
+    blocked && !probes?.instabox ? undefined : probes?.instabox ? probes.instabox() : findInstabox() ? instaboxPlacement() : undefined,
     !cloud && (IS_WIN || probes?.pc) ? P.pc() : null,
   ]);
-  return { ...base, boat, pc };
+  return { ...base, boat, ...(instabox !== undefined ? { instabox } : {}), pc };
+}
+
+/** InstaBox for placement: live usage + sandboxes in parallel; the spend guard runs again when a VM opens. */
+export async function instaboxPlacement({ find = findInstabox, usage = readInstaboxUsage, list = listInstaboxSandboxes } = {}) {
+  if (!find()) return { available: false, error: "instabox CLI not installed on this machine" };
+  const [u, sandboxes] = await Promise.all([usage(), list().catch(() => [])]);
+  return u.ok
+    ? { available: true, usage: u.usage, sandboxes, readAtMs: Date.now() }
+    : { available: false, error: `instabox usage unreadable: ${u.error}` };
 }
 
 /** Boat for placement: live billing + running sandboxes in parallel (degrades to sandboxes: [] if list fails); the guard runs again when a VM opens. */
@@ -1515,6 +1539,7 @@ export function installSignalHandlers() {
       // Quitting now: GCP VMs still get a delete that outlives this process.
       for (const vm of openVms) deleteVmDetached(vm);
       for (const id of openBoats) deleteSandboxDetached(id);
+      for (const id of openInstaboxes) deleteInstaboxDetached(id);
       process.exit(130);
     }
     process.stderr.write("compute: stopping (remote job, Colab session, GCP or Boat VM and lease are being cleaned up; Ctrl-C again to quit now)\n");
@@ -1565,6 +1590,12 @@ async function runCommand(argv, task) {
     const snap = { vps: { reachable: false, error: "skipped (--node boat)" }, fleetNodes: [], boat: await boatPlacement(), colab: off(), gcp: off(), pc: null };
     return (await runJob({ ...o, signal: installSignalHandlers(), hubCfg }, snap)).code;
   }
+  if (o.node === "instabox") {
+    // Debug override: straight to an InstaBox VM (the usage/spend guard still applies).
+    const off = (why) => ({ available: false, error: `skipped (--node instabox${why ? `: ${why}` : ""})` });
+    const snap = { vps: { reachable: false, error: "skipped (--node instabox)" }, fleetNodes: [], boat: off(), instabox: await instaboxPlacement(), colab: off(), gcp: off(), pc: null };
+    return (await runJob({ ...o, signal: installSignalHandlers(), hubCfg }, snap)).code;
+  }
   if (o.node) return runOnNamedNode(o, hubCfg);
   await ensureFacts(o.need);
   const quiet = quietFor(o);
@@ -1599,7 +1630,7 @@ async function runCommand(argv, task) {
  */
 export function whereLine(r, { isWin }) {
   const place = r.place ?? "";
-  if (!isWin || r.code === 0 || !/^(vps|boat|colab|gcp|fleet)\b/.test(place)) return null;
+  if (!isWin || r.code === 0 || !/^(vps|boat|instabox|colab|gcp|fleet)\b/.test(place)) return null;
   const box = place.split(" ")[0];
   if (r.cross?.whole) return `compute: ran on Linux (${box}), cross-built for this PC's target`;
   return `compute: this ran on Linux (${box}), not on this Windows PC`;
@@ -2103,6 +2134,7 @@ export function placeLabel(key) {
   const labels = {
     vps: cfg.vps.label || "Remote Linux host",
     boat: "Boat.dev",
+    instabox: "InstaBox",
     colab: "Colab",
     gcp: "GCP Spot",
     pc: ownerLabel(),
@@ -2117,7 +2149,7 @@ export function routingKeys(kind, nodes = []) {
     .filter((n) => n !== vpsNode && n.id !== "pc-sandbox" && !n.caps?.includes("t3-sandbox") && !n.caps?.includes("pc-sandbox"))
     .sort((a, b) => String(a.label).localeCompare(String(b.label)))
     .map((n) => `fleet:${n.id}`);
-  return kind === "gpu" ? ["colab", ...fleet, "gcp", "pc"] : ["vps", "boat", ...fleet, "colab", "pc", "gcp"];
+  return kind === "gpu" ? ["colab", ...fleet, "gcp", "pc"] : ["vps", "boat", "instabox", ...fleet, "colab", "pc", "gcp"];
 }
 
 /**
@@ -2256,22 +2288,23 @@ async function costCommand(argv) {
   const t0 = performance.now();
   const jsonMode = argv.includes("--json");
   const fast = argv.includes("--fast");
-  const [pc, vps, colab, gcp, boat, cloudflare] = await Promise.all([
+  const [pc, vps, colab, gcp, boat, instabox, cloudflare] = await Promise.all([
     IS_WIN ? probePc({ fast }) : null,
     probeVps(),
     probeColab({ fast }),
     statusGcp(fast),
     // --fast shows the cached Boat display answer (or an honest skip), never two live Boat process starts.
     fast ? Promise.resolve(cachedBoatStatus()) : probeBoat().then((b) => { writeBoatStatusCache(b); return b; }),
+    fast || isRealCloudBlocked() || !findInstabox() ? Promise.resolve(undefined) : probeInstabox(),
     probeCloudflare({ fast, cachedOnly: fast }),
   ]);
   const rows = readUsage();
   const capacity = refreshCapacity({ boat, colab, gcp, cloudflare, usageRows: rows });
   if (jsonMode) {
-    console.log(JSON.stringify({ prices: priceList(loadPrices()), usage: { last24h: summarizeUsage(rows, { days: 1 }), last30d: summarizeUsage(rows, { days: 30 }) }, gcp, colab, boat, cloudflare: withBills(cloudflare), useItOrLoseIt: capacityWarnings(capacity) }, null, 2));
+    console.log(JSON.stringify({ prices: priceList(loadPrices()), usage: { last24h: summarizeUsage(rows, { days: 1 }), last30d: summarizeUsage(rows, { days: 30 }) }, gcp, colab, boat, ...(instabox !== undefined ? { instabox } : {}), cloudflare: withBills(cloudflare), useItOrLoseIt: capacityWarnings(capacity) }, null, 2));
     return 0;
   }
-  for (const l of costLines({ vps, colab, gcp, boat, cloudflare, pc, gcpPrices: loadPrices(), rows, capacity })) console.log(l);
+  for (const l of costLines({ vps, colab, gcp, boat, instabox, cloudflare, pc, gcpPrices: loadPrices(), rows, capacity })) console.log(l);
   for (const w of capacityWarnings(capacity)) console.log(`USE IT OR LOSE IT ${w}`);
   if (boat?.cached) console.log(`  Boat numbers from ${boat.readAt} (cached for --fast; re-read live before any start)`);
   console.log(`(${Math.round(performance.now() - t0)} ms; ledger ${rows.length} jobs)`);
