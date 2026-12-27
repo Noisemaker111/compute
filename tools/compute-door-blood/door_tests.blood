@@ -1,4 +1,4 @@
-/// Unit, kernel-simulation, and shadow-socket parity tests matching `tools/compute-pool/door.test.ts`.
+/// Unit, kernel-simulation, and shadow-socket tests for the build door.
 namespace compute_door
 
 priv fn encode_proc_event(what: u32, pid: u32, tgid: u32) -> Vec<u8> {
@@ -24,7 +24,7 @@ priv fn encode_proc_event(what: u32, pid: u32, tgid: u32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-// ---------- In-memory FakeKernel implementing DoorIo (mirrors `kernel()` in door.test.ts) ----------
+// ---------- In-memory FakeKernel implementing DoorIo  ----------
 
 priv struct WriteRec {
     pub file: str,
@@ -256,7 +256,7 @@ priv layer FakeDoorIo(move k: FakeKernel): DoorIo {
 
 // ---------- Pure tests ----------
 
-test "classify matches door.ts for all build comms and argv-dependent programs" {
+test "classify covers all build comms and argv-dependent programs" {
     assert(classify("rustc", []) == .Tree)
     assert(classify("rustdoc", []) == .Tree)
     assert(classify("clippy-driver", []) == .Tree)
@@ -332,7 +332,7 @@ test "skip_cgroup protects pools, root, init.scope, and compute-door itself" {
     assert(!skip_cgroup("/user.slice/compute.slice2/foo"))
 }
 
-test "sha1 matches RFC 3174 vectors and mirror_name matches door.ts" {
+test "sha1 matches RFC 3174 vectors and mirror_name is stable" {
     assert(sha1_hex(std.bytes.of_str("").view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709")
     assert(sha1_hex(std.bytes.of_str("abc").view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d")
     assert(sha1_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
@@ -392,7 +392,7 @@ test "mirrors.json encode and decode round-trips cleanly" {
     assert(decode_mirrors_json("not json").is_empty())
 }
 
-// ---------- In-memory FakeKernel Door tests (exact parity with door.test.ts) ----------
+// ---------- In-memory FakeKernel Door tests  ----------
 
 test "build in ssh session moves with already-forked children while shell stays" {
     let k: FakeKernel = fake_kernel_new()

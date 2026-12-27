@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { cpuPctBetween, cpuStatusBetween, DOOR_BIN_DEST, DOOR_BUN_EXEC, doorStatus, findAbandonedZombies, installDoorBinary, ioDelegated, parseCgroupLimits, parseGameServices, parsePsi, poolSliceIsSet, poolSystemdArgs, readCgroupStatus, readCpuTicks, readPsi, renderGuardUnits, resolveDoorBinary, slicePath } from "./vps-guard.mjs";
+import { cpuPctBetween, cpuStatusBetween, DOOR_BIN_DEST, doorStatus, installDoorBinary, ioDelegated, parseCgroupLimits, parseGameServices, parsePsi, poolSliceIsSet, poolSystemdArgs, readCgroupStatus, readCpuTicks, readPsi, renderGuardUnits, resolveDoorBinary, slicePath } from "./vps-guard.mjs";
 
 test("aggregate /proc/stat CPU delta excludes guest double-counting and includes I/O wait in idle", () => {
   const before = readCpuTicks("cpu 100 10 30 100 20 1 2 3 10 4\ncpu0 1 2 3 4");
@@ -119,32 +119,28 @@ test("the build door's pool is idle at the cgroup root, and its holder is the de
   const door = units["/etc/systemd/system/compute-door.service"];
   assert.match(door, /^ExecStart=\/usr\/local\/bin\/compute-door$/m);
   assert.doesNotMatch(door, /^Slice=/m); // the door itself stays in system.slice at normal weight
-  const fallbackDoor = renderGuardUnits({ uid: 993, cores: 8, doorExecStart: DOOR_BUN_EXEC })["/etc/systemd/system/compute-door.service"];
-  assert.match(fallbackDoor, /^ExecStart=\/usr\/local\/bin\/bun \/usr\/local\/lib\/compute\/door\.ts$/m);
   assert.deepEqual(doorStatus({ active: "active\n", mirrors: JSON.stringify({ "t3-x-1a2b": { origin: "/user.slice/x", moved: 3, since: 1 } }) }),
     { door: "active", pools: [{ name: "t3-x-1a2b", origin: "/user.slice/x", moved: 3 }] });
   assert.deepEqual(doorStatus({ mirrors: "garbage" }), { door: "unknown", pools: [] });
 });
 
-test("resolveDoorBinary prefers Blood binary (env > staged > installed) and falls back to Bun when absent or unhealthy", () => {
+test("resolveDoorBinary prefers Blood binary (env > staged > installed) and finds none when absent or unhealthy", () => {
   const home = "/srv/t3";
   const staged = path.join(home, ".cache", "blood-bins", "compute-door");
   const envBin = "/opt/custom/compute-door";
   assert.deepEqual(
     resolveDoorBinary({ home, env: { COMPUTE_DOOR_BIN: envBin }, probe: (p) => p === envBin || p === staged }),
-    { kind: "blood", src: envBin, dest: DOOR_BIN_DEST, execStart: DOOR_BIN_DEST },
+    { src: envBin, dest: DOOR_BIN_DEST },
   );
   assert.deepEqual(
     resolveDoorBinary({ home, env: {}, probe: (p) => p === staged || p === DOOR_BIN_DEST }),
-    { kind: "blood", src: staged, dest: DOOR_BIN_DEST, execStart: DOOR_BIN_DEST },
+    { src: staged, dest: DOOR_BIN_DEST },
   );
   assert.deepEqual(
     resolveDoorBinary({ home, env: {}, probe: (p) => p === DOOR_BIN_DEST }),
-    { kind: "blood", src: DOOR_BIN_DEST, dest: DOOR_BIN_DEST, execStart: DOOR_BIN_DEST },
+    { src: DOOR_BIN_DEST, dest: DOOR_BIN_DEST },
   );
-  const fallback = resolveDoorBinary({ home, env: {}, probe: () => false });
-  assert.equal(fallback.kind, "bun");
-  assert.equal(fallback.execStart, DOOR_BUN_EXEC);
+  assert.equal(resolveDoorBinary({ home, env: {}, probe: () => false }), null);
 });
 
 test("installDoorBinary writes atomically without leaving temp files behind", (t) => {
@@ -192,39 +188,3 @@ test("the pool slice is set only when its live cgroup files differ from what poo
   }
 });
 
-test("findAbandonedZombies targets only old abandoned test-client scopes and never daemons, active sessions, or game servers", () => {
-  const scopes = [
-    {
-      scope: "session-5636.scope",
-      subState: "abandoned",
-      ageMs: 22 * 3600_000,
-      procs: [
-        { pid: 4192050, cmd: "Xvfb :99 -screen 0 854x480x24" },
-        { pid: 4192053, cmd: "/srv/t3/.mmt/jdks/temurin-21/bin/java -Djava.library.path=/tmp/mchyper-real-client/natives net.minecraft.client.main.Main --username RealClientTest" },
-      ],
-    },
-    {
-      scope: "session-29.scope",
-      subState: "abandoned",
-      ageMs: 90 * 3600_000,
-      procs: [
-        { pid: 6319, cmd: "/usr/local/bin/kache-engine daemon run" },
-        { pid: 1688521, cmd: "/srv/t3/.local/bin/deadbolt daemon" },
-      ],
-    },
-    {
-      scope: "session-6020.scope",
-      subState: "running",
-      ageMs: 20 * 60_000,
-      procs: [{ pid: 9999, cmd: "Xvfb :103 -screen 0 854x480x24" }],
-    },
-    {
-      scope: "session-6021.scope",
-      subState: "abandoned",
-      ageMs: 30_000, // too fresh (< 5m)
-      procs: [{ pid: 9998, cmd: "Xvfb :104 -screen 0 854x480x24" }],
-    },
-  ];
-  const found = findAbandonedZombies(scopes);
-  assert.deepEqual(found.map((x) => x.pid), [4192050, 4192053]);
-});

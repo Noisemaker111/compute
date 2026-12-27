@@ -203,26 +203,10 @@ export function hostShareVerdict(split, reqCores) {
   };
 }
 
-/**
- * A rolling window of readings (the daemon pushes one a second): split over the oldest reading still within windowS.
- * Keeps memory bounded to the window.
- */
-export function rollingSplit(window, reading, cores, { windowS = HOST_SHARE_WINDOW_S, logins } = {}) {
-  window.push(reading);
-  while (window.length > 2 && reading.ms - window[1].ms >= windowS * 1000) window.shift();
-  return window.length < 2 ? null : hostSplitBetween(window[0], reading, cores, { logins });
-}
-
 /** The daemon's last verdict for a 1-core job, for readers that must not sample (the agent shell hook). */
 export const HOST_SHARE_STATE = "host-share.json";
 /** A verdict older than this is no answer: the daemon is down, so nothing is moved on its word. */
 export const HOST_SHARE_STALE_MS = 30_000;
-
-/** What the daemon writes each time `full` flips, and every 10 s, so a reader can tell it is fresh. */
-export function hostShareState(split, now = Date.now()) {
-  const v = hostShareVerdict(split, 1);
-  return v ? { at: now, full: v.full, share: v.share, idleCores: split.idleCores, reason: v.reason } : null;
-}
 
 /** Why heavy work should leave this host now (its game share is full), else null; null when the file is stale or missing. */
 export function readHostShareFull(file, now = Date.now()) {

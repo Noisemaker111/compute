@@ -1,8 +1,8 @@
 /// Windows PC meter (`mainWin`, 127.0.0.1:3779):
 /// - `PcMeter`: exact port of `tools/compute-pool/pc-top.mjs`
-/// - `GuardCapController`: exact port of `tools/compute-pool/guard-cap.mjs`
-/// - `FleetLoadWriter` & `PcMinuteLogger`: exact port of `tools/compute-pool/fleet-load.mjs`
-/// - `RunJobs`: exact port of `tools/compute-pool/run-jobs.mjs` (SQLite via `cd_sqlite_query`)
+/// - `GuardCapController`: the Windows guard CPU ceiling
+/// - `FleetLoadWriter` & `PcMinuteLogger`: writes fleet-load.json and pc-minutes.jsonl
+/// - `RunJobs`: ties each shell tree to its T3 run (SQLite via `cd_sqlite_query`)
 /// - `PcProbeLink`: manages the `pc-probe.exe cpu` child process
 namespace compute_daemon
 
@@ -56,7 +56,7 @@ pub fn family_of(name: str) -> str {
     }
 }
 
-/// Checks `unsupervisedFromAgent` (exact parity with `pc-meter-supervisor.mjs`).
+/// Checks `unsupervisedFromAgent` (an agent shell without the supervisor).
 pub fn unsupervised_from_agent() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("COMPUTE_PC_METER_SUPERVISED") is .Some(v) {
         if !v.is_empty() { return .None }
@@ -516,7 +516,7 @@ pub fn parse_pc_probe_cpu_line(line: str) -> ProbeLine {
     }
 }
 
-// ---------- GuardCapController (exact port of guard-cap.mjs) ----------
+// ---------- GuardCapController  ----------
 
 pub fn half_cpu_mask(cores: u64) -> u64 {
     if cores < 4u64 || cores > 52u64 { return 0u64 }
@@ -968,7 +968,7 @@ pub fn write_fleet_load_json(
     write_atomic_str(state_path("fleet-load.json"), out)
 }
 
-/// Samples door runners from `~/.door/config.json` (`runners` or `runner`) matching `fleet-load.mjs`.
+/// Samples door runners from `~/.door/config.json` (`runners` or `runner`) for fleet-load.json.
 pub fn sample_door_runners_json() -> (str, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, SysShim } {
     let at_done: u64 = os_unix_ms()
     if is_real_cloud_blocked() { return ("[]", at_done) }
@@ -1234,7 +1234,7 @@ priv fn sample_one_runner(spec: str, load_cmd: str) -> str needs { std.sys.Fs, s
     }
 }
 
-// ---------- RunJobs (exact port of run-jobs.mjs) ----------
+// ---------- RunJobs  ----------
 
 pub struct RunScope {
     pub key: str,

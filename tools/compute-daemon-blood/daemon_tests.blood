@@ -113,7 +113,7 @@ test "PcMeter excludes agent-owned game test rigs marked with 9th element" {
     assert(meter.owner_game().is_none())
 }
 
-test "compute_guard_cap matches guard-cap.mjs floors, ceilings, ramp-up, and half-CPU mask" {
+test "compute_guard_cap keeps its floors, ceilings, ramp-up, and half-CPU mask" {
     assert(half_cpu_mask(24u64) == 0x00FF_F000u64)
     assert(half_cpu_mask(2u64) == 0u64)
 
@@ -156,7 +156,7 @@ test "Linux cgroup, PSI, /proc/stat, game services, and zombie filter parsers ma
     assert(ark == 2u64 && asa == 1u64)
 
     assert(is_abandoned_zombie_cmd("/usr/bin/Xvfb :99 -screen 0 1024x768x24"))
-    assert(!is_abandoned_zombie_cmd("/usr/bin/node compute-daemon.mjs"))
+    assert(!is_abandoned_zombie_cmd("/usr/local/bin/compute-daemon"))
     assert(!is_abandoned_zombie_cmd("./ShooterGameServer TheIsland"))
 }
 
@@ -255,7 +255,7 @@ test "supervisor tail buffer trims on UTF-8 boundaries and lock key is determini
     assert(k1.starts_with("Local\\compute-pc-meter-sup-"))
 }
 
-test "supervisor child plan respects COMPUTE_DAEMON_RUNTIME=node rollback and strips supervisor flags" {
+test "supervisor child plan strips supervisor-only flags, including those an older task passes" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\Test")
         std.sys.Env.Test.set("HOME", "/home/test")
@@ -270,17 +270,6 @@ test "supervisor child plan respects COMPUTE_DAEMON_RUNTIME=node rollback and st
         assert(p_blood.args[1u64] == "C:\\bin\\pc-probe.exe")
         assert(p_blood.args[2u64] == "--port")
         assert(p_blood.args[3u64] == "3779")
-
-        std.sys.Env.Test.set("COMPUTE_DAEMON_RUNTIME", "node")
-        let p_node: SupervisedChildPlan = build_supervised_child_plan(
-            ["--supervise", "--probe-exe", "C:\\bin\\pc-probe.exe", "--node-script", "C:\\repo\\compute-daemon.mjs", "--node-exe", "C:\\node\\node.exe", "--port", "3789"],
-            "C:\\bin\\compute-daemon.exe",
-        )
-        assert(p_node.runtime == "node")
-        assert(p_node.program == "C:\\node\\node.exe")
-        assert(p_node.args.len() == 1u64)
-        assert(p_node.args[0u64] == "C:\\repo\\compute-daemon.mjs")
-        assert(p_node.port_override == .Some(3789u16))
     }
 }
 
@@ -338,14 +327,12 @@ test "supervisor loop respawns crashed child, logs exits, marks fleet-load down,
                     runtime: "blood",
                     program: "cmd.exe",
                     args: ["/d", "/s", "/c", "echo boom-from-child 1>&2 && exit /b 7"],
-                    port_override: .None,
                 }
             } else {
                 SupervisedChildPlan {
                     runtime: "blood",
                     program: "/bin/sh",
                     args: ["-c", "echo boom-from-child >&2; exit 7"],
-                    port_override: .None,
                 }
             }
             let cfg: SupervisorConfig = SupervisorConfig {

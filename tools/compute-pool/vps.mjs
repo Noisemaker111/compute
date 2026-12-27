@@ -27,7 +27,6 @@ const DEST = ".local/lib/compute";
 export function vpsFiles(tools = TOOLS) {
   return [
     "compute.mjs",
-    "compute-daemon.mjs",
     "command-family.ts", // ledger.mjs and history.mjs import it (Node strips its types)
     "command-guards.ts",
     "compute-pool/hook.ts",
@@ -38,7 +37,6 @@ export function vpsFiles(tools = TOOLS) {
     "compute-pool/migrate.ts", // `compute migrate` runs it with bun (imports ../cli-kit/run.ts and ./hosts.ts)
     "compute-pool/hosts.ts", // `compute host` runs it with bun; migrate.ts records cutovers through it
     "compute-pool/toolchains.ts", // `compute toolchains` runs it with bun
-    "compute-pool/door.ts", // `compute vps-guard --apply` installs a root-owned copy as compute-door.service
     "cli-kit/run.ts", // disk-hygiene.ts imports ../cli-kit/run.ts
     // The typed command spec, its generated CLI and MCP server, and their handlers (Node strips their types); tests stay here.
     ...readdirSync(path.join(tools, "compute-api")).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && f !== "docs.ts").sort().map((f) => `compute-api/${f}`),

@@ -1,4 +1,4 @@
-// `pc-probe cpu`: the PC meter's eyes (compute-daemon.mjs on Windows asks; compute-pool/pc-top.mjs reads the answers).
+// `pc-probe cpu`: the PC meter's eyes (compute-daemon on Windows asks; compute-pool/pc-top.mjs reads the answers).
 // Compiled into pc-probe.exe with pc-probe.cs, smooth.cs and watch.cs (build.cmd).
 //
 // Nothing here runs on a clock: each line on stdin asks for one answer, and the daemon asks on its existing 1 s tick.

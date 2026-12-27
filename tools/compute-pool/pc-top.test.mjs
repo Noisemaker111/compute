@@ -3,8 +3,11 @@
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { familyOf, formatPcHour, PcMeter, pcHourReport, probeCopy } from "./pc-top.mjs";
+import { familyOf, formatPcHour, meterTaskScript, PcMeter, pcHourReport, probeCopy, resolveDaemonExe } from "./pc-top.mjs";
 import { premise } from "../premise.mjs";
 
 const S = 1e7; // one CPU-second in the probe's 100 ns units
@@ -160,4 +163,20 @@ test("PcMeter tracks per-family I/O bytes and the check fails on high tagger_dae
   const newVerdict = saturationVerdict(newReport, { remoteIdleCores: 0, ceilingPct: 35 });
   assert.equal(newVerdict.ok, true);
   assert.equal(newVerdict.ioBad.length, 0);
+});
+
+test("the meter's scheduled task runs the installed daemon as its own supervisor, hidden", () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "cd-home-"));
+  try {
+    assert.equal(resolveDaemonExe({ USERPROFILE: home }, "win32"), null);
+    mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+    const exe = path.join(home, ".local", "bin", "compute-daemon.exe");
+    writeFileSync(exe, "stub");
+    assert.equal(resolveDaemonExe({ USERPROFILE: home }, "win32"), exe);
+    const task = meterTaskScript({ conhost: "C:\\Windows\\System32\\conhost.exe", cmd: "C:\\bin\\compute-daemon.exe", args: ["--supervise"] });
+    assert.match(task, /--headless C:\\bin\\compute-daemon\.exe --supervise/);
+    assert.match(task, /-TaskName|Register-ScheduledTask/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

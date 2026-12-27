@@ -1,7 +1,7 @@
 /// Native crash-supervision mode (`compute-daemon --supervise`):
-/// Exact parity with `tools/compute-pool/pc-meter-supervisor.mjs` without Node.js (~5 MiB vs ~110 MiB):
+/// Keeps the PC meter alive (about 5 MiB resident):
 /// - Single-instance OS lock (Win32 named mutex / POSIX flock) so duplicate supervisors exit cleanly.
-/// - Spawns `compute-daemon` child (or `node compute-daemon.mjs` when `COMPUTE_DAEMON_RUNTIME=node`)
+/// - Spawns `compute-daemon` child
 ///   with `COMPUTE_PC_METER_SUPERVISED=<supervisor_pid>`.
 /// - Captures merged stdout+stderr into size-capped `pc-meter.log` (1 MiB, `.old` rotation) and keeps a
 ///   2048-byte tail for `pc-meter-exits.jsonl`.
@@ -24,7 +24,6 @@ pub struct SupervisedChildPlan {
     pub runtime: str,
     pub program: str,
     pub args: Vec<str>,
-    pub port_override: Option<u16>,
 }
 
 @derive(Copy)
@@ -48,7 +47,7 @@ pub fn default_supervisor_config() -> SupervisorConfig {
     }
 }
 
-/// Computes the next restart delay in ms matching `superviseMeter`:
+/// Computes the next restart delay in ms after a meter exit:
 /// 1 s after a healthy run (>= `healthy_up_ms`) or on the very first crash,
 /// else double `prev_delay_ms` up to `max_delay_ms`.
 pub fn next_restart_delay_ms(
@@ -170,7 +169,7 @@ pub fn append_capped_log(file_path: str, text: str, max_bytes: u64) needs { std.
     append_line_file(file_path, text)
 }
 
-/// Encodes one exit row for `pc-meter-exits.jsonl` matching `pc-meter-supervisor.mjs`.
+/// Encodes one exit row for `pc-meter-exits.jsonl` .
 pub fn encode_exit_row_json(
     at_iso: str,
     pid: Option<u64>,
@@ -256,53 +255,12 @@ pub fn mark_pc_down_file(
     }
 }
 
-priv fn default_node_daemon_script() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("COMPUTE_DAEMON_SCRIPT") is .Some(s) {
-        let t: str = s.trim()
-        if !t.is_empty() { return t }
-    }
-    std.path.join(
-        std.path.join(std.path.join(std.path.join(user_home(), "Projects"), "compute"), "tools"),
-        "compute-daemon.mjs",
-    )
-}
-
-priv fn default_node_exe() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("COMPUTE_NODE_EXE") is .Some(s) {
-        let t: str = s.trim()
-        if !t.is_empty() { return t }
-    }
-    "node"
-}
-
 /// Builds the supervised child command plan:
-/// - Respects `COMPUTE_DAEMON_RUNTIME=node` rollback to run `node <compute-daemon.mjs>`.
-/// - Otherwise respawns `self_exe` with all daemon flags forwarded (stripping supervisor-only flags).
+/// Respawns `self_exe` with all daemon flags forwarded (stripping supervisor-only flags).
 pub fn build_supervised_child_plan(
     args: Vec<str>,
     self_exe: str,
 ) -> SupervisedChildPlan needs { std.sys.Env } {
-    let runtime_env: str = match std.sys.Env.var("COMPUTE_DAEMON_RUNTIME") {
-        .Some(v) => to_lower_ascii(v.trim()),
-        .None => "",
-    }
-    let port_override: Option<u16> = match find_flag_value(args, "port") {
-        .Some(s) => try {
-            let n: u64 = std.num.parse_u64(s)?
-            if n <= 65535u64 { .Some(n.to_u16()) } else { .None }
-        } catch { _ => .None },
-        .None => .None,
-    }
-    if runtime_env == "node" {
-        let node_exe: str = find_flag_value(args, "node-exe") ?? default_node_exe()
-        let node_script: str = find_flag_value(args, "node-script") ?? default_node_daemon_script()
-        return SupervisedChildPlan {
-            runtime: "node",
-            program: node_exe,
-            args: [node_script],
-            port_override,
-        }
-    }
     let child_args: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
@@ -322,7 +280,6 @@ pub fn build_supervised_child_plan(
         runtime: "blood",
         program: self_exe.clone(),
         args: child_args,
-        port_override,
     }
 }
 
@@ -339,11 +296,8 @@ priv fn find_flag_value(args: Vec<str>, name: str) -> Option<str> {
 /// Builds the child environment array inheriting current env + setting `COMPUTE_PC_METER_SUPERVISED`.
 priv fn build_supervised_child_env(
     supervisor_pid: u64,
-    port_override: Option<u16>,
-    is_node_runtime: bool,
     is_win: bool,
 ) -> Vec<str> needs { std.sys.Env } {
-    let port_key: str = if is_win { "COMPUTE_PC_DAEMON_PORT" } else { "COMPUTE_DAEMON_PORT" }
     let vars: Vec<(str, str)> = std.sys.Env.vars()
     let out: Vec<str> = Vec.with_capacity<str>(vars.len() + 2u64)
     for pair in vars {
@@ -356,22 +310,9 @@ priv fn build_supervised_child_env(
             k == "COMPUTE_PC_METER_SUPERVISED"
         }
         if skip_sup { continue }
-        if is_node_runtime && port_override.is_some() {
-            let skip_port: bool = if is_win {
-                ascii_eq_ignore_case(k, port_key)
-            } else {
-                k == port_key
-            }
-            if skip_port { continue }
-        }
         out.push("${k}=${v}")
     }
     out.push("COMPUTE_PC_METER_SUPERVISED=${supervisor_pid}")
-    if is_node_runtime {
-        if port_override is .Some(p) {
-            out.push("${port_key}=${p}")
-        }
-    }
     out
 }
 
@@ -452,7 +393,7 @@ pub fn run_supervisor_with_plan(
             std.sys.arg(mut cmd, a.clone())
         }
         cmd.cwd = user_home()
-        cmd.env = .Some(build_supervised_child_env(sup_pid, plan.port_override, plan.runtime == "node", is_win))
+        cmd.env = .Some(build_supervised_child_env(sup_pid, is_win))
         let spawn_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
             stdin: std.sys.StdinMode.Null,
             stdout: std.sys.Stream.Capture,

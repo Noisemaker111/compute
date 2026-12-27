@@ -283,7 +283,7 @@ Older local files keep working: a guard-policy key or a `hosts.json` provider wr
 | Variable | Effect |
 |---|---|
 | `COMPUTE_USE_NODE` | `1` makes the `compute` launcher and `compute-cli` run `tools/compute.mjs` instead of the native binary. |
-| `COMPUTE_GUARD_CAP` | `0` stops `compute-daemon.mjs` adjusting the Windows guard ceiling. |
+| `COMPUTE_GUARD_CAP` | `0` stops `compute-daemon` adjusting the Windows guard ceiling. |
 | `COMPUTE_STATE_DIR` | Override the `~/.compute-fleet` state directory (evaluated dynamically on every call; ideal for hermetic tests and profiles). |
 | `COMPUTE_ALLOW_REAL_CLOUD` | Set to `0` to fail closed (`RealCloudBlockedError`) before spawning any unmocked SSH, `gcloud`, `boat`, or cloud CLI process. |
 | `COMPUTE_VPS_ALIAS` / `COMPUTE_VPS_LOGIN` | SSH host and optional user configured by `compute init --vps my-server --vps-login deploy`. |

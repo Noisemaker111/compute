@@ -1,7 +1,7 @@
 /// Native Blood entry point for `compute-daemon` (Windows PC meter on :3779 & Linux box daemon on :3777).
 ///
 /// Usage:
-///   compute-daemon [--supervise] [--port N] [--tick-ms N] [--probe-exe PATH] [--node-script PATH] [--node-exe PATH] [--no-probe] [--no-hub] [--no-runners] [--version]
+///   compute-daemon [--supervise] [--port N] [--tick-ms N] [--probe-exe PATH] [--no-probe] [--no-hub] [--no-runners] [--version]
 namespace compute_daemon
 
 priv fn find_flag(args: Vec<str>, name: str) -> Option<str> {
@@ -353,7 +353,7 @@ priv fn linux_tick_loop(
     let last_share_full: Option<bool> = .None
     let last_share_at: u64 = 0u64
 
-    // Initial top-history sample immediately on startup (matches compute-daemon.mjs keepTop())
+    // Initial top-history sample immediately on startup 
     let first_top: str = take_linux_top_history_sample(CGROUP_ROOT, os_unix_ms())
     std.sync.Shared.with_mutex<LinuxShared, ()>(ctx.linux, { mut st =>
         st.top_ring.push(first_top.clone())
@@ -625,7 +625,7 @@ pub fn main() -> u8 {
                 return 0u8
             }
             if a0 == "--help" || a0 == "-h" {
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("usage: compute-daemon [--supervise] [--port N] [--tick-ms N] [--probe-exe PATH] [--node-script PATH] [--node-exe PATH] [--no-probe] [--no-hub] [--no-runners] [--version]\n"))? } catch { _ => () }
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("usage: compute-daemon [--supervise] [--port N] [--tick-ms N] [--probe-exe PATH] [--no-probe] [--no-hub] [--no-runners] [--version]\n"))? } catch { _ => () }
                 return 0u8
             }
         }

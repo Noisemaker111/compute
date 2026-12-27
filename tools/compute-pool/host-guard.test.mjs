@@ -2,11 +2,11 @@
 // and Layer 2 (live 70% host-load spillover, coolest-node fleet placement, direct ssh-mux fleet transport, cmd-history.jsonl guard logging).
 import "./test-env.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { hostOverloaded, LINUX_CPU_CAP_PCT, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT, linuxCpuQuotaPct, linuxSliceCeiling, logGuardEvent, readHostLoad, SPILL_CPU_PCT, SPILL_RAM_PCT, WIN_RAM_CAP_PCT, winJobLimits, winRamCapMb, writeHostLoad } from "./host-guard.mjs";
+import { hostOverloaded, LINUX_CPU_CAP_PCT, LINUX_IO_WEIGHT, LINUX_MEM_HIGH_PCT, linuxCpuQuotaPct, linuxSliceCeiling, logGuardEvent, readHostLoad, SPILL_CPU_PCT, SPILL_RAM_PCT, WIN_RAM_CAP_PCT, winJobLimits, winRamCapMb } from "./host-guard.mjs";
 import { buildCandidates, parseNeed, pcPressure } from "./place.mjs";
 import { readCmdHistory } from "./ledger.mjs";
 import { supervise } from "./supervise.mjs";
@@ -40,25 +40,6 @@ test("Windows and Linux resource ceilings compute exact kernel limits", () => {
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^MemoryHigh=75%$/m);
   assert.match(units["/etc/systemd/system/compute-pool.slice"], /^IOWeight=50$/m);
   assert.match(units["/etc/systemd/system/ssh.service.d/50-compute-guard.conf"], /^CPUWeight=10000$/m);
-});
-
-test("live host-load.json triggers fluid spillover at >= 70% CPU or >= 75% RAM and expires cleanly", (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "host-load-test-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const f = path.join(dir, "host-load.json");
-
-  writeHostLoad({ at: 100_000, cpuPct: 45, ramUsedPct: 50 }, f);
-  assert.equal(readHostLoad(f, 101_000)?.overloaded, false);
-  assert.equal(hostOverloaded(f, 101_000), null);
-
-  writeHostLoad({ at: 100_000, cpuPct: SPILL_CPU_PCT, ramUsedPct: 50 }, f);
-  assert.match(hostOverloaded(f, 101_000) ?? "", new RegExp(`host CPU ${SPILL_CPU_PCT}% >= ${SPILL_CPU_PCT}%`));
-
-  writeHostLoad({ at: 100_000, cpuPct: 20, ramUsedPct: SPILL_RAM_PCT }, f);
-  assert.match(hostOverloaded(f, 101_000) ?? "", new RegExp(`host RAM ${SPILL_RAM_PCT}% >= ${SPILL_RAM_PCT}%`));
-
-  // Stale reading (> 15 s) never triggers false spillover.
-  assert.equal(hostOverloaded(f, 120_000), null);
 });
 
 test("placement enforces 80% CPU / 80% RAM spillover across PC, VPS, and fleet nodes and orders fleet nodes coolest-first", () => {
@@ -127,4 +108,24 @@ onWindows.gate(test)("a job on Jon's PC runs in a kill-on-close Job Object at No
   assert.equal(started.priority, 0x20, "kernel read-back: NORMAL_PRIORITY_CLASS");
   assert.notEqual(started.ioPrio, 1, "kernel read-back: not IoPriorityLow");
   assert.ok(started.ramMb > 0, "the RAM ceiling stays");
+});
+
+test("live host-load.json triggers fluid spillover at >= 70% CPU or >= 75% RAM and expires cleanly", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "host-load-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = path.join(dir, "host-load.json");
+  const write = (load) => writeFileSync(f, JSON.stringify({ at: 100_000, ...load }));
+
+  write({ cpuPct: 45, ramUsedPct: 50 });
+  assert.equal(readHostLoad(f, 101_000)?.cpuPct, 45);
+  assert.equal(hostOverloaded(f, 101_000), null);
+
+  write({ cpuPct: SPILL_CPU_PCT, ramUsedPct: 50 });
+  assert.match(hostOverloaded(f, 101_000) ?? "", new RegExp(`host CPU ${SPILL_CPU_PCT}% >= ${SPILL_CPU_PCT}%`));
+
+  write({ cpuPct: 20, ramUsedPct: SPILL_RAM_PCT });
+  assert.match(hostOverloaded(f, 101_000) ?? "", new RegExp(`host RAM ${SPILL_RAM_PCT}% >= ${SPILL_RAM_PCT}%`));
+
+  // Stale reading (> 15 s) never triggers false spillover.
+  assert.equal(hostOverloaded(f, 120_000), null);
 });

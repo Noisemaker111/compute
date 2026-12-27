@@ -1,6 +1,6 @@
 // compute vps-guard: inspect system.slice PSI and pool cgroup usage, or install fluid systemd weights for the VPS.
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sampleInterval } from "node:timers/promises";
@@ -201,7 +201,7 @@ export const GAME_SLICE_UNIT = "system-ark\\x2dmap.slice";
 export const GAME_PROPS = ["CPUWeight=10000", "IOWeight=10000"];
 
 /**
- * The build door (`compute-door` Blood binary, with `door.ts` kept as Bun fallback): builds that skip `compute run`
+ * The build door (the Blood `compute-door` binary, tools/compute-door-blood/): builds that skip `compute run`
  * (plain ssh, agents' cargo, services) are moved by a root daemon into compute.slice, which sits beside system.slice
  * and user.slice at the ROOT of the cgroup tree with CPUWeight=idle, so they get every core nothing else wants and
  * yield to the maps, sshd, T3 and shells on every wakeup. A cgroup's idle flag only ranks it against its siblings,
@@ -209,10 +209,7 @@ export const GAME_PROPS = ["CPUWeight=10000", "IOWeight=10000"];
  * made idle too: its only sibling that matters is app.slice, where t3.service runs). compute-builds.service holds the
  * delegated subtree the door writes into; stopping it kills every caught build.
  */
-export const DOOR_SRC = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "door.ts");
-export const DOOR_DEST = "/usr/local/lib/compute/door.ts";
 export const DOOR_BIN_DEST = "/usr/local/bin/compute-door";
-export const DOOR_BUN_EXEC = "/usr/local/bin/bun " + DOOR_DEST;
 export const DOOR_UNITS = ["compute-door.service", "compute-builds.service"];
 
 export function probeDoorBinary(bin) {
@@ -225,7 +222,7 @@ export function probeDoorBinary(bin) {
   }
 }
 
-/** Prefer a healthy staged/installed native Blood `compute-door` binary; fall back to Bun + `door.ts`. */
+/** The first healthy staged or installed `compute-door` binary, or null when none is built. */
 export function resolveDoorBinary({ home = "", env = process.env, dest = DOOR_BIN_DEST, probe = probeDoorBinary } = {}) {
   const candidates = [
     env?.COMPUTE_DOOR_BIN || "",
@@ -236,9 +233,9 @@ export function resolveDoorBinary({ home = "", env = process.env, dest = DOOR_BI
   for (const cand of candidates) {
     if (!cand || seen.has(cand)) continue;
     seen.add(cand);
-    if (probe(cand)) return { kind: "blood", src: cand, dest, execStart: dest };
+    if (probe(cand)) return { src: cand, dest };
   }
-  return { kind: "bun", src: DOOR_SRC, dest: DOOR_DEST, execStart: DOOR_BUN_EXEC };
+  return null;
 }
 
 /** Atomically install the root-owned `compute-door` binary (temp file + rename avoids ETXTBSY while running). */
@@ -255,7 +252,7 @@ export function installDoorBinary(src, dest = DOOR_BIN_DEST) {
   }
 }
 
-export function renderGuardUnits({ uid, io = false, cores = os.cpus().length, doorExecStart = DOOR_BIN_DEST }) {
+export function renderGuardUnits({ uid, io = false, cores = os.cpus().length }) {
   if (!Number.isSafeInteger(uid) || uid <= 0) throw new Error("A non-root T3 UID is required");
   const ceil = linuxSliceCeiling({ cores });
   const idle = (desc, ioWeight) => [
@@ -283,7 +280,7 @@ export function renderGuardUnits({ uid, io = false, cores = os.cpus().length, do
     ].join("\n"),
     "/etc/systemd/system/compute-door.service": [
       "[Unit]", "Description=compute door: every build on this box runs in the idle build pool", "Wants=compute-builds.service", "After=compute-builds.service", "",
-      "[Service]", "ExecStart=" + doorExecStart, "Restart=always", "RestartSec=1", "",
+      "[Service]", "ExecStart=" + DOOR_BIN_DEST, "Restart=always", "RestartSec=1", "",
       "[Install]", "WantedBy=multi-user.target", "",
     ].join("\n"),
   };
@@ -306,81 +303,6 @@ export function renderLinuxHostGuardUnits({ cores = os.cpus().length, io = true 
     "/etc/systemd/user/compute.slice": sliceBody("Compute user worker (RAM bounded, no CPU cap)", io),
     ["/etc/systemd/user/" + POOL_SLICE]: sliceBody("Compute user pool jobs (RAM bounded, no CPU cap)", io),
   };
-}
-
-/** Confirmed headless test-client / orphan patterns that should never survive inside an abandoned SSH session scope. */
-export const ABANDONED_ZOMBIE_RE = /\b(?:Xvfb|mchyper-real-client|RealClientTest)\b/;
-/** Daemons and live game servers that must NEVER be touched by abandoned-session cleanup. */
-export const ABANDONED_KEEP_RE = /\b(?:kache-engine|deadbolt|compute-daemon|compute-worker|ShooterGameServer|ArkAscendedServer|ark-server|mchyper-server|t3\.service)\b/i;
-export const ABANDONED_ZOMBIE_MIN_AGE_MS = 5 * 60_000;
-
-/**
- * Pure filter: given a list of `{ scope, subState, ageMs, procs: [{ pid, cmd }] }` under the pool user's slice,
- * returns the zombie PIDs that live in `abandoned` session scopes older than `minAgeMs` and match ABANDONED_ZOMBIE_RE
- * without matching ABANDONED_KEEP_RE. Never touches active sessions, user services, or daemons/game servers.
- */
-export function findAbandonedZombies(scopes = [], { minAgeMs = ABANDONED_ZOMBIE_MIN_AGE_MS } = {}) {
-  const targets = [];
-  for (const s of scopes) {
-    if (!s?.scope || !/^session-\d+\.scope$/.test(s.scope)) continue;
-    if (s.subState !== "abandoned") continue;
-    if (s.ageMs != null && s.ageMs < minAgeMs) continue;
-    for (const p of s.procs ?? []) {
-      const cmd = String(p?.cmd ?? "");
-      if (!p?.pid || !cmd) continue;
-      if (ABANDONED_KEEP_RE.test(cmd)) continue;
-      if (!ABANDONED_ZOMBIE_RE.test(cmd)) continue;
-      targets.push({ scope: s.scope, pid: p.pid, cmd: cmd.slice(0, 140) });
-    }
-  }
-  return targets;
-}
-
-/**
- * Inspect this user's own `session-*.scope` units on Linux and terminate confirmed abandoned test-client zombies
- * (e.g. orphaned `Xvfb` + `RealClientTest` JVMs from dead SSH sessions that otherwise pin the VPS's CPU for days).
- */
-export function reapAbandonedZombies({ uid = process.getuid?.(), root = CGROUP, minAgeMs = ABANDONED_ZOMBIE_MIN_AGE_MS, nowMs = Date.now(), killFn = (pid) => process.kill(pid, "SIGTERM") } = {}) {
-  if (process.platform !== "linux" || uid == null || uid === 0) return [];
-  const userDir = path.join(root, "user.slice", `user-${uid}.slice`);
-  let entries;
-  try {
-    entries = readdirSync(userDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const scopes = [];
-  for (const d of entries) {
-    if (!d.isDirectory() || !/^session-\d+\.scope$/.test(d.name)) continue;
-    const scopeDir = path.join(userDir, d.name);
-    let subState = "";
-    try {
-      subState = execFileSync("systemctl", ["show", "-p", "SubState", "--value", d.name], { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
-    } catch {
-      continue;
-    }
-    if (subState !== "abandoned") continue;
-    let ageMs = null;
-    try {
-      ageMs = Math.max(0, nowMs - statSync(scopeDir).ctimeMs);
-    } catch {}
-    const pids = read(path.join(scopeDir, "cgroup.procs")).split(/\s+/).map(Number).filter((n) => Number.isInteger(n) && n > 1);
-    const procs = pids.map((pid) => {
-      let cmd = "";
-      try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+/g, " ").trim(); } catch {}
-      return { pid, cmd };
-    });
-    scopes.push({ scope: d.name, subState, ageMs, procs });
-  }
-  const targets = findAbandonedZombies(scopes, { minAgeMs });
-  const reaped = [];
-  for (const t of targets) {
-    try {
-      killFn(t.pid);
-      reaped.push(t);
-    } catch {}
-  }
-  return reaped;
 }
 
 /** What `vps-guard --status` says about the door: is it running, and which pools hold builds now. */
@@ -430,18 +352,20 @@ export async function vpsGuardCommand(args, { isVps, getLimits }) {
   // The game host share (host-share.mjs): every login slice idle-weight but the game logins'.
   const games = gameUids(logins);
   const doorBin = resolveDoorBinary({ home: t3.home });
-  const units = { ...renderGuardUnits({ uid, io, doorExecStart: doorBin.execStart }), ...renderHostShareUnits(games) };
+  if (mode === "--apply" && !doorBin) {
+    console.error("compute vps-guard: compute-door is not built. As the job account: cd tools/compute-door-blood && blood build --release -o ~/.cache/blood-bins/compute-door");
+    return 2;
+  }
+  const units = { ...renderGuardUnits({ uid, io }), ...renderHostShareUnits(games) };
   const pool = mode === "--apply" ? poolSystemdArgs(await getLimits(t3.home), io) : null;
-  // Always keep a root-owned copy of door.ts alongside the Blood binary for instant rollback or fallback.
-  units[DOOR_DEST] = readFileSync(DOOR_SRC, "utf8");
   for (const [file, body] of Object.entries(units)) {
     if (mode === "--apply") {
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, body);
     }
-    console.log(file === DOOR_DEST ? `${file} (${body.length} bytes from ${DOOR_SRC})` : file + "\n" + body);
+    console.log(file + "\n" + body);
   }
-  if (doorBin.kind === "blood") {
+  if (doorBin) {
     if (mode === "--apply" && path.resolve(doorBin.src) !== path.resolve(doorBin.dest)) {
       installDoorBinary(doorBin.src, doorBin.dest);
     }

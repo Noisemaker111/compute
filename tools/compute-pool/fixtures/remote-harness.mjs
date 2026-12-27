@@ -1,5 +1,5 @@
-// Shared by remote.tests.mjs and remote-differential.test.mjs: a throwaway git repo, one pool job through a real bash
-// (the current remoteScript or the oracle), and what the client got back in a form two scripts can be compared on.
+// Used by remote.tests.mjs: a throwaway git repo, one pool job through a real bash
+// (remoteScript), and what the client got back.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -40,7 +40,7 @@ export function write(dir, files) {
 }
 
 /**
- * One job through `script` (the current remoteScript or the oracle) and a real bash; output split as the client sees
+ * One job through `script` (remoteScript) and a real bash; output split as the client sees
  * it. `ws` null: a job without a workspace (a fresh dir). `base`: where fresh dirs go (default <cache>/jobs).
  * `prefix`: bash run before the script (fault injection). `env`, `limits`: as a pool job gets them.
  */
