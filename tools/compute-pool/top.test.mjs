@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildReport, formatReport, historyRates, loginOf, parseIoBytes, parseProcStatLine, pushHistory, readUsers, snapshot, unitLabel, walkCgroups } from "./top.mjs";
+import { buildReport, formatReport, historyRates, loginOf, parseIoBytes, parseProcStatLine, readUsers, snapshot, unitLabel, walkCgroups } from "./top.mjs";
 
 function tree(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), "compute-top-"));
@@ -98,25 +98,6 @@ test("a 1 s window ranks the build login and its job scope first, with cores fro
   assert.match(formatReport(warming), /has 1\)/);
 });
 
-test("the hour ring averages cumulative counters, counts units born mid-hour and survives counter resets", () => {
-  const ring = [];
-  const s = (t, cg) => ({ t, cg });
-  pushHistory(ring, s(0, { a: [0, 0, 1e9, 0] }));
-  pushHistory(ring, s(60_000, { a: [60e6, 600, 2e9, 0], b: [30e6, 0, 5e9, 1e9] }));
-  pushHistory(ring, s(120_000, { a: [5e6, 1200, 1e9, 0], b: [90e6, 0, 3e9, 0] }));
-  const h = historyRates(ring);
-  assert.equal(h.secs, 120);
-  assert.equal(h.cg.a.cores, (60e6 + 5e6) / 1e6 / 120);
-  assert.equal(h.cg.b.cores, 90e6 / 1e6 / 120);
-  assert.equal(h.cg.b.peakMem, 5e9);
-  assert.equal(h.cg.b.peakSwap, 1e9);
-  assert.equal(historyRates(ring.slice(0, 1)), null);
-  const big = [];
-  for (let i = 0; i < 100; i++) pushHistory(big, s(i, {}), 61);
-  assert.equal(big.length, 61);
-  assert.equal(big[0].t, 39);
-});
-
 test("/proc/<pid>/stat parsing keeps a comm with spaces and parentheses", () => {
   const fields = ["R", ...Array.from({ length: 10 }, () => "0"), "150", "50", ...Array.from({ length: 8 }, () => "0"), "2560"];
   assert.deepEqual(parseProcStatLine(`42 (rustc (worker) 1) ${fields.join(" ")}`), { comm: "rustc (worker) 1", state: "R", ticks: 200, rssPages: 2560 });
@@ -124,3 +105,19 @@ test("/proc/<pid>/stat parsing keeps a comm with spaces and parentheses", () => 
   assert.equal(parseIoBytes(""), null);
 });
 
+
+test("the hour ring averages cumulative counters, counts units born mid-hour and survives counter resets", () => {
+  const s = (t, cg) => ({ t, cg });
+  const ring = [
+    s(0, { a: [0, 0, 1e9, 0] }),
+    s(60_000, { a: [60e6, 600, 2e9, 0], b: [30e6, 0, 5e9, 1e9] }),
+    s(120_000, { a: [5e6, 1200, 1e9, 0], b: [90e6, 0, 3e9, 0] }),
+  ];
+  const h = historyRates(ring);
+  assert.equal(h.secs, 120);
+  assert.equal(h.cg.a.cores, (60e6 + 5e6) / 1e6 / 120);
+  assert.equal(h.cg.b.cores, 90e6 / 1e6 / 120);
+  assert.equal(h.cg.b.peakMem, 5e9);
+  assert.equal(h.cg.b.peakSwap, 1e9);
+  assert.equal(historyRates(ring.slice(0, 1)), null);
+});

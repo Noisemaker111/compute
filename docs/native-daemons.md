@@ -1,15 +1,15 @@
 # Native programs (Blood)
 
-The resident parts of Compute are being replaced by single native binaries written in Blood `v0.0.19`. The Node, Bun and PowerShell versions they replace are fallbacks, or are no longer used.
+The resident parts of Compute are single native binaries written in Blood `v0.0.19`. The PC meter, box daemon and build door exist only in Blood; `compute top start` and `compute vps-guard --apply` say how to build them when they are missing. The worker, GPU broker and CLI still have a Node or Bun version for what Blood does not do yet.
 
-**The public installers still install the Node CLI.** Native binaries are opt-in: you build them, then install them as described below. A rebuilt binary does nothing until the running process is restarted.
+**The public installers install the Node CLI.** You build the native binaries, then install them as described below. A rebuilt binary does nothing until the running process is restarted.
 
 | Program | Source | Takes over from | How it gets used |
 |---|---|---|---|
 | `compute-cli` (Windows, Linux) | [`tools/compute-cli-blood/`](../tools/compute-cli-blood/README.md) | Status, `why`, `ps`, `tail`, `stop`, `top`, `pick`, dry runs and fast local or SSH runs in `tools/compute.mjs` | Point your `compute` launcher at it. It hands every other command to Node. `COMPUTE_USE_NODE=1` skips it. |
-| `compute-daemon` | `tools/compute-daemon-blood/` | `tools/compute-daemon.mjs` (PC meter, host guard ceiling, status and job ledger) | Used when `~/.local/bin/compute-daemon(.exe)` exists. |
+| `compute-daemon` | `tools/compute-daemon-blood/` | The Node daemon (removed): PC meter, host guard ceiling, box status | Runs from `~/.local/bin/compute-daemon(.exe)`. |
 | `compute-worker` | `tools/compute-worker-blood/` | `compute-fleet/worker-agent/compute-worker.mjs` on Linux | The Linux installer prefers `~/.cache/blood-bins/compute-worker`. Paired Windows PCs still run `worker.mjs`. |
-| `compute-door` (Linux, root) | [`tools/compute-door-blood/`](../tools/compute-door-blood/README.md) | `tools/compute-pool/door.ts` | `compute vps-guard --apply` installs it. `door.ts` is kept for rollback. |
+| `compute-door` (Linux, root) | [`tools/compute-door-blood/`](../tools/compute-door-blood/README.md) | The Bun door (removed) | `compute vps-guard --apply` installs it. |
 | `gpu-broker` | `tools/gpu-broker-blood/` | `tools/gpu-broker/gpu-broker.ts serve` | `compute gpu start` and `install` prefer `~/.local/bin/gpu-broker(.exe)`. |
 | `win-mcp` (Windows) | `tools/win-mcp-blood/` | A Python Windows-automation MCP server | `win-mcp serve --transport streamable-http --host 127.0.0.1 --port 8765`, run by a logon task. It refuses requests from web pages: a non-local `Origin`, or a non-local `Host` when no `--auth-key` is set. One chat at a time sends mouse, keyboard and window-focus input: the caller is read from the calling process's `T3CODE_THREAD_ID` (and Codex's per-call thread id), a second chat waits 10 s and is told who holds it, the hold ends 45 s after the holder's last input or with its process, and input from a person in the last 5 s holds agents off. Screenshots and reads are never held; `PowerShell` scripts are not covered. |
 | `pc-watch` (Windows) | `tools/pc-watch-blood/` | PowerShell and Python watchers | `freeze-record` (freeze log), `reap-rigs` (expired test rigs), `supervise` (restart a child). |

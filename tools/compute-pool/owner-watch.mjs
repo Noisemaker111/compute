@@ -2,7 +2,7 @@
 // collects (remote.mjs runOverSsh); but when the owning compute process itself dies, however it dies (SIGKILL,
 // TerminateProcess, a closed terminal), this machine's compute-daemon stops the job and still collects its output.
 //
-// The event is the owner's own socket: compute opens POST /own on the daemon (127.0.0.1, compute-daemon.mjs) before the
+// The event is the owner's own socket: compute opens POST /own on the daemon (127.0.0.1, tools/compute-daemon-blood/) before the
 // job starts and keeps the request open; the kernel closes it the instant the process dies, whatever killed it. "D"
 // on it first means compute has everything (or let the job go on purpose): nothing to do. A close with no D: the
 // daemon attaches to the job's run dir with remote.mjs's collect (K: stop it), keeps its log, exit and outputs in

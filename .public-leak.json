@@ -3,7 +3,6 @@
     {
       "rule": "box-name",
       "paths": [
-        "compute-fleet/scripts/telemetry-bench.ts",
         "compute-fleet/shared/telemetry-wire.test.ts",
         "compute-fleet/shared/types.test.ts",
         "compute-fleet/shared/types.ts",

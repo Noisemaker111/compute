@@ -1,5 +1,5 @@
 /// Core `Door` state machine, `DoorIo` service seam, and `mirrors.json` JSON persistence
-/// matching `tools/compute-pool/door.ts`.
+/// for the build door.
 namespace compute_door
 
 /// Kernel & filesystem seam so `Door` runs identically against live Linux cgroupfs/procfs
@@ -68,7 +68,7 @@ priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
 }
 
-/// Encodes `mirrors` in the exact schema `door.ts` writes and `vps-guard.mjs` reads:
+/// Encodes `mirrors` in the exact schema `vps-guard.mjs` reads:
 /// `{"<name>":{"origin":"...","moved":N,"since":N}}` (with `"killed":true` only when true).
 pub fn encode_mirrors_json(mirrors: Map<str, Mirror>) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
@@ -358,7 +358,7 @@ pub fn Door.save(d: Door) needs { DoorIo } {
     let _wr: bool = DoorIo.write_text(d.state_file, encode_mirrors_json(d.mirrors))
 }
 
-/// Handles one decoded proc connector event, matching `door.ts`'s main loop filtering.
+/// Handles one decoded proc connector event, as the main loop filters it.
 pub fn Door.handle_event(mut d: Door, ev: ProcEvent) needs { DoorIo } {
     if ev.what == PROC_EVENT_EXEC {
         if d.on_exec(ev.tgid.to_u64()) is .Some(r) {

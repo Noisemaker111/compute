@@ -5,10 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  gameUids, hostShareLines, hostShareRuntimeArgs, hostShareState, hostShareVerdict, hostSplitBetween, movedOff, passwdLogins,
-  readHostShareFull, readHostUsage, renderHostShareUnits, rollingSplit,
-} from "./host-share.mjs";
+import { gameUids, hostShareLines, hostShareRuntimeArgs, hostShareVerdict, hostSplitBetween, movedOff, passwdLogins, readHostShareFull, readHostUsage, renderHostShareUnits } from "./host-share.mjs";
 import { buildCandidates, parseNeed } from "./place.mjs";
 
 const PASSWD = "root:x:0:0::/root:/bin/bash\nt3:x:993:993::/srv/t3:/bin/bash\nark:x:997:997::/srv/ark:/bin/bash\nubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n";
@@ -92,16 +89,6 @@ test("admission: non-game work fits only in the cores games, testmaps and servic
   assert.equal(hostShareVerdict(null, 1), null, "no split (older daemon): the caller keeps its own checks");
 });
 
-test("the daemon's rolling window judges the last 10 s and keeps memory bounded", () => {
-  const w = [];
-  assert.equal(rollingSplit(w, reading(0), 8, { logins }), null);
-  let split;
-  for (let t = 1; t <= 30; t++) split = rollingSplit(w, reading(t), 8, { logins });
-  assert.ok(w.length <= 12, `window holds ${w.length} readings`);
-  assert.equal(split.windowS, 10);
-  assert.equal(split.idleCores, 4.3);
-});
-
 test("drop-ins: every login slice idle-weight by default, the game logins at normal weight, running slices set at once", () => {
   assert.deepEqual(gameUids(logins), [997]);
   const units = renderHostShareUnits([997]);
@@ -136,23 +123,6 @@ test("placement: a full game host share sends heavy work to Boat/Colab first wit
   assert.match(calm.candidates.at(-1).why, /cores left by games/);
 });
 
-test("the daemon's state file tells the shell hook to move heavy work only while fresh and full", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "host-share-"));
-  try {
-    const file = path.join(dir, "host-share.json");
-    const full = hostShareState(hostSplitBetween(reading(100), reading(110), 8, { logins }), 1_000_000);
-    assert.equal(full.full, true);
-    writeFileSync(file, JSON.stringify(full));
-    assert.match(readHostShareFull(file, 1_000_000 + 5_000), /^game host share full: non-game work 4\.3 \+ 1 requested > 3\.1 cores left/);
-    assert.equal(readHostShareFull(file, 1_000_000 + 31_000), null, "stale: the daemon is down, nothing moves on its word");
-    writeFileSync(file, JSON.stringify(hostShareState(hostSplitBetween(reading(100, { mc: 0.5 }), reading(110, { mc: 0.5 }), 8, { logins }), 1_000_000)));
-    assert.equal(readHostShareFull(file, 1_000_000), null);
-    assert.equal(readHostShareFull(path.join(dir, "missing.json")), null);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("status lists the jobs moved off the box by the share, newest first, never the ones that stayed", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "host-share-"));
   try {
@@ -167,6 +137,21 @@ test("status lists the jobs moved off the box by the share, newest first, never 
     ].join("\n"));
     assert.deepEqual(movedOff(file).map((m) => [m.id, m.to]), [["cj-4", "gcp:new"], ["cj-1", "boat:new"]]);
     assert.deepEqual(movedOff(path.join(dir, "missing.jsonl")), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the daemon's state file tells the shell hook to move heavy work only while fresh and full", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "host-share-"));
+  try {
+    const file = path.join(dir, "host-share.json");
+    writeFileSync(file, JSON.stringify({ full: true, reason: "game host share full", at: 1_000_000 }));
+    assert.equal(readHostShareFull(file, 1_000_000 + 5_000), "game host share full");
+    assert.equal(readHostShareFull(file, 1_000_000 + 31_000), null, "stale: the daemon is down, nothing moves on its word");
+    writeFileSync(file, JSON.stringify({ full: false, at: 1_000_000 }));
+    assert.equal(readHostShareFull(file, 1_000_000), null);
+    assert.equal(readHostShareFull(path.join(dir, "missing.json")), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

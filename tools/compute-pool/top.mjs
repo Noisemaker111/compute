@@ -11,9 +11,8 @@ import path from "node:path";
 const CGROUP = "/sys/fs/cgroup";
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
-export const HISTORY_EVERY_TICKS = 60;
 export const HISTORY_SNAPSHOTS = 61; // 60 one-minute gaps = the last hour
-const BUILDS_HOLDER = "compute-builds.service"; // the build door's pool (door.ts): one child cgroup per origin
+const BUILDS_HOLDER = "compute-builds.service"; // the build door's pool (compute-door): one child cgroup per origin
 
 function read(file) {
   try { return readFileSync(file, "utf8"); } catch { return ""; }
@@ -43,7 +42,7 @@ const num = (s) => /^\d+$/.test(s.trim()) ? Number(s.trim()) : null;
 export function loginOf(rel, users = {}) {
   const top = rel.split("/")[0];
   if (top === "system.slice") return "system";
-  if (top === "compute.slice") return "compute-pool"; // builds the door caught (door.ts), from any login
+  if (top === "compute.slice") return "compute-pool"; // builds the door caught (compute-door), from any login
   const m = /^user\.slice\/user-(\d+)\.slice/.exec(rel);
   if (m) return users[m[1]] ?? "uid " + m[1];
   return top || "/";
@@ -187,22 +186,6 @@ export function procRates(a, b, { hz = 100, pageSize = 4096, top = 12, detail = 
   const busy = rows.filter((r) => r.cores > 0.01 || r.state === "D").sort((p, q) => q.cores - p.cores || q.rss - p.rss).slice(0, top);
   for (const r of busy) Object.assign(r, detail(String(r.pid)));
   return busy;
-}
-
-/** History ring kept by compute-daemon: cumulative counters only (rates come from differences), plus memory peaks. */
-export function historySample(snap) {
-  const cg = {};
-  for (const rel of [...snap.logins, ...snap.units]) {
-    const c = snap.cg[rel];
-    cg[rel] = [c.cpuUsec, c.ioBytes, c.mem, c.swap];
-  }
-  return { t: snap.t, cg };
-}
-
-export function pushHistory(ring, sample, max = HISTORY_SNAPSHOTS) {
-  ring.push(sample);
-  while (ring.length > max) ring.shift();
-  return ring;
 }
 
 /** Average cores and IO over the ring, and the peak memory any one snapshot saw. Units that came and went count too. */

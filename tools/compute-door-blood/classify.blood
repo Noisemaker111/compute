@@ -1,5 +1,5 @@
 /// Pure classification, cgroup filtering, POSIX path helpers, SHA-1, and mirror naming
-/// matching `tools/compute-pool/door.ts`.
+/// for the build door.
 namespace compute_door
 
 pub const POOL_REL: str = "compute.slice/compute-pool.slice/compute-builds.service"

@@ -3,13 +3,12 @@
 // runs on, through the real remoteScript and runOverSsh with a local bash as the transport: no network in the number.
 //
 //   node tools/compute-pool/remote-bench.mjs --store <bare repo> [--head <sha>] [--changed 3] [--runs 5] [--parallel 1]
-//     [--cmd true] [--deps <dir>] [--oracle] [--json]
+//     [--cmd true] [--deps <dir>] [--json]
 //
 // The store is copied into a temp cache first (the "fresh clone"), so the real cache is never written; --deps points
 // the temp cache at an existing deps cache so a package.json repo links instead of installing. Each run sends a tar of
 // --changed tracked files (each with a line appended) plus one new file, like a real job with uncommitted edits.
-// --oracle times remote-oracle.mjs (fresh checkout per job, before working-copy slots) through the same harness, with
-// the same phase stamps added at the same places.
+
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
@@ -17,14 +16,13 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { remoteScript as currentScript, runOverSsh } from "./remote.mjs";
-import { remoteScript as oracleScript } from "./fixtures/remote-oracle.mjs";
 import { tarEntries } from "./workspace.mjs";
 
 function args(argv) {
-  const o = { changed: 3, runs: 5, parallel: 1, cmd: "true", json: false, oracle: false };
+  const o = { changed: 3, runs: 5, parallel: 1, cmd: "true", json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--json" || a === "--oracle") o[a.slice(2)] = true;
+    if (a === "--json") o.json = true;
     else if (a.startsWith("--")) o[a.slice(2)] = argv[++i];
   }
   for (const k of ["changed", "runs", "parallel"]) o[k] = Number(o[k]);
@@ -33,38 +31,12 @@ function args(argv) {
 
 const git = (gitDir, ...a) => execFileSync("git", [`--git-dir=${gitDir}`, ...a], { encoding: "buffer", maxBuffer: 1 << 30 });
 
-const STAMP_FNS = [
-  "TR=1; PH=; LAST=${EPOCHREALTIME//[.,]/}",
-  'st() { local now=${EPOCHREALTIME//[.,]/}; PH+=" $1=$(( (now - LAST) / 100 ))"; LAST=$now; }',
-];
 
-/** The oracle with the current script's phase stamps added at the same places (stamps only, its logic untouched). */
-export function stampOracle(script) {
-  const out = [];
-  for (const l of script.split("\n")) {
-    const before = (name) => out.push(`st ${name}`);
-    if (l.startsWith("printf '\\n%s %d %d")) out.push('echo "compute: remote phases (0.1 ms):$PH" >&2');
-    if (l.startsWith("cd ") && l.includes("mkdir -p")) before("index0");
-    if (l === "OUTN=0") before("unblock");
-    if (l.startsWith('[ -s "$TAR" ]')) before("changed");
-    out.push(l);
-    if (l === "exec 3<&0") out.push(...STAMP_FNS);
-    if (l === "NEED=0") out.push("st boot");
-    if (l.startsWith("if [ ") && l.includes("head -c")) out.push("st recv");
-    if (l.startsWith('  echo "compute: git: checked out')) out.push("st checkout");
-    if (l.startsWith("printf '%s\\n' \"__CW_")) out.push("st untar");
-    if (l.startsWith("dep_ms=")) out.push("st deps");
-    if (l.startsWith("cmd_ms=")) out.push("st cmd");
-    if (l.startsWith('[ -s "$TAR" ]')) out.push("st gzip");
-  }
-  return out.join("\n");
-}
-
-export async function benchOnce({ cache, key, head, tgz, cmd, back = true, oracle = false }) {
+export async function benchOnce({ cache, key, head, tgz, cmd, back = true }) {
   const id = `cj-b${randomBytes(4).toString("hex")}`;
   const nonce = randomBytes(6).toString("hex");
   const opts = { id, nonce, tarBytes: tgz.length, cmd, back, git: { key, head, branch: "main", deleted: [] }, base: `${cache}/jobs`, cache, trace: true };
-  const script = oracle ? stampOracle(oracleScript(opts)) : currentScript(opts);
+  const script = currentScript(opts);
   const lines = [];
   let phases = null;
   let phasesAt = null;
@@ -120,7 +92,7 @@ async function main() {
     const entries = picks.map((e) => ({ path: e.path, data: Buffer.concat([git(store, "cat-file", "blob", `${head}:${e.path}`), Buffer.from("\n// bench edit\n")]) }));
     entries.push({ path: "cw-bench-new.txt", data: Buffer.from("new file\n") });
     const tgz = gzipSync(tarEntries(entries));
-    const one = () => benchOnce({ cache, key, head, tgz, cmd: o.cmd, oracle: o.oracle });
+    const one = () => benchOnce({ cache, key, head, tgz, cmd: o.cmd });
     const runs = [];
     const wt = path.join(cache, "wt", key);
     // Cleanup runs after each job returns: wait on the slots' own locks until it is done.
@@ -144,7 +116,7 @@ async function main() {
     const slots = ls(wt).filter((f) => f.endsWith(".state")).map((f) => readFileSync(path.join(wt, f), "utf8").trim().split(" ")[0]);
     const names = [...new Set(runs.flatMap((r) => Object.keys(r.phases ?? {})))];
     const summary = {
-      repo: key, script: o.oracle ? "oracle" : "current", files: tree.length, bytes: tree.reduce((s, e) => s + (e.size || 0), 0), changed: o.changed, runs: runs.length, parallel: o.parallel,
+      repo: key, files: tree.length, bytes: tree.reduce((s, e) => s + (e.size || 0), 0), changed: o.changed, runs: runs.length, parallel: o.parallel,
       firstMs: first.totalMs, totalMs: median(runs.map((r) => r.totalMs)), syncMs: median(runs.map((r) => r.syncMs)), cleanupMs: median(runs.map((r) => r.cleanupMs)),
       phases: Object.fromEntries(names.map((n) => [n, median(runs.map((r) => r.phases?.[n] ?? 0))])),
       leftoverJobDirs: leftover, slots,

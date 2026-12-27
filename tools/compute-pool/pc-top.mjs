@@ -1,5 +1,5 @@
 // The PC meter: what used this Windows PC's CPU over the last hour, by process family, and how much of it was agent work.
-// compute-daemon.mjs on Windows asks `pc-probe cpu` (tools/compute/procs.cs) for one process-table delta on its existing
+// The Blood compute-daemon (tools/compute-daemon-blood/) asks `pc-probe cpu` (tools/compute/procs.cs) for one process-table delta on its existing
 // 1 s tick and feeds it to PcMeter; every 60th tick closes a minute bucket into a 60-bucket ring (the last hour), served
 // as GET /top-history. `compute top` on the PC formats it. Nothing here runs on its own clock.
 //
@@ -15,12 +15,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, watch } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { statePath } from "./state-dir.mjs";
 import { nativeExe } from "../native.mjs";
-import { buildDaemonCommand, buildSupervisorCommand, METER_DAEMON, METER_EXITS, METER_TASK, meterTaskScript } from "./pc-meter-supervisor.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** pc-probe.exe, rebuilt first when any of its sources is newer (tools/native.mjs): never an exe without `cpu`. */
 export const PC_PROBE = nativeExe("pc-probe");
 /** The PC daemon's port: 3777 on the PC is the ssh tunnel to the VPS daemon, 3778 the GPU broker. */
@@ -337,7 +334,33 @@ async function health(port) {
   }
 }
 
-const SUPERVISOR = path.join(HERE, "pc-meter-supervisor.mjs");
+export const METER_TASK = "compute-pc-meter";
+export const METER_EXITS = "pc-meter-exits.jsonl";
+const NOT_BUILT = "compute top: compute-daemon is not built. Run: cd tools/compute-daemon-blood && blood build --release -o ~/.local/bin/compute-daemon.exe";
+
+/** The installed Blood compute-daemon, or null. */
+export function resolveDaemonExe(env = process.env, platform = process.platform) {
+  const home = platform === "win32" ? (env.USERPROFILE || env.HOME || os.homedir()) : (env.HOME || os.homedir());
+  if (!home) return null;
+  const candidate = path.join(home, ".local", "bin", platform === "win32" ? "compute-daemon.exe" : "compute-daemon");
+  return existsSync(candidate) ? candidate : null;
+}
+
+/** The PowerShell that registers the scheduled task running the meter's supervisor (no admin needed for one's own logon). */
+export function meterTaskScript({ name = METER_TASK, conhost, cmd, args: extraArgs } = {}) {
+  const q = (s) => `'${String(s).replace(/'/g, "''")}'`;
+  const args = ["--headless", cmd, ...(extraArgs ?? [])].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ");
+  return [
+    "$ErrorActionPreference='Stop'",
+    `$a = New-ScheduledTaskAction -Execute ${q(conhost)} -Argument ${q(args)} -WorkingDirectory $env:USERPROFILE`,
+    "$t1 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME",
+    // A no-op while the supervisor runs (IgnoreNew); brings back a supervisor that died. Never more often than 10 min.
+    "$t2 = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10)",
+    "$s = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4",
+    "$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited",
+    `Register-ScheduledTask -TaskName ${q(name)} -Description ${q("compute PC meter (fleet-load.json, pc-minutes.jsonl): compute-daemon.exe --supervise")} -Action $a -Trigger $t1,$t2 -Settings $s -Principal $p -Force | Out-Null`,
+  ].join("; ");
+}
 const ps = (script) => spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
 const schtasks = (...args) => spawnSync("schtasks.exe", args, { encoding: "utf8", windowsHide: true });
 /** The compute-pc-meter task's state ("Ready", "Running", "Disabled"), or null when it is not installed. */
@@ -384,8 +407,9 @@ async function startMeter(port) {
     console.log(`PC meter running (pid ${up?.pid}, supervisor ${up?.supervisor}) on 127.0.0.1:${port} from the ${METER_TASK} task`);
     return 0;
   }
-  const plan = buildDaemonCommand({ probeExe: existsSync(PC_PROBE) ? PC_PROBE : null });
-  const line = [plan.cmd, ...plan.args].map(quoteArg).join(" ");
+  const exe = resolveDaemonExe();
+  if (!exe) return console.error(NOT_BUILT), 1;
+  const line = [exe, ...(existsSync(PC_PROBE) ? ["--probe-exe", PC_PROBE] : [])].map(quoteArg).join(" ");
   const ps = [
     "$ErrorActionPreference='Stop'",
     "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}",
@@ -399,7 +423,7 @@ async function startMeter(port) {
   const pid = Number(r.stdout.trim());
   if (r.status !== 0 || !pid) return console.error(`compute top: could not launch the PC meter: ${(r.stderr || r.stdout).trim()}`), 1;
   if (!(await ready)) return console.error(`compute top: the PC meter (pid ${pid}) did not start listening in 15 s; run \`${line}\` to see why`), 1;
-  console.log(`PC meter running (pid ${pid}, ${plan.runtime}) on 127.0.0.1:${port}, NOT supervised (nothing restarts it): \`compute top install\` makes it a scheduled task`);
+  console.log(`PC meter running (pid ${pid}) on 127.0.0.1:${port}, NOT supervised (nothing restarts it): \`compute top install\` makes it a scheduled task`);
   return 0;
 }
 
@@ -430,20 +454,14 @@ export async function pcMeterCommand(verb, { port = PC_DAEMON_PORT() } = {}) {
   }
   if (verb === "install") {
     const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
-    const plan = buildSupervisorCommand({
-      nodeExecPath: process.execPath,
-      supervisorScript: SUPERVISOR,
-      daemonScript: METER_DAEMON,
-      probeExe: existsSync(PC_PROBE) ? PC_PROBE : null,
-    });
-    const description = plan.runtime === "blood"
-      ? "compute PC meter (fleet-load.json, pc-minutes.jsonl): compute-daemon.exe --supervise"
-      : "compute PC meter (fleet-load.json, pc-minutes.jsonl): tools/compute-pool/pc-meter-supervisor.mjs";
-    const r = ps(meterTaskScript({ name: METER_TASK, conhost, cmd: plan.cmd, args: plan.args, description }));
+    const exe = resolveDaemonExe();
+    if (!exe) return console.error(NOT_BUILT), 1;
+    const args = ["--supervise", ...(existsSync(PC_PROBE) ? ["--probe-exe", PC_PROBE] : [])];
+    const r = ps(meterTaskScript({ name: METER_TASK, conhost, cmd: exe, args }));
     if (r.status !== 0) return console.error(`compute top: registering the ${METER_TASK} task failed: ${(r.stderr || r.stdout).trim()}`), 1;
     // The old logon entry started an unsupervised meter; the task's logon trigger replaces it.
     spawnSync("reg.exe", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"], { windowsHide: true, stdio: "ignore" });
-    console.log(`PC meter (${plan.runtime}) is the ${METER_TASK} scheduled task: at logon, re-checked every 10 minutes (a no-op while it runs); its supervisor restarts the meter 1 s after any exit and logs it (${statePath(METER_EXITS)})`);
+    console.log(`PC meter is the ${METER_TASK} scheduled task: at logon, re-checked every 10 minutes (a no-op while it runs); its supervisor restarts the meter 1 s after any exit and logs it (${statePath(METER_EXITS)})`);
     // A meter already running outside the task (no supervisor) is replaced, so the task owns the only one. taskkill /F
     // returns once the process is terminated, which frees the port; a meter that still finds it taken exits and the
     // supervisor tries again a second later.

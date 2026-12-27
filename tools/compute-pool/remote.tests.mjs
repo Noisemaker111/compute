@@ -1,6 +1,5 @@
 // The remote half of a pool job through a real bash (the same script ssh runs): slots never shared or left dirty, a SIGKILLed session
-// still cleaned up and its command stopped, and what killed jobs left behind pruned. The byte-for-byte comparison
-// with the old fresh-checkout script is remote-differential.test.mjs.
+// still cleaned up and its command stopped, and what killed jobs left behind pruned.
 import "./test-env.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

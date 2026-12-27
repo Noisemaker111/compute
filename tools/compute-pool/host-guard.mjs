@@ -7,7 +7,7 @@
 // Shared by:
 //   - supervise.mjs + win-supervise.exe (Windows Job Object: kill-on-close and a RAM ceiling; no CPU cap or priority)
 //   - vps-guard.mjs + remote.mjs + compute-worker.mjs (Linux systemd cgroup v2 CPUQuota / MemoryHigh / IOWeight)
-//   - compute-daemon.mjs (writes host-load.json every 1 s, syncs guard-policy.json over WS, pushes live measurements)
+//   - compute-daemon, Blood (writes host-load.json every 1 s, syncs guard-policy.json over WS, pushes live measurements)
 //   - hook.ts + compute/tools/cloud-route.ts + place.mjs (spills OS-agnostic work when host crosses dialed thresholds)
 //   - ~/.compute-fleet/cmd-history.jsonl (logs os-clamp, spillover, os-normalize, and env-failure rows cleanly)
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
@@ -205,41 +205,6 @@ export function linuxSliceCeiling({ cores = os.cpus().length, env = process.env,
     memHighPct: memHighPct >= 100 ? null : memHighPct,
     ioWeight,
   };
-}
-
-/** Atomically writes the live host load snapshot (written by compute-daemon on both Windows and Linux). */
-export function writeHostLoad(sample, file = statePath(HOST_LOAD_STATE), policy = null) {
-  const hostKey = sample?.hostKey ?? localHostKey(sample?.platform ?? process.platform, sample?.host ?? os.hostname());
-  const dials = dialsForHost(hostKey, policy);
-  const cpuPct = sample?.cpuPct == null ? null : Math.round(Number(sample.cpuPct));
-  const ramUsedPct = sample?.ramUsedPct == null ? null : Math.round(Number(sample.ramUsedPct));
-  const reasons = [];
-  if (dials.spillCpuPct < 100 && cpuPct != null && cpuPct >= dials.spillCpuPct) reasons.push(`host CPU ${cpuPct}% >= ${dials.spillCpuPct}%`);
-  if (dials.spillRamPct < 100 && ramUsedPct != null && ramUsedPct >= dials.spillRamPct) reasons.push(`host RAM ${ramUsedPct}% >= ${dials.spillRamPct}%`);
-  const payload = {
-    at: sample?.at ?? Date.now(),
-    host: sample?.host ?? os.hostname(),
-    hostKey,
-    platform: sample?.platform ?? process.platform,
-    cores: sample?.cores ?? os.cpus().length,
-    cpuPct,
-    ramUsedPct,
-    ramFreeGb: sample?.ramFreeGb ?? null,
-    ramTotalGb: sample?.ramTotalGb ?? null,
-    wakeP99Ms: sample?.wakeP99Ms ?? null,
-    droppedFrames: sample?.droppedFrames ?? null,
-    enforcedCpuCapPct: (sample?.platform ?? process.platform) === "win32" ? null : dials.cpuCapPct, // the PC caps no job's CPU
-    enforcedRamCapMb: (sample?.platform ?? process.platform) === "win32" ? winRamCapMb(os.totalmem(), dials.ramCapPct) : null,
-    overloaded: reasons.length > 0,
-    reason: reasons.length ? reasons.join("; ") : null,
-  };
-  try {
-    mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(payload));
-    renameSync(tmp, file);
-  } catch {}
-  return payload;
 }
 
 /** Reads host-load.json if fresh (<= HOST_LOAD_STALE_MS), else null. Never throws, <0.2 ms. */
