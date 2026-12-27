@@ -14,7 +14,7 @@ pub fn is_subcommand_word(word: str) -> bool {
         "routing" | "priority" | "node" | "pair" | "credits" => true,
         "status" | "top" | "pick" | "place" | "why" | "ps" | "stop" | "collect" => true,
         "tail" | "cost" | "usage" | "init" | "doctor" | "prove-remote" | "hook" => true,
-        "caps" | "queue" | "gpu-lease" | "gcp" | "disk" | "pc-sandbox" | "gpu" => true,
+        "caps" | "queue" | "gpu-lease" | "gcp" | "disk" | "gpu" => true,
         "catalog" | "vps-guard" | "guard" | "migrate" | "host" | "toolchains" => true,
         "worker" | "fleet" | "help" | "mcp" | "call" => true,
         _ => false,

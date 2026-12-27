@@ -120,49 +120,6 @@ It creates `C:\DevDrive.vhdx` (grows as used, up to 300 GB) as `V:`, trusts it, 
 
 **Windows' own reaction to agent churn.** `tools\compute\quiet-windows.ps1` turns off the compatibility inventory service and Windows Search indexing (Explorer file search gets slower) and stops Defender scanning `AppData\Local\blood` and `kache`, after asking for administrator rights once. It records what Defender scans before and after into `~\.compute-fleet\quiet-windows.log`; `-Undo` puts back exactly what it changed. `quiet-windows.test.ps1` runs apply and undo against a fake machine.
 
-## Windows Local Sandbox (`compute pc-sandbox`)
-
-This optional feature needs a compatible T3 installation. It starts a separate T3 server with its own `T3CODE_HOME`. The default Windows Job Object manages process lifetime and limits. For file access restrictions, review the dedicated account option below.
-
-```bash
-# Start the sandbox daemon (detached from the caller's job)
-compute pc-sandbox start --cpu-pct 80 --ram-mb 24576
-
-# Check live CPU, RAM, active processes, and hub telemetry
-compute pc-sandbox status
-
-# Hot-update Job Object limits without restarting
-compute pc-sandbox limits --cpu-pct 60 --ram-mb 16384
-
-# Suspend or resume all processes inside the sandbox
-compute pc-sandbox pause
-compute pc-sandbox resume
-
-# Stop the sandbox and its process tree
-compute pc-sandbox stop
-
-# Optional: register a per-user logon entry (HKCU Run, no admin)
-compute pc-sandbox install
-```
-
-### Dedicated Account Isolation (`--user compute-agent`)
-
-Review the proposed permissions and shared development directories before creating a standard local account. This step changes Windows account and directory permissions.
-
-```bash
-# Dry-run the account plan first
-compute pc-sandbox setup-user
-
-# Create the standard local account (single UAC prompt)
-compute pc-sandbox setup-user --apply
-
-# Run the live isolation checks
-compute pc-sandbox prove-user-wall
-
-# Start the sandbox under the isolated account
-compute pc-sandbox start --user compute-agent
-```
-
 ## Local NVIDIA GPU Broker (`compute gpu`)
 
 On a workstation with an NVIDIA GPU, `compute gpu` runs an event-driven loopback broker (`127.0.0.1:3778`) that arbitrates VRAM across three strict tiers without polling loops or hard-coded kill lists:

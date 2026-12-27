@@ -155,7 +155,6 @@ async function placeNotRun(records, nodeTests) {
 
 if (IS_WIN) {
   run("Build pc-probe.exe", "cmd", ["/c", path.join(root, "tools", "compute", "build.cmd")], root, undefined, { setup: true });
-  run("Build pc-sandbox-supervisor.exe", "cmd", ["/c", path.join(root, "tools", "pc-sandbox", "build.cmd")], root, undefined, { setup: true });
   run("Build win-supervise.exe (compute run's Job Object supervisor)", "cmd", ["/c", path.join(root, "tools", "compute-pool", "build-supervise.cmd")], root, undefined, { setup: true });
 }
 // The root's tear models import @anomaly/tear from the root's own node_modules (it was only the fleet's, so they never ran).
@@ -170,7 +169,6 @@ if (!existsSync(bin) || statSync(lock).mtimeMs > statSync(bin).mtimeMs) run("com
 const testStateDir = mkdtempSync(path.join(os.tmpdir(), "compute-check-state-"));
 const notRunFile = path.join(testStateDir, "not-run.jsonl");
 const testEnv = { ...process.env, COMPUTE_STATE_DIR: testStateDir, COMPUTE_ALLOW_REAL_CLOUD: "0", COMPUTE_CHECK_NOT_RUN: notRunFile };
-// pc-sandbox's tests are listed on every OS: off Windows its gated tests report not run instead of vanishing.
 // Every tracked Bun test file, so a new or split one can never sit unrun (the node list drifted that way). A split file's
 // body (<name>.tests.ts, fixtures/part-bun-test.ts) runs through its <name>-<k>of<n>.test.ts stubs.
 const bunTests = execFileSync("git", ["ls-files", "tools/*.test.ts"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean);
@@ -187,8 +185,8 @@ try {
   const nodeJunit = path.join(testStateDir, "node-junit.xml");
   run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", `--test-reporter-destination=${nodeJunit}`, ...nodeTests], root, testEnv, { junit: nodeJunit });
   const bunJunit = path.join(testStateDir, "bun-junit.xml");
-  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker, pc-sandbox", bun, ["test", "--timeout", "60000", "--reporter=junit", `--reporter-outfile=${bunJunit}`, ...bunTests], root, testEnv, { junit: bunJunit });
-  run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/pc-sandbox/fluid.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
+  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker", bun, ["test", "--timeout", "60000", "--reporter=junit", `--reporter-outfile=${bunJunit}`, ...bunTests], root, testEnv, { junit: bunJunit });
+  run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
   run("Tear concurrent models (compute-fleet leases & durable queue)", bun, ["run", "test:tear"], path.join(root, "compute-fleet"), testEnv);
   // The fleet's own check keeps its env (its tests set their own state); only the not-run report is added.
   run("compute-fleet: agent bundle, types, tests & build", bun, ["run", "check"], fleet, { ...process.env, COMPUTE_CHECK_NOT_RUN: notRunFile });

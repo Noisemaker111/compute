@@ -665,7 +665,7 @@ pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             if gb < 200.0 {
                 let lvl: str = if gb < 100.0 { "critical" } else { "low" }
                 let thr: str = if gb < 100.0 { "100" } else { "200" }
-                println_out("  PC disk ${lvl} (${fmt_fixed(gb, 1u64)} GB free < ${thr} GB threshold): run `compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply` (or `compute disk` to inspect).")
+                println_out("  PC disk ${lvl} (${fmt_fixed(gb, 1u64)} GB free < ${thr} GB threshold): run `compute disk --prune-unpacked --prune-captures --capture-age-hours 24 --apply` (or `compute disk` to inspect).")
             }
         }
         if ownerless_line() is .Some(l) { println_out(l) }

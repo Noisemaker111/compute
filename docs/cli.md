@@ -78,8 +78,7 @@ The tables below are generated from the command spec (`tools/compute-api/spec.ts
 | `compute pair revoke <device> [--json]` | Revoke a paired PC immediately (stops jobs, closes socket, deletes device token) | `pair.revoke` |
 | `compute colab-runner [status]` | Start whichever of the two Colab runners is missing (jobs and door do this themselves; tools/compute-pool/colab-runner.mjs) | |
 | `compute clean [<machine>] [--apply \| --auto]` | Full to clean on this machine, or on the Linux box <machine> (an ssh name; idle runner copies too, other users', saves, recordings and unsaved work left alone): settled landed T3 worktrees, idle build output and temp files, the Blood cache and every project's Blood store (trimmed to 2 GB), duplicate Blood objects (hardlinked), main checkouts fast-forwarded (tools/compute-pool/clean.mjs; dry run by default; --auto acts only over 80% full) | |
-| `compute disk [--dry-run \| --apply] [--min-age-days 3] [--prune-releases] [--prune-unpacked] [--prune-captures] [--prune-mbx] [--prune-openark-accept] [--keep 2] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--json] [path ...]` | Reclaimable build output, settled/ghost worktrees, stale job dirs, mbx cache, OpenARK-accept rigs, old releases, unpacked frames & raw .rdc captures (tools/compute-pool/disk-hygiene.ts; dry run by default) | |
-| `compute pc-sandbox <start\|stop\|status\|pair\|limits\|pause\|resume\|install\|uninstall>` | Windows Job Object T3 server sandbox on the local PC (tools/pc-sandbox/pc-sandbox.ts) | |
+| `compute disk [--dry-run \| --apply] [--min-age-days 3] [--prune-unpacked] [--prune-captures] [--prune-mbx] [--prune-openark-accept] [--keep-captures 3] [--unpack-age-hours 2] [--capture-age-hours 48] [--mbx-age-hours 48] [--mbx-budget-gb 10] [--accept-age-hours 48] [--json] [path ...]` | Reclaimable build output, settled/ghost worktrees, stale job dirs, mbx cache, OpenARK-accept rigs, old releases, unpacked frames & raw .rdc captures (tools/compute-pool/disk-hygiene.ts; dry run by default) | |
 | `compute gpu <status\|start\|stop\|install\|uninstall\|serve>` | Local GPU tenant broker on 127.0.0.1:3778: owner games > GPU jobs > resident tenants (tools/gpu-broker/, native Blood binary in tools/gpu-broker-blood/) | |
 | `compute catalog [list] [--bare-metal] [--dedicated] [--nvme] [--in-stock] [--max-ping <ms>] [--sort monthly\|ping\|ram\|boost] [--json]` | Hosting offers we researched vs the current server (also the dashboard's Servers tab, #servers) | |
 | `compute catalog import <file.json> [--replace]` | Add/update offers from a list or { offers: [...] }; --replace drops the rest | |
@@ -252,7 +251,6 @@ The CLI uses `~/.compute-fleet/` by default. Set `COMPUTE_STATE_DIR` to change t
 | `capacity.json` | Capacity ledger: one row per plan or grant, refreshed on reads and debited at each job's end (`compute credits`). |
 | `remote-proven.json` | Commands proven safe for automatic offload (`compute prove-remote`). |
 | `gpu-tenants.json` / `gpu-broker.json` | Registered local GPU broker tenants and runtime PID/port. |
-| `pc-sandbox.json` | Local Windows sandbox daemon state, limits, and loopback control token. |
 | `boat-warm.json` | Last-used timestamps for warm Boat.dev VMs. |
 | `migrations/` | Migration plans, state checkpoints, and `perf.jsonl` stage timings. |
 

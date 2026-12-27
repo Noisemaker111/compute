@@ -46,5 +46,5 @@ jobs:
           for p in $a $b $c; do wait $p || fail=1; done
           # Timing-sensitive, so it has the machine to itself.
           run node "timeout -s INT 100 node --test --test-concurrency=4 --test-timeout=60000 $(git ls-files '*.test.mjs' | tr '\n' ' ')" || fail=1
-          run races 'node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/pc-sandbox/fluid.tear.ts tools/compute-pool/pool-state.tear.ts --runs 50 && cd compute-fleet && bun run test:tear' || fail=1
+          run races 'node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/compute-pool/pool-state.tear.ts --runs 50 && cd compute-fleet && bun run test:tear' || fail=1
           exit $fail

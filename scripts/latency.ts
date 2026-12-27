@@ -28,7 +28,6 @@ export const READ_COMMANDS: ReadCommand[] = [
   { name: "pick cpu", args: ["pick", "cpu"], kind: "read" },
   { name: "pick env", args: ["pick", "env"], kind: "read" },
   { name: "priority", args: ["priority"], kind: "read" },
-  { name: "pc-sandbox status", args: ["pc-sandbox", "status"], kind: "read" },
   { name: "gpu status", args: ["gpu", "status"], kind: "read" },
   { name: "--dry-run -- echo hi", args: ["--dry-run", "--", "echo", "hi"], kind: "dryRun" },
   { name: "--dry-run --cloud -- cargo check", args: ["--dry-run", "--cloud", "--", "cargo", "check"], kind: "dryRun" },

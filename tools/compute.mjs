@@ -658,7 +658,7 @@ export function pcDiskWarning(freeGb, warnGb = PC_DISK_WARN_GB, critGb = PC_DISK
   return {
     level,
     tag: ` (${level} — run compute disk)`,
-    line: `  PC disk ${level.toLowerCase()} (${freeGb} GB free < ${freeGb < critGb ? critGb : warnGb} GB threshold): run \`compute disk --prune-releases --prune-unpacked --prune-captures --capture-age-hours 24 --apply\` (or \`compute disk\` to inspect).`,
+    line: `  PC disk ${level.toLowerCase()} (${freeGb} GB free < ${freeGb < critGb ? critGb : warnGb} GB threshold): run \`compute disk --prune-unpacked --prune-captures --capture-age-hours 24 --apply\` (or \`compute disk\` to inspect).`,
   };
 }
 
@@ -1821,17 +1821,6 @@ function gpuCommand(args) {
   return r.status ?? 1;
 }
 
-/** compute pc-sandbox [...]: Windows Job Object T3 server supervisor on the local PC (tools/pc-sandbox/pc-sandbox.ts, Bun). */
-function pcSandboxCommand(args) {
-  const script = path.join(__dirname, "pc-sandbox", "pc-sandbox.ts");
-  const r = spawnSync(IS_WIN ? "bun.exe" : "bun", [script, ...args], { stdio: "inherit" });
-  if (r.error) {
-    console.error(`compute pc-sandbox: could not start bun (${r.error.message})`);
-    return 69;
-  }
-  return r.status ?? 1;
-}
-
 /**
  * Probe a place's facts (facts.mjs: JDKs, user systemd, tools, threads, RAM, GPU, disk) and save them: this machine in
  * its own shell (PowerShell on Windows), the VPS over ssh from anywhere else. No timer: ssh's ConnectTimeout
@@ -2236,7 +2225,6 @@ export const LEGACY_RUN = {
   "colab-runner": async (argv) => (await import("./compute-pool/colab-runner.mjs")).colabRunnerCommand(argv.slice(1)),
   disk: (argv) => diskCommand(argv.slice(1)),
   clean: async (argv) => (await import("./compute-pool/clean.mjs")).main(argv.slice(1)),
-  "pc-sandbox": (argv) => pcSandboxCommand(argv.slice(1)),
   gpu: (argv) => gpuCommand(argv.slice(1)),
   catalog: (argv) => catalogCommand(argv.slice(1)),
   "vps-guard": (argv) => vpsGuardCommand(argv.slice(1), {

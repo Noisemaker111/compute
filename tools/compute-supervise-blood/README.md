@@ -5,7 +5,7 @@ Pure Blood `v0.0.19` + thin cross-platform C Win32/POSIX shim (`sys_shim.c`) rep
 ## Modes
 
 - **Protocol mode** (Windows, driven by `tools/compute-pool/supervise.mjs`): Job Object containment, isolated desktop, `CREATE_SUSPENDED` assignment, IOCP event pump, base64 output streaming, low I/O priority, pre-teardown DbgHelp/PDB stack sampling, `--wait-start`, `detach`.
-- **Guard mode** (Windows, `pc-sandbox`): long-lived Job Object containment, rotating JSONL telemetry, hot-reloaded `limits.json`, `suspend`/`resume`/`killpid`/`tick`/`kill`, CRT descriptor forwarding (`--passthrough-stdio`).
+- **Guard mode** (Windows): long-lived Job Object containment, rotating JSONL telemetry, hot-reloaded `limits.json`, `suspend`/`resume`/`killpid`/`tick`/`kill`, CRT descriptor forwarding (`--passthrough-stdio`).
 - **Standalone run** (Windows + Linux): direct-exec fast path (skips shell boot), `--stall`, `--spin`, `--timeout`, `--until-log`, `--fail-on`, `--sift`, `--json`.
 - **`--watch-ancestors <pid> [...]`** (Windows): Toolhelp parent chain + `WaitForMultipleObjects`.
 - **`--sample-pid <pid> [--samples N] [--json]`**: live PDB stack traces on Windows / `/proc` `wchan` on Linux.

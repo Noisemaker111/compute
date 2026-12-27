@@ -50,8 +50,7 @@ test("no other code builds a helper or names its exe path: everything goes throu
     .map((f) => path.relative(ROOT, f).replace(/\\/g, "/"))
     .filter((f) => !allowed.has(f))
     .filter((f) => /path\.join\([^)]*"pc-probe\.exe"\)|path\.join\([^)]*"win-supervise\.exe"\)|fresh\(PROBE/.test(readFileSync(path.join(ROOT, f), "utf8")));
-  // pc-sandbox is staged without the repo (it keeps its own build.cmd and finds a staged pc-probe.exe first).
-  assert.deepEqual(offenders.filter((f) => !f.startsWith("tools/pc-sandbox/")), []);
+  assert.deepEqual(offenders, []);
 });
 
 // Exercise a real rebuild without invalidating the live helper used by
