@@ -120,6 +120,18 @@ It creates `C:\DevDrive.vhdx` (grows as used, up to 300 GB) as `V:`, trusts it, 
 
 **Windows' own reaction to agent churn.** `tools\compute\quiet-windows.ps1` turns off the compatibility inventory service and Windows Search indexing (Explorer file search gets slower) and stops Defender scanning `AppData\Local\blood` and `kache`, after asking for administrator rights once. It records what Defender scans before and after into `~\.compute-fleet\quiet-windows.log`; `-Undo` puts back exactly what it changed. `quiet-windows.test.ps1` runs apply and undo against a fake machine.
 
+## T3 workers on this PC (`pc-workers`)
+
+`tools/pc-sandbox/pc-workers on` starts a second T3 server on a Windows PC and links it to the main T3, which can then start chats on it. All of them share one Windows Job Object (`pc-sandbox.ts`), not a virtual machine: they take the CPU that is idle, back off when the PC gets busy, and drop to 15% during a game. Memory stops at 32 GB. They can reach the owner's files.
+
+```bash
+pc-workers on              # fluid CPU, 32 GB; `on 60 16` fixes it at 60% and 16 GB, also while it runs
+pc-workers status
+pc-workers off
+```
+
+Each start takes the T3 version the main T3 runs. It does not start by itself after a reboot.
+
 ## Local NVIDIA GPU Broker (`compute gpu`)
 
 On a workstation with an NVIDIA GPU, `compute gpu` runs an event-driven loopback broker (`127.0.0.1:3778`) that arbitrates VRAM across three strict tiers without polling loops or hard-coded kill lists:
