@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Lends this PC to T3: one shared slice (a second T3 server, no virtual machine) that the main T3 starts chats on.
+#   pc-workers on [cpu%] [ram GB]    default fluid and 32: it takes what is idle and backs off when the PC gets busy
+#                                    a cpu% under 100 fixes it there; also changes both while it runs
+#   pc-workers off | status
+# Each start first takes the T3 version the main T3 runs. A game takes it down to 15% of the CPU by itself. Its data is ~/.t3-pc-sandbox.
+set -euo pipefail
+here=$(dirname "$(readlink -f "$0")")
+box() { bun "$(cygpath -w "$here/pc-sandbox.ts")" "$@"; }
+link=$HOME/.compute-fleet/pc-workers-link.pid
+linked() { [ -f "$link" ] && tasklist.exe //fi "PID eq $(cat "$link")" //fo csv //nh 2>/dev/null | grep -qi '"ssh.exe"'; }
+# The chats here run on the same T3 as the main one, copied from it.
+same_version() {
+  local store name new old
+  store=$(cygpath -u "$LOCALAPPDATA")/CustomT3
+  name=$(ssh -n -o BatchMode=yes t3 'cat ~/.local/bin/t3' | grep -o 'custom-t3/[^/ ]*' | head -1 | cut -d/ -f2)
+  [ -n "$name" ] || { echo "cannot read which version the main T3 runs" >&2; return 1; }
+  new=$store/$name
+  if [ ! -f "$new/ready" ]; then
+    rm -rf "$new"; mkdir -p "$new"
+    ssh -n -o BatchMode=yes t3 "tar -C ~/.local/share/custom-t3/$name --exclude=./node_modules --exclude=./resource-monitor --exclude=./lib -cz ." | tar -xz -C "$new"
+    node -e '
+      const fs = require("fs"), dir = process.argv[1];
+      const { dependencies } = JSON.parse(fs.readFileSync(dir + "/release.json", "utf8"));
+      fs.writeFileSync(dir + "/package.json", JSON.stringify({ name: "t3-pc", private: true, type: "module", dependencies }));' "$(cygpath -w "$new")"
+    (cd "$new" && npm install --silent --no-audit --no-fund --prefer-offline)
+    touch "$new/ready"
+  fi
+  printf '@echo off\r\n"%s" "%s" %%*\r\n' "$(node -p process.execPath)" "$(cygpath -w "$new/bin.mjs")" >"$store/sandbox.cmd"
+  for old in "$store"/*/; do [ "$(basename "$old")" = "$name" ] || rm -rf "$old"; done
+  echo "T3 $name"
+}
+case "${1:-status}" in
+  on)
+    cpu=${2:-100} ram=$((${3:-32} * 1024))
+    if box status | grep -q "running on"; then box limits --cpu-pct "$cpu" --ram-mb "$ram"
+    else same_version; box start --no-hub --cpu-pct "$cpu" --ram-mb "$ram"; fi
+    linked || node -e '
+      const c = require("child_process").spawn("C:/Windows/System32/OpenSSH/ssh.exe",
+        ["-N", "-R", "127.0.0.1:3774:127.0.0.1:3774", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+         "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes", "t3"], { detached: true, stdio: "ignore", windowsHide: true });
+      require("fs").writeFileSync(process.argv[1], String(c.pid)); c.unref();' "$(cygpath -w "$link")"
+    for _ in 1 2 3 4 5 6 7 8; do
+      ssh -n -o BatchMode=yes t3 'curl -fsS -m 3 -o /dev/null http://127.0.0.1:3774/api/auth/session' 2>/dev/null && { echo "the main T3 reaches this PC"; exit 0; }
+      sleep 1
+    done
+    echo "this PC's T3 runs, but the main T3 cannot reach it" >&2; exit 1 ;;
+  off)
+    ! linked || taskkill.exe //f //pid "$(cat "$link")" >/dev/null
+    rm -f "$link"
+    box stop ;;
+  status)
+    box status
+    linked && echo "  link to the main T3: up" || echo "  link to the main T3: down" ;;
+  *) sed -n '2,6p' "$0"; exit 2 ;;
+esac
