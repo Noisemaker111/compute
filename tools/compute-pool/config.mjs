@@ -28,6 +28,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   boat: Object.freeze({
     snapshot: "",
   }),
+  instabox: Object.freeze({
+    snapshot: "t3os-base",
+    autoSuspend: "10m",
+  }),
   cloudflare: Object.freeze({
     teamDomain: "",
     allowedEmails: Object.freeze([]),
@@ -77,6 +81,8 @@ function mergeConfigShape(base, patch = {}) {
   const pg = p.gcp && typeof p.gcp === "object" ? p.gcp : {};
   const bb = b.boat && typeof b.boat === "object" ? b.boat : DEFAULT_CONFIG.boat;
   const pb = p.boat && typeof p.boat === "object" ? p.boat : {};
+  const bi = b.instabox && typeof b.instabox === "object" ? b.instabox : DEFAULT_CONFIG.instabox;
+  const pi = p.instabox && typeof p.instabox === "object" ? p.instabox : {};
   const bc = b.cloudflare && typeof b.cloudflare === "object" ? b.cloudflare : DEFAULT_CONFIG.cloudflare;
   const pc = p.cloudflare && typeof p.cloudflare === "object" ? p.cloudflare : {};
 
@@ -104,6 +110,10 @@ function mergeConfigShape(base, patch = {}) {
     },
     boat: {
       snapshot: cleanStr(pb.snapshot !== undefined ? pb.snapshot : bb.snapshot, DEFAULT_CONFIG.boat.snapshot),
+    },
+    instabox: {
+      snapshot: cleanStr(pi.snapshot !== undefined ? pi.snapshot : bi.snapshot, DEFAULT_CONFIG.instabox.snapshot),
+      autoSuspend: cleanStr(pi.autoSuspend !== undefined ? pi.autoSuspend : bi.autoSuspend, DEFAULT_CONFIG.instabox.autoSuspend) || DEFAULT_CONFIG.instabox.autoSuspend,
     },
     cloudflare: {
       teamDomain: cleanUrl(pc.teamDomain !== undefined ? pc.teamDomain : bc.teamDomain),
@@ -150,6 +160,10 @@ export function readConfig(env = process.env) {
     },
     boat: {
       ...(env?.COMPUTE_BOAT_SNAPSHOT ? { snapshot: env.COMPUTE_BOAT_SNAPSHOT } : {}),
+    },
+    instabox: {
+      ...(env?.COMPUTE_INSTABOX_SNAPSHOT ? { snapshot: env.COMPUTE_INSTABOX_SNAPSHOT } : {}),
+      ...(env?.COMPUTE_INSTABOX_AUTO_SUSPEND ? { autoSuspend: env.COMPUTE_INSTABOX_AUTO_SUSPEND } : {}),
     },
     cloudflare: {
       ...(env?.CF_ACCESS_TEAM_DOMAIN ? { teamDomain: env.CF_ACCESS_TEAM_DOMAIN } : {}),
@@ -220,6 +234,16 @@ export function configuredVpsAlias(env = process.env) {
 /** Configured Boat.dev base snapshot name (default ""). */
 export function configuredBoatSnapshot(env = process.env) {
   return readConfig(env).boat.snapshot || "";
+}
+
+/** Configured InstaBox base snapshot name (default "t3os-base"). */
+export function configuredInstaboxSnapshot(env = process.env) {
+  return readConfig(env).instabox.snapshot || DEFAULT_CONFIG.instabox.snapshot;
+}
+
+/** Configured InstaBox idle auto-suspend duration (default "10m"). */
+export function configuredInstaboxAutoSuspend(env = process.env) {
+  return readConfig(env).instabox.autoSuspend || DEFAULT_CONFIG.instabox.autoSuspend;
 }
 
 /** The job account can use a separate SSH alias from the administrative account. */

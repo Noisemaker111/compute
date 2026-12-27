@@ -16,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BOAT_DEADLINE, BOAT_HOUR_USD, BOAT_TYPES, boatLine } from "./boat.mjs";
+import { INSTABOX_SPECS, instaboxLine } from "./instabox.mjs";
 import { gcpBalance, gcpBalanceLines } from "./capacity.mjs";
 import { ownerLabel, readConfig } from "./config.mjs";
 import { GCP_CPUS, GCP_GPUS, gcpInventoryLines, hourlyUsd } from "./gcp.mjs";
@@ -43,6 +44,7 @@ export const PROVIDERS = [
   { id: "gcp", name: "Google Cloud Spot", billing: "free credit only", marginal: "$/h by machine, from free credit", wired: true },
   { id: "pc", name: "Local workstation GPU", billing: "local", marginal: "$0 per job, only when asked and no game is active", wired: true },
   { id: "boat", name: "Boat.dev", billing: "prepaid plan hours; wallet never used", marginal: "$0 extra from plan hours (small 0.5x, default 1x, large 2x)", wired: true },
+  { id: "instabox", name: "InstaBox", billing: "Pro plan monthly credit; auto-pause to $0/h idle", marginal: "included allowance; warm snapshot t3os-base", wired: true },
 ];
 
 /** The provider id of a place: vps, fleet:<id>, colab:<session>, gcp:<vm>, boat:<sandbox>, pc, pc:gpu. */
@@ -68,6 +70,9 @@ export function receipt({ place, tier, billedMs, usdH, rate }) {
   if (p === "boat") {
     const planH = (rate ?? 1) * h;
     return { usd: 0, cu: 0, planH, text: `$0.00 extra (Boat ${tier || "VM"}, ~${planH.toFixed(planH < 0.1 ? 3 : 2)} plan h, worth ~$${(planH * BOAT_HOUR_USD).toFixed(3)})` };
+  }
+  if (p === "instabox") {
+    return { usd: 0, cu: 0, text: `InstaBox (${tier || "VM"}, ${(h * 60).toFixed(1)} min, auto-pause $0/h idle)` };
   }
   if (p === "vps") return { usd: 0, cu: 0, text: `$0.00 (VPS, $${VPS_MONTHLY_USD}/mo flat)` };
   if (p === "fleet") return { usd: 0, cu: 0, text: "$0.00 (fleet machine)" };
@@ -164,7 +169,7 @@ const paceLine = (p, text) => (p.needPerDay == null ? `  pace: ${text.expired}` 
 const fmtUsage = (s) => (s ? `${s.jobs} jobs, ${s.hours.toFixed(1)} h${s.usd ? `, $${s.usd.toFixed(2)}` : ""}${s.cu ? `, ${s.cu.toFixed(1)} CU` : ""}` : "none");
 
 /** Lines for `compute cost`. snap: { vps, colab, gcp, pc } probes (any may be missing); rows: the ledger. */
-export function costLines({ vps, colab, gcp, boat, cloudflare, pc, gcpPrices, rows, capacity = null, now = Date.now() }) {
+export function costLines({ vps, colab, gcp, boat, instabox, cloudflare, pc, gcpPrices, rows, capacity = null, now = Date.now() }) {
   const d1 = summarizeUsage(rows, { days: 1, now });
   const d30 = summarizeUsage(rows, { days: 30, now });
   const d7 = summarizeUsage(rows, { days: 7, now });
@@ -234,6 +239,10 @@ export function costLines({ vps, colab, gcp, boat, cloudflare, pc, gcpPrices, ro
       }
     }
     L.push(`  ${use("boat")}`);
+  }
+  if (instabox !== undefined) {
+    L.push(instaboxLine(instabox));
+    L.push(`  ${use("instabox")}`);
   }
   if (d30.fleet) L.push(`Fleet machines: $0/h | ${use("fleet")}`);
   for (const p of PROVIDERS.filter((x) => !x.wired)) L.push(`${p.name}: ${p.billing} | not wired into the pool (${p.note})`);

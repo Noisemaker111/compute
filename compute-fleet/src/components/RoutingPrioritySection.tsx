@@ -26,6 +26,7 @@ export interface RoutingRow {
 const FIXED: Record<string, { label: string; detail: string }> = {
   vps: { label: "Remote Linux host", detail: "Always-on Linux server, flat monthly" },
   boat: { label: "Boat.dev", detail: "VMs from paid plan hours" },
+  instabox: { label: "InstaBox", detail: "Warm-snapshot sandboxes, auto-pause $0/h idle" },
   colab: { label: "Google Colab", detail: "Colab sessions, compute units" },
   gcp: { label: "GCP Spot", detail: "Spot VMs from free credit" },
   pc: { label: "Owner's PC", detail: "Only when idle, never while gaming" },

@@ -27,8 +27,8 @@ const policy = (p: Partial<RoutingPolicy>): RoutingPolicy => ({ cpuOrder: [], gp
 describe("routing priority rows", () => {
   it("lists every routable place in the router's order; the VPS node and the PC sandbox are not separate rows", () => {
     const rows = routingRows("cpu", undefined, [vps, sandbox, node("f1", "Friend PC")], places);
-    expect(rows.map((r) => r.key)).toEqual(["vps", "boat", "fleet:f1", "colab", "pc", "gcp"]);
-    expect(rows.map((r) => r.status)).toEqual(["Ready", "Busy", "Ready", "No report yet", "When idle", "No report yet"]);
+    expect(rows.map((r) => r.key)).toEqual(["vps", "boat", "instabox", "fleet:f1", "colab", "pc", "gcp"]);
+    expect(rows.map((r) => r.status)).toEqual(["Ready", "Busy", "No report yet", "Ready", "No report yet", "When idle", "No report yet"]);
     const gpu = routingRows("gpu", policy({ gpuOrder: ["fleet:f1"] }), [vps, node("f1", "Friend PC")], places);
     expect(gpu.map((r) => r.key)).toEqual(["fleet:f1", "colab", "gcp", "pc"]);
     expect(gpu[0].detail).toBe("16 cores · 32 GB RAM · RTX 4080 16 GB");

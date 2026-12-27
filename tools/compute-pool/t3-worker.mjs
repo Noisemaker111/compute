@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import os from "node:os";
 import path from "node:path";
 import { BOAT_TYPES, boatGuard, boatRun, readBilling } from "./boat.mjs";
+import { INSTABOX_AUTO_SUSPEND, INSTABOX_DEFAULT_SNAPSHOT, instaboxGuard, instaboxRun, instaboxSpecFor, parseInstaboxJson, readUsage as readInstaboxUsage } from "./instabox.mjs";
 import { checkGcpStartGuards, cpuImageArgs, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, gcloudRun, hourlyUsd, listVms, loadGcpConfig, loadPrices, specOfMachine } from "./gcp.mjs";
 import { fetchOfficialGcpCredits } from "./gcp-credits.mjs";
 import { namesHost, retiringHosts } from "./retired-hosts.mjs";
@@ -32,7 +33,7 @@ export const workerStateFile = () => process.env.COMPUTE_T3_WORKERS_STATE_FILE |
 export const DEFAULT_WORKER_LOCAL_PORT = 13773;
 
 export const WORKER_HOST_DEFAULTS = {
-  driver: "ssh", // "gcp" | "boat" | "ssh"
+  driver: "ssh", // "gcp" | "boat" | "instabox" | "ssh"
   label: "cloud-worker-1",
   localPort: DEFAULT_WORKER_LOCAL_PORT,
   remotePort: 3773,
@@ -51,6 +52,13 @@ export const WORKER_HOST_DEFAULTS = {
     name: "t3-worker-1",
     type: "large",
     ttlSeconds: 3600,
+  },
+  instabox: {
+    name: "t3-worker-1",
+    snapshot: INSTABOX_DEFAULT_SNAPSHOT,
+    vcpus: 4,
+    memMiB: 8192,
+    autoSuspend: INSTABOX_AUTO_SUSPEND,
   },
   ssh: {
     host: "",
@@ -117,6 +125,7 @@ export function resolveWorkerHost(name = null, file = workerConfigFile()) {
     id: key,
     gcp: { ...WORKER_HOST_DEFAULTS.gcp, ...(h.gcp || {}) },
     boat: { ...WORKER_HOST_DEFAULTS.boat, ...(h.boat || {}) },
+    instabox: { ...WORKER_HOST_DEFAULTS.instabox, ...(h.instabox || {}) },
     ssh: { ...WORKER_HOST_DEFAULTS.ssh, ...(h.ssh || {}) },
   };
 }
@@ -162,11 +171,14 @@ export function gcpWorkerCreateArgs(host, gcpCfg, { keysFile, fromSnapshot = fal
 }
 
 /** Local encrypted tunnel argv (never opens a public T3 port on the remote host). */
-export function tunnelCommand(host, { ip = null, boatId = null } = {}) {
+export function tunnelCommand(host, { ip = null, boatId = null, instaboxId = null } = {}) {
   const lp = Number(host.localPort) || DEFAULT_WORKER_LOCAL_PORT;
   const rp = Number(host.remotePort) || 3773;
   if (host.driver === "boat") {
     return { bin: "boat", args: ["forward", boatId || host.boat.name, `${lp}:${rp}`] };
+  }
+  if (host.driver === "instabox") {
+    return { bin: "instabox", args: ["port-forward", instaboxId || host.instabox.name, `${lp}:${rp}`] };
   }
   const target = host.driver === "gcp"
     ? `${host.user || "t3worker"}@${ip || host.ssh?.host || host.gcp.name}`
@@ -222,9 +234,11 @@ export async function workerHostUp(host, {
   prices = loadPrices(),
   runGcloud = gcloudRun,
   runBoat = boatRun,
+  runInstabox = instaboxRun,
   officialCredits,
   fetchOfficial = fetchOfficialGcpCredits,
   billingReader = readBilling,
+  instaboxUsageReader = readInstaboxUsage,
   now = Date.now(),
   log = console.error,
 } = {}) {
@@ -300,6 +314,51 @@ export async function workerHostUp(host, {
     return { ok: true, status: "RUNNING", boatId: parsed.id || host.boat.name, started: true, created: true, url: `http://127.0.0.1:${host.localPort}` };
   }
 
+  if (host.driver === "instabox") {
+    const rawUsage = await instaboxUsageReader({ run: runInstabox });
+    const usage = rawUsage && "usage" in rawUsage ? (rawUsage.ok ? rawUsage.usage : null) : rawUsage;
+    const ib = { ...WORKER_HOST_DEFAULTS.instabox, ...(host.instabox || {}) };
+    const listRes = await runInstabox(["ls", "--json"]);
+    const rawList = listRes.ok ? parseInstaboxJson(listRes.out) : [];
+    const sandboxes = Array.isArray(rawList) ? rawList : Array.isArray(rawList?.sandboxes) ? rawList.sandboxes : [];
+    const existing = sandboxes.find((s) => s.name === ib.name || s.id === ib.name);
+    const state = String(existing?.state ?? existing?.status ?? "").toLowerCase();
+    if (existing && state === "running") {
+      return { ok: true, status: "RUNNING", instaboxId: existing.id, started: false, url: `http://127.0.0.1:${host.localPort}` };
+    }
+    const spec = instaboxSpecFor({ cores: ib.vcpus, ramGb: Math.max(1, Math.round((ib.memMiB || 8192) / 1024) - 1) }, usage);
+    const guard = instaboxGuard(usage, { spec, isResume: Boolean(existing) });
+    if (!guard.ok) {
+      return { ok: false, blockedBy: "instabox-guard", reason: `refused to start InstaBox worker ${ib.name}: ${guard.reason}` };
+    }
+    if (existing && (state === "suspended" || state === "paused")) {
+      const res = await runInstabox(["resume", existing.id]);
+      if (!res.ok) return { ok: false, reason: `instabox resume ${existing.id}: ${res.err.split(/\r?\n/).pop()}` };
+      log(`resumed paused InstaBox worker ${ib.name} (${existing.id})`);
+      return { ok: true, status: "RUNNING", instaboxId: existing.id, started: true, resumed: true, url: `http://127.0.0.1:${host.localPort}` };
+    }
+    if (existing && state === "stopped") {
+      const res = await runInstabox(["start", existing.id]);
+      if (!res.ok) return { ok: false, reason: `instabox start ${existing.id}: ${res.err.split(/\r?\n/).pop()}` };
+      log(`started stopped InstaBox worker ${ib.name} (${existing.id})`);
+      return { ok: true, status: "RUNNING", instaboxId: existing.id, started: true, url: `http://127.0.0.1:${host.localPort}` };
+    }
+    const createArgs = [
+      "create",
+      "--name", ib.name,
+      ...(ib.snapshot && ib.snapshot !== "none" ? ["--snapshot", ib.snapshot] : ["--template", "universal"]),
+      "--vcpus", String(ib.vcpus || 4),
+      "--mem-mib", String(ib.memMiB || 8192),
+      "--auto-suspend", String(ib.autoSuspend || INSTABOX_AUTO_SUSPEND),
+      "--json",
+    ];
+    const created = await runInstabox(createArgs);
+    if (!created.ok) return { ok: false, reason: `instabox create ${ib.name}: ${created.err.split(/\r?\n/).pop()}` };
+    const parsed = parseInstaboxJson(created.out) || {};
+    log(`created InstaBox worker ${ib.name} (${parsed.id || ib.name}, snapshot:${ib.snapshot}, auto-suspend ${ib.autoSuspend})`);
+    return { ok: true, status: "RUNNING", instaboxId: parsed.id || ib.name, started: true, created: true, url: `http://127.0.0.1:${host.localPort}` };
+  }
+
   // Static flat-rate SSH host (Linveo, OVH, Hop One, dedicated VPS, etc.)
   return { ok: true, status: "RUNNING", started: false, url: `http://127.0.0.1:${host.localPort}` };
 }
@@ -315,7 +374,7 @@ export function evaluateIdleStop({ activeCount, lastActiveAt, idleStopMin = 20, 
   }
   const refMs = lastActiveAt ? Date.parse(lastActiveAt) : now;
   const idleMinutes = Number.isFinite(refMs) ? Math.max(0, (now - refMs) / 60_000) : 0;
-  const stoppable = driver === "gcp" || driver === "boat";
+  const stoppable = driver === "gcp" || driver === "boat" || driver === "instabox";
   const shouldStop = stoppable && idleStopMin > 0 && idleMinutes >= idleStopMin;
   return {
     idle: true,
@@ -334,6 +393,7 @@ export async function workerHostStop(host, {
   gcpCfg = loadGcpConfig(),
   runGcloud = gcloudRun,
   runBoat = boatRun,
+  runInstabox = instaboxRun,
   runCheckpoint = null,
   log = console.error,
 } = {}) {
@@ -353,6 +413,12 @@ export async function workerHostStop(host, {
     if (!r.ok) return { ok: false, checkpoint, reason: `boat stop ${host.boat.name}: ${r.err.split(/\r?\n/).pop()}` };
     log(`stopped & snapshotted Boat worker ${host.boat.name} ($0/h idle)`);
     return { ok: true, stopped: true, checkpoint };
+  }
+  if (host.driver === "instabox") {
+    const r = await runInstabox(["suspend", host.instabox.name]);
+    if (!r.ok) return { ok: false, checkpoint, reason: `instabox suspend ${host.instabox.name}: ${r.err.split(/\r?\n/).pop()}` };
+    log(`paused InstaBox worker ${host.instabox.name} ($0/h idle, memory & disk preserved)`);
+    return { ok: true, stopped: true, paused: true, checkpoint };
   }
   return { ok: true, stopped: false, checkpoint, note: "flat-rate SSH host stays warm ($0/h marginal)" };
 }

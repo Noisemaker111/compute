@@ -28,6 +28,7 @@
 
 import { rankKeys } from "./cost-order.mjs";
 import { BOAT_TYPES, boatGuard, boatWarmGuard, isWarmSandboxNearExpiry, isWarmSandboxReady, parseWarmName, typeFor } from "./boat.mjs";
+import { INSTABOX_DEFAULT_SNAPSHOT, instaboxGuard, instaboxSpecFor } from "./instabox.mjs";
 import { colabBackoff, isColabWarmBusy } from "./colab.mjs";
 import { FALLBACK_PRICES, GCP_EXECUTION_DISABLED, GCP_EXECUTION_DISABLED_REASON, hourlyUsd, machineFor } from "./gcp.mjs";
 import { orderByFit } from "./fit.mjs";
@@ -225,7 +226,7 @@ export function orderedPlaceKeys(need, snap = {}, candidateKeys = []) {
   // elastic overflow, the idle PC before a GCP VM (minutes to boot, real credit). GPU: the PC only when asked, so last.
   let defaults = need?.gpu
     ? ["colab", ...fleetKeys, ...(GCP_EXECUTION_DISABLED ? [] : ["gcp"])]
-    : ["vps", "boat", ...fleetKeys, "colab", "pc", ...(GCP_EXECUTION_DISABLED ? [] : ["gcp"])];
+    : ["vps", "boat", "instabox", ...fleetKeys, "colab", "pc", ...(GCP_EXECUTION_DISABLED ? [] : ["gcp"])];
   for (const p of snap.extraProviders || []) defaults.push(p.id);
   if (need?.gpu) defaults.push("pc");
   for (const key of candidateKeys) {
@@ -559,12 +560,12 @@ export function runnersFor(runners, cwd) {
  * taken by one job at a time. The VPS, the PC and fleet machines are shared with other work, so a quiet job is never
  * put there, however idle they look: from a box with no route to a VM it fails and names what is missing.
  */
-export const QUIET_KINDS = new Set(["boat", "colab", "gcp"]);
+export const QUIET_KINDS = new Set(["boat", "instabox", "colab", "gcp"]);
 
 /** One line for a job no place could take: with `quiet`, which route to a machine of its own is missing here. */
 export function quietMissing(need, notes) {
   if (!need?.quiet) return "";
-  const missing = notes.filter((n) => /^(boat|colab|gcp)\b/.test(n));
+  const missing = notes.filter((n) => /^(boat|instabox|colab|gcp)\b/.test(n));
   const detail = missing.length ? ` (${missing.join("; ")})` : "";
   return `; no route from here to a machine of its own${detail} — quiet is for exclusive timed benchmarks (skips shared fleet servers and the VPS); drop quiet to share Boat and fleet servers`;
 }
@@ -724,6 +725,30 @@ function buildRaw(need, snap) {
           why: spec
             ? `new Boat ${spec.type} VM (${spec.vcpu} vCPU, ${spec.ramGb} GB) from paid plan hours (${boat.billing.planHoursLeft.toFixed(0)} h left), $0 extra`
             : "new Boat VM from paid plan hours, $0 extra",
+        });
+    }
+
+    // InstaBox: per-job Linux sandbox booted from warm golden snapshot (default t3os-base), auto-paused to $0/h idle.
+    const instabox = snap.instabox;
+    const instaboxSkip = capabilitySkip(need, instabox, "linux");
+    if (instabox?.deferred || instabox === undefined) { /* not probed or not configured: skip silently */ }
+    else if (instaboxSkip) notes.push(`instabox: ${instaboxSkip}`);
+    else if (!instabox?.available) notes.push(`instabox: ${instabox?.error || "CLI not available on this machine"}`);
+    else {
+      const ibReqCores = jobCores(need);
+      const ibReqRam = need?.ramGb ?? DEFAULT_CPU_RAM_GB;
+      const ibSpec = instaboxSpecFor({ ...need, cores: ibReqCores, ramGb: ibReqRam }, instabox.usage);
+      const ibGuard = instabox.usage ? instaboxGuard(instabox.usage, { spec: ibSpec }) : { ok: true };
+      if (!ibGuard.ok) notes.push(`instabox: ${ibGuard.reason}`);
+      else
+        out.push({
+          place: "instabox:new",
+          exclusive: Boolean(need.quiet),
+          kind: "instabox",
+          spec: ibSpec,
+          why: ibSpec
+            ? `new InstaBox ${ibSpec.vcpus} vCPU/${ibSpec.ramGb} GB sandbox (snapshot:${instabox.snapshot || INSTABOX_DEFAULT_SNAPSHOT}, auto-pause $0/h idle)`
+            : `new InstaBox sandbox (snapshot:${instabox.snapshot || INSTABOX_DEFAULT_SNAPSHOT}, auto-pause $0/h idle)`,
         });
     }
 
