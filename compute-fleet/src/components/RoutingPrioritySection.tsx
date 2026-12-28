@@ -39,10 +39,10 @@ function isVpsNode(n: FleetNode): boolean {
   return mentionsRole(`${n.id} ${n.label} ${n.hardware.hostname}`, GAME_HOST);
 }
 
-/** Fleet machines the router can use: not the VPS's own node, not the PC's T3 sandbox (same filter as place.mjs). */
+/** Fleet machines the router can use: not the VPS's own node (same filter as place.mjs). */
 export function routableFleet(nodes: FleetNode[]): FleetNode[] {
   return nodes
-    .filter((n) => !isVpsNode(n) && n.id !== "pc-sandbox" && !n.caps?.includes("t3-sandbox") && !n.caps?.includes("pc-sandbox"))
+    .filter((n) => !isVpsNode(n))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 

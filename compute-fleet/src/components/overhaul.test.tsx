@@ -3,14 +3,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { TopCommandChrome } from "../App";
 import type { FleetNode, TelemetryPoint } from "../liveTypes";
-import { node, place, proc } from "../testFixtures";
+import { node, place } from "../testFixtures";
 import { LiveMachinesSection, sparkSpanMin } from "./LiveMachinesSection";
 import { buildTrendSeries, LiveTrendsPanel, machinesForTrends, type TrendMachine } from "./LiveTrendsPanel";
 
 const now = Date.parse("2026-12-10T06:00:00Z");
 const pt = (t: number, over: Partial<TelemetryPoint> = {}): TelemetryPoint => ({ t, cpuPct: 20, ramUsedGb: 12, cpuTempC: 55, gpuUtilPct: 10, gpuTempC: 48, vramUsedGb: 2, ...over });
 const machine = (id: string, history: TelemetryPoint[], over: Partial<TrendMachine> = {}): TrendMachine => ({ id, label: id, color: "#2563EB", history, ramTotalGb: 64, vramTotalGb: 8, gpuTempCapC: 75, ...over });
-const shells = Array.from({ length: 20 }, (_, i) => proc(4000 + i, ["conhost.exe", "bash.exe", "cmd.exe", "ssh.exe"][i % 4], 2));
 
 describe("buildTrendSeries", () => {
   const hist = [pt(now - 6000), pt(now - 3000), pt(now)];

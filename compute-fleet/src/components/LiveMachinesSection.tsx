@@ -16,8 +16,7 @@ import {
   placeClassOf,
   thermalLevel,
 } from "../format";
-import { hardwareMetaOf, isPoolJob, projectsMatch, WORKER_OS_LABEL, type FleetNode, type GpuServiceLease, type TelemetryPoint } from "../liveTypes";
-import { hostLoadDetail } from "../processGroups";
+import { hardwareMetaOf, projectsMatch, WORKER_OS_LABEL, type FleetNode, type GpuServiceLease, type TelemetryPoint } from "../liveTypes";
 import { GpuApisContext } from "./HardwareShells";
 import { MachineControlDrawer } from "./MachineControlDrawer";
 import {
@@ -199,8 +198,6 @@ export function LiveMachinesSection(props: LiveMachinesSectionProps) {
     return online.map((place) => {
       const { node, envVerify } = (place.fleetNodeId && nodeById.get(place.fleetNodeId)) || {};
       const jobs = jobsForPlace(place, runningJobs);
-      const processes = jobs.filter((j) => !isPoolJob(j));
-      const poolJobs = jobs.filter(isPoolJob);
       const hw = hardwareMetaOf(place, node);
       const activeLease = activeLeaseForPlace(place, gpuLeases);
       const history = historyByPlace[place.id] ?? [];
@@ -209,7 +206,6 @@ export function LiveMachinesSection(props: LiveMachinesSectionProps) {
         jobs,
         nowMs,
         hardwareMeta: hw,
-        hostDetail: hostLoadDetail(processes),
       });
       const ramMatrix = buildRamMatrix(place, jobs);
       const vramMatrix = buildVramMatrix(place, jobs, activeLease);
@@ -218,7 +214,6 @@ export function LiveMachinesSection(props: LiveMachinesSectionProps) {
         node,
         envVerify,
         jobs,
-        poolJobs,
         hw,
         activeLease,
         history,
@@ -436,7 +431,7 @@ export function LiveMachinesSection(props: LiveMachinesSectionProps) {
               </div>
               <MachineControlDrawer
                 node={activeControlsMachine.node}
-                poolJobCount={activeControlsMachine.poolJobs.filter((j) => j.stoppable).length}
+                poolJobCount={activeControlsMachine.jobs.filter((j) => j.stoppable).length}
                 onPatch={props.onPatchLimits}
                 onStopAll={props.onStopAll}
                 onRemove={props.onRemoveNode}

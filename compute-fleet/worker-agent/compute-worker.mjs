@@ -629,8 +629,6 @@ async function ensureWinExec(hubUrl) {
   return null;
 }
 
-const gpuProbesDisabled = () => process.env.PC_SANDBOX_NO_GPU_PROBE === "1";
-
 function linuxHasRenderGpu() {
   try {
     return readdirSync("/sys/class/drm").some((entry) => /^renderD\d+$/.test(entry));
@@ -659,9 +657,9 @@ const D3D12_PROBE = [
   "if ([Compute.Probe]::D3D12CreateDevice([IntPtr]::Zero, 0xb000, [ref]$iid, [IntPtr]::Zero) -lt 0) { exit 1 }",
 ].join(" ");
 
-/** Startup-only probe, also used by the staged PC sandbox. Missing tools leave the API unadvertised. */
+/** Startup-only probe. Missing tools leave the API unadvertised. */
 export async function detectWorkerCapabilities({
-  platform = process.platform, nvidiaGpu = false, skipGpu = gpuProbesDisabled(), run = runAsync,
+  platform = process.platform, nvidiaGpu = false, run = runAsync,
   hasLavapipe = linuxHasLavapipe, hasRenderGpu = linuxHasRenderGpu,
 } = {}) {
   const linux = platform === "linux";
@@ -672,10 +670,10 @@ export async function detectWorkerCapabilities({
     run("rustup", ["target", "list", "--installed"]),
     run("rustc", ["-vV"]),
     linux || darwin ? run("x86_64-w64-mingw32-gcc", ["-dumpmachine"]) : noProbe,
-    !skipGpu && (linux || windows || darwin) ? run("vulkaninfo", ["--summary"]) : noProbe,
-    !skipGpu && windows ? run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", D3D12_PROBE], 5000) : noProbe,
-    !skipGpu && darwin ? run("system_profiler", ["SPDisplaysDataType", "-json"], 5000) : noProbe,
-    !skipGpu && linux ? run("rocminfo", []) : noProbe,
+    (linux || windows || darwin) ? run("vulkaninfo", ["--summary"]) : noProbe,
+    windows ? run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", D3D12_PROBE], 5000) : noProbe,
+    darwin ? run("system_profiler", ["SPDisplaysDataType", "-json"], 5000) : noProbe,
+    linux ? run("rocminfo", []) : noProbe,
     nvidiaGpu,
   ]);
   const host = /^host:\s+(\S+)/m.exec(rust.ok ? rust.stdout : "")?.[1];
@@ -683,12 +681,12 @@ export async function detectWorkerCapabilities({
   if (mingw.ok && mingw.stdout === "x86_64-w64-mingw32") crossTargets.add("x86_64-pc-windows-gnu");
 
   const devices = vulkan.ok ? [...vulkan.stdout.matchAll(/^\s*deviceType\s*=\s*PHYSICAL_DEVICE_TYPE_(\w+)/gm)].map((match) => match[1]) : [];
-  const softwareVulkan = devices.includes("CPU") || (!skipGpu && linux && devices.length === 0 && hasLavapipe());
+  const softwareVulkan = devices.includes("CPU") || (linux && devices.length === 0 && hasLavapipe());
   const hardwareVulkan = devices.some((type) => type !== "CPU");
-  const cuda = !skipGpu && Boolean(hasNvidia);
+  const cuda = Boolean(hasNvidia);
   const metalSupported = metal.ok && /"spdisplays_metal"\s*:\s*"(?:spdisplays_supported|spdisplays_metal[^"]*|Metal\s+[0-9][^"]*)"/i.test(metal.stdout);
   const rocmSupported = rocm.ok && /^\s*Device Type:\s*GPU\b/m.test(rocm.stdout);
-  const physicalGpu = cuda || hardwareVulkan || d3d12.ok || metalSupported || rocmSupported || (!skipGpu && linux && hasRenderGpu());
+  const physicalGpu = cuda || hardwareVulkan || d3d12.ok || metalSupported || rocmSupported || (linux && hasRenderGpu());
   const gpuApis = [];
   if (cuda) gpuApis.push("cuda");
   if (hardwareVulkan || softwareVulkan) gpuApis.push("vulkan");
@@ -722,7 +720,6 @@ let gpuChild = null;
 
 /** One NVIDIA stream for startup and live reads, with bounded restart on driver exit. */
 function startGpuTelemetry() {
-  if (gpuProbesDisabled()) return Promise.resolve(null);
   return new Promise((resolve) => {
     const deadline = setTimeout(() => resolve(latestGpu), 3500);
     const ready = () => {
@@ -2180,10 +2177,8 @@ async function main() {
   if (IS_WIN) {
     // Keep polling legacy Windows sensors independently of telemetry collection.
     setInterval(detectVisibleGame, 3000).unref();
-    if (!gpuProbesDisabled()) {
-      void readCpuTempC();
-      setInterval(readCpuTempC, 15_000).unref();
-    }
+    void readCpuTempC();
+    setInterval(readCpuTempC, 15_000).unref();
   }
   cachedHardware = await detectHardware(await firstGpu);
   const capabilities = await startupCapabilities;

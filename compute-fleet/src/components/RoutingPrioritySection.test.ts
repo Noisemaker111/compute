@@ -15,7 +15,6 @@ const node = (id: string, label: string, extra: Partial<FleetNode> = {}, limits:
   ...extra,
 });
 const vps = node("worker-west", "game-host", { hardware: { hostname: "game-host", platform: "linux", arch: "x64", cores: 12, ramTotalGb: 47, diskTotalGb: 400, gpuName: null, vramTotalGb: 0 } });
-const sandbox = node("pc-sandbox", "Owner's PC (Sandbox)", { caps: ["pc-sandbox"] });
 const at = "2026-12-09T00:00:00Z";
 const places = [
   { id: "vps", online: true, status: "ready", updatedAt: at },
@@ -25,8 +24,8 @@ const places = [
 const policy = (p: Partial<RoutingPolicy>): RoutingPolicy => ({ cpuOrder: [], gpuOrder: [], disabled: [], updatedAt: "2026-12-09T00:00:00Z", ...p });
 
 describe("routing priority rows", () => {
-  it("lists every routable place in the router's order; the VPS node and the PC sandbox are not separate rows", () => {
-    const rows = routingRows("cpu", undefined, [vps, sandbox, node("f1", "Friend PC")], places);
+  it("lists every routable place in the router's order; the VPS node is not a row of its own", () => {
+    const rows = routingRows("cpu", undefined, [vps, node("f1", "Friend PC")], places);
     expect(rows.map((r) => r.key)).toEqual(["vps", "boat", "instabox", "fleet:f1", "colab", "pc", "gcp"]);
     expect(rows.map((r) => r.status)).toEqual(["Ready", "Busy", "No report yet", "Ready", "No report yet", "When idle", "No report yet"]);
     const gpu = routingRows("gpu", policy({ gpuOrder: ["fleet:f1"] }), [vps, node("f1", "Friend PC")], places);

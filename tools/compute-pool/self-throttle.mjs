@@ -45,7 +45,7 @@ export const ALLOWED = [
   [/^tools\/compute-pool\/(?:vps-guard|door)\./, "Linux runner and game-host slices"],
   [/^tools\/compute-pool\/self-throttle(?:-exceptions)?\./, "this check and its exceptions list"],
   [/^tools\/compute-pool\/host-share\./, "the game host's share: every other login is idle-weight beside Jon's live game servers, on purpose (like vps-guard's game-host slice)"],
-  [/^tools\/compute\/(?:sandbox-bench|smoothness-bench|smooth)\./, "benches that measure what a priority class does to the desktop"],
+  [/^tools\/compute\/(?:smoothness-bench|smooth)\./, "benches that measure what a priority class does to the desktop"],
   [/^compute-fleet\/worker-agent\//, "a donor's machine (Compute Give): the donor sets the share they give, it is their PC; the owner's dedicated boxes get no quota (linuxCpuQuotaFor)"],
   [/^apps\/compute-give\//, "a donor's machine (Compute Give): the donor sets the share they give, it is their PC"],
 ];

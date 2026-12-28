@@ -64,14 +64,13 @@ export function placeClassOf(place: string): string {
 /** Ordered command -> project rules; the first match wins. Matched against the command plus any decoded inline script. */
 const REPO_RULES: Array<[RegExp, string]> = [
   [/\.stress\//, "stress"],
-  [/compute-fleet|compute-pool|compute-give|pc-sandbox/i, "compute"],
+  [/compute-fleet|compute-pool|compute-give/i, "compute"],
   [/\bgradlew?\b/i, "gradle"],
   [/llama-server/i, "inference"],
 ];
 
-/** What a process is when no project shows in its command (pc-sandbox processes, bare agent CLIs, the build cache). */
+/** What a process is when no project shows in its command (bare agent CLIs, the build cache). */
 const PROCESS_OWNER_RULES: Array<[RegExp, string]> = [
-  [/\bT3 Code\b/i, "t3-sandbox"],
   [/(?<![\w.-])claude(?:\.exe)?(?![\w-])/i, "claude"],
   [/(?<![\w.-])codex(?:\.exe)?(?![\w-])/i, "codex"],
   [/(?<![\w.-])opencode(?:\.exe)?(?![\w-])/i, "opencode"],
@@ -98,7 +97,7 @@ export function decodeInlineScriptHead(cmd: string, maxBytes = 400): string {
 
 /**
  * The project a job belongs to: the explicit repo when given, else the first project the command (or its decoded inline
- * script) names, else what the process is (t3-sandbox / claude / codex / kache...), else `fallback` (default "pool").
+ * script) names, else what the process is (claude / codex / kache...), else `fallback` (default "pool").
  * Never guesses "pool" for an unknown command.
  */
 export function cleanRepoName(repo: string | null | undefined, cmd?: string | null, fallback?: string): string {
@@ -135,53 +134,12 @@ function procBase(name: string): string {
 /** Sorts a process name or command head into agent, build, server, shell or job (PowerShell counts as a shell). */
 export function classifyProcess(name: string): JobCategory {
   const raw = String(name || "").trim();
-  if (/\bT3 Code\b/i.test(raw)) return "server";
   const base = procBase(raw.split(/\s+/)[0] || raw);
   if (base === "t3" || base === "t3-server") return "server";
   if (AGENT_PROCS.test(base)) return "agent";
   if (SHELL_PROCS.has(base) || base.startsWith("msys2")) return "shell";
   if (BUILD_PROCS.test(base)) return "build";
   return "job";
-}
-
-/** pc-sandbox reports each process as "name.exe (409 MB)": its name and MB, or null for any other command. */
-export function parseSandboxProcess(cmd: string): { name: string; memoryMb: number } | null {
-  const m = /^\s*([^\r\n]+?)\s*\((\d+(?:\.\d+)?)\s*MB\)\s*$/.exec(String(cmd || ""));
-  return m ? { name: m[1], memoryMb: Math.round(Number(m[2])) } : null;
-}
-
-/** A shell helper (conhost, cmd, bash, ...) holds no real compute; PowerShell only while it is tiny. */
-export function isBackgroundProcess(name: string, memoryMb?: number | null): boolean {
-  if (classifyProcess(name) !== "shell") return false;
-  const base = procBase(name);
-  if (base === "powershell" || base === "pwsh") return (memoryMb ?? 0) < 150;
-  return true;
-}
-
-const FRIENDLY_PROCS: Array<[RegExp, string]> = [
-  [/^claude$/, "Claude Code agent"],
-  [/^codex$/, "Codex agent"],
-  [/^opencode$/, "OpenCode agent"],
-  [/^(?:antigravity|agy)$/, "Antigravity agent"],
-  [/^gemini$/, "Gemini agent"],
-  [/^kache(?:-engine)?$/, "Kache build cache"],
-  [/^powershell$/, "PowerShell"],
-  [/^pwsh$/, "PowerShell 7"],
-  [/^(?:conhost|openconsole)$/, "Console host"],
-  [/^cmd$/, "cmd shell"],
-  [/^bash$/, "bash shell"],
-  [/^sh$/, "sh shell"],
-  [/^node$/, "Node.js"],
-  [/^bun$/, "Bun"],
-  [/^cargo$/, "Cargo"],
-  [/^javaw?$/, "Java"],
-];
-
-function friendlyProcessName(name: string): string {
-  if (/\bT3 Code\b/i.test(name)) return "T3 Sandbox Server";
-  const base = procBase(name);
-  for (const [re, label] of FRIENDLY_PROCS) if (re.test(base)) return label;
-  return String(name || "").trim().replace(/\.exe$/i, "") || "process";
 }
 
 const SHELL_NOISE =
@@ -207,8 +165,6 @@ function scriptFileClue(src: string): string | null {
 export function summarizeJobCmd(cmd: string): string {
   const raw = String(cmd || "").trim();
   if (!raw) return "job";
-  const proc = parseSandboxProcess(raw);
-  if (proc) return clip(`${friendlyProcessName(proc.name)} (${proc.memoryMb} MB)`);
 
   if (INLINE_SCRIPT_RE.test(raw)) {
     const runner = procBase(raw.split(/\s+/)[0] || "");
@@ -230,11 +186,6 @@ export function summarizeJobCmd(cmd: string): string {
     return clip((kept.length ? kept : parts).join(" && ") || body);
   }
   return clip(raw);
-}
-
-/** pc-sandbox (the local T3 sandbox on the owner's PC) reports raw processes rather than pool jobs. */
-export function isPcSandboxNode(node: Pick<FleetNode, "id" | "caps">): boolean {
-  return node.id === "pc-sandbox" || Boolean(node.caps?.includes("pc-sandbox"));
 }
 
 // ── Multi-metric telemetry history (FleetHub memory only, 0 DO storage writes) ─────────────────────────────────────
@@ -1010,32 +961,21 @@ function buildRunningJobs(
       estPlanHPerHour: cls === "boat" ? (l.estPlanHPerHour ?? 2) : 0,
       stoppable: true,
       displayCmd: summarizeJobCmd(l.cmd || l.need || "job"),
-      isBackground: false,
       category: jobCategoryOf(l.cmd || ""),
     });
   }
 
   for (const node of fleetNodes) {
     if (!node.online || !node.telemetry?.activeJobs?.length) continue;
-    const sandbox = isPcSandboxNode(node);
     const jobs = node.telemetry.activeJobs.filter((j) => !seen.has(j.jobId));
-    const sandboxCores = sandbox ? sandboxCoreShares(node, jobs) : null;
     for (const j of jobs) {
       seen.add(j.jobId);
-      const proc = sandbox ? parseSandboxProcess(j.cmd) : null;
-      const procName = proc?.name ?? j.cmd;
-      const repo = sandbox
-        ? cleanRepoName(null, procName, "pc-sandbox")
-        : cleanRepoName(isMeaningfulJobName(j.name) ? j.name : null, j.cmd, "pool");
+      const repo = cleanRepoName(isMeaningfulJobName(j.name) ? j.name : null, j.cmd, "pool");
       const sig = deriveSignature(j.cmd);
       const cls = isVpsNode(node) ? "vps" : "fleet";
       const stat = commandStats.get(`${repo}\u0000${sig}\u0000${cls}`) ?? commandStats.get(`${repo}\u0000${sig}`);
-      const category = sandbox ? classifyProcess(procName) : jobCategoryOf(j.cmd);
-      const isBackground = sandbox ? isBackgroundProcess(procName, proc?.memoryMb) : false;
-      const cores = sandbox
-        ? (sandboxCores!.get(j.jobId) ?? 0)
-        : Math.max(1, Math.min(node.limits.maxCores, typeof j.cores === "number" && j.cores > 0 ? j.cores : 4));
-      const ramGb = proc ? round1(proc.memoryMb / 1024) : Math.min(node.limits.maxRamGb, 4);
+      const cores = Math.max(1, Math.min(node.limits.maxCores, typeof j.cores === "number" && j.cores > 0 ? j.cores : 4));
+      const ramGb = Math.min(node.limits.maxRamGb, 4);
       out.push({
         id: j.jobId,
         source: "node",
@@ -1044,7 +984,7 @@ function buildRunningJobs(
         cmd: j.cmd,
         place: cls === "vps" ? "vps" : `fleet:${node.id}`,
         placeLabel: isVpsNode(node) ? `VPS ${node.label}` : node.label,
-        reason: sandbox ? `Process in the T3 sandbox on ${node.label}` : `Running directly on ${node.label} (${j.kind.toUpperCase()} worker)`,
+        reason: `Running directly on ${node.label} (${j.kind.toUpperCase()} worker)`,
         startedAt: j.startedAt,
         predP50Ms: stat?.p50Ms ?? null,
         predP90Ms: stat?.p90Ms ?? null,
@@ -1053,15 +993,13 @@ function buildRunningJobs(
         costLabel: "$0",
         stoppable: true,
         displayCmd: summarizeJobCmd(j.cmd),
-        isBackground,
-        ...(proc ? { procMemoryMb: proc.memoryMb } : {}),
-        category,
+        category: jobCategoryOf(j.cmd),
       });
     }
   }
 
-  // Newest first; background shell helpers sink below real work.
-  return out.sort((a, b) => Number(Boolean(a.isBackground)) - Number(Boolean(b.isBackground)) || Date.parse(b.startedAt) - Date.parse(a.startedAt));
+  // Newest first.
+  return out.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
 }
 
 /** A real job's category from its command head ("bun run check" -> build); a lone shell wrapper is still a job. */
@@ -1070,35 +1008,10 @@ function jobCategoryOf(cmd: string): PoolRunningJob["category"] {
   return c === "shell" ? "job" : c;
 }
 
-/** A worker's job name is a repo hint unless it is just a generated id or the sandbox tag. */
+/** A worker's job name is a repo hint unless it is just a generated id. */
 function isMeaningfulJobName(name: string | undefined): boolean {
   const n = String(name || "").trim();
-  return Boolean(n) && !/^(?:w-\d+|job-[\w-]+|pc-sandbox)$/i.test(n);
-}
-
-/**
- * pc-sandbox reports every process (conhost, bash, the T3 server...), not pool jobs. The sandbox's measured CPU share
- * (`cpuPct` of the whole machine) is the only real core count: it goes, rounded, to the non-background processes
- * (biggest memory first gets any remainder) and only when the sandbox is actually busy (>= 5%); idle = 0 cores each.
- */
-function sandboxCoreShares(node: FleetNode, jobs: Array<{ jobId: string; cmd: string }>): Map<string, number> {
-  const shares = new Map<string, number>();
-  const cpuPct = node.telemetry?.cpuPct ?? 0;
-  if (cpuPct < 5) return shares;
-  const active = jobs
-    .map((j) => ({ id: j.jobId, name: j.cmd, proc: parseSandboxProcess(j.cmd) }))
-    .filter((x) => !isBackgroundProcess(x.proc?.name ?? x.name, x.proc?.memoryMb))
-    .sort((a, b) => (b.proc?.memoryMb ?? 0) - (a.proc?.memoryMb ?? 0));
-  if (!active.length) return shares;
-  const busy = Math.min(node.hardware.cores, Math.max(1, Math.round((cpuPct / 100) * node.hardware.cores)));
-  const each = Math.floor(busy / active.length);
-  let extra = busy - each * active.length;
-  for (const a of active) {
-    const give = each + (extra > 0 ? 1 : 0);
-    if (extra > 0) extra--;
-    shares.set(a.id, give);
-  }
-  return shares;
+  return Boolean(n) && !/^(?:w-\d+|job-[\w-]+)$/i.test(n);
 }
 
 export function buildTrends(history: StoredPoolHistory, nowMs = Date.now()): {

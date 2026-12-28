@@ -1,27 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { HELD_COLOR, HOST_LOAD_COLOR, projectColor } from "../liveTypes";
-import { job, place, proc } from "../testFixtures";
+import { job, place } from "../testFixtures";
 import { buildCpuGroups, legendFromGroups } from "./coreGroups";
 import { buildGridLayout } from "./gridLayout";
 
 const now = Date.parse("2026-12-10T06:00:00Z");
-const shells = Array.from({ length: 20 }, (_, i) => proc(4000 + i, ["conhost.exe", "bash.exe", "cmd.exe"][i % 3], 2));
 
 describe("buildCpuGroups", () => {
-  it("never paints idle background shells (or reported processes) as core blocks", () => {
-    const groups = buildCpuGroups({ place: place({ cpuCoresInUse: 3 }), jobs: [...shells, proc(9001, "t3.exe", 409)], nowMs: now });
-    expect(groups.map((g) => g.id)).toEqual(["system"]);
-    expect(groups[0].units).toBe(3);
-    expect(groups[0].color).toBe(HOST_LOAD_COLOR);
-    expect(groups.some((g) => /conhost|bash|pool/.test(g.label))).toBe(false);
-  });
-
   it("gives each real job its project color and puts measured leftovers in host load", () => {
     const groups = buildCpuGroups({
       place: place({ cpuCoresInUse: 9, cpuCoresHeldForOwner: 4 }),
-      jobs: [job({ id: "a", repo: "renderer", cores: 4 }), job({ id: "b", repo: "build-tools", cores: 2 }), ...shells],
+      jobs: [job({ id: "a", repo: "renderer", cores: 4 }), job({ id: "b", repo: "build-tools", cores: 2 })],
       nowMs: now,
-      hostDetail: "T3 Sandbox Server",
     });
     expect(groups.map((g) => [g.id, g.units, g.color])).toEqual([
       ["held", 4, HELD_COLOR],
@@ -29,7 +19,6 @@ describe("buildCpuGroups", () => {
       ["job:b", 2, projectColor("build-tools")],
       ["system", 3, HOST_LOAD_COLOR],
     ]);
-    expect(groups[3].label).toContain("T3 Sandbox Server");
   });
 
   it("marks a just-started job as starting and returns nothing for an offline machine", () => {

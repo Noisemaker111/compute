@@ -48,7 +48,7 @@ The optional Fleet Hub runs on Cloudflare Workers. A `FleetHub` Durable Object c
 
 The SSH relay in `tools/compute-pool/ssh-mux.mjs` reuses a connection for concurrent jobs. Direct SSH is the fallback. Set `COMPUTE_SSH_MUX=0` to disable multiplexing. A remote working copy can persist between jobs, so [review the sync boundary](security.md#what-gets-synced) before choosing a host.
 
-On Windows, Blood builds the native supervisor in `tools/compute-supervise-blood/` as `win-supervise.exe` (zero Rust dependency). The CLI and the standard local T3 guard use Windows Job Objects. The separate C# helper handles optional restricted-token and local-user modes. A paired worker uses its own AppContainer helper unless the owner grants [timed host access](security.md#timed-full-pc-access) and the job asks for it.
+On Windows, Blood builds the native supervisor in `tools/compute-supervise-blood/` as `win-supervise.exe` (zero Rust dependency). The CLI, the host guard and [`pc-job`](machines.md#one-job-on-the-pc-from-the-server-pc-job) use Windows Job Objects. A paired worker uses its own AppContainer helper unless the owner grants [timed host access](security.md#timed-full-pc-access) and the job asks for it.
 
 On Linux, supervision uses a systemd scope when available or a process group otherwise. CPU and I/O weights depend on the machine’s controllers and host policy.
 

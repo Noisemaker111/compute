@@ -1,5 +1,5 @@
 // Inline fine-grained machine controls: Fluid/Away/Work/Gaming presets, 1-unit stepped sliders + direct numeric inputs,
-// auto-pause-on-game toggle, live sandbox scope notice, Pause/Resume, Stop all pool jobs, Copy owner link, and Remove.
+// auto-pause-on-game toggle, Pause/Resume, Stop all pool jobs, Copy owner link, and Remove.
 
 import { useEffect, useRef, useState } from "react";
 import {
@@ -164,7 +164,6 @@ export function MachineControlDrawer({ node, poolJobCount, onPatch, onStopAll, o
   const tempMax = draft.maxGpuTempC ?? GPU_TEMP_RANGE.default;
   const off = !draft.enabled;
   const isFluid = draft.enabled && cpuPct >= 100 && draft.maxCores >= hw.cores && draft.profile !== "away" && draft.profile !== "work" && draft.profile !== "gaming";
-  const isSandbox = (node.caps ?? []).includes("pc-sandbox") || node.id === "pc-sandbox";
   const activeGame = node.telemetry?.activeGame ?? null;
 
   const applyFluid = () => {
@@ -213,12 +212,6 @@ export function MachineControlDrawer({ node, poolJobCount, onPatch, onStopAll, o
           {save === "error" && <span className="text-[#c81e1e] font-semibold">Could not save</span>}
         </div>
       </div>
-
-      {isSandbox && (
-        <div className="mt-1.5 pl-2 py-1 border-l-2 border-[#d9480f] bg-[#f6f7f9] text-[11px] text-[#353942]" data-testid="sandbox-scope-note">
-          Controls apply to processes inside <span className="font-mono font-semibold text-[#14161a]">pc-sandbox</span> (Windows Job Object, automatic yield when gaming). Bare host apps and desktop threads outside the sandbox are not capped by these sliders.
-        </div>
-      )}
 
       <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-1">
         <button
@@ -307,7 +300,7 @@ export function MachineControlDrawer({ node, poolJobCount, onPatch, onStopAll, o
         <label className="flex items-center justify-between gap-2 pt-1 text-xs cursor-pointer select-none">
           <div>
             <div className="font-medium text-[#14161a]">Auto-yield when gaming</div>
-            <div className="text-[11px] text-[#585e6c]">Drops sandbox CPU &amp; releases GPU the instant a game starts</div>
+            <div className="text-[11px] text-[#585e6c]">Drops CPU &amp; releases GPU the instant a game starts</div>
           </div>
           <input
             type="checkbox"

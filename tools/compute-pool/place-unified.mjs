@@ -247,7 +247,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
 
   // 2. Enrolled online fleet nodes (dedicated Linux worker servers, etc.)
   const fleetNodes = (snap.fleetNodes ?? []).filter(
-    (n) => n && n.id !== snap.vpsNode?.id && n.id !== "pc-sandbox" && !n.caps?.includes("pc-sandbox") && !n.caps?.includes("t3-sandbox"),
+    (n) => n && n.id !== snap.vpsNode?.id,
   );
   for (const n of fleetNodes) {
     const osName = nodeOs(n) ?? "linux";

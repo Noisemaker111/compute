@@ -16,7 +16,7 @@ Keep personal settings, tokens, host inventories, logs and billing records out o
 | SSH server or Linux worker | The server account determines file permissions. A systemd scope or process group controls cleanup. Use a dedicated account or container for separate access rights. |
 | Paired Windows PC, sandboxed | A per-job AppContainer restricts file, network and process access. A Job Object controls the process tree. |
 | Paired Windows PC, timed Full PC access | A host job runs as the signed-in Windows user. It can access that user’s files, credentials and network. |
-| Local T3 sandbox | The default Job Object provides lifecycle control. The optional restricted token or separate Windows account adds access controls. Review the allowed paths before enabling it. |
+| `pc-job` on the owner's PC | The job runs as the signed-in Windows user, with that user's files and network. Its Job Object limits CPU, memory and disk priority and ends everything in it. Whoever can log in as the server user the PC connects to can run one. |
 
 ## Timed Full PC access
 

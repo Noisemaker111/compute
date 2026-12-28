@@ -45,7 +45,7 @@ export type JobCategory = "agent" | "build" | "server" | "shell" | "job";
 
 /** Optional fields the hub may add; read only through the accessors below. */
 type WithHistory = { telemetryHistory?: TelemetryPoint[] };
-type JobExtras = { displayCmd?: string; isBackground?: boolean; procMemoryMb?: number; category?: JobCategory };
+type JobExtras = { displayCmd?: string; };
 type HardwareExtras = {
   cpuModel?: string | null;
   physicalCores?: number | null;
@@ -147,102 +147,11 @@ export function appendPoint(history: TelemetryPoint[], point: TelemetryPoint, ma
   return next.length > max ? next.slice(next.length - max) : next;
 }
 
-// ── Processes and jobs ──────────────────────────────────────────────────────
+// ── Jobs ──────────────────────────────────────────────────────
 
-/** Idle terminal hosts and shells: zero real work, folded by default and never drawn as core blocks. */
-const BACKGROUND_SHELLS = new Set([
-  "conhost", "openconsole", "bash", "sh", "zsh", "dash", "cmd", "ssh", "ssh-agent", "pwsh", "powershell",
-  "windowsterminal", "wt", "sleep", "tail", "timeout", "tee", "less", "more", "mintty", "winpty", "winpty-agent", "git-bash",
-]);
-
-export interface ParsedProcess {
-  name: string; // lower-case, no .exe
-  exe: string; // as reported
-  memoryMb: number | null;
-}
-
-/** pc-sandbox reports each process as `name.exe (409 MB)`. Returns null for anything else. */
-export function parseProcessCmd(cmd: string): ParsedProcess | null {
-  const m = /^\s*([^\s()]+?)\s*\((\d+(?:\.\d+)?)\s*MB\)\s*$/i.exec(cmd || "");
-  if (!m) return null;
-  return { exe: m[1], name: m[1].replace(/\.exe$/i, "").toLowerCase(), memoryMb: Number(m[2]) };
-}
-
-export function isBackgroundShellName(name: string): boolean {
-  return BACKGROUND_SHELLS.has(name.replace(/\.exe$/i, "").toLowerCase());
-}
-
-/** A process the machine reports about itself (pc-sandbox `w-<pid>`), not a pool job someone started. */
-export function isProcessJob(job: Pick<PoolRunningJob, "id" | "cmd"> & JobExtras): boolean {
-  if (typeof job.procMemoryMb === "number") return true;
-  return /^w-\d+$/.test(job.id);
-}
-
-export function jobIsBackground(job: PoolRunningJob): boolean {
-  const x = job as PoolRunningJob & JobExtras;
-  if (typeof x.isBackground === "boolean") return x.isBackground;
-  const p = parseProcessCmd(job.cmd);
-  if (p) return isBackgroundShellName(p.name);
-  const head = commandHead(job.cmd);
-  return isBackgroundShellName(head) && job.cmd.trim().split(/\s+/).length === 1;
-}
-
-export function jobMemoryMb(job: PoolRunningJob): number | null {
-  const x = job as PoolRunningJob & JobExtras;
-  if (typeof x.procMemoryMb === "number") return x.procMemoryMb;
-  return parseProcessCmd(job.cmd)?.memoryMb ?? null;
-}
-
-export function jobCategory(job: PoolRunningJob): JobCategory {
-  const x = job as PoolRunningJob & JobExtras;
-  if (x.category) return x.category;
-  if (jobIsBackground(job)) return "shell";
-  const p = parseProcessCmd(job.cmd);
-  const name = p?.name ?? commandHead(job.cmd);
-  const role = PROCESS_ROLES.find((r) => r.match.test(name));
-  if (role) return role.category;
-  return isProcessJob(job) ? "server" : "job";
-}
-
-/** A real pool job (Boat, GCP, Colab, the VPS, friend worker) rather than a reported machine process. */
-export function isPoolJob(job: PoolRunningJob): boolean {
-  return !isProcessJob(job) && !jobIsBackground(job);
-}
-
-/** Cores a job should occupy on the square grid: 0 for background shells and reported processes (their CPU is in host load). */
+/** Cores a job should occupy on the square grid. */
 export function jobGridCores(job: PoolRunningJob): number {
-  if (!isPoolJob(job)) return 0;
   return Math.max(1, Math.round(job.cores || 2));
-}
-
-interface ProcessRole {
-  match: RegExp;
-  label: string;
-  category: JobCategory;
-}
-
-/** Plain-English roles for the processes the owner's machines actually run. */
-export const PROCESS_ROLES: ProcessRole[] = [
-  { match: /^t3(-server|code)?$/, label: "T3 Sandbox Server", category: "server" },
-  { match: /^claude(-code)?$/, label: "Claude Code", category: "agent" },
-  { match: /^codex$/, label: "Codex", category: "agent" },
-  { match: /^(agy|antigravity|gemini)$/, label: "Gemini agent", category: "agent" },
-  { match: /^opencode$/, label: "OpenCode", category: "agent" },
-  { match: /^kache(-engine|-cl|-clang-cl)?$/, label: "Kache Build Cache", category: "build" },
-  { match: /^(cargo|rustc|rust-analyzer)$/, label: "Rust build", category: "build" },
-  { match: /^(java|javaw|gradle|gradlew)$/, label: "Gradle / Java build", category: "build" },
-  { match: /^(cl|link|msbuild|ninja|cmake|clang|clang-cl|gcc|g\+\+|make)$/, label: "C/C++ build", category: "build" },
-  { match: /^(node|bun|deno|tsx|vite|vitest|wrangler|workerd)$/, label: "JS runtime", category: "server" },
-  { match: /^(python|python3|pythonw|uv)$/, label: "Python", category: "job" },
-  { match: /^(llama-server|ollama|vllm)$/, label: "Local LLM server", category: "server" },
-  { match: /^(chrome|msedge|chromium)$/, label: "Headless browser", category: "job" },
-  { match: /^(watch-run|win-supervise|pc-sandbox-supervisor|pc-probe)$/, label: "Compute supervisor", category: "server" },
-];
-
-export function processRoleLabel(name: string): string {
-  const n = name.replace(/\.exe$/i, "").toLowerCase();
-  if (isBackgroundShellName(n)) return "Background shell";
-  return PROCESS_ROLES.find((r) => r.match.test(n))?.label ?? name.replace(/\.exe$/i, "");
 }
 
 // ── Command summaries ───────────────────────────────────────────────────────
@@ -291,8 +200,6 @@ function describeScript(src: string): string {
 export function summarizeCommand(cmd: string, max = 96): string {
   let t = (cmd || "").trim().replace(/\s+/g, " ");
   if (!t) return "—";
-  const proc = parseProcessCmd(t);
-  if (proc) return proc.exe;
   const data = /data:(?:text|application)\/(?:javascript|typescript|x-typescript|x-sh|plain)(?:;[\w=-]+)*;base64,([A-Za-z0-9+/=_-]+)/i.exec(t);
   if (data) {
     const decoded = decodeBase64(data[1]);

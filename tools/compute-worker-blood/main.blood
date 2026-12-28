@@ -55,7 +55,6 @@ priv fn stdout_line(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn run_gpu_monitor_task(ctx: WorkerContext) needs { std.sys.Clock, std.sys.Env, SysShim } {
-    if gpu_probes_disabled() { return }
     let restarts: u64 = 0u64
     let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
     for _ in 0..4096u64 { scratch.push(0u8) }
@@ -288,18 +287,14 @@ priv fn run_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let _ = os_install_stop_handler()
 
     // One-shot initial GPU probe before detect_hardware
-    let init_gpu: Option<GpuSample> = if !gpu_probes_disabled() {
-        let g: RunCapture = run_capture(
-            "nvidia-smi",
-            ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits", "--id=0"],
-            "",
-            "",
-            3500u64,
-        )
-        if g.ok { parse_gpu_sample(g.stdout.trim()) } else { .None }
-    } else {
-        .None
-    }
+    let gpu_run: RunCapture = run_capture(
+        "nvidia-smi",
+        ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits", "--id=0"],
+        "",
+        "",
+        3500u64,
+    )
+    let init_gpu: Option<GpuSample> = if gpu_run.ok { parse_gpu_sample(gpu_run.stdout.trim()) } else { .None }
 
     let hw: HardwareInfo = detect_hardware(workspace_dir, match init_gpu { .Some(g) => .Some(g.clone_gpu()), .None => .None })
     let capabilities: WorkerCapabilities = detect_worker_capabilities(init_gpu.is_some())

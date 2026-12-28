@@ -60,7 +60,6 @@ interface ServerSquareGridProps {
   nowMs: number;
   stoppingJobId: string | null;
   onStopJob: (job: PoolRunningJob) => void;
-  hostDetail?: string;
   onOpenControls?: () => void;
   node?: FleetNode;
   history?: TelemetryPoint[];
@@ -1066,7 +1065,6 @@ export function ServerSquareGrid({
   nowMs,
   stoppingJobId,
   onStopJob,
-  hostDetail,
   onOpenControls,
   node,
   history = [],
@@ -1095,8 +1093,8 @@ export function ServerSquareGrid({
 
   const hw = useMemo(() => hardwareMetaOf(place, node), [place, node]);
   const cpuModel = useMemo(
-    () => buildCpuCoreModel({ place, jobs, nowMs, hardwareMeta: hw, hostDetail }),
-    [place, jobs, nowMs, hw, hostDetail],
+    () => buildCpuCoreModel({ place, jobs, nowMs, hardwareMeta: hw }),
+    [place, jobs, nowMs, hw],
   );
   const ramMatrix = useMemo(() => buildRamMatrix(place, jobs), [place, jobs]);
   const vramMatrix = useMemo(() => buildVramMatrix(place, jobs, activeGpuLease), [place, jobs, activeGpuLease]);

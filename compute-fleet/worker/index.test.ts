@@ -527,7 +527,7 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
       let clock = Date.parse("2026-12-10T12:00:00Z");
       const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
       try {
-        const ws = await joinWorker(hub, "pc-sandbox", { label: "Owner's PC (Sandbox)", hardware: pcHardware, telemetry: pcTelemetry(), caps: ["binary-telemetry", "pc-sandbox"] });
+        const ws = await joinWorker(hub, "owner-pc", { label: "Owner's PC", hardware: pcHardware, telemetry: pcTelemetry(), caps: ["binary-telemetry"] });
         const writesAfterHello = stats.put;
         const readsAfterHello = stats.get + stats.list;
         // 3 s ticks for 2 minutes: alternating real deltas, keepalives (mask 0) and legacy JSON telemetry.
@@ -557,45 +557,40 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
           fleetNodes: Array<{ id: string; telemetryHistory?: unknown[] }>;
           places: Array<{ fleetNodeId?: string; telemetryHistory?: unknown[] }>;
         };
-        expect(pool.fleetNodes.find((n) => n.id === "pc-sandbox")?.telemetryHistory?.length).toBe(hist.length);
-        expect(pool.places.find((p) => p.fleetNodeId === "pc-sandbox")?.telemetryHistory).toBeUndefined();
+        expect(pool.fleetNodes.find((n) => n.id === "owner-pc")?.telemetryHistory?.length).toBe(hist.length);
+        expect(pool.places.find((p) => p.fleetNodeId === "owner-pc")?.telemetryHistory).toBeUndefined();
       } finally {
         nowSpy.mockRestore();
       }
     });
   });
 
-  it("POST /api/nodes/:id/stop-all cancels every job (sparing the sandbox's T3 server) and ends pending runner streams", async () => {
+  it("POST /api/nodes/:id/stop-all cancels every job and ends pending runner streams", async () => {
     await withFakeSockets(async () => {
       const { state } = makeMockStorage();
       const hub = new FleetHub(state, makeEnv());
-      const procs = ["T3 Code (Nightly).exe (409 MB)", "claude.exe (120 MB)", "conhost.exe (1 MB)", "cargo.exe (300 MB)"].map((cmd, i) => ({
-        jobId: `w-${10 + i}`, name: "pc-sandbox", kind: "cpu", cmd, startedAt: new Date().toISOString(),
+      const procs = ["cargo build", "make", "bun test"].map((cmd, i) => ({
+        jobId: `w-${10 + i}`, name: "owner-pc", kind: "cpu", cmd, startedAt: new Date().toISOString(),
       }));
-      const ws = await joinWorker(hub, "pc-sandbox", { label: "Owner's PC (Sandbox)", hardware: pcHardware, telemetry: pcTelemetry(procs), caps: ["binary-telemetry", "pc-sandbox"] });
+      const ws = await joinWorker(hub, "owner-pc", { label: "Owner's PC", hardware: pcHardware, telemetry: pcTelemetry(procs), caps: ["binary-telemetry"] });
 
       // A runner waiting on a job on this node.
       const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
       (hub as unknown as { jobs: Map<string, unknown> }).jobs.set("job-abc", {
-        nodeId: "pc-sandbox", jobNum: 1, kind: "cpu", repo: "pool", cmd: "make", startedAtMs: Date.now(), binaryWorker: false, writer: writable.getWriter(), encoder: new TextEncoder(), done: false,
+        nodeId: "owner-pc", jobNum: 1, kind: "cpu", repo: "pool", cmd: "make", startedAtMs: Date.now(), binaryWorker: false, writer: writable.getWriter(), encoder: new TextEncoder(), done: false,
       });
       const lines = new Response(readable).text();
 
-      expect((await hub.fetch(new Request(`${HUB}/api/nodes/pc-sandbox/stop-all`, { method: "POST" }))).status).toBe(401);
+      expect((await hub.fetch(new Request(`${HUB}/api/nodes/owner-pc/stop-all`, { method: "POST" }))).status).toBe(401);
       ws.received.length = 0;
-      const res = await hub.fetch(new Request(`${HUB}/api/nodes/pc-sandbox/stop-all`, { method: "POST", headers: ADMIN }));
+      const res = await hub.fetch(new Request(`${HUB}/api/nodes/owner-pc/stop-all`, { method: "POST", headers: ADMIN }));
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ok: true, stopped: 4, spared: 1 });
+      expect(await res.json()).toEqual({ ok: true, stopped: 4 });
       const cancels = ws.received.map((m) => JSON.parse(String(m)) as { type: string; jobId?: string }).filter((m) => m.type === "cancel_job").map((m) => m.jobId);
-      expect(cancels.sort()).toEqual(["job-abc", "w-11", "w-12", "w-13"]);
+      expect(cancels.sort()).toEqual(["job-abc", "w-10", "w-11", "w-12"]);
       expect(await lines).toContain('"code":130');
       expect((hub as unknown as { jobs: Map<string, unknown> }).jobs.size).toBe(0);
 
-      // includeServers stops the T3 server too.
-      ws.received.length = 0;
-      const all = await hub.fetch(new Request(`${HUB}/api/nodes/pc-sandbox/stop-all`, { method: "POST", headers: ADMIN, body: JSON.stringify({ includeServers: true }) }));
-      expect(await all.json()).toEqual({ ok: true, stopped: 4 });
-      expect(ws.received.map((m) => JSON.parse(String(m)).jobId)).toContain("w-10");
       expect((await hub.fetch(new Request(`${HUB}/api/nodes/nope/stop-all`, { method: "POST", headers: ADMIN }))).status).toBe(404);
     });
   });
@@ -632,11 +627,11 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
         ramModel: "DDR4-3600",
         diskModel: "WD Green SN350 2TB",
       };
-      const ws = await joinWorker(hub, "pc-sandbox", {
-        label: "Owner's PC (Sandbox)",
+      const ws = await joinWorker(hub, "owner-pc", {
+        label: "Owner's PC",
         hardware: richHw,
         telemetry: { ...pcTelemetry(), coreUtilPct: [5, 10, 15, 20] },
-        caps: ["binary-telemetry", "pc-sandbox"],
+        caps: ["binary-telemetry"],
       });
 
       const writesAfterHello = stats.put;
@@ -646,17 +641,17 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
       ws.send(
         JSON.stringify({
           type: "hello",
-          label: "Owner's PC (Sandbox)",
+          label: "Owner's PC",
           hardware: richHw,
           telemetry: { ...pcTelemetry(), coreUtilPct: [8, 12, 18, 22] },
-          caps: ["binary-telemetry", "pc-sandbox"],
+          caps: ["binary-telemetry"],
         }),
       );
       await new Promise((r) => setTimeout(r, 5));
       expect(stats.put).toBe(writesAfterHello);
 
       // Persisted node record holds static hardware names, never volatile coreUtilPct
-      const storedNode = (await storage.get("node:pc-sandbox")) as {
+      const storedNode = (await storage.get("node:owner-pc")) as {
         hardware: Record<string, unknown>;
         telemetry?: Record<string, unknown> | null;
       };
@@ -696,7 +691,7 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
           coreUtilPct?: number[];
         }>;
       };
-      const place = pool.places.find((p) => p.fleetNodeId === "pc-sandbox")!;
+      const place = pool.places.find((p) => p.fleetNodeId === "owner-pc")!;
       expect(place).toMatchObject({
         cpuModel: "AMD Ryzen 9 5900X",
         physicalCores: 12,
@@ -716,10 +711,10 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
 
       // Disconnect clears coreUtilByNode from FleetHub memory with 0 DO writes
       const internals = hub as unknown as { coreUtilByNode: Map<string, number[]> };
-      expect(internals.coreUtilByNode.has("pc-sandbox")).toBe(true);
+      expect(internals.coreUtilByNode.has("owner-pc")).toBe(true);
       ws.close();
       await new Promise((r) => setTimeout(r, 5));
-      expect(internals.coreUtilByNode.has("pc-sandbox")).toBe(false);
+      expect(internals.coreUtilByNode.has("owner-pc")).toBe(false);
       expect(stats.put).toBe(writesAfterHello);
       expect(readsAfterHello).toBeGreaterThanOrEqual(0);
     });
@@ -731,11 +726,11 @@ describe("FleetHub live telemetry history, stop-all and node removal", () => {
       const hub = new FleetHub(state, makeEnv());
 
       const initCores = Array.from({ length: 24 }, (_, i) => (i % 4) * 5);
-      const workerWs = await joinWorker(hub, "pc-sandbox", {
-        label: "Owner's PC (Sandbox)",
+      const workerWs = await joinWorker(hub, "owner-pc", {
+        label: "Owner's PC",
         hardware: pcHardware,
         telemetry: { ...pcTelemetry(), coreUtilPct: initCores },
-        caps: ["binary-telemetry", "pc-sandbox"],
+        caps: ["binary-telemetry"],
       });
 
       // Connecting dashboard immediately hydrates with NODE_INDEX + TELEMETRY_DELTA + full binary FRAME_CORE_UTIL

@@ -36,7 +36,7 @@ What `node scripts/check.mjs` runs:
 
 1. **Windows native helpers** (on Windows): builds `pc-probe.exe` and `win-supervise.exe` (`trash-reaper.exe` is built on first use).
 2. **Node test suite** (`node --test`): `state-dir`, `env-gate`, `compute` CLI, router, pool, `vps-guard`, repo `tasks`, and `ssh-mux`.
-3. **Bun test suite** (`bun test`): smoothness/sandbox benches, command hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, and GPU broker.
+3. **Bun test suite** (`bun test`): smoothness bench, command hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, and GPU broker.
 4. **Tear concurrent model tests** (200 runs each): `gpu-broker`, `pool-state`, and `compute-fleet` leases.
 5. **Fleet Hub (`compute-fleet/`)**: worker agent bundling, TypeScript typecheck, Vitest suite, and Vite production build.
 

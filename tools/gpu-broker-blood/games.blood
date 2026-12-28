@@ -87,7 +87,7 @@ pub fn is_agent_root(name: str) -> bool {
         || lo == "codex.exe"
         || lo == "opencode.exe"
         || lo == "agy.exe"
-        || lo == "pc-sandbox-supervisor.exe"
+        || lo == "pc-job.exe"
         || lo == "worker-exec.exe"
         || lo == "compute-give.exe"
     {

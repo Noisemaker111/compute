@@ -63,7 +63,7 @@
   ],
   "tests": [
     {
-      "name": "tear models (broker, sandbox, pool state)",
+      "name": "tear models (broker, pool state)",
       "when": ["tools/gpu-broker/{gpu-broker,games}*.ts", "tools/compute-pool/{pool-state,boat,place,remote}*.{ts,mjs}", "bun.lock"],
       "run": "node_modules/.bin/tear test tools/gpu-broker/gpu-broker.tear.ts tools/compute-pool/pool-state.tear.ts --runs 200"
     },

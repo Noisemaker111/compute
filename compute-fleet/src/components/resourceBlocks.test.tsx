@@ -98,7 +98,6 @@ describe("Physical cores sectioned into hardware threads + multi-workload stacke
       jobs: [job({ id: "j1", repo: "compute", cores: 6, ramGb: 12 })],
       nowMs: now,
       hardwareMeta: { physicalCores: 12, coreUtilPct },
-      hostDetail: "T3 Sandbox Server",
     });
 
     expect(model.physicalCores).toBe(12);
@@ -137,7 +136,7 @@ describe("Physical cores sectioned into hardware threads + multi-workload stacke
 describe("Grouped-by-component hardware layout & engraved physical shells", () => {
   const lease: GpuServiceLease = {
     id: "lease-1",
-    nodeId: "pc-sandbox",
+    nodeId: "owner-pc",
     nodeLabel: "Gaming PC",
     gpuName: "NVIDIA GeForce RTX 4070",
     lesseeHost: "remote-host-1",

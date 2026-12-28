@@ -61,8 +61,8 @@ function streamWith(frames: number): TelemetryStreamState {
   for (let i = 0; i < frames; i++) hist = appendPoint(hist, sampleToStreamPoint(sample(10 + (i % 7)), t0 + i * 3000)) as StreamPoint[];
   return {
     status: "open",
-    historyByNode: { "pc-sandbox": hist },
-    telemetryByNode: { "pc-sandbox": { nodeId: "pc-sandbox", label: "Owner's PC (Sandbox)", sample: sample(12), updatedAt: "2026-12-10T06:00:00.000Z", loadHistory: [12] } },
+    historyByNode: { "owner-pc": hist },
+    telemetryByNode: { "owner-pc": { nodeId: "owner-pc", label: "Owner's PC", sample: sample(12), updatedAt: "2026-12-10T06:00:00.000Z", loadHistory: [12] } },
     coreUtilByNode: {},
     events: [],
     activeWireJobs: {},
@@ -126,15 +126,15 @@ describe("live FRAME_CORE_UTIL, queue_state, and frame-coalesced batching", () =
     const initCores = [10, 20, 30, 40, 50, 60, 70, 80];
     const nextCores = [10, 95, 30, 40, 50, 12, 70, 80];
 
-    proc.handleMessage(encodeNodeIndex(Math.floor(t0 / 1000), [{ nodeSlot: 1, nodeId: "pc-sandbox", label: "Owner's PC (Sandbox)" }]), t0);
+    proc.handleMessage(encodeNodeIndex(Math.floor(t0 / 1000), [{ nodeSlot: 1, nodeId: "owner-pc", label: "Owner's PC" }]), t0);
     proc.handleMessage(encodeCoreUtilFull(1, initCores), t0);
-    expect(state.coreUtilByNode["pc-sandbox"]).toEqual(initCores);
+    expect(state.coreUtilByNode["owner-pc"]).toEqual(initCores);
 
     // Sparse delta (< 15 B) updates only changed cores and advances updatedAt smoothly
     const sparse = encodeCoreUtilDelta(1, initCores, nextCores, 2)!;
     expect(sparse.length).toBe(9);
     proc.handleMessage(sparse, t1);
-    expect(state.coreUtilByNode["pc-sandbox"]).toEqual(nextCores);
+    expect(state.coreUtilByNode["owner-pc"]).toEqual(nextCores);
 
     const merged = mergeStreamIntoPool(pool(), state);
     expect(merged.fleetNodes[0].telemetry?.coreUtilPct).toEqual(nextCores);
@@ -144,8 +144,8 @@ describe("live FRAME_CORE_UTIL, queue_state, and frame-coalesced batching", () =
 
     // Legacy JSON core_util is also accepted cleanly
     const t2 = Date.parse("2026-12-10T06:00:07.000Z");
-    proc.handleMessage(JSON.stringify({ type: "core_util", nodeId: "pc-sandbox", pcts: [1, 2, 3, 4] }), t2);
-    expect(state.coreUtilByNode["pc-sandbox"]).toEqual([1, 2, 3, 4]);
+    proc.handleMessage(JSON.stringify({ type: "core_util", nodeId: "owner-pc", pcts: [1, 2, 3, 4] }), t2);
+    expect(state.coreUtilByNode["owner-pc"]).toEqual([1, 2, 3, 4]);
     const mergedLegacy = mergeStreamIntoPool(pool(), state);
     expect(mergedLegacy.places[0].coreUtilPct).toEqual([1, 2, 3, 4]);
     expect(mergedLegacy.places[0].updatedAt).toBe("2026-12-10T06:00:07.000Z");
@@ -201,7 +201,7 @@ describe("live FRAME_CORE_UTIL, queue_state, and frame-coalesced batching", () =
     const baseSec = Math.floor(baseMs / 1000);
     proc.handleMessage(
       encodeNodeIndex(baseSec, [
-        { nodeSlot: 1, nodeId: "pc-sandbox", label: "Owner's PC (Sandbox)" },
+        { nodeSlot: 1, nodeId: "owner-pc", label: "Owner's PC" },
         { nodeSlot: 2, nodeId: "game-host", label: "game-host" },
       ]),
       baseMs,
@@ -235,8 +235,8 @@ describe("live FRAME_CORE_UTIL, queue_state, and frame-coalesced batching", () =
     // Firing the single animation frame commits ALL 20 frames in 1 state update!
     scheduledCb!();
     expect(commits).toBe(1);
-    expect(state.telemetryByNode["pc-sandbox"]?.sample.cpuPct).toBe(17);
-    expect(state.coreUtilByNode["pc-sandbox"]).toEqual([17, 27, 37, 47]);
+    expect(state.telemetryByNode["owner-pc"]?.sample.cpuPct).toBe(17);
+    expect(state.coreUtilByNode["owner-pc"]).toEqual([17, 27, 37, 47]);
     expect(state.events).toHaveLength(4);
     expect(Object.keys(state.activeWireJobs)).toHaveLength(4);
   });
