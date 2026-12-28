@@ -16,7 +16,7 @@ priv fn libraries() -> Vec<str> {
     ]
 }
 
-priv fn windows_lower(s: str) -> str {
+pub fn windows_lower(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let c: u8 = s.byte(i)

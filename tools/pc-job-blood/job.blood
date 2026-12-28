@@ -63,6 +63,26 @@ pub fn alive_in(job: u64) -> u64 needs { WinSys } {
     if ok { n } else { 1 }
 }
 
+/// `words` as the one line Windows starts a program with. `cmd /c` reads quotes its own way, so what follows it is passed
+/// as typed.
+pub fn command_line(words: Vec<str>) -> str {
+    let program: str = windows_lower(words[0])
+    let is_cmd: bool = program == "cmd" || program == "cmd.exe" || program.ends_with("\\cmd.exe")
+    if !is_cmd || words.len() < 3 || windows_lower(words[1]) != "/c" {
+        return std.sys.win_build_command_line(words[0], words.slice(1, words.len()))
+    }
+    let line: str = words[2]
+    if words.len() > 3 {
+        let parts: Vec<str> = []
+        for w in words.slice(2, words.len()) {
+            parts.push(if w.contains(" ") && !w.contains("\"") { "\"${w}\"" } else { w })
+        }
+        line = parts.view_of().join(" ")
+    }
+    // With /s, cmd takes off exactly the outer quotes.
+    "\"${words[0]}\" /s /c \"${line}\""
+}
+
 /// Starts `command` in `job`, in `folder` (this process's when empty), reading `input` when that is a pipe already made.
 /// `low_disk` gives it, and what it starts, the lowest disk priority.
 pub fn start(job: u64, command: Vec<str>, folder: str, input: u64, low_disk: bool) -> Started needs { WinSys } {
@@ -95,7 +115,7 @@ pub fn start(job: u64, command: Vec<str>, folder: str, input: u64, low_disk: boo
     for word in [0u64, 0, their_in, their_out, their_err, attrs.p] { b.push_u64_le(word) }
     let startup: Mem = Mem.of(b)
     let info: Mem = Mem.new(24) // PROCESS_INFORMATION
-    let line: Mem = Mem.wide(std.sys.win_build_command_line(command[0], command.slice(1, command.len())))
+    let line: Mem = Mem.wide(command_line(command))
     let cwd: Mem = Mem.wide(folder)
     // SUSPENDED, UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, NO_WINDOW
     if ok && WinSys.create_process(0, line.p, 0, 0, 1, 0x0808_0404, 0, if folder.is_empty() { 0 } else { cwd.p }, startup.p, info.p) != 0 {

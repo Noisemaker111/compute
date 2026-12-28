@@ -54,6 +54,7 @@ export const HELPERS = {
       "tools/pc-job-blood/games.blood",
       "tools/pc-job-blood/games_tests.blood",
       "tools/pc-job-blood/job.blood",
+      "tools/pc-job-blood/job_tests.blood",
       "tools/pc-job-blood/main.blood",
       "tools/pc-job-blood/playing.blood",
       "tools/pc-job-blood/receiver.blood",

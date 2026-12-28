@@ -1,0 +1,7 @@
+namespace pc_job
+
+test "cmd gets its line as typed, other programs get their words" {
+    assert(command_line(["cmd", "/c", "dir \"C:\\Program Files\" & exit 3"]) == "\"cmd\" /s /c \"dir \"C:\\Program Files\" & exit 3\"")
+    assert(command_line(["cmd", "/c", "dir", "C:\\Program Files"]) == "\"cmd\" /s /c \"dir \"C:\\Program Files\"\"")
+    assert(command_line(["app.exe", "two words"]) == std.sys.win_build_command_line("app.exe", ["two words"]))
+}

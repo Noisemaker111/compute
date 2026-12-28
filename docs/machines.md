@@ -135,7 +135,7 @@ tar -c scene | pc-job cmd /c "tar -xf - && render.exe scene && tar -cf - out" > 
 - **Nothing is left.** Every job has a Windows Job Object of its own that its first process is created inside. Windows closes everything in it when the job ends, the connection drops or `pc-job` dies. Its folder (`%LOCALAPPDATA%\pc-job\jobs\job`, temp files included) is deleted. Work a job hands to a Windows service, such as a scheduled task or a WMI process, is outside the job object.
 - **Limits.** Idle CPU priority, very low disk priority, at most 50% of the CPU and 32 GB (`serve --cpu 50 --ram-gb 32`). Windows has no such limit for the graphics card; the game rule covers it.
 
-The PC keeps one program, `pc-job serve`, with an ssh connection it opened to the server. It has no timers while connected (ssh sends a keepalive every 15 s) and nothing listens on the PC. @IDLE@
+The PC keeps one program, `pc-job serve`, with an ssh connection it opened to the server. It has no timers while connected (ssh sends a keepalive every 15 s) and nothing listens on the PC. Measured idle on a GitHub Windows machine: about 11 MB of private memory for the two (17 MB in RAM) and at most 0.02 s of CPU in 20 s.
 
 Install it on the PC, where `ssh t3` must reach the server without a password (otherwise put another ssh command after `serve --`):
 
