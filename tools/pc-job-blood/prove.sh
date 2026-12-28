@@ -28,7 +28,7 @@ cp /c/Windows/System32/PING.EXE /c/pcjob-test/left-behind.exe
 cp "$probe" /c/pcjob-test/steamapps/common/Game/test-game.exe
 echo precious >/c/pcjob-test/kept/file
 game='C:\pcjob-test\steamapps\common\Game\test-game.exe'
-printf 'start "" /b %s -n 600 127.0.0.1 >nul\r\npowershell -NoProfile -Command "Start-Process -WindowStyle Hidden %s -ArgumentList '"'"'-n 600 127.0.0.1'"'"'"\r\n' "$child" "$child" >/c/pcjob-test/leave.cmd
+printf '@echo off\r\nstart "" /b %s -n 600 127.0.0.1 >nul\r\npowershell -NoProfile -Command "Start-Process -WindowStyle Hidden %s -ArgumentList '"'"'-n 600 127.0.0.1'"'"'"\r\n' "$child" "$child" >/c/pcjob-test/leave.cmd
 
 serve "$exe"
 check "the PC connects" connected
@@ -58,7 +58,7 @@ check "a job starts in its own folder, temp files too" test "$(head -2 <<<"$out"
 check "the folder is deleted, read-only files too" folder_gone
 check "a folder it linked to is not emptied" grep -q precious /c/pcjob-test/kept/file
 
-server cmd /c 'C:\pcjob-test\leave.cmd & tasklist | C:\Windows\System32\find.exe /c "left-behind"' </dev/null >"$work/n" 2>/dev/null
+server cmd /c 'call C:\pcjob-test\leave.cmd & tasklist | C:\Windows\System32\find.exe /c "left-behind"' </dev/null >"$work/n" 2>/dev/null
 check "the job really left children ($(tr -d '\r\n' <"$work/n"))" test "$(tr -d '\r\n ' <"$work/n")" = 2
 check "none is left when it ends" test "$(count left-behind.exe)" = 0
 
@@ -97,7 +97,7 @@ check "with a game open no job starts ($(tr -d '\r\n' <"$work/err"))" test $code
 grep -q 'Jon is playing' "$work/err" || bad "the caller is told Jon is playing"
 taskkill.exe /f /im test-game.exe >/dev/null; gone test-game.exe
 
-server cmd /c "C:\\pcjob-test\\leave.cmd & $child -n 600 127.0.0.1 >nul" </dev/null >/dev/null 2>"$work/err" & job=$!
+server cmd /c "call C:\\pcjob-test\\leave.cmd & $child -n 600 127.0.0.1 >nul" </dev/null >/dev/null 2>"$work/err" & job=$!
 appears left-behind.exe; sleep 2
 "$game" window --ms 600000 --title Game >/dev/null 2>&1 &
 s=$SECONDS; wait $job; code=$?
@@ -108,23 +108,25 @@ taskkill.exe /f /im test-game.exe >/dev/null; gone test-game.exe
 server "$game" window --ms 3000 --title Game </dev/null >/dev/null 2>&1; code=$?
 check "a game the job itself opens does not stop it ($code)" test $code = 0
 
-server cmd /c "C:\\pcjob-test\\leave.cmd & $child -n 600 127.0.0.1 >nul" </dev/null >/dev/null 2>"$work/err" & job=$!
+server cmd /c "call C:\\pcjob-test\\leave.cmd & $child -n 600 127.0.0.1 >nul" </dev/null >/dev/null 2>"$work/err" & job=$!
 appears left-behind.exe; sleep 1
 wsl.exe -d "$WSL_DISTRO" -u root --exec pkill -f 'sshd.*root@notty'
 check "the connection dropping ends everything in the job" gone left-behind.exe
-wait $job; check "and the caller hears it ($(tr -d '\r\n' <"$work/err"))" test $? = 0 -o -s "$work/err"
+wait $job; code=$?
+check "and the caller hears it ($(tr -d '\r\n' <"$work/err"))" test $code = 69
 check "the PC reconnects by itself" connected
 
-server cmd /c "C:\\pcjob-test\\leave.cmd & $child -n 600 127.0.0.1 >nul" </dev/null >/dev/null 2>&1 & job=$!
+server cmd /c "call C:\\pcjob-test\\leave.cmd & $child -n 600 127.0.0.1 >nul" </dev/null >/dev/null 2>&1 & job=$!
 appears left-behind.exe; sleep 1
 taskkill.exe /f /im pc-job.exe >/dev/null
 check "the PC program dying ends everything in the job" gone left-behind.exe
 check "and its ssh" gone ssh.exe
-wait $job; server cmd /c exit 0 </dev/null 2>"$work/err"
-check "the caller hears the PC is away ($(tr -d '\r\n' <"$work/err"))" test $? = 69
+wait $job; server cmd /c exit 0 </dev/null 2>"$work/err"; code=$?
+check "the caller hears the PC is away ($(tr -d '\r\n' <"$work/err"))" test $code = 69
 serve "$exe"; check "started again, it works" connected
 check "and what the crash left is deleted" folder_gone
 
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object Name -in pc-job.exe, ssh.exe | ForEach-Object { 'process: {0} {1} parent {2} ({3}) started {4:HH:mm:ss.fff}: {5}' -f \$_.Name, \$_.ProcessId, \$_.ParentProcessId, (Get-Process -Id \$_.ParentProcessId -ErrorAction SilentlyContinue).Name, \$_.CreationDate, \$_.CommandLine }"
 powershell -NoProfile -Command "\$p = Get-Process pc-job, ssh; \$a = (\$p | Measure-Object CPU -Sum).Sum; Start-Sleep 20; \$p | ForEach-Object { \$_.Refresh() }; \$b = (\$p | Measure-Object CPU -Sum).Sum; \$p | ForEach-Object { 'idle: {0} {1:n1} MB private, {2:n1} MB working set, {3} threads' -f \$_.Name, (\$_.PrivateMemorySize64/1MB), (\$_.WorkingSet64/1MB), \$_.Threads.Count }; 'idle CPU over 20 s: {0:n3} s' -f (\$b - \$a); 'listening ports: ' + @(Get-NetTCPConnection -State Listen | Where-Object { \$p.Id -contains \$_.OwningProcess }).Count"
 check "nothing of ours listens" test "$(powershell -NoProfile -Command "\$p = (Get-Process pc-job, ssh -ErrorAction Stop).Id; @(Get-NetTCPConnection -State Listen | Where-Object { \$p -contains \$_.OwningProcess }).Count" | tr -d '\r\n')" = 0
 taskkill.exe /f /im pc-job.exe >/dev/null; gone ssh.exe
