@@ -68,7 +68,7 @@ pub fn alive_in(job: u64) -> u64 needs { WinSys } {
 pub fn command_line(words: Vec<str>) -> str {
     let program: str = windows_lower(words[0])
     let is_cmd: bool = program == "cmd" || program == "cmd.exe" || program.ends_with("\\cmd.exe")
-    if !is_cmd || words.len() < 3 || windows_lower(words[1]) != "/c" {
+    if !is_cmd || words.len() < 3 || (words[1] != "/c" && words[1] != "/C") {
         return std.sys.win_build_command_line(words[0], words.slice(1, words.len()))
     }
     let line: str = words[2].clone()
