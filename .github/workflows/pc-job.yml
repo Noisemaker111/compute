@@ -62,6 +62,15 @@ jobs:
           Push-Location tools\pc-job-blood; blood check --all-errors; if ($LASTEXITCODE) { exit 1 }; blood test; if ($LASTEXITCODE) { exit 1 }; Pop-Location
           node tools\native.mjs build pc-job; if ($LASTEXITCODE) { exit 1 }
           node tools\native.mjs build pc-probe; if ($LASTEXITCODE) { exit 1 }
+      - name: DEBUG start
+        shell: pwsh
+        run: |
+          foreach ($l in @(@('serve'), @('serve','--','C:\Windows\System32\cmd.exe','/c','exit'), @('serve','--','C:\Windows\System32\OpenSSH\ssh.exe','-V'))) {
+            $p = Start-Process tools\pc-job-blood\pc-job.exe $l -PassThru -NoNewWindow -RedirectStandardError err.txt -RedirectStandardOutput out.txt; $null = $p.Handle
+            Start-Sleep 3; "$l exited=$($p.HasExited) code=$($p.ExitCode)"; Get-Content err.txt, out.txt; if (!$p.HasExited) { $p.Kill() }; Start-Sleep 1
+          }
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object Message
+          exit 1
       - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           distribution: Ubuntu-24.04

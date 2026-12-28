@@ -18,7 +18,7 @@ folder_gone() { for _ in $(seq 50); do [ ! -e "$(cygpath -u "$root")/jobs" ] && 
 connected() { for _ in $(seq 100); do server cmd /c exit 0 </dev/null >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 serve() {
   "$1" serve --cpu 20 --ram-gb 1 -- 'C:\Windows\System32\OpenSSH\ssh.exe' -T -p 2222 -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=NUL -o ServerAliveInterval=2 -o ServerAliveCountMax=2 root@127.0.0.1 .local/bin/pc-job link >/dev/null 2>&1 &
+    -o UserKnownHostsFile=NUL -o ServerAliveInterval=2 -o ServerAliveCountMax=2 root@127.0.0.1 .local/bin/pc-job link >>"$work/serve" 2>&1 &
 }
 
 # A child with a name of its own, so finding none means something.
@@ -32,6 +32,7 @@ printf 'start "" /b %s -n 600 127.0.0.1 >nul\r\npowershell -NoProfile -Command "
 
 serve "$exe"
 check "the PC connects" connected
+[ $failed = 0 ] || { echo "pc-job.exe running: $(count pc-job.exe)"; cat "$work/serve"; exit 1; } # the rest would pass or fail for no reason
 
 out=$(server cmd /c 'echo out& echo err 1>&2& exit 7' </dev/null 2>"$work/err"); code=$?
 check "output, errors and exit code come back ($code)" test "$code-$(tr -d '\r\n ' <<<"$out")-$(tr -d '\r\n ' <"$work/err")" = 7-out-err
@@ -119,7 +120,7 @@ serve "$exe"; check "started again, it works" connected
 check "and what the crash left is deleted" folder_gone
 
 powershell -NoProfile -Command "\$p = Get-Process pc-job, ssh; \$a = (\$p | Measure-Object CPU -Sum).Sum; Start-Sleep 20; \$p | ForEach-Object { \$_.Refresh() }; \$b = (\$p | Measure-Object CPU -Sum).Sum; \$p | ForEach-Object { 'idle: {0} {1:n1} MB private, {2:n1} MB working set, {3} threads' -f \$_.Name, (\$_.PrivateMemorySize64/1MB), (\$_.WorkingSet64/1MB), \$_.Threads.Count }; 'idle CPU over 20 s: {0:n3} s' -f (\$b - \$a); 'listening ports: ' + @(Get-NetTCPConnection -State Listen | Where-Object { \$p.Id -contains \$_.OwningProcess }).Count"
-check "nothing of ours listens" test "$(powershell -NoProfile -Command "@(Get-NetTCPConnection -State Listen | Where-Object { (Get-Process pc-job, ssh).Id -contains \$_.OwningProcess }).Count" | tr -d '\r\n')" = 0
+check "nothing of ours listens" test "$(powershell -NoProfile -Command "\$p = (Get-Process pc-job, ssh -ErrorAction Stop).Id; @(Get-NetTCPConnection -State Listen | Where-Object { \$p -contains \$_.OwningProcess }).Count" | tr -d '\r\n')" = 0
 taskkill.exe /f /im pc-job.exe >/dev/null; gone ssh.exe
 
 # On an empty desktop there are no windows to read, so nothing says no game is open.
