@@ -185,7 +185,7 @@ try {
   const nodeJunit = path.join(testStateDir, "node-junit.xml");
   run(`Node tests: the ${nodeTests.length} files of the package.json test script`, process.execPath, ["--test", "--test-concurrency=3", "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", `--test-reporter-destination=${nodeJunit}`, ...nodeTests], root, testEnv, { junit: nodeJunit });
   const bunJunit = path.join(testStateDir, "bun-junit.xml");
-  run("Bun tests: smoothness & sandbox bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker", bun, ["test", "--timeout", "60000", "--reporter=junit", `--reporter-outfile=${bunJunit}`, ...bunTests], root, testEnv, { junit: bunJunit });
+  run("Bun tests: smoothness bench, compute hook, disk hygiene, server migration, host registry, toolchains, event-driven supervisor, build door, GPU broker", bun, ["test", "--timeout", "60000", "--reporter=junit", `--reporter-outfile=${bunJunit}`, ...bunTests], root, testEnv, { junit: bunJunit });
   run("Tear concurrency models", path.join(root, "node_modules", ".bin", IS_WIN ? "tear.exe" : "tear"), ["test", "tools/gpu-broker/gpu-broker.tear.ts", "tools/compute-pool/pool-state.tear.ts", "--runs", "200"], root, testEnv);
   run("Tear concurrent models (compute-fleet leases & durable queue)", bun, ["run", "test:tear"], path.join(root, "compute-fleet"), testEnv);
   // The fleet's own check keeps its env (its tests set their own state); only the not-run report is added.

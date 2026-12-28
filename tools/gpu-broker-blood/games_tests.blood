@@ -28,13 +28,13 @@ test "classify direction A ArkAscended under claude is agent game" {
     assert c.agent[0u64].why.contains("claude.exe")
 }
 
-test "classify direction A pc-sandbox-supervisor under WMI is agent game" {
+test "classify direction A pc-job under WMI is agent game" {
     let mem: AgentMemory = AgentMemory.new()
     let procs: Vec<Proc> = [
         mk_proc(4u64, 0u64, "System"),
         mk_proc(300u64, 290u64, "WmiPrvSE.exe"),
         mk_proc(310u64, 300u64, "bun.exe"),
-        mk_proc(320u64, 310u64, "pc-sandbox-supervisor.exe"),
+        mk_proc(320u64, 310u64, "pc-job.exe"),
         mk_proc(330u64, 320u64, "bun.exe"),
         mk_proc(340u64, 330u64, "ArkAscended.exe", true, .Some(ARK_PATH)),
     ]

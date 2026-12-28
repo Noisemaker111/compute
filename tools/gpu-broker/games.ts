@@ -3,7 +3,7 @@
 // A process is a game when it owns a visible titled window and its exe lives in a game library (any Steam library's
 // steamapps\common, Epic, GOG, Xbox, Riot, EA, Ubisoft, Battle.net folders) or is one of pc-probe's KnownGames. Whether
 // it is *the owner's* is decided only by its parent chain: if any ancestor (or the process itself) is an agent/Compute root
-// (claude, codex, opencode, agy, T3 Code, pc-sandbox, worker-exec, compute-give) or a Tier 1 lease PID, an agent started
+// (claude, codex, opencode, agy, T3 Code, pc-job, worker-exec, compute-give) or a Tier 1 lease PID, an agent started
 // it. So ArkAscended.exe launched by `bun client-seed/verify-launch.ts` under an agent is not the owner playing, the same exe
 // launched from Steam or Explorer is, and a headless arkascendedserver.exe (no window) is never a game at all.
 // A parent link counts only while the parent was created before the child (a dead parent's PID can be reused), and a
@@ -20,7 +20,7 @@ export const rowToProc = (r: ProcRow): Proc => ({ pid: r[0], ppid: r[1], name: r
 
 /** Agent and Compute process names: anything they start is theirs, not the owner's. */
 export const AGENT_ROOTS = new Set(
-  ["claude.exe", "codex.exe", "opencode.exe", "agy.exe", "pc-sandbox-supervisor.exe", "worker-exec.exe", "compute-give.exe"].map((s) => s.toLowerCase()),
+  ["claude.exe", "codex.exe", "opencode.exe", "agy.exe", "pc-job.exe", "worker-exec.exe", "compute-give.exe"].map((s) => s.toLowerCase()),
 );
 const AGENT_ROOT_PATTERNS = [/^t3 code\b.*\.exe$/i];
 export const isAgentRoot = (name: string) => AGENT_ROOTS.has(name.toLowerCase()) || AGENT_ROOT_PATTERNS.some((re) => re.test(name));

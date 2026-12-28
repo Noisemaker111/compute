@@ -1,0 +1,82 @@
+/// What travels between the server and the PC: one kind byte, a four-byte little-endian length, then that many bytes.
+namespace pc_job
+
+/// server -> PC: run this. NUL-separated words.
+pub const JOB: u8 = 'J'
+/// server -> PC: bytes for the job's stdin; an empty frame closes it.
+pub const INPUT: u8 = 'I'
+/// PC -> server: bytes the job wrote.
+pub const OUTPUT: u8 = 'O'
+pub const ERRORS: u8 = 'E'
+/// PC -> server, every ten seconds of a job: still here.
+pub const ALIVE: u8 = 'A'
+/// PC -> server: the job ended with this decimal exit code.
+pub const EXIT: u8 = 'X'
+/// PC -> server: not run, or stopped. The payload is the reason.
+pub const REFUSED: u8 = 'R'
+/// server -> server: a newer link took over.
+pub const TAKEOVER: u8 = 'T'
+
+pub const PLAYING: str = "Jon is playing"
+
+/// The most one frame carries; a longer one means the stream is broken.
+pub const FRAME_MAX: u64 = 1_048_576
+pub const CHUNK: u64 = 65_536
+
+@derive(std.Eq, std.Show)
+pub struct Frame {
+    pub kind: u8,
+    pub body: Vec<u8>,
+}
+
+/// The stream ended inside a frame, or is not made of frames.
+@derive(std.Eq, std.Show)
+pub struct Broken {}
+
+pub fn encode(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 5)
+    out.push_byte(kind)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// Collects bytes as they arrive and hands out whole frames.
+pub struct Frames {
+    priv held: std.bytes.Bytes,
+    priv at: u64,
+}
+
+pub fn Frames.new() -> Frames {
+    Frames { held: std.bytes.Bytes.new(), at: 0 }
+}
+
+pub fn Frames.push(mut f: Frames, bytes: [u8]) {
+    if f.at == f.held.len() {
+        f.held.clear()
+        f.at = 0
+    }
+    f.held.push_bytes(bytes)
+}
+
+/// The next whole frame, or `.None` until more bytes come.
+pub fn Frames.next(mut f: Frames) -> Option<Frame> fails { Broken } {
+    let have: [u8] = f.held.view_of()[f.at..f.held.len()]
+    if have.len() < 5 { return .None }
+    let n: u64 = have[1].to_u64() + have[2].to_u64() * 256 + have[3].to_u64() * 65_536 + have[4].to_u64() * 16_777_216
+    if n > FRAME_MAX { fail Broken {} }
+    if have.len() < 5 + n { return .None }
+    let body: Vec<u8> = Vec.with_capacity(n)
+    for b in have[5..5 + n] { body.push(b) }
+    let kind: u8 = have[0]
+    f.at += 5 + n
+    .Some(Frame { kind, body })
+}
+
+pub fn join_words(words: Vec<str>) -> Vec<u8> {
+    std.bytes.of_str(std.text.join(words, "\0"))
+}
+
+pub fn split_words(body: Vec<u8>) -> Vec<str> {
+    try { std.text.from_utf8_slice(body.view_of())?.split("\0") } catch { std.Malformed { .. } => [] }
+}

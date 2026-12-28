@@ -9,7 +9,6 @@ import { LiveTrendsPanel, machinesForTrends } from "./components/LiveTrendsPanel
 import { OnDemandSection } from "./components/OnDemandSection";
 import { PlugInBox } from "./components/PlugInBox";
 import { ProcessActivityFeed } from "./components/ProcessActivityFeed";
-import { ProcessInspector } from "./components/ProcessInspector";
 import { QueueSection, type QueueActionPending, type QueueJobAction } from "./components/QueueSection";
 import { RoutingPrioritySection } from "./components/RoutingPrioritySection";
 import { RunsTimeline } from "./components/RunsTimeline";
@@ -18,7 +17,7 @@ import { ShareModal } from "./components/ShareModal";
 import { TrendsSection } from "./components/TrendsSection";
 import { ViewerDashboard } from "./components/ViewerDashboard";
 import { formatLocalTime, formatNumber, isLiveMachineKind } from "./format";
-import { gpuLeasesOf, isPoolJob, projectsMatch, queueStateOf, type EnqueueJobInput, type GpuServiceLease, type QueueJob, type QueueState, type QueueSummary } from "./liveTypes";
+import { gpuLeasesOf, projectsMatch, queueStateOf, type EnqueueJobInput, type GpuServiceLease, type QueueJob, type QueueState, type QueueSummary } from "./liveTypes";
 import { NodePanel } from "./NodePanel";
 import { mergeStreamIntoPool, usePlaceHistory, useTelemetryStream } from "./useTelemetryStream";
 
@@ -296,7 +295,7 @@ export function App() {
         : await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/stop-all`, { method: "POST", headers: authHeaders(token, true), body: "{}" });
       if (res && (res.status === 404 || res.status === 405)) stopAllMissing = true;
       if (!res || res.status === 404 || res.status === 405) {
-        const jobs = (pool?.runningJobs ?? []).filter((j) => j.nodeId === nodeId && j.stoppable && isPoolJob(j));
+        const jobs = (pool?.runningJobs ?? []).filter((j) => j.nodeId === nodeId && j.stoppable);
         const results = await Promise.all(
           jobs.map((j) =>
             fetch(`/api/nodes/${encodeURIComponent(nodeId)}/cancel`, {
@@ -660,7 +659,7 @@ export function App() {
   const liveTotalCores = liveOnline.reduce((sum, p) => sum + Math.round(p.cpuCoresTotal), 0);
   const liveFreeRam = liveOnline.reduce((sum, p) => sum + Math.max(0, p.ramFreeGb), 0);
   const liveTotalRam = liveOnline.reduce((sum, p) => sum + Math.max(0, p.ramTotalGb), 0);
-  const poolJobs = (pool?.runningJobs ?? []).filter(isPoolJob);
+  const poolJobs = pool?.runningJobs ?? [];
   const burn = pool ? cloudBurn(pool) : null;
   const trendMachines = pool ? machinesForTrends(pool.places, pool.fleetNodes, historyByPlace) : [];
   const hasTrendHistory = trendMachines.some((m) => m.history.length >= 2);
@@ -858,13 +857,6 @@ export function App() {
 
         {tab === "processes" && pool && (
           <>
-            <ProcessInspector
-              places={pool.places}
-              runningJobs={pool.runningJobs}
-              nowMs={nowMs}
-              stoppingId={stoppingJobId}
-              onKill={(job) => stopJob.mutate(job)}
-            />
             {runs}
             <ProcessActivityFeed events={pool.recentEvents ?? []} runningJobs={poolJobs} places={pool.places} nowMs={nowMs} />
           </>

@@ -98,14 +98,11 @@ import { renderGiveCmd, renderGiveSh, renderInstallPs1, renderInstallSh, renderU
 import {
   buildPoolSummary,
   buildTrends,
-  classifyProcess,
   cleanRepoName,
   emptyHistory,
   emptyTelemetryRing,
-  isPcSandboxNode,
   MAX_LOAD_HISTORY,
   mergeJobHistory,
-  parseSandboxProcess,
   placeClassOf,
   pushTelemetryPoint,
   telemetryHistoryOf,
@@ -1511,7 +1508,6 @@ export class FleetHub {
 
   private getDispatchNodeViews(): FleetNode[] {
     return Array.from(this.nodes.values())
-      .filter((n) => !isPcSandboxNode(n))
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((n) => this.toPublicNode(n, false, ""));
   }
@@ -1994,7 +1990,7 @@ export class FleetHub {
       }
       let nodeId = (url.searchParams.get("id") || "").trim();
       if (device) {
-        // It can never claim "vps", "pc-sandbox" or any machine but its own.
+        // It can never claim "vps" or any machine but its own.
         if (nodeId && nodeId !== device.deviceId) return new Response("This device token only connects its own machine id", { status: 403 });
         nodeId = device.deviceId;
       }
@@ -3078,29 +3074,14 @@ export class FleetHub {
       return jsonResponse({ ok: true });
     }
 
-    // 6b. Stop every running job on a node in one click (admin only). On pc-sandbox the T3 server process itself is
-    // spared unless { includeServers: true }: killing it would drop every sandboxed thread at once.
+    // 6b. Stop every running job on a node in one click (admin only).
     const stopAllMatch = /^\/api\/nodes\/([^/]+)\/stop-all$/.exec(url.pathname);
     if (req.method === "POST" && stopAllMatch) {
       if (!this.isAdminRequest(req, token)) return jsonResponse({ error: "Unauthorized" }, 401);
       const id = decodeURIComponent(stopAllMatch[1]);
       const stored = await this.getStored(id);
       if (!stored) return jsonResponse({ error: "Node not found" }, 404);
-      let body: { includeServers?: boolean } = {};
-      try {
-        body = ((await req.json()) as { includeServers?: boolean }) ?? {};
-      } catch {}
-      const sandbox = isPcSandboxNode(stored);
-      const targets = new Set<string>();
-      let spared = 0;
-      for (const j of stored.telemetry?.activeJobs ?? []) {
-        const name = parseSandboxProcess(j.cmd)?.name ?? j.cmd;
-        if (sandbox && !body.includeServers && classifyProcess(name) === "server") {
-          spared++;
-          continue;
-        }
-        targets.add(j.jobId);
-      }
+      const targets = new Set((stored.telemetry?.activeJobs ?? []).map((j) => j.jobId));
       const pendingHere = Array.from(this.jobs.entries()).filter(([, p]) => p.nodeId === id);
       for (const [jobId] of pendingHere) targets.add(jobId);
       const sock = this.sockets.get(id);
@@ -3131,7 +3112,7 @@ export class FleetHub {
         // Not awaited: a runner that is not reading its stream must never hold up the stop.
         void this.finishJob(jobId, { type: "exit", code: 130, error: "stopped from dashboard" });
       }
-      return jsonResponse({ ok: true, stopped: targets.size, ...(spared ? { spared } : {}) });
+      return jsonResponse({ ok: true, stopped: targets.size });
     }
 
     // 7. Run a command on a specific node (admin only) — streams NDJSON live!

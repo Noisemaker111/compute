@@ -183,7 +183,7 @@ export async function remoteIdleCores() {
   const vpsNode = findVpsNode(fleet.nodes);
   let idle = 0;
   for (const n of fleet.nodes) {
-    if (!n.online || n.id === vpsNode?.id || n.id === "pc-sandbox" || n.limits?.enabled === false || nodeOs(n) === "windows") continue;
+    if (!n.online || n.id === vpsNode?.id || n.limits?.enabled === false || nodeOs(n) === "windows") continue;
     const cores = Math.min(Number(n.hardware?.cores) || 0, Number(n.limits?.maxCores) || Infinity);
     idle += cores * Math.max(0, 1 - (Number(n.telemetry?.cpuPct ?? 100) || 0) / 100);
   }
@@ -2130,11 +2130,11 @@ export function placeLabel(key) {
   return labels[key] ?? key;
 }
 
-/** Every place key the owner can rank, built-in order: fleet machines from the hub (not the VPS's own node or the PC's T3 sandbox). */
+/** Every place key the owner can rank, built-in order: fleet machines from the hub (not the VPS's own node). */
 export function routingKeys(kind, nodes = []) {
   const vpsNode = findVpsNode(nodes);
   const fleet = nodes
-    .filter((n) => n !== vpsNode && n.id !== "pc-sandbox" && !n.caps?.includes("t3-sandbox") && !n.caps?.includes("pc-sandbox"))
+    .filter((n) => n !== vpsNode)
     .sort((a, b) => String(a.label).localeCompare(String(b.label)))
     .map((n) => `fleet:${n.id}`);
   return kind === "gpu" ? ["colab", ...fleet, "gcp", "pc"] : ["vps", "boat", "instabox", ...fleet, "colab", "pc", "gcp"];

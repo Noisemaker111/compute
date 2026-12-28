@@ -14,7 +14,7 @@
 //   pc-probe watch             event-driven process table + PID-exit stream for the GPU broker (watch.cs)
 //   pc-probe cpu               one process-table CPU delta per stdin line, for the PC meter in compute-daemon (procs.cs)
 //   pc-probe window --ms N     a visible, minimized, never-activated test window (watch.cs)
-// Build: build.cmd. Bench drivers: smoothness-bench.ts, sandbox-bench.ts.
+// Build: build.cmd. Bench driver: smoothness-bench.ts.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;

@@ -1,0 +1,5 @@
+.blood/
+/pc-job
+*.exe
+*.pdb
+*.ilk

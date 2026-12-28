@@ -1,6 +1,6 @@
 # Connecting Machines
 
-Compute routes workloads across machines you own (Linux servers, secondary PCs, your workstation's sandbox) and friends' PCs lent via short-lived pairing codes.
+Compute routes workloads across machines you own (Linux servers, secondary PCs, your workstation) and friends' PCs lent via short-lived pairing codes.
 
 ## Remote Linux Server (Bare Metal or VPS)
 
@@ -106,7 +106,7 @@ Clean main checkouts are fast-forwarded; dirty or diverged ones are only named.
 
 ## Keeping a Windows PC smooth
 
-**Jobs run at full speed.** A job that runs on the PC, an agent's included, runs at Normal CPU and I/O priority with no CPU cap. When the PC is busy, work that Linux can do goes to a remote box, and work that needs the PC waits for room under the ~70% whole-PC target. Only the trash drain below runs in the background. Linux hosts managed by `4thwall sync` (tokens-and-context) are the one exception on the server side: all logins together are held to 80% of the cores by a kernel `CPUQuota` on `user.slice`, with 3 whole cores kept back on a host that has live game maps.
+**Jobs run at full speed.** A job that runs on the PC, an agent's included, runs at Normal CPU and I/O priority with no CPU cap. When the PC is busy, work that Linux can do goes to a remote box, and work that needs the PC waits for room under the ~70% whole-PC target. The trash drain below and jobs a server hands over with [`pc-job`](#one-job-on-the-pc-from-the-server-pc-job) run in the background. Linux hosts managed by `4thwall sync` (tokens-and-context) are the one exception on the server side: all logins together are held to 80% of the cores by a kernel `CPUQuota` on `user.slice`, with 3 whole cores kept back on a host that has live game maps.
 
 **Big deletes return at once.** `trash-reaper toss <path>` renames a tree into its volume's `.trash` (`~/.trash` on the home volume) and starts a drain. `trash-reaper drain` deletes what is there at background CPU and very low I/O priority, and removes junctions as links without following them. There is no resident service: each toss starts a drain, which exits when the trash is empty. Build it with `node tools/native.mjs build trash-reaper`.
 
@@ -120,17 +120,39 @@ It creates `C:\DevDrive.vhdx` (grows as used, up to 300 GB) as `V:`, trusts it, 
 
 **Windows' own reaction to agent churn.** `tools\compute\quiet-windows.ps1` turns off the compatibility inventory service and Windows Search indexing (Explorer file search gets slower) and stops Defender scanning `AppData\Local\blood` and `kache`, after asking for administrator rights once. It records what Defender scans before and after into `~\.compute-fleet\quiet-windows.log`; `-Undo` puts back exactly what it changed. `quiet-windows.test.ps1` runs apply and undo against a fake machine.
 
-## T3 workers on this PC (`pc-workers`)
+## One job on the PC, from the server (`pc-job`)
 
-`tools/pc-sandbox/pc-workers on` starts a second T3 server on a Windows PC and links it to the main T3, which can then start chats on it. All of them share one Windows Job Object (`pc-sandbox.ts`), not a virtual machine: they take the CPU that is idle, back off when the PC gets busy, and drop to 15% during a game. Memory stops at 32 GB. They can reach the owner's files.
+`pc-job <command>` on the server runs one command on the Windows PC and gives back its output and exit code. It is for what needs Windows itself or its graphics card and cannot run on GitHub.
 
 ```bash
-pc-workers on              # fluid CPU, 32 GB; `on 60 16` fixes it at 60% and 16 GB, also while it runs
-pc-workers status
-pc-workers off
+pc-job cmd /c ver
+pc-job powershell -NoProfile -Command "Get-CimInstance Win32_VideoController"
+tar -c scene | pc-job cmd /c "tar -xf - && render.exe scene && tar -cf - out" > out.tar   # files go in and out as a stream
 ```
 
-Each start takes the T3 version the main T3 runs. It does not start by itself after a reboot.
+- **One at a time.** A second caller is told no at once (exit code 69), as is one whose PC is away. Nothing waits.
+- **Not during a game.** A job is refused, and a running one is stopped, with "Jon is playing" (exit code 75). `pc-job` looks at the programs that own windows; if Windows does not let it read them, that counts as a game. A game the job starts itself does not count, so start its `.exe` directly: one started through Steam belongs to Steam and stops the job.
+- **Nothing is left.** Every job has a Windows Job Object of its own that its first process is created inside. Windows closes everything in it when the job ends, the connection drops or `pc-job` dies. Its folder (`%LOCALAPPDATA%\pc-job\jobs\job`, temp files included) is deleted. Work a job hands to a Windows service, such as a scheduled task or a WMI process, is outside the job object.
+- **Limits.** Idle CPU priority, very low disk priority, at most 50% of the CPU and 32 GB (`serve --cpu 50 --ram-gb 32`). Windows has no such limit for the graphics card; the game rule covers it.
+
+The PC keeps one program, `pc-job serve`, with an ssh connection it opened to the server. It has no timers while connected (ssh sends a keepalive every 15 s) and nothing listens on the PC. Measured idle on a GitHub Windows machine: about 11 MB of private memory for the two (17 MB in RAM) and at most 0.02 s of CPU in 20 s.
+
+Install it on the PC, where `ssh t3` must reach the server without a password (otherwise put another ssh command after `serve --`):
+
+```powershell
+mkdir -Force $env:LOCALAPPDATA\pc-job
+node tools\native.mjs build pc-job --out $env:LOCALAPPDATA\pc-job\pc-job.exe
+Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run pc-job "`"$env:LOCALAPPDATA\pc-job\pc-job.exe`" serve"
+Start-Process $env:LOCALAPPDATA\pc-job\pc-job.exe serve -WindowStyle Hidden
+```
+
+And on the server, as the user the PC connects to:
+
+```bash
+cd tools/pc-job-blood && blood build --release -o ~/.local/bin/pc-job
+```
+
+`tools/pc-job-blood/prove.sh` proves all of this on a GitHub Windows machine whenever the program changes.
 
 ## Local NVIDIA GPU Broker (`compute gpu`)
 

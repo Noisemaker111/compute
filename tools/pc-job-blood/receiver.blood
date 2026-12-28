@@ -1,0 +1,222 @@
+/// The PC's half: one ssh connection to the server, and the jobs that arrive over it, one at a time. Idle, it is blocked
+/// reading that connection. A job ends with everything it started when its program ends, the connection drops, this
+/// process dies or a game opens.
+namespace pc_job
+
+const ALIVE_MS: u32 = 10_000
+
+pub struct Serve {
+    pub limits: Limits,
+    /// What runs `pc-job link` on the server and carries its stdin and stdout.
+    pub link: Vec<str>,
+}
+
+/// A job as it came over the link: its words, and the end of the pipe its stdin arrives on.
+struct Order {
+    words: Vec<str>,
+    input: u64,
+}
+
+pub fn default_link() -> Vec<str> {
+    [
+        "C:\\Windows\\System32\\OpenSSH\\ssh.exe", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "t3", ".local/bin/pc-job", "link",
+    ]
+}
+
+/// Keeps the link up for as long as this user is signed in.
+pub fn serve(s: Serve) -> u8 needs { WinSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let name: Mem = Mem.wide("Local\\pc-job")
+    let _ = WinSys.create_mutex(0, 1, name.p)
+    if WinSys.last_error() == 183 {
+        std.sys.Stdio.eprintln("pc-job: already running")
+        return 1
+    }
+    let root: str = "${std.sys.Env.var("LOCALAPPDATA") ?? "C:"}\\pc-job\\jobs"
+    // Started at sign-in, Windows gives this a console window of its own.
+    let _ = WinSys.free_console()
+    let wait_s: u64 = 1
+    while true {
+        let from: u64 = std.sys.Clock.now()
+        serve_link(s, root)
+        let lasted_s: u64 = (std.sys.Clock.now() - from) / 1_000_000_000
+        wait_s = if lasted_s > 60 { 1 } else { std.num.min(wait_s * 2, 60) }
+        std.sys.Clock.sleep(std.time.seconds(wait_s.to_i64()))
+    }
+    0
+}
+
+/// One connection, from start to drop.
+priv fn serve_link(s: Serve, root: str) needs { WinSys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let link_job: u64 = new_job(.None)
+    let ssh: Started = start(link_job, s.link, "", 0, false)
+    if ssh.error == 0 {
+        let _ = WinSys.close(ssh.errors)
+        let lost: u64 = WinSys.create_event(0, 1, 0, 0)
+        let orders: std.sync.Channel<Order> = std.sync.Channel.new(1)
+        let out: Shared<Mutex<u64>> = Shared.new_mutex(ssh.input)
+        scope {
+            let reader = fork { read_link(ssh.output, lost, orders) }
+            while (try orders.recv()) is .Ok(order) {
+                let kind: u8 = EXIT
+                let text: str = run_order(order, s.limits, root, lost, out, mut kind)
+                send(out, kind, std.bytes.of_str(text))
+            }
+            std.tasks.Task.join_ok(move reader)
+        }
+        std.sync.Channel.release(move orders)
+        Shared.release_mutex(move out)
+        for h in [lost, ssh.input, ssh.output, ssh.process] { let _ = WinSys.close(h) }
+    }
+    let _ = WinSys.close(link_job)
+}
+
+/// Turns the link's frames into orders and their stdin until the link drops.
+priv fn read_link(link: u64, lost: u64, orders: std.sync.Channel<Order>) needs { WinSys } {
+    let frames: Frames = Frames.new()
+    let input: u64 = 0
+    loop {
+        let bytes: Vec<u8> = read_pipe(link)
+        if bytes.is_empty() { break }
+        frames.push(bytes.view_of())
+        let whole: bool = try {
+            while frames.next()? is .Some(f) {
+                if f.kind == JOB {
+                    if input != 0 { let _ = WinSys.close(input) }
+                    let theirs: u64 = 0
+                    let _ = WinSys.create_pipe(mut theirs, mut input, 0, CHUNK.to_u32())
+                    let _ = orders.send(Order { words: split_words(f.body), input: theirs })
+                } else if f.kind == INPUT && input != 0 {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    b.push_bytes(f.body.view_of())
+                    if f.body.is_empty() || !write_pipe(input, b) {
+                        let _ = WinSys.close(input)
+                        input = 0
+                    }
+                }
+            }
+            true
+        } catch { Broken { .. } => false }
+        if !whole { break }
+    }
+    if input != 0 { let _ = WinSys.close(input) }
+    let _ = WinSys.set_event(lost)
+    orders.close()
+}
+
+priv fn send(out: view Shared<Mutex<u64>>, kind: u8, body: Vec<u8>) needs { WinSys } {
+    let frame: std.bytes.Bytes = encode(kind, body.view_of())
+    let _ = Shared.with_mutex(out, { mut pipe => write_pipe(pipe, frame) })
+}
+
+/// Runs one job in a folder of its own. Returns its exit code, or with `kind` REFUSED why it did not run to its end.
+priv fn run_order(order: Order, limits: Limits, root: str, lost: u64, out: view Shared<Mutex<u64>>, mut kind: u8) -> str needs { WinSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    kind = REFUSED
+    // Watching starts before looking, so a game cannot open in between.
+    let .Some(watch) = WindowWatch.start() else {
+        let _ = WinSys.close(order.input)
+        return "${PLAYING} (new windows cannot be watched)"
+    }
+    defer watch.stop()
+    if playing_now() is .Some(why) {
+        let _ = WinSys.close(order.input)
+        return why
+    }
+    // Deleting the root also takes what a crash left behind.
+    let folder: str = "${root}\\job"
+    if !delete_folder(root) || (try std.sys.Fs.make_dir_all(folder)) is .Err(_) {
+        let _ = WinSys.close(order.input)
+        return "the job's folder on the PC could not be made empty"
+    }
+    set_temp(folder)
+    let job: u64 = new_job(.Some(limits))
+    if job == 0 {
+        let _ = WinSys.close(order.input)
+        return "Windows refused the job's limits"
+    }
+    let p: Started = start(job, order.words, folder, order.input, true)
+    let answer: str = ""
+    if p.error != 0 {
+        answer = "${order.words[0]} could not be started on the PC (Windows error ${p.error})"
+    } else {
+        scope {
+            let a = fork { pump(p.output, OUTPUT, out) }
+            let b = fork { pump(p.errors, ERRORS, out) }
+            answer = wait_for_end(p.process, job, lost, out, mut kind)
+            let _ = WinSys.terminate_job(job, 1)
+            while alive_in(job) > 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        let _ = WinSys.close(p.process)
+    }
+    for h in [p.output, p.errors, job] { let _ = WinSys.close(h) }
+    if !delete_folder(root) { send(out, ERRORS, std.bytes.of_str("pc-job: the job's folder could not be deleted; the next job tries again\n")) }
+    answer
+}
+
+/// Waits for whichever comes first: the job's program ends, the link drops, a game opens.
+priv fn wait_for_end(process: u64, job: u64, lost: u64, out: view Shared<Mutex<u64>>, mut kind: u8) -> str needs { WinSys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64_le(process)
+    b.push_u64_le(lost)
+    let handles: Mem = Mem.of(b)
+    defer handles.free()
+    loop {
+        // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+        let woke: u32 = WinSys.wait_with_messages(2, handles.p, ALIVE_MS, 0x4FF, 4)
+        if woke == 0 {
+            let code: u32 = 1
+            let _ = WinSys.exit_code(process, mut code)
+            kind = EXIT
+            return "${code}"
+        }
+        if woke == 1 { return "the connection dropped" }
+        if woke == 2 {
+            let (_, why): (u64, Option<str>) = next_game(job)
+            if why is .Some(w) { return "${w}; the job was stopped" }
+        } else if woke != 258 {
+            return "the PC could not watch the job"
+        }
+        still_here(out)
+    }
+}
+
+/// Tells the server this job still runs, unless that would wait: this thread is the one that stops a job for a game.
+priv fn still_here(out: view Shared<Mutex<u64>>) needs { WinSys } {
+    let frame: std.bytes.Bytes = encode(ALIVE, [])
+    let _ = Shared.try_with_mutex(out, { mut pipe =>
+        if has_room(pipe, 64) { let _ = write_pipe(pipe, frame) }
+    })
+}
+
+/// Sends what the job writes until nothing holds the pipe. Keeps emptying it when the link is gone.
+priv fn pump(from: u64, kind: u8, out: view Shared<Mutex<u64>>) needs { WinSys } {
+    loop {
+        let bytes: Vec<u8> = read_pipe(from)
+        if bytes.is_empty() { break }
+        send(out, kind, bytes)
+    }
+}
+
+/// The job's temporary files belong in its folder too.
+priv fn set_temp(folder: str) needs { WinSys } {
+    let value: Mem = Mem.wide(folder)
+    for name in ["TEMP", "TMP"] {
+        let n: Mem = Mem.wide(name)
+        let _ = WinSys.set_env(n.p, value.p)
+        n.free()
+    }
+    value.free()
+}
+
+/// True once `path` is gone. A virus scanner can hold a new file for a moment after its writer is dead.
+priv fn delete_folder(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..50 {
+        if !(std.sys.Fs.exists(path) ?? true) { return true }
+        let _ = try std.sys.Fs.remove_tree(path)
+        if !(std.sys.Fs.exists(path) ?? true) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}

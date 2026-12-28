@@ -1,0 +1,38 @@
+/// Which open windows are games. The lists are `tools/gpu-broker/games.ts`'s (a test holds them equal).
+namespace pc_job
+
+priv fn known() -> Vec<str> {
+    [
+        "marathon.exe", "shootergame.exe", "factorio.exe", "subnautica2.exe", "subnautica.exe", "borderlands2.exe",
+        "rob run.exe", "simulator.exe", "cs2.exe", "valorant-win64-shipping.exe", "eldenring.exe", "helldivers2.exe",
+    ]
+}
+
+/// Game library folders, looked for anywhere in the program's path.
+priv fn libraries() -> Vec<str> {
+    [
+        "\\steamapps\\common\\", "\\epic games\\", "\\gog games\\", "\\gog galaxy\\games\\", "\\xboxgames\\",
+        "\\riot games\\", "\\ea games\\", "\\ubisoft game launcher\\games\\", "\\battle.net\\",
+    ]
+}
+
+pub fn windows_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        out.push_byte(if c == '/' { '\\' } else if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Whether the program at `path`, which owns an open window, is a game.
+pub fn is_game(path: str) -> bool {
+    let p: str = windows_lower(path)
+    for name in known() {
+        if p == name || p.ends_with("\\${name}") { return true }
+    }
+    for folder in libraries() {
+        if p.contains(folder) { return true }
+    }
+    false
+}

@@ -180,9 +180,9 @@ function fleetPaused(n) {
   return null;
 }
 
-/** Fleet machines that are other people's (or the owner's other) PCs: not the VPS's own node and not the PC's T3 sandbox. */
+/** Fleet machines that are other people's (or the owner's other) PCs: not the VPS's own node. */
 function fleetMachines(snap) {
-  return (snap.fleetNodes || []).filter((n) => n !== snap.vpsNode && n.id !== snap.vpsNode?.id && n.id !== "pc-sandbox" && !n.caps?.includes("t3-sandbox") && !n.caps?.includes("pc-sandbox"));
+  return (snap.fleetNodes || []).filter((n) => n !== snap.vpsNode && n.id !== snap.vpsNode?.id);
 }
 
 /** A candidate's routing key: "vps", "fleet:<id>", "boat", "colab", "gcp", "pc", or an extra provider's id. */

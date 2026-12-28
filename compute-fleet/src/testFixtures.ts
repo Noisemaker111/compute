@@ -14,7 +14,7 @@ export type FixturePlace = PoolPlaceSummary & PlaceHardwareFixtureExtras;
 export function place(over: Partial<FixturePlace> = {}): FixturePlace {
   return {
     id: "pc",
-    label: "Owner's PC (Sandbox)",
+    label: "Owner's PC",
     kind: "pc",
     online: true,
     status: "ready",
@@ -42,7 +42,7 @@ export function place(over: Partial<FixturePlace> = {}): FixturePlace {
     warmRepos: [],
     missingToolchains: [],
     billingSummary: "$0",
-    fleetNodeId: "pc-sandbox",
+    fleetNodeId: "owner-pc",
     ownerEnabled: true,
     updatedAt: "2026-12-10T06:00:00.000Z",
     cpuModel: "AMD Ryzen 9 5900X",
@@ -57,11 +57,11 @@ export function job(over: Partial<PoolRunningJob> = {}): PoolRunningJob {
   return {
     id: "job-1",
     source: "node",
-    nodeId: "pc-sandbox",
+    nodeId: "owner-pc",
     repo: "renderer",
     cmd: "cargo build --release",
     place: "pc",
-    placeLabel: "Owner's PC (Sandbox)",
+    placeLabel: "Owner's PC",
     reason: "",
     startedAt: "2026-12-10T05:50:00.000Z",
     predP50Ms: null,
@@ -74,15 +74,10 @@ export function job(over: Partial<PoolRunningJob> = {}): PoolRunningJob {
   };
 }
 
-/** A pc-sandbox process row the way the hub turns it into a running job. */
-export function proc(pid: number, name: string, mb: number, over: Partial<PoolRunningJob> = {}): PoolRunningJob {
-  return job({ id: `w-${pid}`, repo: "pool", cmd: `${name} (${mb} MB)`, ...over });
-}
-
 export function node(over: Partial<FleetNode> = {}): FleetNode {
   return {
-    id: "pc-sandbox",
-    label: "Owner's PC (Sandbox)",
+    id: "owner-pc",
+    label: "Owner's PC",
     online: true,
     connectedAt: "2026-12-10T05:00:00.000Z",
     lastSeenAt: "2026-12-10T06:00:00.000Z",

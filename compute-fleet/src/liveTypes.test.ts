@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { appendPoint, isPoolJob, jobCategory, jobGridCores, jobIsBackground, jobMemoryMb, jobProject, MAX_HISTORY_POINTS, mergeHistories, summarizeCommand, type TelemetryPoint, telemetryHistoryOf } from "./liveTypes";
-import { job, place, proc } from "./testFixtures";
+import { appendPoint, jobProject, MAX_HISTORY_POINTS, mergeHistories, summarizeCommand, type TelemetryPoint, telemetryHistoryOf } from "./liveTypes";
+import { job, place } from "./testFixtures";
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
 const pt = (t: number, cpuPct = 10): TelemetryPoint => ({ t, cpuPct, ramUsedGb: 8, cpuTempC: 50, gpuUtilPct: null, gpuTempC: null, vramUsedGb: null });
@@ -23,34 +23,6 @@ describe("summarizeCommand", () => {
     expect(summarizeCommand("C:\\Users\\alice\\.bun\\bin\\bun.exe run test")).toBe("bun run test"); // public-leak: ok
   });
 
-});
-
-describe("process classification", () => {
-  it("treats idle terminal hosts and shells as background with 0 grid cores", () => {
-    for (const name of ["conhost.exe", "bash.exe", "cmd.exe", "ssh.exe", "OpenConsole.exe", "pwsh.exe"]) {
-      const j = proc(100, name, 3);
-      expect(jobIsBackground(j)).toBe(true);
-      expect(jobCategory(j)).toBe("shell");
-      expect(jobGridCores(j)).toBe(0);
-    }
-  });
-
-  it("names primary workloads and reads their memory", () => {
-    expect(jobCategory(proc(1, "claude.exe", 14))).toBe("agent");
-    expect(jobCategory(proc(2, "kache.exe", 11))).toBe("build");
-    expect(jobCategory(proc(3, "t3.exe", 409))).toBe("server");
-    expect(jobMemoryMb(proc(3, "t3.exe", 409))).toBe(409);
-    expect(isPoolJob(proc(3, "t3.exe", 409))).toBe(false);
-    expect(jobGridCores(proc(3, "t3.exe", 409))).toBe(0);
-  });
-
-  it("keeps real pool jobs on the grid and honors hub-sent fields", () => {
-    expect(isPoolJob(job())).toBe(true);
-    expect(jobGridCores(job({ cores: 4 }))).toBe(4);
-    const hubClassified = { ...job({ cmd: "weird" }), isBackground: true, category: "shell" as const, procMemoryMb: 7 };
-    expect(jobIsBackground(hubClassified)).toBe(true);
-    expect(jobMemoryMb(hubClassified)).toBe(7);
-  });
 });
 
 describe("jobProject", () => {

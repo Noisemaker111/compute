@@ -1,0 +1,81 @@
+name: pc-job
+# The one job at a time on Jon's PC (tools/pc-job-blood), proven for real: Linux runs the server's half, and a Windows machine
+# runs the PC's half against it over ssh. Only when that program changes.
+on:
+  push:
+    branches-ignore: [main]
+    paths: ["tools/pc-job-blood/**", "tools/gpu-broker/games.ts", ".github/workflows/pc-job.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pc-job-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD: https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test and build
+        working-directory: tools/pc-job-blood
+        run: |
+          curl -fsSL "$BLOOD-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood.tgz"
+          echo "d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  $RUNNER_TEMP/blood.tgz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood"
+          blood=$RUNNER_TEMP/blood/blood
+          "$blood" check --all-errors
+          "$blood" test
+          "$blood" build --release -o pc-job
+          node prove-server.mjs ./pc-job
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc-job-linux
+          path: tools/pc-job-blood/pc-job
+  windows:
+    needs: linux
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: pc-job-linux
+          path: linux
+      - name: Build as the PC does
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "$env:BLOOD-windows-x86_64.zip" -OutFile $env:RUNNER_TEMP\blood.zip
+          if ((Get-FileHash $env:RUNNER_TEMP\blood.zip).Hash -ne '14a9f40f751ad9c623b910f37febeb1b6077b25432b237b0650890751e27f664') { throw 'wrong Blood download' }
+          Expand-Archive $env:RUNNER_TEMP\blood.zip C:\blood
+          $blood = (Get-ChildItem C:\blood -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH)=' } | ForEach-Object { $k, $v = $_ -split '=', 2; Set-Item "env:$k" $v }
+          $env:PATH = "$blood;$env:PATH"
+          Push-Location tools\pc-job-blood; blood check --all-errors; if ($LASTEXITCODE) { exit 1 }; blood test; if ($LASTEXITCODE) { exit 1 }; Pop-Location
+          node tools\native.mjs build pc-job; if ($LASTEXITCODE) { exit 1 }
+          node tools\native.mjs build pc-probe; if ($LASTEXITCODE) { exit 1 }
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 1
+          additional-packages: openssh-server
+      - name: A server to connect to
+        shell: bash
+        run: |
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
+          icacls.exe "$(cygpath -w "$RUNNER_TEMP/key")" /inheritance:r /grant:r "$USERNAME:F" >/dev/null
+          export MSYS_NO_PATHCONV=1
+          wsl.exe -d Ubuntu-24.04 -u root -- bash -c 'mkdir -p ~/.local/bin ~/.ssh /run/sshd && install -m 755 linux/pc-job ~/.local/bin/pc-job && cat > ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && /usr/sbin/sshd -p 2222 -o ListenAddress=127.0.0.1' <"$RUNNER_TEMP/key.pub"
+      - name: Prove it
+        shell: bash
+        run: |
+          export KEY="$(cygpath -w "$RUNNER_TEMP/key")" WSL_DISTRO=Ubuntu-24.04
+          tools/pc-job-blood/prove.sh tools/pc-job-blood/pc-job.exe tools/compute/pc-probe.exe

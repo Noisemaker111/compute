@@ -1,0 +1,34 @@
+namespace pc_job
+
+test "frames survive arriving in any pieces" {
+    let wire: std.bytes.Bytes = encode(OUTPUT, std.bytes.of_str("hello").view_of())
+    wire.push_bytes(encode(INPUT, []).view_of())
+    wire.push_bytes(encode(EXIT, std.bytes.of_str("3221225477").view_of()).view_of())
+    for size in 1..wire.len() {
+        let f: Frames = Frames.new()
+        let got: Vec<Frame> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let end: u64 = std.num.min(at + size, wire.len())
+            f.push(wire.view_of()[at..end])
+            while f.next()? is .Some(x) { got.push(x) }
+            at = end
+        }
+        assert(got.len() == 3)
+        assert(got[0] == Frame { kind: OUTPUT, body: std.bytes.of_str("hello") })
+        assert(got[1].body.is_empty())
+        assert(got[2].kind == EXIT)
+    }
+}
+
+test "a stream that is not frames is refused, not waited on" {
+    let f: Frames = Frames.new()
+    f.push(std.bytes.of_str("Permission denied").view_of())
+    let broken: bool = try { let _ = f.next()?; false } catch { Broken { .. } => true }
+    assert(broken)
+}
+
+test "words keep their spaces and quotes" {
+    let words: Vec<str> = ["cmd", "/c", "echo \"a b\" & exit 3", ""]
+    assert(split_words(join_words(words)) == words)
+}

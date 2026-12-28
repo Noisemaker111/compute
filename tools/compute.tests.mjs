@@ -3396,21 +3396,6 @@ test("the VPS install carries disk hygiene and every local import its files need
   assert.deepEqual(missing, [], "every relative import and seed data file of a bundled file must be bundled too");
 });
 
-test("pc-sandbox is skipped by the pool router (T3 sandbox, never a remote pool worker)", () => {
-  const { candidates, notes } = buildCandidates(parseNeed("cpu"), {
-    vps: { reachable: false },
-    colab: { available: false },
-    gcp: { available: false },
-    boat: { available: false },
-    sync: true,
-    fleetNodes: [
-      { id: "pc-sandbox", label: "Owner's PC (Sandbox)", online: true, caps: [], limits: { enabled: true, maxRamGb: 24 }, telemetry: { ramFreeGb: 20 } },
-    ],
-  });
-  assert.deepEqual(candidates, []);
-  assert.ok(!notes.some((n) => n.includes("Owner's PC (Sandbox)")), `unexpected sandbox note: ${notes.join("; ")}`);
-});
-
 // ---- routing priority: the owner's CPU / GPU order and the Give app's live sliders (place.mjs applyRouting) ----
 
 const friendHw = { hostname: "friend-pc", platform: "win32", arch: "x64", cores: 16, ramTotalGb: 32, diskTotalGb: 500, gpuName: "RTX 4080", vramTotalGb: 16 };
@@ -3516,7 +3501,7 @@ test("--here and --need local ignore the routing priority (even a disabled PC)",
 
 test("compute priority: set / move / off / on / reset write full orders; bad keys and positions are refused", async () => {
   const { priorityEdit, priorityLines, routingKeys } = await import("./compute.mjs");
-  const nodes = [vpsNode, friend(), { ...friend(), id: "pc-sandbox", label: "PC sandbox" }];
+  const nodes = [vpsNode, friend()];
   assert.deepEqual(routingKeys("cpu", nodes), ["vps", "boat", "instabox", "fleet:friend-pc-1a2b", "colab", "pc", "gcp"]);
   assert.deepEqual(routingKeys("gpu", nodes), ["colab", "fleet:friend-pc-1a2b", "gcp", "pc"]);
   const empty = { cpuOrder: [], gpuOrder: [], disabled: [] };
@@ -3528,7 +3513,7 @@ test("compute priority: set / move / off / on / reset write full orders; bad key
   assert.deepEqual(priorityEdit(["off", "boat", "pc"], empty, nodes).disabled, ["boat", "pc"]);
   assert.deepEqual(priorityEdit(["on", "pc"], { ...empty, disabled: ["boat", "pc"] }, nodes).disabled, ["boat"]);
   assert.deepEqual(priorityEdit(["reset"], { cpuOrder: ["pc"], gpuOrder: ["gcp"], disabled: ["vps"] }, nodes), empty);
-  assert.throws(() => priorityEdit(["set", "cpu", "fleet:pc-sandbox"], empty, nodes), /is not a place/);
+  assert.throws(() => priorityEdit(["set", "cpu", "fleet:nobody"], empty, nodes), /is not a place/);
   assert.throws(() => priorityEdit(["move", "gpu", "vps", "1"], empty, nodes), /is not a place/);
   assert.throws(() => priorityEdit(["move", "cpu", "vps", "9"], empty, nodes), /position must be 1\.\.7/);
   assert.throws(() => priorityEdit(["set", "ram", "vps"], empty, nodes), /say cpu or gpu/);

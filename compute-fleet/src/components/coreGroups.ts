@@ -10,8 +10,6 @@ export function buildCpuGroups(args: {
   place: PoolPlaceSummary;
   jobs: PoolRunningJob[];
   nowMs: number;
-  /** What the host load is made of, e.g. "T3 Sandbox Server, Claude Code ×3". */
-  hostDetail?: string;
 }): GridGroupInput[] {
   const { place, jobs, nowMs } = args;
   if (!place.online) return [];
@@ -52,7 +50,7 @@ export function buildCpuGroups(args: {
 
   const hostUnits = Math.min(remaining, Math.max(0, Math.round(place.cpuCoresInUse) - jobCores));
   if (hostUnits > 0) {
-    const label = `Host load · ${Math.round(place.cpuPct ?? 0)}% CPU${args.hostDetail ? ` · ${args.hostDetail}` : ""}`;
+    const label = `Host load · ${Math.round(place.cpuPct ?? 0)}% CPU`;
     groups.push({ id: "system", kind: "system", units: hostUnits, label, color: HOST_LOAD_COLOR, project: "Host load" });
   }
   return groups;

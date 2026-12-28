@@ -971,8 +971,6 @@ html, body {
       kindClass = " paused";
     } else if (node.pairedFriend === true) {
       kindText = "Shared";
-    } else if (typeof node.id === "string" && /sandbox/i.test(node.id)) {
-      kindText = "Sandbox";
     } else if (hasGpu) {
       kindText = "GPU";
       kindClass = " gpu";

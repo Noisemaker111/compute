@@ -254,7 +254,7 @@ describe("repo attribution and command summaries", () => {
     expect(cleanRepoName(null, "conhost.exe (1 MB)")).toBe("pool");
     expect(cleanRepoName(undefined, "")).toBe("pool");
     expect(cleanRepoName("-", "some-unknown-tool --flag")).toBe("pool");
-    expect(cleanRepoName("unknown", "x", "pc-sandbox")).toBe("pc-sandbox");
+    expect(cleanRepoName("unknown", "x", "some-pc")).toBe("some-pc");
     // Finished jobs with no repo and an unknown command land in "pool" too.
     expect(normalizeFinishedJob({ ts: new Date(nowMs).toISOString(), cmd: "make", place: "vps", wallMs: 1 }).repo).toBe("pool");
   });
@@ -267,8 +267,7 @@ describe("repo attribution and command summaries", () => {
       ["cargo test --manifest-path C:\\Projects\\engine\\Cargo.toml", "engine"],
       ["./gradlew build", "gradle"],
       ["llama-server -m q.gguf", "inference"],
-      ["bun test tools/pc-sandbox/pc-sandbox.test.ts", "compute"],
-      ["T3 Code (Nightly).exe", "t3-sandbox"],
+      ["bun test tools/compute-pool/hook.test.ts", "compute"],
       ["claude.exe", "claude"],
       ["codex.exe", "codex"],
       ["kache-engine.exe", "kache"],
@@ -296,58 +295,9 @@ describe("repo attribution and command summaries", () => {
 
 });
 
-describe("pc-sandbox running jobs", () => {
-  const sandboxNode = (cpuPct: number, procs: string[]): FleetNode => ({
-    id: "pc-sandbox",
-    label: "Owner's PC (Sandbox)",
-    online: true,
-    connectedAt: "2026-12-08T10:00:00Z",
-    lastSeenAt: "2026-12-08T21:59:55Z",
-    caps: ["binary-telemetry", "pc-sandbox"],
-    hardware: { hostname: "DESKTOP-TEST", platform: "win32", arch: "x64", cores: 24, ramTotalGb: 64, diskTotalGb: 1863, gpuName: "NVIDIA GeForce RTX 3070", vramTotalGb: 8 },
-    telemetry: {
-      cpuPct,
-      ramFreeGb: 40,
-      diskFreeGb: 500,
-      workspaceUsedGb: 0,
-      gpuUtilPct: 3,
-      vramUsedGb: 1,
-      gpuTempC: 41,
-      activeGame: null,
-      activeJobs: procs.map((cmd, i) => ({ jobId: `w-${100 + i}`, name: "pc-sandbox", kind: "cpu", cmd, startedAt: new Date(nowMs - i * 1000).toISOString() })),
-      updatedAt: "2026-12-08T21:59:55Z",
-    },
-    limits: { ...defaultLimits({ hostname: "DESKTOP-TEST", platform: "win32", arch: "x64", cores: 24, ramTotalGb: 64, diskTotalGb: 1863, gpuName: null, vramTotalGb: 8 }), maxCores: 24 },
-    loadHistory: [0],
-  });
+describe("fleet node running jobs", () => {
   const summarize = (node: FleetNode) =>
     buildPoolSummary({ hubUrl: "h", joinToken: "j", fleetNodes: [node], leases: [], snapshot: null, history: emptyHistory(), nowMs }).runningJobs;
-
-  it("idle sandbox: 6 conhost helpers and the server hold 0 cores and are never labelled pool", () => {
-    const jobs = summarize(sandboxNode(0, [...Array.from({ length: 6 }, () => "conhost.exe (1 MB)"), "bash.exe (6 MB)", "T3 Code (Nightly).exe (409 MB)"]));
-    expect(jobs).toHaveLength(8);
-    expect(jobs.reduce((s, j) => s + j.cores, 0)).toBe(0);
-    expect(jobs.some((j) => j.repo === "pool")).toBe(false);
-    const conhost = jobs.find((j) => j.cmd.startsWith("conhost"))!;
-    expect(conhost).toMatchObject({ category: "shell", isBackground: true, cores: 0, procMemoryMb: 1, repo: "pc-sandbox", displayCmd: "Console host (1 MB)" });
-    const server = jobs.find((j) => j.cmd.startsWith("T3 Code"))!;
-    expect(server).toMatchObject({ category: "server", isBackground: false, repo: "t3-sandbox", displayCmd: "T3 Sandbox Server (409 MB)", ramGb: 0.4 });
-    // Background helpers sort after real processes.
-    expect(jobs[0].isBackground).toBe(false);
-    expect(jobs[jobs.length - 1].isBackground).toBe(true);
-  });
-
-  it("busy sandbox: only the measured CPU share is spread across non-background processes", () => {
-    // 25% of 24 cores = 6 busy cores over 2 real processes; shells still 0.
-    const jobs = summarize(sandboxNode(25, ["conhost.exe (1 MB)", "cmd.exe (4 MB)", "T3 Code (Nightly).exe (409 MB)", "cargo.exe (300 MB)"]));
-    expect(jobs.reduce((s, j) => s + j.cores, 0)).toBe(6);
-    expect(jobs.filter((j) => j.isBackground).every((j) => j.cores === 0)).toBe(true);
-    expect(jobs.find((j) => j.cmd.startsWith("cargo"))).toMatchObject({ category: "build", cores: 3 });
-    // 5% of 24 = 1.2 -> 1 core in total, to the biggest process only.
-    const light = summarize(sandboxNode(5, ["claude.exe (120 MB)", "node.exe (80 MB)"]));
-    expect(light.reduce((s, j) => s + j.cores, 0)).toBe(1);
-    expect(light.find((j) => j.cmd.startsWith("claude"))).toMatchObject({ category: "agent", repo: "claude", cores: 1 });
-  });
 
   it("real fleet worker jobs keep core counts capped by the node's maxCores", () => {
     const node: FleetNode = {
@@ -361,7 +311,7 @@ describe("pc-sandbox running jobs", () => {
       },
     };
     const jobs = summarize(node);
-    expect(jobs.find((j) => j.id === "w-1")).toMatchObject({ repo: "renderer", cores: 8, category: "build", isBackground: false });
+    expect(jobs.find((j) => j.id === "w-1")).toMatchObject({ repo: "renderer", cores: 8, category: "build" });
     expect(jobs.find((j) => j.id === "w-2")).toMatchObject({ repo: "pool", cores: 4 });
   });
 

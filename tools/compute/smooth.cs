@@ -16,7 +16,7 @@
 //   process (QueryProcessCycleTime) and the work done. Hard cap 5 s; workers stop themselves at their deadline.
 // - cmd: runs one real command line (cargo, bun test, javac...) at Normal priority in a kill-on-close job, measures the
 //   same canaries until it exits (hard cap 15 s), lists what was still alive in the job, kills the job and proves 0
-//   processes remain (sandbox-bench.ts drives it).
+//   processes remain.
 // - gpu: NVIDIA temperature, utilisation and VRAM from nvml.dll every 250 ms (null without an NVIDIA driver);
 //   cpuTempC from the ACPI "Thermal Zone Information" counters (null when the firmware exposes none).
 using System;

@@ -751,13 +751,6 @@ pub fn detect_hardware(workspace_dir: str, gpu: Option<GpuSample>) -> HardwareIn
     }
 }
 
-pub fn gpu_probes_disabled() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("PC_SANDBOX_NO_GPU_PROBE") {
-        .Some(v) => v == "1",
-        .None => false,
-    }
-}
-
 priv fn linux_has_render_gpu() -> bool needs { std.sys.Fs } {
     if !fs_exists("/sys/class/drm") { return false }
     let ents: Vec<std.sys.DirEntry> = list_dir_opt("/sys/class/drm")
@@ -787,7 +780,6 @@ priv fn linux_has_lavapipe() -> bool needs { std.sys.Fs, std.sys.Env } {
 
 pub fn detect_worker_capabilities(has_nvidia: bool) -> WorkerCapabilities needs { std.sys.Fs, std.sys.Env, std.sys.Clock, SysShim } {
     let is_win: bool = os_is_windows()
-    let skip_gpu: bool = gpu_probes_disabled()
     let targets_r: RunCapture = run_capture("rustup", ["target", "list", "--installed"], "", "", 3500u64)
     let rust_r: RunCapture = run_capture("rustc", ["-vV"], "", "", 3500u64)
     let host: str = ""
@@ -820,27 +812,25 @@ pub fn detect_worker_capabilities(has_nvidia: bool) -> WorkerCapabilities needs 
 
     let sw_vk: bool = false
     let hw_vk: bool = false
-    if !skip_gpu {
-        let vk: RunCapture = run_capture("vulkaninfo", ["--summary"], "", "", 3500u64)
-        if vk.ok {
-            let saw_any: bool = false
-            for line in vk.stdout.lines() {
-                if line.contains("PHYSICAL_DEVICE_TYPE_") {
-                    saw_any = true
-                    if line.contains("PHYSICAL_DEVICE_TYPE_CPU") {
-                        sw_vk = true
-                    } else {
-                        hw_vk = true
-                    }
+    let vk: RunCapture = run_capture("vulkaninfo", ["--summary"], "", "", 3500u64)
+    if vk.ok {
+        let saw_any: bool = false
+        for line in vk.stdout.lines() {
+            if line.contains("PHYSICAL_DEVICE_TYPE_") {
+                saw_any = true
+                if line.contains("PHYSICAL_DEVICE_TYPE_CPU") {
+                    sw_vk = true
+                } else {
+                    hw_vk = true
                 }
             }
-            if !saw_any && !is_win && linux_has_lavapipe() { sw_vk = true }
-        } else if !is_win && linux_has_lavapipe() {
-            sw_vk = true
         }
+        if !saw_any && !is_win && linux_has_lavapipe() { sw_vk = true }
+    } else if !is_win && linux_has_lavapipe() {
+        sw_vk = true
     }
-    let cuda: bool = !skip_gpu && has_nvidia
-    let physical_gpu: bool = cuda || hw_vk || (!skip_gpu && !is_win && linux_has_render_gpu())
+    let cuda: bool = has_nvidia
+    let physical_gpu: bool = cuda || hw_vk || (!is_win && linux_has_render_gpu())
     let gpu_apis: Vec<str> = []
     if cuda { gpu_apis.push("cuda") }
     if hw_vk || sw_vk { gpu_apis.push("vulkan") }

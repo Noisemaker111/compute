@@ -1,0 +1,35 @@
+namespace pc_job
+
+/// The quoted names between `from` and the next `]` in games.ts.
+priv fn quoted(src: str, from: str) -> Vec<str> {
+    let start: u64 = src.find(from) ?? 0
+    let end: u64 = src.find_from("]", start) ?? src.len()
+    let part: str = src[start..end].clone()
+    let parts: Vec<str> = part.split("\"")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push(parts[i].replace("\\\\", "\\")) }
+    }
+    out
+}
+
+test "every game and library folder games.ts knows is known here" {
+    provide { std.sys.Host } {
+        let src: str = std.sys.Fs.read_text("../gpu-broker/games.ts")?
+        let names: Vec<str> = quoted(src, "KNOWN_GAMES = new Set(")
+        let folders: Vec<str> = quoted(src, "LIBRARY_MARKERS = [")
+        assert(names.len() >= 12)
+        assert(folders.len() >= 9)
+        for n in names { assert(is_game("D:\\Anywhere\\${n}")) }
+        for f in folders { assert(is_game("D:${f}Some Game\\game.exe")) }
+        assert(names.len() == known().len())
+        assert(folders.len() == libraries().len())
+    }
+}
+
+test "ARK from Steam is a game; a browser, a compiler and a near name are not" {
+    assert(is_game("C:\\Program Files (x86)\\Steam\\steamapps\\common\\ARK Survival Ascended\\ShooterGame\\Binaries\\Win64\\ArkAscended.exe"))
+    assert(is_game("\\Device\\HarddiskVolume3\\SteamLibrary\\STEAMAPPS\\Common\\X\\x.exe"))
+    assert(!is_game("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"))
+    assert(!is_game("C:\\tools\\notcs2.exe"))
+}

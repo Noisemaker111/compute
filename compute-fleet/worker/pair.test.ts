@@ -239,11 +239,11 @@ describe("redeeming a code", () => {
 });
 
 describe("a device token", () => {
-  it("connects /ws/worker only as its own deviceId and cannot pose as vps, pc-sandbox or another name", async () => {
+  it("connects /ws/worker only as its own deviceId and cannot pose as vps, owner-pc or another name", async () => {
     const { pair, connect, asAdmin } = makeHub();
     const dev = await pair("Sam PC");
     expect((await connect(dev.deviceToken, "vps")).status).toBe(403);
-    expect((await connect(dev.deviceToken, "pc-sandbox")).status).toBe(403);
+    expect((await connect(dev.deviceToken, "owner-pc")).status).toBe(403);
     expect((await connect(dev.deviceToken, "friend-00000000")).status).toBe(403);
     expect((await connect("cg_" + "A".repeat(43), dev.deviceId)).status).toBe(401);
 

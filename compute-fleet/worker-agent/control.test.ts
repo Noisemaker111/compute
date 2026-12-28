@@ -15,7 +15,7 @@ describe("startup capability detection", () => {
       "x86_64-w64-mingw32-gcc": "x86_64-w64-mingw32", vulkaninfo: vulkanCpu,
     };
     const capabilities = await W.detectWorkerCapabilities({
-      platform: "linux", skipGpu: false, hasRenderGpu: () => false,
+      platform: "linux", hasRenderGpu: () => false,
       run: async (cmd: string) => ({ ok: Object.hasOwn(tools, cmd), stdout: tools[cmd] ?? "" }),
     });
     const hello = W.buildHelloMessage({ nodeId: "render", capabilities });
@@ -32,32 +32,12 @@ describe("startup capability detection", () => {
       system_profiler: '{"SPDisplaysDataType":[{"spdisplays_metal":"spdisplays_metal3"}]}',
     };
     const run = async (cmd: string) => ({ ok: Object.hasOwn(tools, cmd), stdout: tools[cmd] ?? "" });
-    expect(await W.detectWorkerCapabilities({ platform: "linux", nvidiaGpu: Promise.resolve(true), skipGpu: false, run }))
+    expect(await W.detectWorkerCapabilities({ platform: "linux", nvidiaGpu: Promise.resolve(true), run }))
       .toEqual({ os: "linux", gpuApis: ["cuda", "vulkan", "rocm"], gpuSoftware: false, crossTargets: [] });
-    expect(await W.detectWorkerCapabilities({ platform: "win32", skipGpu: false, run }))
+    expect(await W.detectWorkerCapabilities({ platform: "win32", run }))
       .toEqual({ os: "windows", gpuApis: ["vulkan", "d3d12"], gpuSoftware: false, crossTargets: [] });
-    expect(await W.detectWorkerCapabilities({ platform: "darwin", skipGpu: false, run }))
+    expect(await W.detectWorkerCapabilities({ platform: "darwin", run }))
       .toEqual({ os: "darwin", gpuApis: ["vulkan", "metal"], gpuSoftware: false, crossTargets: [] });
-  });
-
-  it("skips every GPU probe under the opt-out while keeping cross targets", async () => {
-    const prev = process.env.PC_SANDBOX_NO_GPU_PROBE;
-    process.env.PC_SANDBOX_NO_GPU_PROBE = "1";
-    try {
-      const invoked: string[] = [];
-      const capabilities = await W.detectWorkerCapabilities({
-        platform: "win32", nvidiaGpu: true,
-        run: async (cmd: string) => {
-          invoked.push(cmd);
-          return { ok: true, stdout: cmd === "rustc" ? rustHost : "x86_64-pc-windows-gnu" };
-        },
-      });
-      expect(invoked).toEqual(["rustup", "rustc"]);
-      expect(capabilities).toEqual({ os: "windows", gpuApis: [], gpuSoftware: false, crossTargets: ["x86_64-pc-windows-gnu"] });
-    } finally {
-      if (prev === undefined) delete process.env.PC_SANDBOX_NO_GPU_PROBE;
-      else process.env.PC_SANDBOX_NO_GPU_PROBE = prev;
-    }
   });
 });
 

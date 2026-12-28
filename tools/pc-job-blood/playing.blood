@@ -1,0 +1,124 @@
+/// Whether Jon is playing, read from the open windows and the programs behind them. Anything that cannot be read counts as
+/// a game. A window whose process is in the job being run is the job's own.
+///
+/// Windows hands each window to a callback, and the callback posts it to the thread that asked. So the windows open now and
+/// the ones that appear later arrive the same way, and `next_game` judges both.
+namespace pc_job
+
+const WINDOW_SEEN: u32 = 0x8001
+
+@target(os: "windows")
+@c_fn("pc_job_window_listed")
+priv fn window_listed(window: u64, _context: u64) -> i32 needs { WinSys } {
+    WinSys.post_to_thread(WinSys.current_thread(), WINDOW_SEEN, window, 0)
+}
+
+@target(os: "windows")
+@c_fn("pc_job_window_changed")
+priv fn window_changed(_hook: u64, _event: u32, window: u64, object: i32, _child: i32, _thread: u32, _time: u32) needs { WinSys } {
+    if object == 0 { let _ = WinSys.post_to_thread(WinSys.current_thread(), WINDOW_SEEN, window, 0) }
+}
+
+/// The calling thread's watch on every window that appears, comes to the front or gets its title.
+pub struct WindowWatch {
+    hooks: Vec<u64>,
+}
+
+/// `.None` when Windows will not tell us.
+pub fn WindowWatch.start() -> Option<WindowWatch> needs { WinSys } {
+    // The first look at a thread's queue makes it; it also drops what an earlier job left there.
+    let _ = next_game(0)
+    let w: WindowWatch = WindowWatch { hooks: [] }
+    // EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE
+    for event in [0x0003u32, 0x8002, 0x800C] {
+        let hook: u64 = WinSys.watch_windows(event, event, 0, WinSys.on_window_changed(), 0, 0, 0)
+        if hook == 0 {
+            w.stop()
+            return .None
+        }
+        w.hooks.push(hook)
+    }
+    .Some(w)
+}
+
+pub fn WindowWatch.stop(w: WindowWatch) needs { WinSys } {
+    for hook in w.hooks { let _ = WinSys.unwatch_windows(hook) }
+}
+
+/// Why no job may run now, or `.None`.
+pub fn playing_now() -> Option<str> needs { WinSys } {
+    let all: bool = WinSys.enum_windows(WinSys.on_window_listed(), 0) != 0
+    let (seen, why): (u64, Option<str>) = next_game(0)
+    if !all || seen == 0 { return .Some("${PLAYING} (the open windows could not be read)") }
+    why
+}
+
+/// Takes every window waiting in this thread's queue: how many, and why one of them means Jon is playing.
+pub fn next_game(job: u64) -> (u64, Option<str>) needs { WinSys } {
+    let message: Mem = Mem.new(48) // MSG
+    let seen: u64 = 0
+    let why: Option<str> = .None
+    while WinSys.next_message(message.p, 0, 0, 0, 1) != 0 {
+        let m: Vec<u8> = message.bytes(24)
+        if number(m, 8, 4) == WINDOW_SEEN.to_u64() {
+            seen += 1
+            if why is .None { why = game_window(number(m, 16, 8), job) }
+        }
+    }
+    message.free()
+    (seen, why)
+}
+
+priv fn game_window(window: u64, job: u64) -> Option<str> needs { WinSys } {
+    if WinSys.is_visible(window) == 0 || WinSys.title_length(window) == 0 { return .None }
+    let pid: u32 = 0
+    if WinSys.window_process(window, mut pid) == 0 || pid == 0 { return .None } // closed meanwhile
+    if job != 0 && is_in_job(pid, job) { return .None }
+    match program_of(pid) {
+        .Path(path) => if is_game(path) { .Some(PLAYING) } else { .None },
+        .Gone => .None,
+        .Unreadable => .Some("${PLAYING} (an open window's program could not be read)"),
+    }
+}
+
+priv fn is_in_job(pid: u32, job: u64) -> bool needs { WinSys } {
+    let process: u64 = WinSys.open_process(0x1000, 0, pid)
+    if process == 0 { return false }
+    let answer: i32 = 0
+    let ok: bool = WinSys.in_job(process, job, mut answer) != 0
+    let _ = WinSys.close(process)
+    ok && answer != 0
+}
+
+priv enum Program {
+    Path { path: str }
+    Gone
+    Unreadable
+}
+
+/// The program a process runs. Asks the system, not the process, so protected and administrator programs answer too.
+priv fn program_of(pid: u32) -> Program needs { WinSys } {
+    let name: Mem = Mem.new(65_534)
+    let ask: std.bytes.Bytes = std.bytes.Bytes.new() // SYSTEM_PROCESS_ID_INFORMATION
+    ask.push_u64_le(pid.to_u64())
+    ask.push_u16_le(0)
+    ask.push_u16_le(65_534)
+    ask.push_u32_le(0)
+    ask.push_u64_le(name.p)
+    let info: Mem = Mem.of(ask)
+    let status: i32 = WinSys.query_system(88, info.p, 24, 0)
+    let bytes: u64 = number(info.bytes(24), 8, 2)
+    let out: Program = if status == 0 && bytes > 0 {
+        let raw: Vec<u8> = name.bytes(bytes)
+        let wide: Vec<u16> = []
+        for i in 0..bytes / 2 { wide.push(number(raw, i * 2, 2).to_u16()) }
+        try { Program.Path(std.sys.utf16_to_utf8(wide)?) } catch { std.sys.Utf16Invalid { .. } => Program.Unreadable }
+    } else if status == -1_073_741_813 {
+        Program.Gone // STATUS_INVALID_CID
+    } else {
+        Program.Unreadable
+    }
+    info.free()
+    name.free()
+    out
+}

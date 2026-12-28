@@ -8,7 +8,6 @@ import {
   HELD_PROJECT,
   HOST_LOAD_COLOR,
   HOST_LOAD_PROJECT,
-  isPoolJob,
   jobDisplayCmd,
   jobGridCores,
   jobProject,
@@ -396,7 +395,7 @@ export function buildRamMatrix(place: PoolPlaceSummary, jobs: readonly PoolRunni
   const usedGb = Math.min(maxActiveGb, Math.max(0, place.ramInUseGb));
 
   // Aggregate active pool jobs' RAM by project so each project gets its own color across RAM boxes.
-  const poolJobs = jobs.filter((j) => isPoolJob(j) && j.ramGb > 0);
+  const poolJobs = jobs.filter((j) => j.ramGb > 0);
   const byProject = new Map<string, { project: string; gb: number; color: string; jobId: string }>();
   let rawJobGb = 0;
   for (const j of poolJobs) {
@@ -497,7 +496,7 @@ export function buildVramMatrix(
   }
 
   // Attribute any GPU-focused pool job or residual VRAM.
-  const poolJobs = jobs.filter(isPoolJob);
+  const poolJobs = jobs;
   if (remaining > EPS && !activeGpuLease && poolJobs.length > 0) {
     const gpuJob = poolJobs.find((j) => /gpu|cuda|llama|vllm|torch|render|train/i.test(`${j.repo} ${j.cmd}`));
     if (gpuJob) {
@@ -656,9 +655,8 @@ export function buildCpuCoreModel(args: {
   jobs: readonly PoolRunningJob[];
   nowMs: number;
   hardwareMeta?: Partial<HardwareMeta>;
-  hostDetail?: string;
 }): CpuCoreModel {
-  const { place, jobs, nowMs, hardwareMeta, hostDetail } = args;
+  const { place, jobs, nowMs, hardwareMeta} = args;
   const logicalThreads = Math.max(1, Math.round(place.cpuCoresTotal));
 
   let physicalCores: number;
@@ -692,7 +690,7 @@ export function buildCpuCoreModel(args: {
     cores: number;
   }
 
-  const poolJobs = place.online ? jobs.filter(isPoolJob) : [];
+  const poolJobs = place.online ? jobs : [];
   const jobRefs: JobRef[] = [];
   const threadJobRefs: JobRef[][] = Array.from({ length: logicalThreads }, () => []);
   let cursor = 0;
@@ -786,8 +784,8 @@ export function buildCpuCoreModel(args: {
 
   // Determine whether host OS activity coexists with pool jobs on this machine.
   const otherThreadsActive = threadUtils.some((u, t) => t < availThreads && threadJobRefs[t].length === 0 && u >= 8);
-  const hostPresent = Boolean(hostDetail) || hostCoresHint > 0 || otherThreadsActive;
-  const hostLabel = `Host load · ${Math.round(place.cpuPct ?? 0)}% CPU${hostDetail ? ` · ${hostDetail}` : ""}`;
+  const hostPresent = hostCoresHint > 0 || otherThreadsActive;
+  const hostLabel = `Host load · ${Math.round(place.cpuPct ?? 0)}% CPU`;
 
   // Build ThreadCellModels with bottom-up multi-workload stacked bands.
   const threads: ThreadCellModel[] = [];
@@ -829,7 +827,7 @@ export function buildCpuCoreModel(args: {
         });
       } else {
         // Reserve a crisp host share on busy shared threads when host load coexists with jobs.
-        const shareHost = hostPresent && util >= 24 && (hostCoresHint > 0 || Boolean(hostDetail) || t % 2 === 0);
+        const shareHost = hostPresent && util >= 24 && (hostCoresHint > 0 || t % 2 === 0);
         const hostPct = shareHost ? Math.min(Math.max(8, Math.round(util * 0.24)), util - 12, 26) : 0;
         const jobBudget = Math.max(1, util - hostPct);
 
@@ -1052,7 +1050,7 @@ export function buildEntangledSummary(args: {
     }
   }
 
-  const matchingJobs = jobs.filter((j) => isPoolJob(j) && projectsMatch(jobProject(j), highlightedProject));
+  const matchingJobs = jobs.filter((j) => projectsMatch(jobProject(j), highlightedProject));
   const matchingLease =
     activeGpuLease && projectsMatch(activeGpuLease.lesseeHost, highlightedProject) ? activeGpuLease : null;
 

@@ -139,7 +139,7 @@ test("pick env --json chooses a verified Linux pool worker", async (t) => {
     { id: "linux", label: "Linux runner", online: true, envVerify: { ok: true }, caps: ["workspace"],
       hardware: { platform: "linux", hostname: "linux-runner", cores: 8, ramTotalGb: 32 },
       limits: { maxRamGb: 16 }, telemetry: { ramFreeGb: 10 } },
-    { id: "pc-sandbox", label: "PC Sandbox", online: true, caps: ["pc-sandbox"],
+    { id: "win-pc", label: "Windows PC", online: true, caps: ["workspace"],
       hardware: { platform: "win32", gpuName: "Example GPU", vramTotalGb: 8 }, capabilities: { gpuApis: ["d3d12"] } },
   ];
   const server = http.createServer((req, res) => {

@@ -435,7 +435,7 @@ pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Ve
                         let nid: str = j_opt_str(n, "id") ?? ""
                         let label: str = j_opt_str(n, "label") ?? nid.clone()
                         let online: bool = j_opt_bool(n, "online") ?? false
-                        if nid.is_empty() || nid == "pc-sandbox" { continue }
+                        if nid.is_empty() { continue }
                         let hw_host: str = match j_field(n, "hardware") {
                             .Some(hw) => j_opt_str(hw, "hostname") ?? "",
                             .None => "",

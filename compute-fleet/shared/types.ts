@@ -642,12 +642,8 @@ export interface PoolRunningJob {
   estCuPerHour?: number;
   estPlanHPerHour?: number;
   stoppable: boolean;
-  /** Human-readable summary of cmd (decoded inline scripts, condensed shell one-liners, friendly process names). */
+  /** Human-readable summary of cmd (decoded inline scripts, condensed shell one-liners). */
   displayCmd?: string;
-  /** Boilerplate shell/wrapper helper (conhost, cmd, bash, ...) that holds no real compute. */
-  isBackground?: boolean;
-  /** Working-set MB a pc-sandbox process reported as "name.exe (123 MB)". */
-  procMemoryMb?: number;
   category?: "agent" | "build" | "server" | "shell" | "job";
 }
 

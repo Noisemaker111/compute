@@ -1,7 +1,7 @@
 // Tests for the RTX 3070 broker: the ancestry classifier on hand-built process tables (both directions), then on real Windows
 // with a real `pc-probe watch` and loopback mock tenants: register/persist/boot probe, Tier 1 yield -> run -> PID-exit
 // resume, Tier 0 from real processes started inside and outside an agent/lease tree, and `compute run --need rtx3070`'s
-// job path end to end. Every broker here runs on port 0 with a temp state file; the live broker and pc-sandbox are never touched.
+// job path end to end. Every broker here runs on port 0 with a temp state file; the live broker is never touched.
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -39,8 +39,8 @@ describe("classify: direction A (an agent, Compute or a lease started it -> not 
     expect(c.agent.map((g) => g.name)).toEqual(["ArkAscended.exe"]);
     expect(c.agent[0].why).toContain("claude.exe");
   });
-  test("anything under pc-sandbox's supervisor (even when its daemon was started through WMI)", () => {
-    const t = [...base, P(300, 290, "WmiPrvSE.exe"), P(310, 300, "bun.exe"), P(320, 310, "pc-sandbox-supervisor.exe"), P(330, 320, "bun.exe"), P(340, 330, "ArkAscended.exe", { visible: true, path: ARK })];
+  test("anything under pc-job (even when its daemon was started through WMI)", () => {
+    const t = [...base, P(300, 290, "WmiPrvSE.exe"), P(310, 300, "bun.exe"), P(320, 310, "pc-job.exe"), P(330, 320, "bun.exe"), P(340, 330, "ArkAscended.exe", { visible: true, path: ARK })];
     expect(classify(t).owner).toEqual([]);
   });
   test("a headless arkascendedserver.exe is never a game, whoever started it", () => {
