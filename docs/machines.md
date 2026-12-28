@@ -140,9 +140,9 @@ The PC keeps one program, `pc-job serve`, with an ssh connection it opened to th
 Install it on the PC, where `ssh t3` must reach the server without a password (otherwise put another ssh command after `serve --`):
 
 ```powershell
-mkdir $env:LOCALAPPDATA\pc-job
+mkdir -Force $env:LOCALAPPDATA\pc-job
 node tools\native.mjs build pc-job --out $env:LOCALAPPDATA\pc-job\pc-job.exe
-reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v pc-job /d "\"$env:LOCALAPPDATA\pc-job\pc-job.exe\" serve" /f
+Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run pc-job "`"$env:LOCALAPPDATA\pc-job\pc-job.exe`" serve"
 Start-Process $env:LOCALAPPDATA\pc-job\pc-job.exe serve -WindowStyle Hidden
 ```
 
