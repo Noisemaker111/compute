@@ -32,7 +32,13 @@ printf 'start "" /b %s -n 600 127.0.0.1 >nul\r\npowershell -NoProfile -Command "
 
 serve "$exe"
 check "the PC connects" connected
-[ $failed = 0 ] || { echo "pc-job.exe running: $(count pc-job.exe)"; cat "$work/serve"; exit 1; } # the rest would pass or fail for no reason
+[ $failed = 0 ] || {
+  echo "pc-job.exe running: $(count pc-job.exe), ssh.exe: $(count ssh.exe)"; cat "$work/serve"
+  server cmd /c exit 0 </dev/null
+  wsl.exe -d "$WSL_DISTRO" -u root --exec ps -ef
+  timeout 15 /c/Windows/System32/OpenSSH/ssh.exe -v -T -p 2222 -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL root@127.0.0.1 .local/bin/pc-job link </dev/null 2>&1 | tail -30
+  exit 1
+} # the rest would pass or fail for no reason
 
 out=$(server cmd /c 'echo out& echo err 1>&2& exit 7' </dev/null 2>"$work/err"); code=$?
 check "output, errors and exit code come back ($code)" test "$code-$(tr -d '\r\n ' <<<"$out")-$(tr -d '\r\n ' <"$work/err")" = 7-out-err
