@@ -1,56 +1,54 @@
 /// The Windows calls the PC side makes, straight from kernel32, user32 and ntdll. Structs Windows reads or keeps a pointer
-/// to live in `Mem`, laid out as the x64 headers have them.
+/// to live in `Mem`, laid out as the x64 headers have them. Pointers are plain addresses, because Blood traps on a null
+/// `MutPtr` and 0 is what many of these calls want.
 namespace pc_job
-
-/// Any pointer Windows takes; `null` where it may have none.
-pub fn no_ptr() -> std.ffi.MutPtr<u8> { std.ffi.MutPtr.null() }
 
 @target(os: "windows")
 pub shareable extern service WinSys {
     fn last_error() -> u32 = "GetLastError";
     fn close(handle: u64) -> i32 = "CloseHandle";
-    fn local_alloc(flags: u32, bytes: u64) -> std.ffi.MutPtr<u8> = "LocalAlloc";
-    fn local_free(mem: std.ffi.MutPtr<u8>) -> u64 = "LocalFree";
-    fn copy_in(to: std.ffi.MutPtr<u8>, @ptr from: [u8], bytes: u64) = "RtlMoveMemory";
-    fn copy_out(@ptr mut to: [u8], from: std.ffi.MutPtr<u8>, bytes: u64) = "RtlMoveMemory";
-    fn set_env(name: std.ffi.MutPtr<u8>, value: std.ffi.MutPtr<u8>) -> i32 = "SetEnvironmentVariableW";
+    fn local_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    fn local_free(mem: u64) -> u64 = "LocalFree";
+    fn copy_in(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory";
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) = "RtlMoveMemory";
+    fn set_env(name: u64, value: u64) -> i32 = "SetEnvironmentVariableW";
     fn free_console() -> i32 = "FreeConsole";
-    fn create_mutex(attrs: std.ffi.MutPtr<u8>, own: i32, name: std.ffi.MutPtr<u8>) -> u64 = "CreateMutexW";
-    fn create_event(attrs: std.ffi.MutPtr<u8>, manual: i32, set: i32, name: std.ffi.MutPtr<u8>) -> u64 = "CreateEventW";
+    fn create_mutex(attrs: u64, own: i32, name: u64) -> u64 = "CreateMutexW";
+    fn create_event(attrs: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW";
     fn set_event(event: u64) -> i32 = "SetEvent";
     fn current_thread() -> u32 = "GetCurrentThreadId";
 
-    fn create_pipe(mut read: u64, mut write: u64, attrs: std.ffi.MutPtr<u8>, size: u32) -> i32 = "CreatePipe";
+    fn create_pipe(mut read: u64, mut write: u64, attrs: u64, size: u32) -> i32 = "CreatePipe";
     fn set_inherit(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
-    fn read(handle: u64, event: u64, apc: u64, context: u64, status: std.ffi.MutPtr<u8>, to: std.ffi.MutPtr<u8>, size: u32, at: std.ffi.MutPtr<u8>, key: std.ffi.MutPtr<u8>) -> i32 = "NtReadFile";
-    fn write(handle: u64, event: u64, apc: u64, context: u64, status: std.ffi.MutPtr<u8>, from: std.ffi.MutPtr<u8>, size: u32, at: std.ffi.MutPtr<u8>, key: std.ffi.MutPtr<u8>) -> i32 = "NtWriteFile";
-    fn query_file(handle: u64, status: std.ffi.MutPtr<u8>, info: std.ffi.MutPtr<u8>, size: u32, class: u32) -> i32 = "NtQueryInformationFile";
+    fn read(handle: u64, event: u64, apc: u64, context: u64, status: u64, to: u64, size: u32, at: u64, key: u64) -> i32 = "NtReadFile";
+    fn write(handle: u64, event: u64, apc: u64, context: u64, status: u64, from: u64, size: u32, at: u64, key: u64) -> i32 = "NtWriteFile";
+    fn query_file(handle: u64, status: u64, info: u64, size: u32, class: u32) -> i32 = "NtQueryInformationFile";
 
-    fn create_job(attrs: std.ffi.MutPtr<u8>, name: std.ffi.MutPtr<u8>) -> u64 = "CreateJobObjectW";
-    fn set_job(job: u64, class: u32, info: std.ffi.MutPtr<u8>, size: u32) -> i32 = "SetInformationJobObject";
-    fn query_job(job: u64, class: u32, info: std.ffi.MutPtr<u8>, size: u32, got: std.ffi.MutPtr<u8>) -> i32 = "QueryInformationJobObject";
+    fn create_job(attrs: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn set_job(job: u64, class: u32, info: u64, size: u32) -> i32 = "SetInformationJobObject";
+    fn query_job(job: u64, class: u32, info: u64, size: u32, got: u64) -> i32 = "QueryInformationJobObject";
     fn terminate_job(job: u64, code: u32) -> i32 = "TerminateJobObject";
     fn in_job(process: u64, job: u64, mut answer: i32) -> i32 = "IsProcessInJob";
 
-    fn init_attrs(list: std.ffi.MutPtr<u8>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
-    fn set_attr(list: std.ffi.MutPtr<u8>, flags: u32, attr: u64, value: std.ffi.MutPtr<u8>, size: u64, old: std.ffi.MutPtr<u8>, got: std.ffi.MutPtr<u8>) -> i32 = "UpdateProcThreadAttribute";
+    fn init_attrs(list: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn set_attr(list: u64, flags: u32, attr: u64, value: u64, size: u64, old: u64, got: u64) -> i32 = "UpdateProcThreadAttribute";
     fn create_process(
-        app: std.ffi.MutPtr<u8>,
-        command: std.ffi.MutPtr<u8>,
-        process_attrs: std.ffi.MutPtr<u8>,
-        thread_attrs: std.ffi.MutPtr<u8>,
+        app: u64,
+        command: u64,
+        process_attrs: u64,
+        thread_attrs: u64,
         inherit: i32,
         flags: u32,
-        env: std.ffi.MutPtr<u8>,
-        folder: std.ffi.MutPtr<u8>,
-        startup: std.ffi.MutPtr<u8>,
-        info: std.ffi.MutPtr<u8>,
+        env: u64,
+        folder: u64,
+        startup: u64,
+        info: u64,
     ) -> i32 = "CreateProcessW";
     fn resume_thread(thread: u64) -> u32 = "ResumeThread";
     fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
     fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
-    fn set_process(process: u64, class: u32, info: std.ffi.MutPtr<u8>, size: u32) -> i32 = "NtSetInformationProcess";
-    fn query_system(class: u32, info: std.ffi.MutPtr<u8>, size: u32, got: std.ffi.MutPtr<u8>) -> i32 = "NtQuerySystemInformation";
+    fn set_process(process: u64, class: u32, info: u64, size: u32) -> i32 = "NtSetInformationProcess";
+    fn query_system(class: u32, info: u64, size: u32, got: u64) -> i32 = "NtQuerySystemInformation";
 
     @c_symbol("pc_job_window_listed")
     fn on_window_listed() -> std.ffi.CFn<fn(u64, u64) -> i32>;
@@ -63,19 +61,19 @@ pub shareable extern service WinSys {
     fn watch_windows(first: u32, last: u32, module: u64, each: std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>, pid: u32, thread: u32, flags: u32) -> u64 = "SetWinEventHook";
     fn unwatch_windows(hook: u64) -> i32 = "UnhookWinEvent";
     fn post_to_thread(thread: u32, message: u32, w: u64, l: u64) -> i32 = "PostThreadMessageW";
-    fn wait_with_messages(count: u32, handles: std.ffi.MutPtr<u8>, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
-    fn next_message(message: std.ffi.MutPtr<u8>, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn wait_with_messages(count: u32, handles: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
+    fn next_message(message: u64, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
 }
 
 /// Zeroed memory Windows may read, write or keep a pointer to, until `Mem.free`.
 @derive(Copy)
 pub struct Mem {
-    pub p: std.ffi.MutPtr<u8>,
+    pub p: u64,
 }
 
 pub fn Mem.new(bytes: u64) -> Mem needs { WinSys } {
-    let p: std.ffi.MutPtr<u8> = WinSys.local_alloc(0x40, bytes)
-    assert(!p.is_null())
+    let p: u64 = WinSys.local_alloc(0x40, bytes)
+    assert(p != 0)
     Mem { p }
 }
 

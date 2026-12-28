@@ -27,7 +27,7 @@ pub fn default_link() -> Vec<str> {
 /// Keeps the link up for as long as this user is signed in.
 pub fn serve(s: Serve) -> u8 needs { WinSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let name: Mem = Mem.wide("Local\\pc-job")
-    let _ = WinSys.create_mutex(no_ptr(), 1, name.p)
+    let _ = WinSys.create_mutex(0, 1, name.p)
     if WinSys.last_error() == 183 {
         std.sys.Stdio.eprintln("pc-job: already running")
         return 1
@@ -52,7 +52,7 @@ priv fn serve_link(s: Serve, root: str) needs { WinSys, std.sys.Fs, std.sys.Cloc
     let ssh: Started = start(link_job, s.link, "", 0, false)
     if ssh.error == 0 {
         let _ = WinSys.close(ssh.errors)
-        let lost: u64 = WinSys.create_event(no_ptr(), 1, 0, no_ptr())
+        let lost: u64 = WinSys.create_event(0, 1, 0, 0)
         let orders: std.sync.Channel<Order> = std.sync.Channel.new(1)
         let out: Shared<Mutex<u64>> = Shared.new_mutex(ssh.input)
         scope {
@@ -84,7 +84,7 @@ priv fn read_link(link: u64, lost: u64, orders: std.sync.Channel<Order>) needs {
                 if f.kind == JOB {
                     if input != 0 { let _ = WinSys.close(input) }
                     let theirs: u64 = 0
-                    let _ = WinSys.create_pipe(mut theirs, mut input, no_ptr(), CHUNK.to_u32())
+                    let _ = WinSys.create_pipe(mut theirs, mut input, 0, CHUNK.to_u32())
                     let _ = orders.send(Order { words: split_words(f.body), input: theirs })
                 } else if f.kind == INPUT && input != 0 {
                     let b: std.bytes.Bytes = std.bytes.Bytes.new()

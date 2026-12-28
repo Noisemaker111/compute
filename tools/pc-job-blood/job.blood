@@ -23,7 +23,7 @@ pub struct Started {
 /// A new job object that ends what is in it when its handle closes; `limits` adds idle CPU priority, a memory limit and a
 /// hard CPU limit. 0 when Windows refuses any of it.
 pub fn new_job(limits: Option<Limits>) -> u64 needs { WinSys } {
-    let job: u64 = WinSys.create_job(no_ptr(), no_ptr())
+    let job: u64 = WinSys.create_job(0, 0)
     if job == 0 { return 0 }
     let flags: u64 = 0x2000 // KILL_ON_JOB_CLOSE
     let memory: u64 = 0
@@ -57,7 +57,7 @@ priv fn set_limits(job: u64, class: u32, info: std.bytes.Bytes) -> bool needs { 
 /// How many processes the job still has.
 pub fn alive_in(job: u64) -> u64 needs { WinSys } {
     let m: Mem = Mem.new(48) // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
-    let ok: bool = WinSys.query_job(job, 1, m.p, 48, no_ptr()) != 0
+    let ok: bool = WinSys.query_job(job, 1, m.p, 48, 0) != 0
     let n: u64 = number(m.bytes(48), 40, 4)
     m.free()
     if ok { n } else { 1 }
@@ -69,10 +69,10 @@ pub fn start(job: u64, command: Vec<str>, folder: str, input: u64, low_disk: boo
     let s: Started = Started { process: 0, input: 0, output: 0, errors: 0, error: 0 }
     let (their_in, their_out, their_err): (u64, u64, u64) = (input, 0, 0)
     if their_in == 0 {
-        let _ = WinSys.create_pipe(mut their_in, mut s.input, no_ptr(), 0)
+        let _ = WinSys.create_pipe(mut their_in, mut s.input, 0, 0)
     }
-    let _ = WinSys.create_pipe(mut s.output, mut their_out, no_ptr(), CHUNK.to_u32())
-    let _ = WinSys.create_pipe(mut s.errors, mut their_err, no_ptr(), CHUNK.to_u32())
+    let _ = WinSys.create_pipe(mut s.output, mut their_out, 0, CHUNK.to_u32())
+    let _ = WinSys.create_pipe(mut s.errors, mut their_err, 0, CHUNK.to_u32())
     for h in [their_in, their_out, their_err] { let _ = WinSys.set_inherit(h, 1, 1) }
 
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -82,23 +82,23 @@ pub fn start(job: u64, command: Vec<str>, folder: str, input: u64, low_disk: boo
     b.push_u64_le(job)
     let jobs: Mem = Mem.of(b)
     let size: u64 = 0
-    let _ = WinSys.init_attrs(no_ptr(), 2, 0, mut size)
+    let _ = WinSys.init_attrs(0, 2, 0, mut size)
     let attrs: Mem = Mem.new(size)
     let ok: bool = WinSys.init_attrs(attrs.p, 2, 0, mut size) != 0
-        && WinSys.set_attr(attrs.p, 0, 0x20002, handles.p, 24, no_ptr(), no_ptr()) != 0 // HANDLE_LIST
-        && WinSys.set_attr(attrs.p, 0, 0x2000D, jobs.p, 8, no_ptr(), no_ptr()) != 0 // JOB_LIST
+        && WinSys.set_attr(attrs.p, 0, 0x20002, handles.p, 24, 0, 0) != 0 // HANDLE_LIST
+        && WinSys.set_attr(attrs.p, 0, 0x2000D, jobs.p, 8, 0, 0) != 0 // JOB_LIST
 
     b.clear() // STARTUPINFOEXW
     for word in [112u64, 0, 0, 0, 0, 0, 0] { b.push_u64_le(word) }
     b.push_u32_le(0)
     b.push_u32_le(0x100) // USESTDHANDLES
-    for word in [0u64, 0, their_in, their_out, their_err, attrs.p.raw()] { b.push_u64_le(word) }
+    for word in [0u64, 0, their_in, their_out, their_err, attrs.p] { b.push_u64_le(word) }
     let startup: Mem = Mem.of(b)
     let info: Mem = Mem.new(24) // PROCESS_INFORMATION
     let line: Mem = Mem.wide(std.sys.win_build_command_line(command[0], command.slice(1, command.len())))
     let cwd: Mem = Mem.wide(folder)
     // SUSPENDED, UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, NO_WINDOW
-    if ok && WinSys.create_process(no_ptr(), line.p, no_ptr(), no_ptr(), 1, 0x0808_0404, no_ptr(), if folder.is_empty() { no_ptr() } else { cwd.p }, startup.p, info.p) != 0 {
+    if ok && WinSys.create_process(0, line.p, 0, 0, 1, 0x0808_0404, 0, if folder.is_empty() { 0 } else { cwd.p }, startup.p, info.p) != 0 {
         let made: Vec<u8> = info.bytes(24)
         s.process = number(made, 0, 8)
         let thread: u64 = number(made, 8, 8)
@@ -127,7 +127,7 @@ pub fn read_pipe(pipe: u64) -> Vec<u8> needs { WinSys } {
     let to: Mem = Mem.new(CHUNK)
     let out: Vec<u8> = []
     // A writer may write nothing; only a failure is the end.
-    while WinSys.read(pipe, 0, 0, 0, status.p, to.p, CHUNK.to_u32(), no_ptr(), no_ptr()) == 0 {
+    while WinSys.read(pipe, 0, 0, 0, status.p, to.p, CHUNK.to_u32(), 0, 0) == 0 {
         let n: u64 = number(status.bytes(16), 8, 8)
         if n > 0 {
             out = to.bytes(n)
@@ -144,7 +144,7 @@ pub fn write_pipe(pipe: u64, bytes: std.bytes.Bytes) -> bool needs { WinSys } {
     if bytes.is_empty() { return true }
     let status: Mem = Mem.new(16)
     let from: Mem = Mem.of(bytes)
-    let ok: bool = WinSys.write(pipe, 0, 0, 0, status.p, from.p, bytes.len().to_u32(), no_ptr(), no_ptr()) == 0
+    let ok: bool = WinSys.write(pipe, 0, 0, 0, status.p, from.p, bytes.len().to_u32(), 0, 0) == 0
     status.free()
     from.free()
     ok

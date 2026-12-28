@@ -104,9 +104,9 @@ priv fn program_of(pid: u32) -> Program needs { WinSys } {
     ask.push_u16_le(0)
     ask.push_u16_le(65_534)
     ask.push_u32_le(0)
-    ask.push_u64_le(name.p.raw())
+    ask.push_u64_le(name.p)
     let info: Mem = Mem.of(ask)
-    let status: i32 = WinSys.query_system(88, info.p, 24, no_ptr())
+    let status: i32 = WinSys.query_system(88, info.p, 24, 0)
     let bytes: u64 = number(info.bytes(24), 8, 2)
     let out: Program = if status == 0 && bytes > 0 {
         let raw: Vec<u8> = name.bytes(bytes)
