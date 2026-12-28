@@ -39,7 +39,7 @@ jobs:
   windows:
     needs: linux
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5

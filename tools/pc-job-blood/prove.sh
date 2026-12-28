@@ -10,7 +10,7 @@ failed=0 t0=$SECONDS
 ok() { echo "ok   $((SECONDS - t0))s  $1"; }
 bad() { echo "FAIL $((SECONDS - t0))s  $1"; failed=1; }
 check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
-server() { wsl.exe -d "$WSL_DISTRO" -u root --exec /root/.local/bin/pc-job "$@"; }
+server() { timeout 60 wsl.exe -d "$WSL_DISTRO" -u root --exec /root/.local/bin/pc-job "$@"; }
 count() { tasklist.exe /fi "IMAGENAME eq $1" /fo csv /nh | grep -ci "\"$1\""; }
 gone() { for _ in $(seq 50); do [ "$(count "$1")" = 0 ] && return 0; sleep 0.1; done; return 1; }
 appears() { for _ in $(seq 100); do [ "$(count "$1")" != 0 ] && return 0; sleep 0.1; done; return 1; }
@@ -58,7 +58,7 @@ check "a job starts in its own folder, temp files too" test "$(head -2 <<<"$out"
 check "the folder is deleted, read-only files too" folder_gone
 check "a folder it linked to is not emptied" grep -q precious /c/pcjob-test/kept/file
 
-server cmd /c 'C:\pcjob-test\leave.cmd & tasklist | find /c "left-behind"' </dev/null >"$work/n" 2>/dev/null
+server cmd /c 'C:\pcjob-test\leave.cmd & tasklist | C:\Windows\System32\find.exe /c "left-behind"' </dev/null >"$work/n" 2>/dev/null
 check "the job really left children ($(tr -d '\r\n' <"$work/n"))" test "$(tr -d '\r\n ' <"$work/n")" = 2
 check "none is left when it ends" test "$(count left-behind.exe)" = 0
 
