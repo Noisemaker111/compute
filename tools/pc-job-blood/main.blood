@@ -1,0 +1,53 @@
+/// One job at a time on Jon's Windows PC, asked for on the server (docs/machines.md).
+namespace pc_job
+
+const USAGE: str = "usage: pc-job <command> [args...]   run one job on the PC; its output and exit code come back
+  what you pipe in is the job's stdin, its folder is empty, and it is deleted with everything the job started
+  exit 75: Jon is playing. 69: the PC is away, busy, or went away
+on the PC:  pc-job serve [--cpu 50] [--ram-gb 32] -- <ssh command that runs `pc-job link` on the server>
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if args[0] == "link" { return link() }
+        if args[0] == "serve" {
+            return provide { WinSys } { serve_from(args) }
+        }
+        run(if args[0] == "--" { args.slice(1, args.len()) } else { args })
+    }
+}
+
+priv fn serve_from(args: Vec<str>) -> u8 needs { WinSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !(std.os.target() is .Windows) {
+        std.sys.Stdio.eprintln("pc-job: serve runs on the PC")
+        return 2
+    }
+    let cpu: u64 = number_after(args, "--cpu", 50)
+    let ram: u64 = number_after(args, "--ram-gb", 32)
+    if cpu < 1 || cpu > 100 || ram < 1 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let link: Vec<str> = default_link()
+    for i in 0..args.len() {
+        if args[i] == "--" {
+            link = args.slice(i + 1, args.len())
+            break
+        }
+    }
+    serve(Serve { limits: Limits { cpu_pct: cpu, ram_gb: ram }, link })
+}
+
+/// The number after `flag`: `fallback` when it is not given, 0 when it is no number.
+priv fn number_after(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    for i in 1..args.len() {
+        if args[i] == "--" { break }
+        if args[i] == flag && i + 1 < args.len() { return std.num.parse_u64(args[i + 1]) ?? 0 }
+    }
+    fallback
+}

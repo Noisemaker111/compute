@@ -1,0 +1,186 @@
+/// The server's two halves. `pc-job link` is what the PC's ssh runs here: it holds a socket only this user can open and
+/// passes frames between it and the PC. `pc-job <command...>` connects to that socket, runs one job and ends as it ended.
+namespace pc_job
+
+/// A job says it is alive every ten seconds; this long without a word means the PC is gone.
+const SILENCE_NS: u64 = 40_000_000_000
+
+const EXIT_UNREACHABLE: u8 = 69
+const EXIT_PLAYING: u8 = 75
+
+priv fn socket_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = std.sys.Env.var("HOME") ?? "/tmp"
+    let dir: str = "${home}/.cache/pc-job"
+    std.sys.Fs.make_dir_all(dir)?
+    "${dir}/link"
+}
+
+/// The job the PC has now.
+struct Current {
+    /// Its caller's socket, owned by `from_caller`.
+    caller: Option<i32> = .None,
+    /// It has ended, so its caller leaving means nothing.
+    ended: bool = false,
+}
+
+/// Runs until the PC goes, a caller drops its job, or a newer link takes over. The PC closes the job when this ends.
+pub fn link() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let path: str = socket_path()?
+        if (try std.sys.Unix.connect(path)) is .Ok(old) {
+            // The PC came back before this machine noticed the last connection die.
+            let _ = try std.os.write_all(old, encode(TAKEOVER, []).view_of())
+            std.os.close_quiet(move old)
+        }
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let listener: std.os.Fd = std.sys.Unix.listen_with_mode(path, 4, 0o600)?
+        let now: Shared<Mutex<Current>> = Shared.new_mutex(Current {})
+        scope {
+            let pc = fork { from_pc(now.share()) }
+            let callers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            loop {
+                let .Ok(caller) = (try std.sys.Unix.accept(listener)) else { break }
+                let fd: i32 = std.os.into_raw(move caller)
+                callers.push_linear(fork { from_caller(fd, now.share()) })
+            }
+            std.os.exit(1)
+            callers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            std.tasks.Task.join_ok(move pc)
+        }
+        Shared.release_mutex(move now)
+        std.os.close_quiet(move listener)
+        1
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("pc-job: cannot open ${path}")
+            1
+        },
+    }
+}
+
+/// The next frame from a stream; `.None` when it ends or breaks.
+priv fn next_frame(fd: i32, mut frames: Frames, timeout_ns: u64) -> Option<Frame> needs { std.os.Libc } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        loop {
+            if frames.next()? is .Some(f) { return .Some(f) }
+            bytes.clear()
+            if std.sys.read_fd_within(fd, "", mut bytes, timeout_ns, true)? == 0 { return .None }
+            frames.push(bytes.view_of())
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        Broken { .. } => .None,
+    }
+}
+
+/// Hands the PC's frames to the caller whose job it has. The PC gone, or talking nonsense, ends the link.
+priv fn from_pc(move now: Shared<Mutex<Current>>) needs { std.os.Libc } {
+    let frames: Frames = Frames.new()
+    while next_frame(0, mut frames, std.u64.MAX) is .Some(f) {
+        let last: bool = f.kind == EXIT || f.kind == REFUSED
+        let caller: Option<i32> = Shared.with_mutex(now, { mut c =>
+            if last { c.ended = true }
+            c.caller
+        })
+        if caller is .Some(fd) {
+            let _ = try std.os.write_raw_all(fd, encode(f.kind, f.body.view_of()).view_of())
+        }
+    }
+    Shared.release_mutex(move now)
+    std.os.exit(0)
+}
+
+/// One caller: its job goes to the PC if the PC has none, then whatever it types.
+priv fn from_caller(fd: i32, move now: Shared<Mutex<Current>>) needs { std.os.Libc } {
+    let frames: Frames = Frames.new()
+    let first: Option<Frame> = next_frame(fd, mut frames, SILENCE_NS)
+    if first is .Some(f) {
+        if f.kind == TAKEOVER { std.os.exit(0) }
+        let mine: bool = f.kind == JOB && Shared.with_mutex(now, { mut c =>
+            let free: bool = c.caller is .None
+            if free {
+                c.caller = .Some(fd)
+                c.ended = false
+            }
+            free
+        })
+        if mine {
+            to_pc(f)
+            while next_frame(fd, mut frames, std.u64.MAX) is .Some(more) { to_pc(more) }
+            Shared.with_mutex(now, { mut c =>
+                // Leaving early is how a caller stops its job: without the link, the PC closes it.
+                if !c.ended { std.os.exit(0) }
+                c.caller = .None
+            })
+        } else {
+            let _ = try std.os.write_raw_all(fd, encode(REFUSED, std.bytes.of_str("the PC is running another job").view_of()).view_of())
+            // Closing on unread input would throw the answer away.
+            while next_frame(fd, mut frames, SILENCE_NS) is .Some(_) {}
+        }
+    }
+    std.os.close_quiet(std.os.from_raw(fd))
+    Shared.release_mutex(move now)
+}
+
+priv fn to_pc(f: Frame) needs { std.os.Libc } {
+    if (try std.os.write_raw_all(1, encode(f.kind, f.body.view_of()).view_of())) is .Err(_) { std.os.exit(1) }
+}
+
+/// Runs `words` on the PC and returns its exit code. Asks once: a PC that is away, busy or playing answers at once.
+pub fn run(words: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    let link: std.os.Fd = try { std.sys.Unix.connect(socket_path()?)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("pc-job: the PC is not connected")
+            return EXIT_UNREACHABLE
+        },
+    }
+    let fd: i32 = std.os.into_raw(move link)
+    let code: u8 = scope {
+        let input = fork { send_job(fd, words) }
+        let code: u8 = outcome(fd)
+        // `send_job` may still be reading our stdin.
+        std.os.exit(code)
+        std.tasks.Task.join_ok(move input)
+        code
+    }
+    code
+}
+
+priv fn send_job(fd: i32, words: Vec<str>) needs { std.os.Libc, std.sys.Stdio } {
+    let _ = try {
+        std.os.write_raw_all(fd, encode(JOB, join_words(words).view_of()).view_of())?
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 {
+            std.os.write_raw_all(fd, encode(INPUT, bytes.view_of()).view_of())?
+            bytes.clear()
+        }
+        std.os.write_raw_all(fd, encode(INPUT, []).view_of())?
+    }
+}
+
+/// Prints what the job writes until it ends.
+priv fn outcome(fd: i32) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let frames: Frames = Frames.new()
+    while next_frame(fd, mut frames, SILENCE_NS) is .Some(f) {
+        if f.kind == OUTPUT {
+            if (try std.os.write_raw_all(1, f.body.view_of())) is .Err(_) { return 1 }
+        } else if f.kind == ERRORS {
+            if (try std.os.write_raw_all(2, f.body.view_of())) is .Err(_) { return 1 }
+        } else if f.kind == EXIT || f.kind == REFUSED {
+            let text: str = std.text.from_utf8_slice(f.body.view_of()) ?? "?"
+            if f.kind == EXIT { return exit_byte(std.num.parse_u64(text) ?? 1) }
+            std.sys.Stdio.eprintln("pc-job: ${text}")
+            return if text.starts_with(PLAYING) { EXIT_PLAYING } else { EXIT_UNREACHABLE }
+        }
+    }
+    std.sys.Stdio.eprintln("pc-job: lost the PC; the job is stopped there")
+    EXIT_UNREACHABLE
+}
+
+/// Windows exit codes are 32 bits and ours are 8: a failure must never come out as 0.
+pub fn exit_byte(code: u64) -> u8 {
+    if code <= 255 { code.to_u8() } else { 1 }
+}
