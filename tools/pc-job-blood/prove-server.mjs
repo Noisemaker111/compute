@@ -57,7 +57,7 @@ const say = (l, kind, text) => {
 };
 
 let l = await link();
-assert.equal(statSync(socket).mode & 0o777, 0o600, "only this user can open the socket");
+assert.equal(statSync(dirname(socket)).mode & 0o777, 0o700, "only this user can reach the socket");
 let c = caller("cmd", "/c", "echo a b");
 assert.equal(await next(l, "J"), "cmd\0/c\0echo a b");
 assert.deepEqual(await caller("x").done, { code: 69, out: "", err: "pc-job: the PC is running another job" });

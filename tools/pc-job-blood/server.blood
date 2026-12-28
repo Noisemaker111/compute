@@ -1,4 +1,4 @@
-/// The server's two halves. `pc-job link` is what the PC's ssh runs here: it holds a socket only this user can open and
+/// The server's two halves. `pc-job link` is what the PC's ssh runs here: it holds a socket only this user can reach and
 /// passes frames between it and the PC. `pc-job <command...>` connects to that socket, runs one job and ends as it ended.
 namespace pc_job
 
@@ -10,8 +10,10 @@ const EXIT_PLAYING: u8 = 75
 
 priv fn socket_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let home: str = std.sys.Env.var("HOME") ?? "/tmp"
+    std.sys.Fs.make_dir_all("${home}/.cache")?
     let dir: str = "${home}/.cache/pc-job"
-    std.sys.Fs.make_dir_all(dir)?
+    // Only this user may enter it, so only this user can reach the socket.
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
     "${dir}/link"
 }
 
@@ -34,7 +36,7 @@ pub fn link() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, 
             std.os.close_quiet(move old)
         }
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
-        let listener: std.os.Fd = std.sys.Unix.listen_with_mode(path, 4, 0o600)?
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 4)?
         let now: Shared<Mutex<Current>> = Shared.new_mutex(Current {})
         scope {
             let pc = fork { from_pc(now.share()) }
