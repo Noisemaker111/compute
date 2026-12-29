@@ -21,7 +21,8 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { hubNodes, namesHost, retiringHosts } from "./retired-hosts.mjs";
+import { GCP_EXECUTION_DISABLED } from "./gcp.mjs";
+import { hubNodes, jsonStrings, namesHost, retiringHosts } from "./retired-hosts.mjs";
 
 export const DOOR_HOME = "gcp-door";
 /** The fleet telemetry prober's box (tokens-and-context tools/telemetry): `{ prober: { ssh, dir } }`, home-relative. */
@@ -116,50 +117,83 @@ export function sortUnits(out, roles) {
 
 /**
  * The roles. `o`: { old (admin ssh alias), names (the old box's names, lowercase Set), ip, fleetNodeId, offbox
- * (OpenARK's offbox alias today) }. Each row: id, holds (hosts.json `holds` it answers for), what, to, move, answers,
- * units (the old box's units it accounts for), check(ctx, phase) -> { ok, saw }.
+ * (OpenARK's offbox alias today), gcpDisabled, doorHome, proberHome, vigilHome }. Each row: id, holds (hosts.json
+ * `holds` it answers for), what, to, move, answers, units (the old box's units it accounts for), check(ctx, phase) -> { ok, saw }.
  */
 export function cutoverRoles(o) {
   const oldArk = o.offbox ?? o.old;
+  const gcpOff = o.gcpDisabled ?? GCP_EXECUTION_DISABLED;
   const isOld = (v) => Boolean(v) && namesHost(v, o.names ?? new Set([o.old]));
+  const doorTarget = (ctx) => {
+    if (!gcpOff) return DOOR_HOME;
+    const cfg = ctx?.json(".door/config.json") ?? {};
+    const list = Array.isArray(cfg.runners) ? cfg.runners : cfg.runner ? [cfg.runner] : [];
+    return list.find((r) => !isOld(r)) ?? o.doorHome ?? DOOR_HOME;
+  };
+  const vigilTarget = (ctx) => (gcpOff ? o.vigilHome ?? ctx?.json(PROBER_CONFIG)?.gameHost ?? DOOR_HOME : DOOR_HOME);
+  const proberTarget = (ctx) => (gcpOff ? ctx?.json(PROBER_CONFIG)?.prober?.ssh ?? o.proberHome ?? DOOR_HOME : DOOR_HOME);
   return [
     {
       id: "door-runner",
       holds: ["door-runner", "door-runner-role"],
       what: "the door runner: every repo's door and after-land suites",
-      to: DOOR_HOME,
-      move: `compute gcp door up (the warm snapshot), door setup-runner, door seed in every repo; ~/.door/config.json runners [${DOOR_HOME}, boat:door-runner], machines.json door-runner ${DOOR_HOME}`,
-      answers: (phase) => `ssh ${phase === "after" ? DOOR_HOME : o.old} finds ~/door and its seats file; ~/.door/config.json's first runner and machines.json door-runner name it`,
+      to: gcpOff ? (o.doorHome && !isOld(o.doorHome) ? o.doorHome : "the configured non-retiring runner (GCP is disabled in code)") : DOOR_HOME,
+      move: gcpOff
+        ? "GCP is disabled in code: drop the retiring alias from ~/.door/config.json runners and keep the configured non-retiring runner matching machines.json door-runner"
+        : `compute gcp door up (the warm snapshot), door setup-runner, door seed in every repo; ~/.door/config.json runners [${DOOR_HOME}, boat:door-runner], machines.json door-runner ${DOOR_HOME}`,
+      answers: (phase) =>
+        phase === "after"
+          ? gcpOff
+            ? "the configured first runner is not the retiring box, ~/.door/config.json has no retiring entry, machines.json door-runner matches it, and ssh finds ~/door"
+            : `ssh ${DOOR_HOME} finds ~/door and its seats file; ~/.door/config.json's first runner and machines.json door-runner name it`
+          : `ssh ${o.old} finds ~/door and its seats file; ~/.door/config.json's first runner and machines.json door-runner name it`,
       // systemd-run scopes of after-land suites, and the headless browsers door and job tests start.
       units: [/^run-u\d+\.scope$/, /^app-org\.chromium\.Chromium-\d+\.scope$/],
       async check(ctx, phase) {
-        const host = phase === "after" ? DOOR_HOME : o.old;
-        const r = await ctx.ssh(host, `test -d "$HOME/door" && echo door-dir; test -r "$HOME/door/.runner/seats" && echo "seats $(cat "$HOME/door/.runner/seats")"; echo probe-ok`);
         const cfg = ctx.json(".door/config.json") ?? {};
-        const first = Array.isArray(cfg.runners) ? cfg.runners[0] : cfg.runner;
+        const list = Array.isArray(cfg.runners) ? cfg.runners : cfg.runner ? [cfg.runner] : [];
+        const first = list[0];
         const role = ctx.json(".compute-fleet/machines.json")?.roles?.["door-runner"];
-        const points = phase === "after" ? first === DOOR_HOME && role === DOOR_HOME : isOld(first) && isOld(role);
+        const host = phase === "after" ? doorTarget(ctx) : o.old;
+        const r = await ctx.ssh(host, `test -d "$HOME/door" && echo door-dir; test -r "$HOME/door/.runner/seats" && echo "seats $(cat "$HOME/door/.runner/seats")"; echo probe-ok`);
+        const staleRunners = list.filter((x) => isOld(x));
+        const points =
+          phase === "after"
+            ? gcpOff
+              ? Boolean(first) && !isOld(first) && !staleRunners.length && role === first
+              : first === DOOR_HOME && role === DOOR_HOME
+            : isOld(first) && isOld(role);
         const seats = /seats (.+)/.exec(r.out)?.[1];
         const ok = /door-dir/.test(r.out) && points;
-        return { ok, saw: `${/probe-ok/.test(r.out) ? `~/door ${/door-dir/.test(r.out) ? "there" : "MISSING"}${seats ? `, seats ${seats}` : ""}` : "no ssh answer"}; first runner ${first ?? "(none)"}, door-runner role ${role ?? "(none)"}` };
+        return { ok, saw: `${/probe-ok/.test(r.out) ? `${host}: ~/door ${/door-dir/.test(r.out) ? "there" : "MISSING"}${seats ? `, seats ${seats}` : ""}` : `${host}: no ssh answer`}; first runner ${first ?? "(none)"}${phase === "after" && staleRunners.length ? ` (STALE in runners: ${staleRunners.join(", ")})` : ""}, door-runner role ${role ?? "(none)"}` };
       },
     },
     {
       id: "pool-box",
       holds: ["pool-box"],
       what: "a compute fleet worker (pool jobs)",
-      to: "dropped: compute places pool jobs on Boat, GCP and this PC",
-      move: "machines.json pool-box dropped; the old box's fleet worker stopped, its `retired` marker keeping it stopped across reboots",
-      answers: (phase) => (phase === "after" ? "machines.json has no pool-box, the old box's fleet node is offline, and another fleet node is online" : "machines.json pool-box names the old box and its fleet node is online"),
+      to: gcpOff ? "dropped: GCP is disabled in code; retiring worker stopped and removed from machines.json and t3-workers.json" : "dropped: compute places pool jobs on Boat, GCP and this PC",
+      move: "machines.json pool-box and retiring t3-workers.json entries dropped; the old box's fleet worker stopped, its `retired` marker keeping it stopped across reboots",
+      answers: (phase) =>
+        phase === "after"
+          ? gcpOff
+            ? "machines.json has no pool-box, t3-workers.json has no retiring entry, and the old box's fleet node is offline"
+            : "machines.json has no pool-box, the old box's fleet node is offline, and another fleet node is online"
+          : "machines.json pool-box names the old box and its fleet node is online",
       units: [/^compute-worker\.service$/, /^cw-.*\.scope$/],
       async check(ctx, phase) {
         const role = ctx.json(".compute-fleet/machines.json")?.roles?.["pool-box"];
+        const workers = ctx.json(".compute-fleet/t3-workers.json") ?? {};
+        const staleWorkers = [...jsonStrings(workers)].filter((s) => isOld(s.value)).map((s) => `${s.at}=${s.value}`);
         const nodes = await ctx.fleetNodes();
         if (!nodes) return { ok: false, saw: "the fleet hub did not answer" };
         const mine = nodes.find((n) => n.id === o.fleetNodeId);
         const others = nodes.filter((n) => n.online && n.id !== o.fleetNodeId);
-        const ok = phase === "after" ? !role && !mine?.online && others.length > 0 : isOld(role) && Boolean(mine?.online);
-        return { ok, saw: `pool-box ${role ?? "(none)"}; old node ${mine ? (mine.online ? "online" : "offline") : "absent"}; ${others.length} other node(s) online` };
+        const ok =
+          phase === "after"
+            ? !role && !staleWorkers.length && !mine?.online && (gcpOff || others.length > 0)
+            : isOld(role) && Boolean(mine?.online);
+        return { ok, saw: `pool-box ${role ?? "(none)"}${staleWorkers.length ? `, t3-workers STALE (${staleWorkers.join(", ")})` : ""}; old node ${mine ? (mine.online ? "online" : "offline") : "absent"}; ${others.length} other node(s) online` };
       },
     },
     {
@@ -196,21 +230,24 @@ export function cutoverRoles(o) {
       async check(ctx) {
         const hj = ctx.json(".openark/hosts.json") ?? {};
         const h = ctx.openark(["ingame", "host"]);
-        const droppedAlias = hj.ingame === "ark-test" || hj.offbox === "ark-test";
-        const ok = !droppedAlias && (h == null || h.status === 0);
-        return { ok, saw: `dropped per ask 75 (0 ark-test GCP VMs, no ark-test alias); ingame ${hj.ingame ?? "(none)"}, offbox ${hj.offbox ?? "(none)"}; ${h == null ? "no OpenARK checkout: ingame host not run" : `ingame host exit ${h.status}`}` };
+        const removed = h != null && h.status === 2 && /unknown command ["']?ingame/i.test(h.out ?? "");
+        const droppedAlias = hj.ingame === "ark-test" || hj.offbox === "ark-test" || isOld(hj.ingame);
+        const ok = !droppedAlias && (h == null || h.status === 0 || removed);
+        return { ok, saw: `dropped per ask 75 (0 ark-test GCP VMs, no ark-test alias); ingame ${hj.ingame ?? "(none)"}, offbox ${hj.offbox ?? "(none)"}; ${h == null ? "no OpenARK checkout: ingame host not run" : removed ? "ingame command removed from OpenARK" : `ingame host exit ${h.status}`}` };
       },
     },
     {
       id: "vigil-shadow",
       holds: [],
       what: "Vigil's read-only shadow (vigild, 24 MB, enforce off, record on): it records the test maps that run beside it",
-      to: `${DOOR_HOME} (moves directly to the door VM — no ark-test alias/home)`,
-      move: `only /srv/ark/vigil (24 MB: binaries, keys, recordings) copied to ${DOOR_HOME}; vigild stopped on the old box before the copy and started on ${DOOR_HOME} as ark`,
-      answers: (phase) => `on ${phase === "after" ? DOOR_HOME : oldArk}, 127.0.0.1:7780/healthz says ok and its dashboard refuses a request without the admin token`,
+      to: gcpOff ? (o.vigilHome ?? "live game host (GCP is disabled in code)") : `${DOOR_HOME} (moves directly to the door VM — no ark-test alias/home)`,
+      move: gcpOff
+        ? "GCP is disabled in code: verify vigild is running on its configured live host and stopped on the retiring box"
+        : `only /srv/ark/vigil (24 MB: binaries, keys, recordings) copied to ${DOOR_HOME}; vigild stopped on the old box before the copy and started on ${DOOR_HOME} as ark`,
+      answers: (phase) => `on ${phase === "after" ? (gcpOff ? o.vigilHome ?? "its live host" : DOOR_HOME) : oldArk}, 127.0.0.1:7780/healthz says ok and its dashboard refuses a request without the admin token`,
       units: [/^vigild\.service$/],
       async check(ctx, phase) {
-        const host = phase === "after" ? DOOR_HOME : oldArk;
+        const host = phase === "after" ? vigilTarget(ctx) : oldArk;
         const r = await ctx.ssh(host, `printf 'health %s\\n' "$(curl -s --max-time 3 http://127.0.0.1:7780/healthz)"; printf 'admin %s\\n' "$(curl -s --max-time 3 http://127.0.0.1:7780/)"; echo probe-ok`);
         const health = /health (.*)/.exec(r.out)?.[1]?.trim();
         const admin = /admin (.*)/.exec(r.out)?.[1]?.trim();
@@ -222,12 +259,14 @@ export function cutoverRoles(o) {
       id: "bo3-release-runner",
       holds: [],
       what: "BO3 release runner (user bo3pub, /home/bo3pub/runner-2.339.1): ephemeral GitHub Actions self-hosted runner for jonpatch publish (Wrangler)",
-      to: `GitHub-hosted ubuntu-latest (already in jonpatch .github/workflows/ci.yml publish job), or ephemeral bo3pub on ${DOOR_HOME} if BO3 owner chooses self-hosted`,
+      to: gcpOff
+        ? "GitHub-hosted ubuntu-latest (already in jonpatch .github/workflows/ci.yml publish job)"
+        : `GitHub-hosted ubuntu-latest (already in jonpatch .github/workflows/ci.yml publish job), or ephemeral bo3pub on ${DOOR_HOME} if BO3 owner chooses self-hosted`,
       move: "nothing resident to copy: the runner self-deregisters after each job (last ran Dec 21 22:56-22:58Z, 0 procs/units); jonpatch publish already targets ubuntu-latest",
-      answers: (phase) => (phase === "after" ? `no lingering bo3pub daemon or credentials left running on ${DOOR_HOME}` : "bo3pub runner directory present with no lingering persistent daemon/credentials"),
+      answers: (phase) => (phase === "after" ? `no lingering bo3pub daemon or credentials left running on ${gcpOff ? o.old : DOOR_HOME}` : "bo3pub runner directory present with no lingering persistent daemon/credentials"),
       units: [],
       async check(ctx, phase) {
-        const host = phase === "after" ? DOOR_HOME : o.old;
+        const host = phase === "after" ? (gcpOff ? o.old : DOOR_HOME) : o.old;
         const r = await ctx.ssh(host, `ps -u bo3pub -o pid= 2>/dev/null | grep -q . && echo active; sudo -n test -e /home/bo3pub/runner-2.339.1/.runner 2>/dev/null && echo registered; sudo -n test -d /home/bo3pub/runner-2.339.1 2>/dev/null && echo dir; echo probe-ok`);
         if (!/probe-ok/.test(r.out)) return { ok: false, saw: `${host} did not answer over ssh` };
         const active = /active/.test(r.out);
@@ -241,19 +280,21 @@ export function cutoverRoles(o) {
       id: "fleet-prober",
       holds: ["fleet-prober"],
       what: "the fleet telemetry prober: the outside watcher whose probes and outage history survive a PC reboot",
-      to: DOOR_HOME,
-      move: `~/fleet-prober (code and outage history) and its user unit copied to ${DOOR_HOME}, started there and stopped on the old box; fleet.local.json prober.ssh ${DOOR_HOME}`,
-      answers: (phase) => `on ${phase === "after" ? DOOR_HOME : o.old}, fleet-prober.service is active and wrote its probe store in the last 5 minutes; fleet.local.json prober.ssh names it`,
+      to: gcpOff ? (o.proberHome && !isOld(o.proberHome) ? o.proberHome : "the configured non-retiring prober host (GCP is disabled in code)") : DOOR_HOME,
+      move: gcpOff
+        ? "GCP is disabled in code: verify fleet-prober.service is active and fresh on its configured non-retiring prober.ssh host"
+        : `~/fleet-prober (code and outage history) and its user unit copied to ${DOOR_HOME}, started there and stopped on the old box; fleet.local.json prober.ssh ${DOOR_HOME}`,
+      answers: (phase) => `on ${phase === "after" ? (gcpOff ? o.proberHome ?? "its configured prober.ssh host" : DOOR_HOME) : o.old}, fleet-prober.service is active and wrote its probe store in the last 5 minutes; fleet.local.json prober.ssh names it`,
       units: [/^fleet-prober\.service$/],
       async check(ctx, phase) {
         const cfg = ctx.json(PROBER_CONFIG)?.prober;
         if (!cfg?.ssh) return { ok: true, saw: "no prober in fleet.local.json on this PC: nothing to move" };
-        const host = phase === "after" ? DOOR_HOME : o.old;
+        const host = phase === "after" ? proberTarget(ctx) : o.old;
         const dir = String(cfg.dir ?? "fleet-prober").replace(/[^\w./-]/g, "");
         const r = await ctx.ssh(host, `printf 'active %s\\n' "$(systemctl --user is-active fleet-prober.service)"; find "$HOME/${dir}/data" -maxdepth 1 -name 'prober.sqlite*' -mmin -5 2>/dev/null | grep -q . && echo fresh; echo probe-ok`);
         const active = /active (\S+)/.exec(r.out)?.[1];
         const fresh = /fresh/.test(r.out);
-        const points = phase === "after" ? cfg.ssh === DOOR_HOME : isOld(cfg.ssh);
+        const points = phase === "after" ? (gcpOff ? Boolean(cfg.ssh) && !isOld(cfg.ssh) : cfg.ssh === DOOR_HOME) : isOld(cfg.ssh);
         return { ok: points && active === "active" && fresh, saw: /probe-ok/.test(r.out) ? `prober.ssh ${cfg.ssh}; on ${host}: ${active ?? "?"}, store ${fresh ? "written in the last 5 min" : "NOT written in 5 min"}` : `${host} did not answer over ssh` };
       },
     },
@@ -334,11 +375,25 @@ function realCtx(home = os.homedir()) {
 }
 
 /** { ok, rows: [{ role, ok, saw }], units, unrowed } for `old` at `phase` ("before" = the dry run, "after"). */
-export async function survey({ old, phase = "before", ctx = realCtx(), hostsJson = ctx.json(".compute-fleet/hosts.json"), sshConfig = "" } = {}) {
+export async function survey({ old, phase = "before", ctx = realCtx(), hostsJson = ctx.json(".compute-fleet/hosts.json"), sshConfig = "", gcpDisabled = GCP_EXECUTION_DISABLED } = {}) {
   // The fleet node's label names the box too (machines.json's pool-box role is that label).
   const h = retiringHosts(hostsJson ?? {}, sshConfig, (await ctx.fleetNodes()) ?? []).find((x) => x.alias === old || x.sshHost === old);
   const row = (hostsJson?.hosts ?? []).find((x) => x.alias === old || x.sshHost === old);
-  const roles = cutoverRoles({ old, names: h?.names, ip: row?.ip, fleetNodeId: row?.fleetNodeId, offbox: ctx.json(".openark/hosts.json")?.offbox });
+  const doorCfg = ctx.json(".door/config.json") ?? {};
+  const proberCfg = ctx.json(PROBER_CONFIG) ?? {};
+  const doorList = Array.isArray(doorCfg.runners) ? doorCfg.runners : doorCfg.runner ? [doorCfg.runner] : [];
+  const names = h?.names ?? new Set([old]);
+  const roles = cutoverRoles({
+    old,
+    names,
+    ip: row?.ip,
+    fleetNodeId: row?.fleetNodeId,
+    offbox: ctx.json(".openark/hosts.json")?.offbox,
+    gcpDisabled,
+    doorHome: doorList.find((r) => !namesHost(r, names)),
+    proberHome: proberCfg.prober?.ssh,
+    vigilHome: proberCfg.gameHost,
+  });
   const rows = [];
   for (const role of roles) {
     let res;
@@ -358,9 +413,12 @@ export async function survey({ old, phase = "before", ctx = realCtx(), hostsJson
   return { ok, phase, old, retiring: Boolean(h), rows, units, unrowed: missing, noHome, legacyUsers: LEGACY_USERS };
 }
 
-function print(s) {
+function print(s, gcpDisabled = GCP_EXECUTION_DISABLED) {
   const head = s.phase === "after" ? "after the move" : "dry run (nothing changes)";
-  console.log(`cutover roles of ${s.old}, ${head}; vigil-shadow and fleet-prober move directly to ${DOOR_HOME} (inside GCP's $3/day cap; no ark-test VM or alias)`);
+  const note = gcpDisabled
+    ? "GCP is permanently disabled in code; roles are checked at their live configured non-retiring homes (no GCP VM started)"
+    : `vigil-shadow and fleet-prober move directly to ${DOOR_HOME} (inside GCP's $3/day cap; no ark-test VM or alias)`;
+  console.log(`cutover roles of ${s.old}, ${head}; ${note}`);
   if (!s.retiring) console.log(`  note: ${s.old} is not a retiring host in ~/.compute-fleet/hosts.json`);
   for (const r of s.rows) {
     console.log(`\n${r.ok ? "ok  " : "FAIL"} ${r.role.id}: ${r.role.what}`);

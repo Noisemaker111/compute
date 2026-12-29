@@ -81,7 +81,7 @@ const NEW_SSH = {
   "old-box": { units: UNITS, caddy: CADDY },
   [DOOR_HOME]: { door: "door-dir\nseats 0 0-7 3\nprobe-ok", vigil: "health ok\nadmin admin token required\nprobe-ok", bo3: "probe-ok", prober: PROBER_OK },
 };
-const run = (files, ssh, nodes, phase, extra = {}) => survey({ old: "old-box", phase, ctx: ctx({ files, ssh, nodes, ...extra }), sshConfig: SSH_CONFIG });
+const run = (files, ssh, nodes, phase, extra = {}) => survey({ old: "old-box", phase, ctx: ctx({ files, ssh, nodes, ...extra }), sshConfig: SSH_CONFIG, gcpDisabled: extra.gcpDisabled ?? false });
 const row = (s, id) => s.rows.find((r) => r.role.id === id);
 
 test("the dry run: every role answers on the old box today (with ask 75 drops, bo3pub, and dormant users)", async () => {
@@ -151,5 +151,42 @@ test("the unit scan: OS plumbing is dropped, roles claim theirs, failed ones ret
     "compute-worker.service=pool-box", "run-u13029.scope=door-runner", "app-org.chromium.Chromium-3264619.scope=door-runner", "fleet-prober.service=fleet-prober",
   ]);
   assert.deepEqual(u.filter((x) => !x.role).map((x) => `${x.owner}:${x.unit} ${x.state}`), ["system:old-guard.service failed", "t3:t3.service failed", "docker:panel-1 exited"]);
+});
+
+test("with GCP disabled in code, after the move verifies live non-retiring homes and flags stale runners or t3-workers", async () => {
+  const liveFiles = {
+    ".compute-fleet/hosts.json": HOSTS,
+    ".door/config.json": { runner: "live-runner", runners: ["live-runner", "boat:door-runner"] },
+    ".compute-fleet/machines.json": { roles: { "door-runner": "live-runner", "game-host": "game-host" } },
+    ".compute-fleet/t3-workers.json": { hosts: {} },
+    ".openark/hosts.json": {},
+    [PROBER]: { prober: { ssh: "live-runner", dir: "fleet-prober" }, gameHost: "game-host" },
+  };
+  const liveSsh = {
+    "old-box": { units: UNITS, caddy: CADDY, bo3: "dir\nprobe-ok" },
+    "live-runner": { door: "door-dir\nprobe-ok", prober: PROBER_OK },
+    "game-host": { vigil: "health ok\nadmin admin token required\nprobe-ok" },
+  };
+  const ok = await run(liveFiles, liveSsh, NODES_AFTER.slice(0, 1), "after", { gcpDisabled: true, ingameHostExit: 2 });
+  const okNoCmd = await survey({
+    old: "old-box",
+    phase: "after",
+    gcpDisabled: true,
+    sshConfig: SSH_CONFIG,
+    ctx: { ...ctx({ files: liveFiles, ssh: liveSsh, nodes: NODES_AFTER.slice(0, 1) }), openark: () => ({ status: 2, out: 'openark: unknown command "ingame"' }) },
+  });
+  assert.equal(row(ok, "openark-ingame").ok, false, "unknown exit 2 without removed-command message still fails");
+  assert.deepEqual(okNoCmd.rows.filter((r) => !r.ok).map((r) => `${r.role.id}: ${r.saw}`), []);
+  assert.equal(okNoCmd.ok, true);
+
+  const stale = await run(
+    { ...liveFiles, ".door/config.json": { runner: "live-runner", runners: ["live-runner", "old-box"] }, ".compute-fleet/t3-workers.json": { hosts: { oldlabel: { ssh: { host: "w@10.0.0.9" } } }, defaultHost: "oldlabel" } },
+    liveSsh,
+    NODES_AFTER.slice(0, 1),
+    "after",
+    { gcpDisabled: true },
+  );
+  assert.equal(row(stale, "door-runner").ok, false);
+  assert.equal(row(stale, "pool-box").ok, false);
 });
 
