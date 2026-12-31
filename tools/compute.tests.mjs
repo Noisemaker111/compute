@@ -3502,7 +3502,9 @@ test("--here and --need local ignore the routing priority (even a disabled PC)",
 test("compute priority: set / move / off / on / reset write full orders; bad keys and positions are refused", async () => {
   const { priorityEdit, priorityLines, routingKeys } = await import("./compute.mjs");
   const nodes = [vpsNode, friend()];
+  const staleSandbox = { id: "pc-sandbox", label: "Owner's PC (Sandbox)", online: true, caps: ["pc-sandbox"], hardware: { hostname: "pc-sandbox", platform: "win32", cores: 24, ramTotalGb: 64, diskTotalGb: 500 } };
   assert.deepEqual(routingKeys("cpu", nodes), ["vps", "boat", "instabox", "fleet:friend-pc-1a2b", "colab", "pc", "gcp"]);
+  assert.deepEqual(routingKeys("cpu", [...nodes, staleSandbox]), ["vps", "boat", "instabox", "fleet:friend-pc-1a2b", "colab", "pc", "gcp"]);
   assert.deepEqual(routingKeys("gpu", nodes), ["colab", "fleet:friend-pc-1a2b", "gcp", "pc"]);
   const empty = { cpuOrder: [], gpuOrder: [], disabled: [] };
   assert.deepEqual(priorityEdit([], empty, nodes), { show: true });
@@ -3514,6 +3516,8 @@ test("compute priority: set / move / off / on / reset write full orders; bad key
   assert.deepEqual(priorityEdit(["on", "pc"], { ...empty, disabled: ["boat", "pc"] }, nodes).disabled, ["boat"]);
   assert.deepEqual(priorityEdit(["reset"], { cpuOrder: ["pc"], gpuOrder: ["gcp"], disabled: ["vps"] }, nodes), empty);
   assert.throws(() => priorityEdit(["set", "cpu", "fleet:nobody"], empty, nodes), /is not a place/);
+  assert.throws(() => priorityEdit(["set", "cpu", "fleet:pc-sandbox"], empty, [...nodes, staleSandbox]), /is not a place/);
+  assert.throws(() => priorityEdit(["off", "fleet:pc-sandbox"], empty, [...nodes, staleSandbox]), /is not a place/);
   assert.throws(() => priorityEdit(["move", "gpu", "vps", "1"], empty, nodes), /is not a place/);
   assert.throws(() => priorityEdit(["move", "cpu", "vps", "9"], empty, nodes), /position must be 1\.\.7/);
   assert.throws(() => priorityEdit(["set", "ram", "vps"], empty, nodes), /say cpu or gpu/);

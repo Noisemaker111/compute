@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkNodeAllowance, clampLimits, computePerCoreUtil, coreUtilChanged, defaultLimits, normalizeCoreUtilPct, normalizeCrossTargets, normalizeGpuApis, normalizeOs, nodeCapabilitiesOf, type CpuTimesSample, type NodeHardware } from "./types";
+import { checkNodeAllowance, clampLimits, computePerCoreUtil, coreUtilChanged, defaultLimits, isRetiredSandboxKey, isRetiredSandboxNode, normalizeCoreUtilPct, normalizeCrossTargets, normalizeGpuApis, normalizeOs, normalizeRoutingPolicy, nodeCapabilitiesOf, type CpuTimesSample, type NodeHardware } from "./types";
 
 const winGpu: NodeHardware = {
   hostname: "friend-rig",
@@ -32,6 +32,17 @@ describe("worker capability normalization", () => {
     expect(normalizeCrossTargets([" X86_64-PC-WINDOWS-MSVC ", "x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "bad target", ";command", null]))
       .toEqual(["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"]);
     expect(nodeCapabilitiesOf({ hardware: winGpu })).toEqual({ os: "windows", gpuApis: [], gpuSoftware: false, crossTargets: [] });
+  });
+
+  it("accepts InstaBox routing and rejects the removed pc-sandbox key", () => {
+    expect(isRetiredSandboxNode({ id: "pc-sandbox" })).toBe(true);
+    expect(isRetiredSandboxNode({ id: "old", caps: ["t3-sandbox"] })).toBe(true);
+    expect(isRetiredSandboxNode({ id: "pool-box", caps: ["workspace"] })).toBe(false);
+    expect(isRetiredSandboxKey("fleet:pc-sandbox")).toBe(true);
+    expect(normalizeRoutingPolicy({ cpuOrder: ["instabox", "boat"], gpuOrder: [], disabled: ["instabox"] })).toMatchObject({
+      policy: { cpuOrder: ["instabox", "boat"], disabled: ["instabox"] },
+    });
+    expect(normalizeRoutingPolicy({ cpuOrder: ["fleet:pc-sandbox"] })).toMatchObject({ error: expect.stringContaining("is not a place") });
   });
 
   it("keeps benchmark metrics and requires Vulkan on a CPU-only node for software rendering", () => {

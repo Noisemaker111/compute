@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { FleetNode } from "../shared/types";
+import { defaultLimits, type FleetNode } from "../shared/types";
 import { applyCoreUtilFrame, BIT_CPU_PCT, BIT_CPU_TEMP_C, BIT_DISK_FREE_GB, BIT_FRAME_DROPS, BIT_GPU_TEMP_C, BIT_VRAM_USED_MB, BIT_WAKE_P99_TENTHS_MS, decodeWireFrame, encodeCoreUtilDelta, encodeProcessEvent, encodeTelemetryDelta, FRAME_CORE_UTIL, FRAME_NODE_INDEX, FRAME_PROCESS_EVENT, FRAME_TELEMETRY_DELTA } from "../shared/telemetry-wire";
 import worker, { FleetHub, LEASE_ORPHAN_GRACE_MS, type Env } from "./index";
 
@@ -865,6 +865,29 @@ describe("FleetHub routing priority (/api/routing)", () => {
     const again = new FleetHub(state, makeEnv());
     const loaded = (await (await again.fetch(new Request(url, { headers: auth }))).json()) as Record<string, unknown>;
     expect(loaded).toMatchObject({ cpuOrder: ["fleet:friend-pc", "vps", "boat"], gpuOrder: ["fleet:friend-pc", "colab", "gcp"], disabled: ["boat"] });
+  });
+
+  it("rejects a retired pc-sandbox route and never exposes a stale pc-sandbox node or key", async () => {
+    const { state } = makeMockStorage();
+    const hw = { hostname: "pc-sandbox", platform: "win32", arch: "x64", cores: 24, ramTotalGb: 64, diskTotalGb: 500, gpuName: null, vramTotalGb: 0 };
+    const stale = {
+      id: "pc-sandbox", label: "Owner's PC (Sandbox)", ownerToken: "owner-secret", connectedAt: null, lastSeenAt: "2026-12-27T00:00:00Z",
+      hardware: hw, telemetry: null, caps: ["pc-sandbox"], limits: defaultLimits(hw),
+    };
+    await state.storage.put("node:pc-sandbox", stale);
+    await state.storage.put("routing:policy", {
+      cpuOrder: ["fleet:pc-sandbox", "boat"], gpuOrder: ["fleet:pc-sandbox", "colab"], disabled: ["fleet:pc-sandbox"], updatedAt: "2026-12-27T00:00:00Z",
+    });
+    const hub = new FleetHub(state, makeEnv());
+    const auth = { Authorization: "Bearer admin-secret" };
+    const fleet = (await (await hub.fetch(new Request("https://compute.example.com/api/fleet", { headers: auth }))).json()) as { nodes: Array<{ id: string }> };
+    expect(fleet.nodes.map((n) => n.id)).not.toContain("pc-sandbox");
+    const routing = (await (await hub.fetch(new Request(url, { headers: auth }))).json()) as { cpuOrder: string[]; gpuOrder: string[]; disabled: string[] };
+    expect(routing.cpuOrder).toEqual(["boat"]);
+    expect(routing.gpuOrder).toEqual(["colab"]);
+    expect(routing.disabled).toEqual([]);
+    expect((await put(hub, { cpuOrder: ["fleet:pc-sandbox"] })).status).toBe(400);
+    expect((await put(hub, { cpuOrder: ["instabox", "boat"], disabled: ["instabox"] })).status).toBe(200);
   });
 
   it("rejects junk with 400 and keeps the saved policy", async () => {

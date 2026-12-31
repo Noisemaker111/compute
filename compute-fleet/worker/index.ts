@@ -12,6 +12,8 @@ import {
   normalizeGuardPolicy,
   normalizeNodeFacts,
   normalizeRoutingPolicy,
+  isRetiredSandboxKey,
+  isRetiredSandboxNode,
   type EnvVerifyStatus,
   type GuardMetricsSnapshot,
   type GuardPolicy,
@@ -416,7 +418,16 @@ export class FleetHub {
         }
         for (const c of pairCodeMap.values()) this.pair.codes.set(c.id, c);
         for (const d of pairedMap.values()) this.pair.devices.set(d.deviceId, d);
-        if (routing) this.routing = { ...defaultRoutingPolicy(), ...routing };
+        if (routing) {
+          const clean = (list: unknown) => (Array.isArray(list) ? list.filter((k): k is string => typeof k === "string" && !isRetiredSandboxKey(k)) : []);
+          this.routing = {
+            ...defaultRoutingPolicy(),
+            ...routing,
+            cpuOrder: clean(routing.cpuOrder),
+            gpuOrder: clean(routing.gpuOrder),
+            disabled: clean(routing.disabled),
+          };
+        }
         if (guardPolicy) {
           const norm = normalizeGuardPolicy(guardPolicy, guardPolicy.updatedAt || new Date().toISOString(), this.machineRoles());
           if ("policy" in norm) this.guardPolicy = norm.policy;
@@ -1508,6 +1519,7 @@ export class FleetHub {
 
   private getDispatchNodeViews(): FleetNode[] {
     return Array.from(this.nodes.values())
+      .filter((n) => !isRetiredSandboxNode(n))
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((n) => this.toPublicNode(n, false, ""));
   }
@@ -2968,7 +2980,7 @@ export class FleetHub {
       return jsonResponse({
         hubUrl: url.origin,
         joinToken: this.env.JOIN_TOKEN,
-        nodes: stored.map((n) => this.toPublicNode(n, true, url.origin)),
+        nodes: stored.filter((n) => !isRetiredSandboxNode(n)).map((n) => this.toPublicNode(n, true, url.origin)),
         queue: this.getQueueSnapshot(),
         gpuLeases: this.getGpuLeasesSnapshot(),
       } satisfies FleetSnapshot);

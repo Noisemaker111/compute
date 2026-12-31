@@ -18,7 +18,7 @@ import { colabDoorFirst } from "./colab-runner.mjs";
 import { hostShareVerdict } from "./host-share.mjs";
 import { HARD_CPU_PCT, SPILL_CPU_PCT } from "./host-guard.mjs";
 import { GAME_HOST, machineName } from "./machines.mjs";
-import { nodeOs, parseNeed } from "./place.mjs";
+import { isRetiredSandboxNode, nodeOs, parseNeed } from "./place.mjs";
 
 export const TARGET_CPU_PCT = SPILL_CPU_PCT; // 80% target ceiling
 export const MAX_CPU_PCT = HARD_CPU_PCT;     // 92% hard ceiling (never place onto a box >= 92%)
@@ -183,8 +183,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
   const need = typeof needInput === "string" ? parseNeed(needInput) : (needInput ?? parseNeed("cpu"));
   const links = snap.t3Links?.links ?? [];
   const localEnvId = snap.t3Links?.localEnvId ?? null;
-  const needWindows = need.os === "windows";
-  const needLinux = need.os === "linux";
+  const needOs = need.os && need.os !== "any" ? need.os : null;
   const needLocal = Boolean(need.local || need.card);
   const reqRamGb = Number(need.ramGb) || 2;
   const reqDiskGb = Number(need.diskGb) || 0;
@@ -214,7 +213,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
 
     let skipReason = null;
     if (!vps.reachable) skipReason = `unreachable${vps.error ? ` (${vps.error})` : ""}`;
-    else if (needWindows) skipReason = "runs linux, needs windows";
+    else if (needOs && needOs !== "linux") skipReason = `runs linux, needs ${needOs}`;
     else if (needLocal) skipReason = "local/PC-only need";
     else if (need.gpu) skipReason = `no GPU on ${vpsTarget}`;
     else if (vps.t3Active === false) skipReason = `T3 server not active on ${vpsTarget}`;
@@ -247,10 +246,10 @@ export function placeThread(needInput = "cpu", snap = {}) {
 
   // 2. Enrolled online fleet nodes (dedicated Linux worker servers, etc.)
   const fleetNodes = (snap.fleetNodes ?? []).filter(
-    (n) => n && n.id !== snap.vpsNode?.id,
+    (n) => n && n.id !== snap.vpsNode?.id && !isRetiredSandboxNode(n),
   );
   for (const n of fleetNodes) {
-    const osName = nodeOs(n) ?? "linux";
+    const osName = nodeOs(n);
     const cores = Number(n.hardware?.cores ?? n.telemetry?.cores ?? 0) || 12;
     const sliderCores = Number(n.limits?.maxCores) > 0 ? Math.min(cores, Number(n.limits.maxCores)) : cores;
     const cpuPct = n.telemetry?.cpuPct != null ? Number(n.telemetry.cpuPct) : null;
@@ -266,8 +265,8 @@ export function placeThread(needInput = "cpu", snap = {}) {
     let skipReason = null;
     if (!n.online) skipReason = "offline";
     else if (n.limits?.enabled === false) skipReason = "paused by owner slider";
-    else if (needWindows && osName !== "windows") skipReason = `runs ${osName}, needs windows`;
-    else if (needLinux && osName !== "linux") skipReason = `runs ${osName}, needs linux`;
+    else if (!osName) skipReason = "does not report its OS";
+    else if (needOs && osName !== needOs) skipReason = `runs ${osName}, needs ${needOs}`;
     else if (needLocal) skipReason = "local/PC-only need";
     else if (need.gpu && (!n.hardware?.gpuName || (n.hardware?.vramTotalGb ?? 0) < (need.vramGb || 1))) skipReason = "no matching GPU";
     else if (cpuPct != null && cpuPct >= MAX_CPU_PCT) skipReason = `CPU ${cpuPct}% >= ${MAX_CPU_PCT}% hard ceiling`;
@@ -278,7 +277,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
     machines.push({
       target: targetName,
       place: `fleet:${n.id}`,
-      os: osName,
+      os: osName ?? "unknown",
       environmentId: link?.environmentId ?? null,
       cores,
       usableCores: sliderCores,
@@ -310,7 +309,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
     const gaming = Boolean(pc.activeGames?.length);
 
     let skipReason = null;
-    if (needLinux) skipReason = "runs windows, needs linux";
+    if (needOs && needOs !== "windows") skipReason = `runs windows, needs ${needOs}`;
     else if (need.gpu && gaming) skipReason = `game active (${pc.activeGames.map((g) => g.name).join(", ")})`;
     else if (need.gpu && !pc.gpu) skipReason = "no GPU detected on PC";
     else if (need.gpu && need.vramGb > 0 && pc.gpu && (pc.gpu.vramTotalMb / 1024) < need.vramGb) skipReason = `GPU VRAM ${(pc.gpu.vramTotalMb / 1024).toFixed(1)} GB < ${need.vramGb} GB`;
@@ -345,7 +344,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
   //   - Within the same tier: under-target (<= 80%) ahead of over-target (80-91%), then lowest effectiveUtilPct,
   //     then most freeCores, then most ramFreeGb.
   const eligible = machines.filter((m) => m.eligible);
-  const tierRank = (m) => (needWindows || needLocal ? (m.tier === "pc" ? 0 : 1) : (m.tier === "linux-server" ? 0 : 1));
+  const tierRank = (m) => (needOs === "windows" || needLocal ? (m.tier === "pc" ? 0 : 1) : (m.tier === "linux-server" ? 0 : 1));
   eligible.sort((a, b) => {
     const t = tierRank(a) - tierRank(b);
     if (t !== 0) return t;
@@ -364,7 +363,7 @@ export function placeThread(needInput = "cpu", snap = {}) {
       target: null,
       place: null,
       environmentId: null,
-      os: needWindows ? "windows" : "linux",
+      os: needOs ?? "linux",
       reason: `no eligible machine has room (${reasons || "none probed"})`,
       how: "Wait for load to drop below 92% or check machine links with `compute status`.",
       machines,

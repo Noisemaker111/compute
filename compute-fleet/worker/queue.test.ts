@@ -206,6 +206,15 @@ async function connectWorker(
 }
 
 describe("FleetHub durable queue and remote GPU service leases", () => {
+  it("refuses a retired pc-sandbox node as a queue target", () => {
+    const hw = { hostname: "pc-sandbox", platform: "win32", arch: "x64", cores: 24, ramTotalGb: 64, diskTotalGb: 500, gpuName: null, vramTotalGb: 0 };
+    const stale = {
+      id: "pc-sandbox", label: "Owner's PC (Sandbox)", online: true, caps: ["pc-sandbox"], hardware: hw, limits: defaultLimits(hw),
+      telemetry: { cpuPct: 1, ramFreeGb: 50, diskFreeGb: 300, workspaceUsedGb: 0, gpuUtilPct: 0, vramUsedGb: 0, gpuTempC: null, activeGame: null, activeJobs: [], updatedAt: new Date().toISOString() },
+    };
+    expect(nodeEligibilityForNeed(stale, { kind: "cpu" }, [], [])).toMatchObject({ ok: false, code: "retired-sandbox" });
+  });
+
   it("validates capability constraints and reports why a node cannot satisfy them", () => {
     const target = "x86_64-pc-windows-gnu";
     const hardware: NodeHardware = { hostname: "linux", platform: "linux", arch: "x64", cores: 8, ramTotalGb: 16, diskTotalGb: 100, gpuName: null, vramTotalGb: 0 };

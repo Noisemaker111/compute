@@ -3,7 +3,7 @@
 
 import { GAME_HOST, mentionsRole } from "../shared/machine-roles";
 import type { Lease } from "../shared/lease";
-import { nodeCapabilitiesOf } from "../shared/types";
+import { isRetiredSandboxNode, nodeCapabilitiesOf } from "../shared/types";
 import type {
   CommandTimingTrend,
   DailyComputeTrend,
@@ -1148,10 +1148,11 @@ export function buildPoolSummary(args: {
   const baseList = baselinePlaces();
   const baseById = new Map(baseList.map((p) => [p.id, p]));
   const places: PoolPlaceSummary[] = [];
+  const fleetNodes = args.fleetNodes.filter((n) => !isRetiredSandboxNode(n));
 
-  const vpsFleet = args.fleetNodes.find(isVpsNode) ?? null;
-  const pcFleet = args.fleetNodes.find(isOwnerPcNode) ?? null;
-  const extraFleet = args.fleetNodes.filter((n) => n !== vpsFleet && n !== pcFleet);
+  const vpsFleet = fleetNodes.find(isVpsNode) ?? null;
+  const pcFleet = fleetNodes.find(isOwnerPcNode) ?? null;
+  const extraFleet = fleetNodes.filter((n) => n !== vpsFleet && n !== pcFleet);
 
   const mergeStaticPlace = (id: string): PoolPlaceSummary => {
     const base = baseById.get(id)!;

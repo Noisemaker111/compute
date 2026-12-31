@@ -247,6 +247,32 @@ test("(h) cpuRoutingOrder is the single order applyRouting applies, for several 
   );
 });
 
+test("(h2) a stale pc-sandbox node is never offered as a route, candidate, or queue target", () => {
+  const bill = { plan: "box_20", planEnd: "2030-06-01T14:30:00.000Z", planHoursLeft: 550, planHours: 555, walletUsd: 5, keepGoing: false, nextStartUsd: 0, canStart: true, startsLeftToday: 200, types: {} };
+  const stale = {
+    id: "pc-sandbox", label: "Owner's PC (Sandbox)", online: true, caps: ["pc-sandbox"],
+    hardware: { hostname: "owner-pc", platform: "win32", arch: "x64", cores: 24, ramTotalGb: 64, diskTotalGb: 500, gpuName: null, vramTotalGb: 0 },
+    limits: { enabled: true, maxCores: 24, maxRamGb: 48, maxCpuPct: 100 },
+    telemetry: { cpuPct: 1, ramFreeGb: 50, diskFreeGb: 300 },
+  };
+  const staleByCap = { ...stale, id: "old-pc", label: "Old PC", caps: ["t3-sandbox"] };
+  const snap = {
+    vps: reachableVps, vpsNode, fleetNodes: [vpsNode, stale, staleByCap, friendNode],
+    boat: { available: true, billing: bill, sandboxes: [] },
+    colab: { available: false }, gcp: { available: false }, pc: idlePc(), leases: [], now: Date.parse("2026-12-08T04:00:00Z"),
+    routing: { cpuOrder: ["fleet:pc-sandbox", "fleet:friend-1"], gpuOrder: [], disabled: [] }, closedPlaces: {},
+  };
+  const built = buildCandidates(parseNeed("cpu"), snap);
+  const places = built.candidates.map((c) => c.place);
+  assert.ok(!places.some((p) => /pc-sandbox|old-pc/.test(p)), places.join(", "));
+  assert.ok(places.includes("fleet:friend-1"), places.join(", "));
+  assert.deepEqual(built.queueTargets.map((t) => t.place).sort(), ["fleet:friend-1", "vps"]);
+  assert.ok(!cpuRoutingOrder(snap).includes("fleet:pc-sandbox"));
+  assert.ok(!cpuRoutingOrder(snap).includes("fleet:old-pc"));
+  assert.ok(cpuRoutingOrder(snap).includes("fleet:friend-1"));
+  assert.deepEqual(built.notes.filter((n) => /pc-sandbox|old-pc/.test(n)), []);
+});
+
 /** A box hop stand-in (box-lease.mjs openBoxHop) answering `view`, or failing to reach the box. */
 const fakeHop = (view, { fails = false } = {}) => {
   const hop = { drops: 0, view: fails ? Promise.reject(new Error("box lease: mux down")) : Promise.resolve(view), take: async () => ({ type: "placed", release() {} }), drop: () => hop.drops++ };

@@ -1,7 +1,7 @@
 // Pure deterministic scheduler for FleetHub's event-driven durable queue (CPU, GPU, Disk) and remote GPU service leases.
 import {
   effectiveRamGb, effectiveVramGb, evaluateEnvGate, GPU_APIS, GPU_TEMP_RANGE,
-  nodeCapabilitiesOf, normalizeCrossTargets, normalizeGpuApis, normalizeOs,
+  isRetiredSandboxNode, nodeCapabilitiesOf, normalizeCrossTargets, normalizeGpuApis, normalizeOs,
   type FleetNode, type GpuApi, type NodeOs,
 } from "./types";
 
@@ -77,7 +77,7 @@ export interface NodeEligibilityResult {
   ok: boolean;
   reason: string;
   code?: "offline" | "paused" | "gaming" | "disk" | "cpu" | "ram" | "no-gpu" | "gpu-off" | "vram" | "gpu-temp" | "gpu-busy" | "gpu-leased"
-    | "os-mismatch" | "gpu-api" | "env-unverified" | "cross-target" | "door-runner";
+    | "os-mismatch" | "gpu-api" | "env-unverified" | "cross-target" | "door-runner" | "retired-sandbox";
 }
 
 export interface DispatchDecision {
@@ -154,6 +154,9 @@ export function nodeEligibilityForNeed(
   activeJobs: readonly QueueJob[],
   activeGpuLeases: readonly GpuServiceLease[],
 ): NodeEligibilityResult {
+  if (isRetiredSandboxNode(node)) {
+    return { ok: false, code: "retired-sandbox", reason: `${node.label} is the removed pc-sandbox` };
+  }
   if (!node.online) {
     return { ok: false, code: "offline", reason: `${node.label} is offline` };
   }

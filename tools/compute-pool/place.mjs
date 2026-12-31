@@ -180,9 +180,16 @@ function fleetPaused(n) {
   return null;
 }
 
-/** Fleet machines that are other people's (or the owner's other) PCs: not the VPS's own node. */
+/** Legacy pc-sandbox/T3-sandbox nodes were removed; stale hub records must never be routed or offered as places. */
+export function isRetiredSandboxNode(node) {
+  const id = String(node?.id ?? "");
+  const caps = Array.isArray(node?.caps) ? node.caps : [];
+  return id === "pc-sandbox" || caps.includes("pc-sandbox") || caps.includes("t3-sandbox");
+}
+
+/** Fleet machines that are other people's (or the owner's other) PCs: not the VPS's own node or a removed pc-sandbox. */
 function fleetMachines(snap) {
-  return (snap.fleetNodes || []).filter((n) => n !== snap.vpsNode && n.id !== snap.vpsNode?.id);
+  return (snap.fleetNodes || []).filter((n) => n && n !== snap.vpsNode && n.id !== snap.vpsNode?.id && !isRetiredSandboxNode(n));
 }
 
 /** A candidate's routing key: "vps", "fleet:<id>", "boat", "colab", "gcp", "pc", or an extra provider's id. */
@@ -346,7 +353,10 @@ function tierOf(hardware) {
 
 export function nodeOs(node) {
   const platform = node?.hardware?.platform ?? node?.platform ?? node?.capabilities?.os;
-  return platform === "win32" ? "windows" : platform;
+  const raw = typeof platform === "string" ? platform.trim().toLowerCase() : platform;
+  if (raw === "win32" || raw === "windows") return "windows";
+  if (raw === "darwin" || raw === "macos") return "darwin";
+  return raw;
 }
 
 function advertises(capabilities, list, entry, value) {

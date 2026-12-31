@@ -60,7 +60,7 @@ const [
     probeGcpLive, readGcpStatus, refreshPrices, saveGcpConfig, sweepOrphans, writeGcpStatus,
   },
   { EXIT_POOL, EXIT_YIELD, expandEach, openBoats, openInstaboxes, openVms, runJob, runMap, timedGitSnapshot },
-  { buildCandidates, capabilitySkip, cpuRoutingOrder, mergeRoutingOrder, nodeOs, parseNeed, routingKeyOf, VPS_SSH, vpsLimits },
+  { buildCandidates, capabilitySkip, cpuRoutingOrder, isRetiredSandboxNode, mergeRoutingOrder, nodeOs, parseNeed, routingKeyOf, VPS_SSH, vpsLimits },
   { loadRepoProfile, profileNeedTokens },
   {
     cpuStatusBetween, effectiveCgroupStatus, GAME_SERVICE_ARGS, parseCgroupLimits, parseGameServices,
@@ -168,7 +168,7 @@ export async function probeFleetHub() {
       listLeases(cfg).catch(() => []),
       getRouting(cfg, { signal: AbortSignal.timeout(2500) }).catch(() => null),
     ]);
-    return { configured: true, hubUrl: cfg.hubUrl, reachable: true, nodes: Array.isArray(fleet.nodes) ? fleet.nodes : [], leases, routing };
+    return { configured: true, hubUrl: cfg.hubUrl, reachable: true, nodes: (Array.isArray(fleet.nodes) ? fleet.nodes : []).filter((n) => !isRetiredSandboxNode(n)), leases, routing };
   } catch (err) {
     return { configured: true, hubUrl: cfg.hubUrl, reachable: false, error: err.message, nodes: [], leases: [], routing: null };
   }
@@ -183,7 +183,7 @@ export async function remoteIdleCores() {
   const vpsNode = findVpsNode(fleet.nodes);
   let idle = 0;
   for (const n of fleet.nodes) {
-    if (!n.online || n.id === vpsNode?.id || n.limits?.enabled === false || nodeOs(n) === "windows") continue;
+    if (!n.online || n.id === vpsNode?.id || isRetiredSandboxNode(n) || n.limits?.enabled === false || nodeOs(n) === "windows") continue;
     const cores = Math.min(Number(n.hardware?.cores) || 0, Number(n.limits?.maxCores) || Infinity);
     idle += cores * Math.max(0, 1 - (Number(n.telemetry?.cpuPct ?? 100) || 0) / 100);
   }
@@ -2134,7 +2134,7 @@ export function placeLabel(key) {
 export function routingKeys(kind, nodes = []) {
   const vpsNode = findVpsNode(nodes);
   const fleet = nodes
-    .filter((n) => n !== vpsNode)
+    .filter((n) => n !== vpsNode && !isRetiredSandboxNode(n))
     .sort((a, b) => String(a.label).localeCompare(String(b.label)))
     .map((n) => `fleet:${n.id}`);
   return kind === "gpu" ? ["colab", ...fleet, "gcp", "pc"] : ["vps", "boat", "instabox", ...fleet, "colab", "pc", "gcp"];

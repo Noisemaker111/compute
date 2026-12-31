@@ -357,6 +357,39 @@ pub struct Candidate {
     pub ssh_host: Option<str>,
 }
 
+pub fn normalize_os_value(raw: str) -> Option<str> {
+    let s: str = to_lower_ascii(raw.trim())
+    if s == "win32" || s == "windows" { .Some("windows") }
+    else if s == "linux" { .Some("linux") }
+    else if s == "darwin" || s == "macos" { .Some("darwin") }
+    else { .None }
+}
+
+/// Same precedence as place.mjs nodeOs(): hardware.platform, node.platform, capabilities.os.
+pub fn node_os_from_json(n: std.json.Cursor) -> Option<str> {
+    if j_field(n, "hardware") is .Some(hw) {
+        if j_opt_str(hw, "platform") is .Some(raw) { return normalize_os_value(raw) }
+    }
+    if j_opt_str(n, "platform") is .Some(raw) { return normalize_os_value(raw) }
+    if j_field(n, "capabilities") is .Some(caps) {
+        if j_opt_str(caps, "os") is .Some(raw) { return normalize_os_value(raw) }
+    }
+    .None
+}
+
+/// A "needs X" token allows only hosts whose reported OS is X; absent or "any" allows every OS.
+pub fn need_os_allows(need_os: Option<str>, host_os: str) -> bool {
+    match need_os {
+        .Some(req) => req == "any" || req == host_os,
+        .None => true,
+    }
+}
+
+/// Removed pc-sandbox/T3-sandbox nodes must never be offered by native routing, even if the hub still has a stale record.
+pub fn is_retired_sandbox_node(nid: str, caps: Vec<str>) -> bool {
+    nid == "pc-sandbox" || caps.contains("pc-sandbox") || caps.contains("t3-sandbox")
+}
+
 /// Fast placement evaluation for CPU/GPU dry-run, `pick`, `place`, and `--no-sync` SSH dispatch.
 pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Vec<Candidate>, Vec<str>) needs { std.sys.Fs, std.sys.Env, SysShim } {
     let cands: Vec<Candidate> = []
@@ -379,6 +412,9 @@ pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Ve
     let s2_fleet: bool = false
     if vps_closed {
         if closed.lookup("vps") is .Some(w) { passed.push("vps: ${w}") }
+    } else if !need_os_allows(need.os_req, "linux") {
+        let want: str = match need.os_req { .Some(r) => r, .None => "any" }
+        passed.push("vps: runs linux, needs ${want}")
     } else if !need.quiet && !need.gpu && !need.local {
         let d_port: u64 = match std.sys.Env.var("COMPUTE_DAEMON_PORT") {
             .Some(v) => parse_u64_opt(v.trim()) ?? 3777u64,
@@ -436,12 +472,29 @@ pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Ve
                         let label: str = j_opt_str(n, "label") ?? nid.clone()
                         let online: bool = j_opt_bool(n, "online") ?? false
                         if nid.is_empty() { continue }
+                        let caps: Vec<str> = j_str_array(n, "caps")
+                        if is_retired_sandbox_node(nid, caps) { continue }
                         let hw_host: str = match j_field(n, "hardware") {
                             .Some(hw) => j_opt_str(hw, "hostname") ?? "",
                             .None => "",
                         }
                         if hw_host == vps_host || label == vps_host { continue }
                         let place_key: str = "fleet:${nid}"
+                        let node_os: Option<str> = node_os_from_json(n)
+                        if need.os_req is .Some(req) && req != "any" {
+                            match node_os {
+                                .Some(no) => {
+                                    if no != req {
+                                        passed.push("${place_key}: runs ${no}, needs ${req}")
+                                        continue
+                                    }
+                                }
+                                .None => {
+                                    passed.push("${place_key}: does not report its OS, needs ${req}")
+                                    continue
+                                }
+                            }
+                        }
                         if closed.lookup(place_key) is .Some(cw) {
                             passed.push("${place_key}: ${cw}")
                             continue
@@ -484,7 +537,10 @@ pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Ve
 
     // Boat cached availability (for fast dry-run)
     if !need.gpu && !need.local && !disabled.contains("boat") {
-        if read_text_opt(state_path("fleet-load.json")) is .Some(txt) {
+        if !need_os_allows(need.os_req, "linux") {
+            let want: str = match need.os_req { .Some(r) => r, .None => "any" }
+            passed.push("boat: runs linux, needs ${want}")
+        } else if read_text_opt(state_path("fleet-load.json")) is .Some(txt) {
             let bytes: Vec<u8> = std.bytes.of_str(txt)
             let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
             if j_field(c, "boat") is .Some(bc) {
@@ -503,7 +559,10 @@ pub fn evaluate_placement(need: NeedSpec, here: bool, cfg: ComputeConfig) -> (Ve
 
     // Local PC check
     if os_is_windows() && !need.quiet {
-        if disabled.contains("pc") && !need.local {
+        if !need_os_allows(need.os_req, "windows") {
+            let want: str = match need.os_req { .Some(r) => r, .None => "any" }
+            passed.push("pc: runs windows, needs ${want}")
+        } else if disabled.contains("pc") && !need.local {
             passed.push("pc: disabled in Compute routing priority")
         } else {
             let hl: Option<HostLoad> = read_host_load(now_ms)
