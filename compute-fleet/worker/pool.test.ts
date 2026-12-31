@@ -49,6 +49,20 @@ it("retains the fleet capability contract and the snapshot's benchmark metrics o
   expect(summary.places.find((place) => place.id === "vps")?.capabilities).toEqual({ ...node.capabilities, diskReadMBs: 800 });
 });
 
+it("omits a stale pc-sandbox node from the places it offers", () => {
+  const normal: FleetNode = {
+    ...gameHostNode, id: "worker-east", label: "pool-box",
+    hardware: { ...gameHostNode.hardware, hostname: "pool-box" },
+  };
+  const stale: FleetNode = {
+    ...gameHostNode, id: "pc-sandbox", label: "Owner's PC (Sandbox)", caps: ["pc-sandbox"],
+    hardware: { ...gameHostNode.hardware, hostname: "pc-sandbox", platform: "win32" },
+  };
+  const summary = buildPoolSummary({ hubUrl: "h", joinToken: "j", fleetNodes: [normal, stale], leases: [], snapshot: null, history: emptyHistory(), nowMs });
+  expect(summary.places.map((p) => p.id)).not.toContain("fleet:pc-sandbox");
+  expect(summary.places.map((p) => p.id)).toContain("fleet:worker-east");
+});
+
 describe("live GCP inventory on the GCP row", () => {
   it("takes the payload `compute gcp sync|record` pushes and rolls VM accrual, spend and credit forward to now, stopping at each VM's cap", async () => {
     // The real CLI builds the payload, so this pins the contract between tools/compute-pool/gcp.mjs and the hub.

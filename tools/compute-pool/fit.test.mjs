@@ -252,3 +252,25 @@ test("placeThread and rankDoorRunners balance across PC, game host, and fleet no
   const colab = (state) => rankDoorRunners(["a", "colab:door", "b"], { file: "/nonexistent/fleet-load.json", now: 1, colab: state }).ordered;
   assert.deepEqual([colab("ready"), colab("starting")], [["colab:door", "a", "b"], ["a", "b", "colab:door"]]);
 });
+
+test("placeThread never selects a Windows host for another OS, an OS-less node, or a retired pc-sandbox", () => {
+  const pc = { local: true, cores: 24, cpuPct: 1, ramFreeGb: 40, ramTotalGb: 64, diskFreeGb: 300, activeGames: [], gpu: null };
+  assert.equal(placeThread("os=linux", { pc }).ready, false);
+  assert.equal(placeThread("os=darwin", { pc }).ready, false);
+  const windows = {
+    id: "win-box", label: "Windows box", online: true, caps: ["workspace"],
+    hardware: { hostname: "win-box", platform: "win32", cores: 16, ramTotalGb: 32, diskTotalGb: 500 },
+    limits: { enabled: true, maxCores: 8, maxRamGb: 16 }, telemetry: { cpuPct: 1, ramFreeGb: 20, diskFreeGb: 200 },
+  };
+  const unknown = { ...windows, id: "unknown-box", label: "Unknown box", hardware: { ...windows.hardware, hostname: "unknown-box", platform: undefined } };
+  const missing = placeThread("os=linux", { fleetNodes: [unknown], pc: null });
+  assert.equal(missing.ready, false);
+  assert.match(missing.machines.find((m) => m.place === "fleet:unknown-box").skipReason, /does not report its OS/);
+  assert.equal(placeThread("os=linux", { fleetNodes: [windows], pc: null }).ready, false);
+  assert.equal(placeThread("os=darwin", { fleetNodes: [windows], pc: null }).ready, false);
+  assert.equal(placeThread("os=windows", { fleetNodes: [windows], pc: null }).target, "Windows box");
+  const stale = { ...windows, id: "pc-sandbox", label: "Owner's PC (Sandbox)", caps: ["pc-sandbox"] };
+  const stalePick = placeThread("cpu", { fleetNodes: [stale], pc: null });
+  assert.equal(stalePick.ready, false);
+  assert.ok(!stalePick.machines.some((m) => m.place === "fleet:pc-sandbox"));
+});

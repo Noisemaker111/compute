@@ -253,6 +253,17 @@ export function normalizeOs(raw: unknown): NodeOs | undefined {
   }
 }
 
+/** Nodes from the removed pc-sandbox/T3-sandbox feature; stale hub records must never be routed or offered. */
+export function isRetiredSandboxNode(node: { id?: unknown; caps?: unknown }): boolean {
+  const caps = Array.isArray(node?.caps) ? node.caps : [];
+  return node?.id === "pc-sandbox" || caps.includes("pc-sandbox") || caps.includes("t3-sandbox");
+}
+
+/** Routing keys left over from the removed pc-sandbox node. */
+export function isRetiredSandboxKey(key: unknown): boolean {
+  return key === "fleet:pc-sandbox";
+}
+
 export function normalizeGpuApis(raw: unknown): GpuApi[] {
   if (!Array.isArray(raw)) return [];
   const values = new Set(raw.filter((v): v is string => typeof v === "string").map((v) => v.trim().toLowerCase()));
@@ -896,7 +907,7 @@ export function checkNodeAllowance(
 
 /**
  * Machine routing priority: which place `compute run` tries first, per job kind. Keys are stable place keys:
- * "vps", "fleet:<nodeId>", "boat", "colab", "gcp", "pc". An empty order means the built-in order; keys missing from an
+ * "vps", "boat", "instabox", "colab", "gcp", "pc", "fleet:<nodeId>". An empty order means the built-in order; keys missing from an
  * order follow the ranked ones in built-in order (mergeRoutingOrder), still ahead of the owner's PC when left last.
  * This is routing order only: it never touches OS process priority.
  */
@@ -908,8 +919,8 @@ export interface RoutingPolicy {
   updatedAt: string;
 }
 
-export const ROUTING_FIXED_KEYS = ["vps", "boat", "colab", "gcp", "pc"] as const;
-const ROUTING_KEY_RE = /^(?:vps|boat|colab|gcp|pc|fleet:[\x21-\x7e]{1,80})$/;
+export const ROUTING_FIXED_KEYS = ["vps", "boat", "instabox", "colab", "gcp", "pc"] as const;
+const ROUTING_KEY_RE = /^(?:vps|boat|instabox|colab|gcp|pc|fleet:[\x21-\x7e]{1,80})$/;
 export const ROUTING_MAX_KEYS = 64;
 
 export function isRoutingKey(k: unknown): k is string {
@@ -921,7 +932,7 @@ export function defaultRoutingPolicy(): RoutingPolicy {
 }
 
 /**
- * Built-in order (place.mjs applyRouting): CPU = VPS, Boat (prepaid plan hours), fleet, Colab,
+ * Built-in order (place.mjs applyRouting): CPU = VPS, Boat (prepaid plan hours), InstaBox, fleet, Colab,
  * Owner's PC when idle, GCP; GPU = Colab, fleet, GCP, Owner's PC (only when asked).
  */
 export function defaultRoutingKeys(kind: "cpu" | "gpu", fleetKeys: string[]): string[] {
@@ -953,8 +964,8 @@ export function normalizeRoutingPolicy(raw: unknown, nowIso = new Date().toISOSt
     if (v === undefined) return [];
     if (!Array.isArray(v)) return `${name} must be a list of place keys`;
     if (v.length > ROUTING_MAX_KEYS) return `${name} has more than ${ROUTING_MAX_KEYS} places`;
-    const bad = v.find((k) => !isRoutingKey(k));
-    if (bad !== undefined) return `${name}: "${String(bad).slice(0, 40)}" is not a place (use vps, fleet:<id>, boat, colab, gcp, pc)`;
+    const bad = v.find((k) => !isRoutingKey(k) || isRetiredSandboxKey(k));
+    if (bad !== undefined) return `${name}: "${String(bad).slice(0, 40)}" is not a place (use vps, boat, instabox, fleet:<id>, colab, gcp, pc)`;
     return [...new Set(v as string[])];
   };
   const cpuOrder = list("cpuOrder");

@@ -34,6 +34,15 @@ describe("routing priority rows", () => {
     expect(gpu[3].status).toBe("Only when asked");
   });
 
+  it("never offers a stale pc-sandbox node or route key, and accepts InstaBox as a routing place", () => {
+    const sandbox = node("pc-sandbox", "Owner's PC (Sandbox)", { caps: ["pc-sandbox"] });
+    const oldSandbox = node("old-pc", "Old PC", { caps: ["t3-sandbox"] });
+    const rows = routingRows("cpu", policy({ cpuOrder: ["fleet:pc-sandbox", "fleet:f1"], disabled: ["fleet:pc-sandbox", "instabox"] }), [vps, sandbox, oldSandbox, node("f1", "Friend PC")], places);
+    expect(rows.map((r) => r.key)).toEqual(["fleet:f1", "vps", "boat", "instabox", "colab", "pc", "gcp"]);
+    expect(rows.find((r) => r.key === "instabox")).toMatchObject({ enabled: false, status: "Switched off" });
+    expect(rows.some((r) => /pc-sandbox|old-pc/.test(r.key))).toBe(false);
+  });
+
   it("shows why a friend's machine is skipped right now: Gaming / Off, a game, GPU 0%, too hot, offline, switched off", () => {
     const status = (kind: "cpu" | "gpu", n: FleetNode, p = policy({})) => routingRows(kind, p, [n], []).find((r) => r.key === `fleet:${n.id}`)!.status;
     expect(status("cpu", node("f", "F", {}, { enabled: false, profile: "gaming" }))).toBe("Paused (Gaming / Off)");

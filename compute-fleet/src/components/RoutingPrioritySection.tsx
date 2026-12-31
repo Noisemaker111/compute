@@ -5,6 +5,7 @@ import { GAME_HOST, mentionsRole } from "../../shared/machine-roles";
 import { useState } from "react";
 import {
   defaultRoutingKeys,
+  isRetiredSandboxNode,
   mergeRoutingOrder,
   type FleetNode,
   type PoolPlaceSummary,
@@ -39,10 +40,10 @@ function isVpsNode(n: FleetNode): boolean {
   return mentionsRole(`${n.id} ${n.label} ${n.hardware.hostname}`, GAME_HOST);
 }
 
-/** Fleet machines the router can use: not the VPS's own node (same filter as place.mjs). */
+/** Fleet machines the router can use: not the VPS's own node or the removed pc-sandbox (same filter as place.mjs). */
 export function routableFleet(nodes: FleetNode[]): FleetNode[] {
   return nodes
-    .filter((n) => !isVpsNode(n))
+    .filter((n) => !isVpsNode(n) && !isRetiredSandboxNode(n))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 

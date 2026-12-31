@@ -115,6 +115,31 @@ test "pc_budget and routing order" {
     assert(merged[3u64] == "pc")
 }
 
+test "routing refuses retired pc-sandbox and OS mismatches" {
+    assert(is_retired_sandbox_node("pc-sandbox", []))
+    assert(is_retired_sandbox_node("old-box", ["pc-sandbox"]))
+    assert(is_retired_sandbox_node("old-box", ["t3-sandbox"]))
+    assert(!is_retired_sandbox_node("pool-box", ["workspace"]))
+    assert(need_os_allows(.None, "windows"))
+    assert(need_os_allows(.Some("any"), "windows"))
+    assert(need_os_allows(.Some("linux"), "linux"))
+    assert(!need_os_allows(.Some("linux"), "windows"))
+    assert(!need_os_allows(.Some("darwin"), "windows"))
+
+    let raw: str = "{\"hardware\":{\"platform\":\"win32\"}}"
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    assert(node_os_from_json(c) is .Some("windows"))
+    let raw2: str = "{\"hardware\":{\"hostname\":\"box\"},\"capabilities\":{\"os\":\"linux\"}}"
+    let bytes2: Vec<u8> = std.bytes.of_str(raw2)
+    let c2: std.json.Cursor = std.json.Cursor.new(bytes2.view_of())
+    assert(node_os_from_json(c2) is .Some("linux"))
+    let raw3: str = "{\"hardware\":{\"hostname\":\"unknown\"}}"
+    let bytes3: Vec<u8> = std.bytes.of_str(raw3)
+    let c3: std.json.Cursor = std.json.Cursor.new(bytes3.view_of())
+    assert(node_os_from_json(c3) is .None)
+}
+
 test "format_why_json parity" {
     let sample: str = "{\"ts\":\"2026-12-23T19:54:23.421Z\",\"id\":\"cj-37dd54\",\"cmd\":\"bun test\",\"need\":\"cpu\",\"hist\":{\"n\":2,\"sig\":\"bun test\",\"byPlace\":{\"fleet\":{\"n\":2,\"wallMsP50\":10800}},\"cores\":1},\"pc\":\"idle by CPU%, CPU 30%, 31 GB RAM free\",\"candidates\":[{\"place\":\"fleet:worker-1\",\"why\":\"fleet node worker-1\",\"predict\":{\"s\":10.8,\"from\":\"p50 of 2 run(s) there\"}},{\"place\":\"boat:new\",\"why\":\"new Boat small VM\"}],\"passed\":[\"vps: closed to pool work\"],\"chosen\":\"fleet:worker-1\",\"timing\":{\"openMs\":10,\"syncMs\":12000,\"depsMs\":0,\"runMs\":100,\"closeMs\":0},\"exit\":0,\"ms\":15500}"
     let lines: Vec<str> = format_why_json(sample, "Owner's PC")
